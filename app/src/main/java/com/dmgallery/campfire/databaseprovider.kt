@@ -1,0 +1,24 @@
+package com.dmgallery.campfire
+
+import android.content.Context
+import androidx.room3.Room
+import androidx.sqlite.driver.AndroidSQLiteDriver
+
+object DatabaseProvider {
+    @Volatile
+    private var instance: ChatDatabase? = null
+
+    fun get(context: Context): ChatDatabase {
+        return instance ?: synchronized(this) {
+            instance ?: Room.databaseBuilder(
+                context.applicationContext,
+                ChatDatabase::class.java,
+                "campfire.db"
+            )
+                .setDriver(AndroidSQLiteDriver())
+                .addMigrations(MIGRATION_4_5)
+                .build()
+                .also { instance = it }
+        }
+    }
+}
