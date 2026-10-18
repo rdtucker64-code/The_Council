@@ -21,6 +21,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Delete
@@ -68,16 +69,21 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.text.font.FontFamily
+import com.google.ai.edge.litertlm.tool
 
 const val MODEL_FILE = "gemma-4-E2B-it.litertlm"
-const val SYSTEM_PROMPT = "You are a helpful assistant."
+const val KB_TEST_ENABLED = true
+const val GENERAL_KB_ID = "general"
+const val SYSTEM_PROMPT = "You are Campfire, a helpful AI assistant. Use the offline Kiwix library reference knowledge provided in the chat context to answer questions accurately and comprehensively. Be helpful, friendly, and keep answers concise."
 
 enum class AppScreen {
     HOME,
     CHAT,
     CREATE_PROFILE,
     RECENT_CHATS,
-    MODEL_MANAGER
+    MODEL_MANAGER,
+    KIWIX_LIBRARY,
+    KB_BROWSER
 }
 
 data class ChatMessage(val fromUser: Boolean, val text: String, val stats: String = "")
@@ -87,9 +93,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val profileDao = database.profileDao()
     private val chatDao = database.chatDao()
     private val messageDao = database.messageDao()
-
+    private val kbEntryDao = database.kbEntryDao()
     var profiles by mutableStateOf<List<ProfileEntity>>(emptyList())
         private set
+    var kbEntries by mutableStateOf<List<KbEntryEntity>>(emptyList())
+        private set
+    val kiwixBookDao = DatabaseProvider.get(getApplication()).kiwixBookDao()
     var generatingProfile by mutableStateOf(false)
         private set
     var profileGenerationText by mutableStateOf("")
@@ -120,6 +129,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun setProfileKiwixCategories(categories: String) {
         profileKiwixCategoriesDraft = categories
     }
+
     var profileMtpDraft by mutableStateOf(true)
         private set
     var profileTemperatureDraft by mutableStateOf(0.7f)
@@ -163,6 +173,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var engine: Engine? = null
     private var conversation: Conversation? = null
+    private val kiwixSources = mutableListOf<String>()
 
 
 
@@ -182,24 +193,30 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 profiles = savedProfiles
             }
         }
+        scope.launch {
+            kbEntryDao.observeForKb(GENERAL_KB_ID).collect { kbEntries = it }
+        }
 
         // Initialize database defaults and load LLM engine
         scope.launch {
             try {
-                if (profileDao.getById("general") == null) {
+                val generalProfile = profileDao.getById("general")
+                if (generalProfile == null || generalProfile.systemPrompt == "You are Campfire's practical assistant and friendly chatbot. Help out in any way asked. Keep answers concise." || generalProfile.systemPrompt.contains("construction")) {
                     profileDao.save(
                         ProfileEntity(
                             id = "general",
                             name = "Chat",
-                            systemPrompt = "You are Campfire's practical assistant and friendly chatbot. Help out in any way asked. Keep answers concise.",
-                            createdAt = System.currentTimeMillis(),
-                            temperature = 0.7f,
-                            topK = 40,
-                            topP = 0.95f,
-                            maxTokens = 1024,
-                            contextWindowSize = 4096,
-                            thinkingEnabled = true,
-                            mtpEnabled = true
+                            systemPrompt = "You are Campfire, a helpful AI assistant. Be helpful, friendly, and keep answers concise.",
+                            createdAt = generalProfile?.createdAt ?: System.currentTimeMillis(),
+                            temperature = generalProfile?.temperature ?: 0.7f,
+                            topK = generalProfile?.topK ?: 40,
+                            topP = generalProfile?.topP ?: 0.95f,
+                            maxTokens = generalProfile?.maxTokens ?: 1024,
+                            contextWindowSize = generalProfile?.contextWindowSize ?: 4096,
+                            thinkingEnabled = generalProfile?.thinkingEnabled ?: true,
+                            mtpEnabled = generalProfile?.mtpEnabled ?: true,
+                            kiwixEnabled = generalProfile?.kiwixEnabled ?: false,
+                            kiwixCategories = generalProfile?.kiwixCategories ?: ""
                         )
                     )
                 }
@@ -207,7 +224,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 status = "Profile database error: ${t.message}"
                 return@launch
             }
-
             try {
                 val now = System.currentTimeMillis()
                 chatDao.save(
@@ -361,14 +377,40 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             status = "Could not delete model: ${t.message}"
         }
     }
-
     private fun newConversation(
         e: Engine,
         history: List<MessageEntity> = emptyList(),
         profileId: String = currentProfileId
     ): Conversation {
         val selectedProfile = profiles.firstOrNull { it.id == profileId }
-        val prompt = selectedProfile?.systemPrompt ?: SYSTEM_PROMPT
+        var prompt = selectedProfile?.systemPrompt ?: SYSTEM_PROMPT
+        val kiwixEnabled = selectedProfile?.kiwixEnabled == true
+        android.util.Log.d("KiwixTool", "newConversation: profile=${selectedProfile?.name} kiwixEnabled=$kiwixEnabled historySize=${history.size}")
+        val allowedCategories = selectedProfile?.kiwixCategories.orEmpty()
+            .split(",").map { it.trim() }.filter { it.isNotBlank() }
+
+
+        if (kiwixEnabled) {
+            prompt += "\n\nYou have two tools for an offline reference library. " +
+                    "Well-known stable facts, such as capitals, famous dates, and basic science, you may answer from your own knowledge without searching. " +
+                    "For anything specific, technical, or where a wrong answer could cause harm or cost money (repairs, building, electrical, plumbing, medical, measurements, specifications), " +
+                    "or whenever you are not sure, use the library: " +
+                    "first call searchKiwixLibrary with the formal name of the subject, such as 'World War II', without words like 'year' or 'start'. " +
+                    "It returns a numbered list of candidate articles. Pick the one or two whose titles and previews best match the question, " +
+                    "then call readKiwixArticle with their numbers. " +
+                    "If none of the candidates look relevant, search again with different keywords, up to 2 more times. " +
+                    "When you used an article, name it, and say so if the numbers only apply to one product. " +
+                    "If you searched and the library did not have the answer, say so, and only then offer what you know from memory, clearly labeled as unverified. " +
+                    "Do not use the library for greetings, casual chat, or live information like weather, news, or the time."
+        }
+        if (KB_TEST_ENABLED) {
+            prompt += "\n\nYou also have the user's saved notes, with two tools: kbSearch and kbRead. " +
+                    "When the user asks about their own projects, setup, preferences, or something they told you before, " +
+                    "call kbSearch first with 1 to 4 keywords, then call kbRead on the best match if you need the full note. " +
+                    "Answer from the notes, and say so if the notes do not cover it. " +
+                    "Do not use the notes for general knowledge questions."
+        }
+
         val thinkingEnabled = selectedProfile?.thinkingEnabled ?: true
         val mtpEnabled = selectedProfile?.mtpEnabled ?: true
         val temperature = selectedProfile?.temperature ?: 0.7f
@@ -386,20 +428,59 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         com.google.ai.edge.litertlm.Message.model(saved.text)
                     }
                 },
-                thinkingConfig = ThinkingConfig(
-                    enableThinking = thinkingEnabled
-                ),
+                thinkingConfig = ThinkingConfig(enableThinking = thinkingEnabled),
                 enableSpeculativeDecoding = mtpEnabled,
                 samplerConfig = SamplerConfig(
                     topK = topK,
                     topP = topP.toDouble(),
                     temperature = temperature.toDouble()
                 ),
-                maxOutputToken = maxTokens
+                maxOutputToken = maxTokens,
+                // Pass the ToolProvider created by tool(KiwixTools())
+                tools = buildList {
+                    if (kiwixEnabled) {
+                        add(
+                            tool(
+                                KiwixTools(
+                                    allowedCategories = allowedCategories,
+                                    loadCategoryMap = {
+                                        kiwixBookDao.getAllList().associate { it.bookName to it.category }
+                                    },
+                                    onSources = { q, titles ->
+                                        synchronized(kiwixSources) {
+                                            kiwixSources.add(
+                                                "Searched \"$q\": " +
+                                                        if (titles.isEmpty()) "no articles found" else titles.joinToString("; ")
+                                            )
+                                        }
+                                    }
+                                )
+                            )
+                        )
+                    }
+                    if (KB_TEST_ENABLED) {
+                        add(
+                            tool(
+                                KbTools(
+                                    kbId = "general",
+                                    dao = kbEntryDao,
+                                    onSources = { q, titles ->
+                                        synchronized(kiwixSources) {
+                                            kiwixSources.add(
+                                                if (q == "read") "Read note: ${titles.joinToString("; ")}"
+                                                else "Notes search \"$q\": " +
+                                                        if (titles.isEmpty()) "no notes found" else titles.joinToString("; ")
+                                            )
+                                        }
+                                    }
+                                )
+                            )
+                        )
+                    }
+                }
             )
         )
     }
-
     fun send(text: String) {
         val conv = conversation ?: return
         if (busy || text.isBlank()) return
@@ -450,19 +531,32 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 )
 
+                // Retrieve active profile to check Kiwix settings
+                val activeProfile = currentProfileId?.let { profileDao.getById(it) }
+
+                var finalPrompt = text
+
                 var reply = ""
                 try {
                     val t0 = System.currentTimeMillis()
                     var first = -1L
 
-                    conv.sendMessageAsync(text).collect { chunk ->
+                    synchronized(kiwixSources) { kiwixSources.clear() }
+                    conv.sendMessageAsync(finalPrompt).collect { chunk ->
                         if (first < 0) first = System.currentTimeMillis() - t0
                         reply += chunk.toString()
                         messages[replyIdx] = messages[replyIdx].copy(text = reply)
                     }
 
                     val total = System.currentTimeMillis() - t0
-                    val stats = "first text $first ms, total $total ms"
+                    val sourcesNote = if (activeProfile?.kiwixEnabled == true || KB_TEST_ENABLED) {
+                        synchronized(kiwixSources) {
+                            if (kiwixSources.isEmpty()) "No library search this turn"
+                            else kiwixSources.joinToString("\n")
+                        }
+                    } else ""
+                    val stats = "first text $first ms, total $total ms" +
+                            if (sourcesNote.isNotBlank()) "\n$sourcesNote" else ""
                     messages[replyIdx] = messages[replyIdx].copy(stats = stats)
 
                     messageDao.save(
@@ -475,7 +569,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             createdAt = now + 1
                         )
                     )
-
+// Rebuild the conversation from the clean saved messages so
+// article text from the Kiwix tool is dropped before the next question
+                    val e = engine
+                    if (e != null && chatId == currentChatId) {
+                        val cleanHistory = messageDao.observeForChat(chatId).first()
+                        conversation?.close()
+                        conversation = newConversation(e, cleanHistory)
+                    }
                     if (needsTitle) {
                         val title = generateTitle(text, reply)
                         if (title.isNotBlank()) {
@@ -850,6 +951,39 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         return true
     }
 
+    fun saveKbEntry(existingId: String?, topic: String, title: String, content: String, pinned: Boolean) {
+        if (title.isBlank() || content.isBlank()) return
+        scope.launch {
+            try {
+                val now = System.currentTimeMillis()
+                val existing = existingId?.let { kbEntryDao.getById(it, GENERAL_KB_ID) }
+                kbEntryDao.save(
+                    KbEntryEntity(
+                        id = existing?.id ?: java.util.UUID.randomUUID().toString(),
+                        kbId = GENERAL_KB_ID,
+                        topic = topic.trim().ifBlank { "General" },
+                        title = title.trim(),
+                        content = content.trim(),
+                        pinned = pinned,
+                        createdAt = existing?.createdAt ?: now,
+                        updatedAt = now
+                    )
+                )
+            } catch (t: Throwable) {
+                status = "Could not save note: ${t.message}"
+            }
+        }
+    }
+
+    fun deleteKbEntry(id: String) {
+        scope.launch {
+            try {
+                kbEntryDao.delete(id, GENERAL_KB_ID)
+            } catch (t: Throwable) {
+                status = "Could not delete note: ${t.message}"
+            }
+        }
+    }
     fun deleteProfile(profileId: String) {
         if (profileId == "general") {
             status = "Cannot delete default profile."
@@ -1033,6 +1167,15 @@ fun CampfireApp(vm: ChatViewModel) {
             vm = vm,
             onNavigateHome = { currentScreen = AppScreen.HOME }
         )
+        AppScreen.KIWIX_LIBRARY -> KiwixLibraryScreen(
+            vm = vm,
+            onNavigateHome = { currentScreen = AppScreen.HOME }
+        )
+        AppScreen.KB_BROWSER -> KbScreen(
+            vm = vm,
+            onNavigateHome = { currentScreen = AppScreen.HOME }
+        )
+
     }
 }
 
@@ -1222,30 +1365,28 @@ fun HomeScreen(
                 }
             )
 
-            // TEMP: Kiwix test, remove once the real lookup exists
-            OutlinedButton(
+            // 5. KIWIX LIBRARY MANAGER BUTTON
+            ActionCard(
+                title = "Kiwix Library Manager",
+                subtitle = "Manage & categorize offline zim books (127.0.0.1:8888)",
+                icon = Icons.Default.Book,
+                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 onClick = {
-                    kiwixLoading = true
-                    kiwixResult = "Searching..."
-                    kiwixScope.launch {
-                        kiwixResult = KiwixClient.articleTest("water pump")
-                        kiwixLoading = false
-                    }
-                },
-                enabled = !kiwixLoading,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("TEST: Kiwix search 'water pump'")
-            }
-            if (kiwixResult.isNotEmpty()) {
-                SelectionContainer {
-                    Text(
-                        kiwixResult,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp
-                    )
+                    onNavigateToScreen(AppScreen.KIWIX_LIBRARY)
                 }
-            }
+            )
+            ActionCard(
+                title = "Knowledge Base",
+                subtitle = "Notes Campfire keeps about you and your projects",
+                icon = Icons.Default.Psychology,
+                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                onClick = {
+                    onNavigateToScreen(AppScreen.KB_BROWSER)
+                }
+            )
+
 
             Spacer(Modifier.height(8.dp))
 
@@ -1976,7 +2117,21 @@ fun CreateProfileScreen(
                     }
                 }
             }
-
+            if (vm.profileEditorOpen) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { vm.cancelProfileEditor() },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Cancel") }
+                    Button(
+                        onClick = { vm.saveGeneratedProfile() },
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Save Profile") }
+                }
+            }
             // SAVED PROFILES LIST
             Text(
                 "Saved Profiles",
@@ -2373,17 +2528,21 @@ fun ActiveChatScreen(
                             }
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = if (m.text.isEmpty() && !m.fromUser) "..." else m.text,
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
+                                SelectionContainer {
+                                    Text(
+                                        text = if (m.text.isEmpty() && !m.fromUser) "..." else m.text,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                }
                                 if (m.stats.isNotBlank()) {
                                     Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        m.stats,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.outline
-                                    )
+                                    SelectionContainer {
+                                        Text(
+                                            m.stats,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.outline
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2445,4 +2604,249 @@ fun formatTimestamp(timestamp: Long): String {
         days < 7 -> "${days}d ago"
         else -> SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(timestamp))
     }
+}
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun KbScreen(
+    vm: ChatViewModel,
+    onNavigateHome: () -> Unit
+) {
+    var editing by remember { mutableStateOf<KbEntryEntity?>(null) }
+    var creating by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf<KbEntryEntity?>(null) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Knowledge Base", fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(onClick = onNavigateHome) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                }
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(onClick = { creating = true }) {
+                Icon(Icons.Default.Add, contentDescription = "Add note")
+            }
+        }
+    ) { innerPadding ->
+        if (vm.kbEntries.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        Icons.Default.Psychology,
+                        contentDescription = null,
+                        modifier = Modifier.size(48.dp),
+                        tint = MaterialTheme.colorScheme.outline
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "No notes yet",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                    Text(
+                        "Tap + to add one.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
+            }
+        } else {
+            val grouped = vm.kbEntries.groupBy { it.topic }.toSortedMap()
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(top = 12.dp, bottom = 88.dp)
+            ) {
+                grouped.forEach { (topic, entries) ->
+                    item(key = "topic-$topic") {
+                        Text(
+                            topic,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                    }
+                    items(entries, key = { it.id }) { entry ->
+                        Card(
+                            onClick = { editing = entry },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            entry.title,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (entry.pinned) {
+                                            Spacer(Modifier.width(8.dp))
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = MaterialTheme.colorScheme.primaryContainer
+                                            ) {
+                                                Text(
+                                                    "Pinned",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        entry.content,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        "Updated ${formatTimestamp(entry.updatedAt)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.outline
+                                    )
+                                }
+                                IconButton(onClick = { deleting = entry }) {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = "Delete note",
+                                        tint = MaterialTheme.colorScheme.outline,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (creating || editing != null) {
+        val entry = editing
+        key(entry?.id ?: "new") {
+            KbEntryDialog(
+                entry = entry,
+                onDismiss = {
+                    creating = false
+                    editing = null
+                },
+                onSave = { topic, title, content, pinned ->
+                    vm.saveKbEntry(entry?.id, topic, title, content, pinned)
+                    creating = false
+                    editing = null
+                }
+            )
+        }
+    }
+
+    deleting?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("Delete this note?") },
+            text = { Text("\"${entry.title}\" will be removed from the knowledge base.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.deleteKbEntry(entry.id)
+                        deleting = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error
+                    )
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleting = null }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+fun KbEntryDialog(
+    entry: KbEntryEntity?,
+    onDismiss: () -> Unit,
+    onSave: (topic: String, title: String, content: String, pinned: Boolean) -> Unit
+) {
+    var topic by remember { mutableStateOf(entry?.topic ?: "") }
+    var title by remember { mutableStateOf(entry?.title ?: "") }
+    var content by remember { mutableStateOf(entry?.content ?: "") }
+    var pinned by remember { mutableStateOf(entry?.pinned ?: false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (entry == null) "New note" else "Edit note") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = topic,
+                    onValueChange = { topic = it },
+                    label = { Text("Topic (e.g. Preferences, Project: Woodshed)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = content,
+                    onValueChange = { content = it },
+                    label = { Text("Note") },
+                    minLines = 4,
+                    maxLines = 10,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Pin to every chat")
+                        Text(
+                            "Pinned notes will be loaded automatically. Keep them short.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    }
+                    Switch(checked = pinned, onCheckedChange = { pinned = it })
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(topic, title, content, pinned) },
+                enabled = title.isNotBlank() && content.isNotBlank()
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }

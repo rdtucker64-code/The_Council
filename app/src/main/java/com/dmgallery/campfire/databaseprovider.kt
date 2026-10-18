@@ -16,7 +16,7 @@ object DatabaseProvider {
                 "campfire.db"
             )
                 .setDriver(AndroidSQLiteDriver())
-                .addMigrations(MIGRATION_4_5)
+                .addMigrations(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                 .build()
                 .also { instance = it }
         }

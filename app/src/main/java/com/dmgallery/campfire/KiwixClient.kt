@@ -7,15 +7,12 @@ import java.net.URL
 import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.collect
-
-enum class KiwixCategory { SHOP, MEDICAL }
 
 data class KiwixBook(
     val title: String,
     val name: String,   // undated, e.g. diy.stackexchange.com_en_all
     val id: String,     // dated, e.g. diy.stackexchange.com_en_all_2026-08
-    val category: KiwixCategory?
+    val category: String?
 )
 
 data class KiwixHit(
@@ -29,21 +26,6 @@ data class KiwixHit(
 object KiwixClient {
     private const val BASE = "http://127.0.0.1:8888"
 
-    // Undated book name -> category. Books not listed here are never searched.
-    private val categoryByName = mapOf(
-        "diy.stackexchange.com_en_all" to KiwixCategory.SHOP,
-        "mechanics.stackexchange.com_en_all" to KiwixCategory.SHOP,
-        "appropedia_en_all" to KiwixCategory.SHOP,
-        "urban-prepper_en_all" to KiwixCategory.SHOP,
-        "ifixit_en_all" to KiwixCategory.SHOP,
-        "sustainability.stackexchange.com_en_all" to KiwixCategory.SHOP,
-
-        "medicalsciences.stackexchange.com_en_all" to KiwixCategory.MEDICAL,
-        "wikipedia_en_medicine" to KiwixCategory.MEDICAL,
-        "wikem_en_all" to KiwixCategory.MEDICAL,
-        "zimgit-medicine_en" to KiwixCategory.MEDICAL
-    )
-
     private val entryRegex = Regex("(?s)<entry>(.*?)</entry>")
     private val titleRegex = Regex("(?s)<title>(.*?)</title>")
     private val nameRegex = Regex("(?s)<name>(.*?)</name>")
@@ -55,7 +37,9 @@ object KiwixClient {
     private val citeRegex = Regex("(?s)<cite>(.*?)</cite>")
     private val bookRegex = Regex("(?s)<div class=\"book-title\">(.*?)</div>")
 
-    @Volatile private var cachedBooks: List<KiwixBook>? = null
+    private data class RawBook(val title: String, val name: String, val id: String)
+
+    @Volatile private var cachedRaw: List<RawBook>? = null
 
     private fun clean(html: String): String =
         Html.fromHtml(html, Html.FROM_HTML_MODE_LEGACY).toString()
@@ -74,25 +58,39 @@ object KiwixClient {
         }
     }
 
-    suspend fun getBooks(forceRefresh: Boolean = false): List<KiwixBook> =
-        withContext(Dispatchers.IO) {
-            cachedBooks?.takeIf { !forceRefresh } ?: run {
+    suspend fun getBooks(
+        categoryMap: Map<String, String> = emptyMap(),
+        forceRefresh: Boolean = false
+    ): List<KiwixBook> {
+        val raw = withContext(Dispatchers.IO) {
+            cachedRaw?.takeIf { !forceRefresh } ?: run {
                 val xml = httpGet("$BASE/catalog/v2/entries?count=50")
-                val books = entryRegex.findAll(xml).mapNotNull { m ->
+                val parsed = entryRegex.findAll(xml).mapNotNull { m ->
                     val block = m.groupValues[1]
-                    val title = titleRegex.find(block)?.groupValues?.get(1) ?: return@mapNotNull null
+                    val title =
+                        titleRegex.find(block)?.groupValues?.get(1) ?: return@mapNotNull null
                     val name = nameRegex.find(block)?.groupValues?.get(1) ?: return@mapNotNull null
-                    val id = contentLinkRegex.find(block)?.groupValues?.get(1) ?: return@mapNotNull null
-                    KiwixBook(clean(title), name.trim(), id, categoryByName[name.trim()])
+                    val id =
+                        contentLinkRegex.find(block)?.groupValues?.get(1) ?: return@mapNotNull null
+                    RawBook(clean(title), name.trim(), id)
                 }.toList()
-                cachedBooks = books
-                books
+                cachedRaw = parsed
+                parsed
             }
         }
+        return raw.map {
+            KiwixBook(
+                it.title,
+                it.name,
+                it.id,
+                categoryMap[it.name]?.takeIf { c -> c.isNotBlank() })
+        }
+    }
 
-    suspend fun search(category: KiwixCategory, query: String, max: Int = 5): List<KiwixHit> {
-        val books = getBooks().filter { it.category == category }
-        if (books.isEmpty()) throw IOException("No installed books in category $category")
+
+    suspend fun search(category: String, query: String, categoryMap: Map<String, String>, max: Int = 5): List<KiwixHit> {
+        val books = getBooks(categoryMap).filter { it.category.equals(category, ignoreCase = true) }
+        if (books.isEmpty()) return emptyList()
         return withContext(Dispatchers.IO) {
             val q = URLEncoder.encode(query, "UTF-8")
             val bookParams = books.joinToString("") {
@@ -106,7 +104,6 @@ object KiwixClient {
                 if (!href.startsWith("/content/")) return@mapNotNull null
                 val parts = href.removePrefix("/content/").split("/", limit = 2)
                 if (parts.size < 2) return@mapNotNull null
-                // Skip tag listing pages: they're lists of questions, not answers
                 if (parts[1].contains("/tagged/") || parts[1].startsWith("tagged/"))
                     return@mapNotNull null
                 KiwixHit(
@@ -120,10 +117,10 @@ object KiwixClient {
             }.take(max).toList()
         }
     }
+
     private val junkRegex = Regex("(?is)<(script|style|head)\\b.*?</\\1>")
     private val navWords = setOf("Questions", "Tags", "Users", "About", "Home")
 
-    // Fetches an article page and returns plain text (truncated to maxChars)
     suspend fun fetchArticleText(hit: KiwixHit, maxChars: Int = 3000): String =
         withContext(Dispatchers.IO) {
             val html = httpGet("$BASE/content/${hit.bookId}/${hit.path}")
@@ -131,48 +128,39 @@ object KiwixClient {
                 html.replace(junkRegex, " "),
                 Html.FROM_HTML_MODE_LEGACY
             ).toString()
-                .replace('\uFFFC', ' ')          // placeholder char for images
+                .replace('\uFFFC', ' ')
                 .replace(Regex("[ \\t]+"), " ")
                 .replace(Regex("\\s*\\n\\s*"), "\n")
                 .trim()
-            // Drop menu words, but only near the top so real text is untouched
             val lines = raw.lines()
             val text = (lines.take(12).filter { it.trim() !in navWords } + lines.drop(12))
                 .joinToString("\n")
             if (text.length > maxChars) text.take(maxChars) + "…" else text
         }
+}
 
-    // TEST ONLY: fetch the top 3 SHOP hits and show length + start of each
-    suspend fun articleTest(query: String): String {
-        return try {
-            val hits = search(KiwixCategory.SHOP, query, max = 3)
-            val sb = StringBuilder()
-            for (h in hits) {
-                val text = fetchArticleText(h, Int.MAX_VALUE)
-                sb.append("${h.bookTitle}: ${h.title}\n${text.length} chars\n${text.take(600)}\n\n-----\n\n")
+suspend fun retrieveKiwixContext(
+    engine: Any?,
+    userQuery: String,
+    categories: List<String>,
+    categoryMap: Map<String, String> = emptyMap(),
+    maxArticles: Int = 2
+): String {
+    if (categories.isEmpty()) return ""
+    val fetchedContexts = mutableListOf<String>()
+
+    for (category in categories) {
+        val hits = KiwixClient.search(category.trim(), userQuery, categoryMap, max = maxArticles)
+        for (hit in hits) {
+            val articleText = KiwixClient.fetchArticleText(hit, maxChars = 2500)
+            if (articleText.isNotBlank()) {
+                fetchedContexts.add("--- Reference Article: ${hit.title} ---\n$articleText")
             }
-            if (sb.isEmpty()) "No results" else sb.toString()
-        } catch (e: Exception) {
-            "ERROR: ${e::class.java.simpleName}: ${e.message}"
+            if (fetchedContexts.size >= maxArticles) break
         }
+        if (fetchedContexts.size >= maxArticles) break
     }
-    // TEST ONLY: lists the catalog, then runs one SHOP search
-    suspend fun selfTest(query: String): String {
-        return try {
-            val books = getBooks(forceRefresh = true)
-            val sb = StringBuilder("CATALOG (${books.size} books)\n")
-            books.forEach {
-                sb.append("${it.category ?: "UNCATEGORIZED"} | ${it.title}\n  name=${it.name}\n")
-            }
-            sb.append("\nSHOP search: $query\n\n")
-            val hits = search(KiwixCategory.SHOP, query)
-            if (hits.isEmpty()) sb.append("No results")
-            else hits.forEachIndexed { i, h ->
-                sb.append("${i + 1}. ${h.title}\n[${h.bookTitle}]\n${h.snippet.take(120)}\n\n")
-            }
-            sb.toString()
-        } catch (e: Exception) {
-            "ERROR: ${e::class.java.simpleName}: ${e.message}"
-        }
-    }
+
+    if (fetchedContexts.isEmpty()) return ""
+    return "\n\n[Kiwix Offline Knowledge Reference]:\n" + fetchedContexts.joinToString("\n\n")
 }

@@ -9,6 +9,7 @@ import androidx.room3.PrimaryKey
 import androidx.room3.Query
 import androidx.room3.RoomDatabase
 import androidx.room3.migration.Migration
+import androidx.room3.Index
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
 import kotlinx.coroutines.flow.Flow
@@ -105,12 +106,102 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
     entities = [
         ProfileEntity::class,
         ChatEntity::class,
-        MessageEntity::class
+        MessageEntity::class,
+        KiwixBookEntity::class,
+        KbEntryEntity::class,
     ],
-    version = 5
+    version = 7
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao
     abstract fun chatDao(): ChatDao
     abstract fun messageDao(): MessageDao
+    abstract fun kiwixBookDao(): KiwixBookDao
+    abstract fun kbEntryDao(): KbEntryDao
+}
+@Entity(tableName = "kiwix_book_categories")
+data class KiwixBookEntity(
+    @PrimaryKey val bookName: String,
+    val category: String
+)
+
+@Dao
+interface KiwixBookDao {
+    @Query("SELECT * FROM kiwix_book_categories")
+    fun observeAll(): Flow<List<KiwixBookEntity>>
+
+    @Query("SELECT * FROM kiwix_book_categories")
+    suspend fun getAllList(): List<KiwixBookEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun save(entity: KiwixBookEntity)
+}
+
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL(
+            "CREATE TABLE IF NOT EXISTS kiwix_book_categories (" +
+                    "bookName TEXT NOT NULL PRIMARY KEY, " +
+                    "category TEXT NOT NULL)"
+        )
+    }
+}
+@Entity(
+    tableName = "kb_entries",
+    indices = [Index("kbId")]
+)
+data class KbEntryEntity(
+    @PrimaryKey val id: String,
+    val kbId: String,
+    val topic: String,
+    val title: String,
+    val content: String,
+    val pinned: Boolean = false,
+    val createdAt: Long,
+    val updatedAt: Long
+)
+
+@Dao
+interface KbEntryDao {
+    @Query("SELECT * FROM kb_entries WHERE kbId = :kbId ORDER BY topic, title")
+    fun observeForKb(kbId: String): Flow<List<KbEntryEntity>>
+
+    @Query("SELECT * FROM kb_entries WHERE kbId = :kbId ORDER BY updatedAt DESC")
+    suspend fun getAllForKb(kbId: String): List<KbEntryEntity>
+
+    @Query("SELECT * FROM kb_entries WHERE id = :id AND kbId = :kbId LIMIT 1")
+    suspend fun getById(id: String, kbId: String): KbEntryEntity?
+
+    @Query("SELECT * FROM kb_entries WHERE kbId = :kbId AND pinned = 1")
+    suspend fun getPinned(kbId: String): List<KbEntryEntity>
+
+    @Query(
+        "SELECT * FROM kb_entries WHERE kbId = :kbId AND " +
+                "(title LIKE :pattern OR topic LIKE :pattern OR content LIKE :pattern) " +
+                "ORDER BY updatedAt DESC LIMIT :limit"
+    )
+    suspend fun search(kbId: String, pattern: String, limit: Int): List<KbEntryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun save(entry: KbEntryEntity)
+
+    @Query("DELETE FROM kb_entries WHERE id = :id AND kbId = :kbId")
+    suspend fun delete(id: String, kbId: String)
+}
+
+val MIGRATION_6_7 = object : Migration(6, 7) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL(
+            "CREATE TABLE IF NOT EXISTS kb_entries (" +
+                    "id TEXT NOT NULL PRIMARY KEY, " +
+                    "kbId TEXT NOT NULL, " +
+                    "topic TEXT NOT NULL, " +
+                    "title TEXT NOT NULL, " +
+                    "content TEXT NOT NULL, " +
+                    "pinned INTEGER NOT NULL, " +
+                    "createdAt INTEGER NOT NULL, " +
+                    "updatedAt INTEGER NOT NULL)"
+        )
+        connection.execSQL("CREATE INDEX IF NOT EXISTS index_kb_entries_kbId ON kb_entries(kbId)")
+    }
 }
