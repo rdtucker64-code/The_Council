@@ -220,7 +220,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val kiwixSources = mutableListOf<String>()
     private var lastBudgetChars = 8000
 
-
+    private var engineCtx = DndConfig.CONTEXT_WINDOW
 
     init {
         refreshInstalledModels()
@@ -344,7 +344,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 profiles = profileDao.observeAll().first()
                 val activeProf = profiles.firstOrNull { it.id == currentProfileId }
                 val ctxSize = activeProf?.contextWindowSize ?: 4096
-
+                engineCtx = ctxSize
                 val e = Engine(
                     EngineConfig(
                         modelPath = targetFile.absolutePath,
@@ -521,7 +521,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val context = getApplication<Application>()
                 val activeProf = profiles.firstOrNull { it.id == currentProfileId }
                 val ctxSize = activeProf?.contextWindowSize ?: 4096
-
+                engineCtx = ctxSize
                 val e = Engine(
                     EngineConfig(
                         modelPath = file.absolutePath,
@@ -626,9 +626,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (summary.isNotBlank()) {
             prompt += "\n\n=== EARLIER IN THIS CONVERSATION (summary of messages no longer shown) ===\n$summary"
         }
-        val ctxTokens = if (campaign != null) DndConfig.CONTEXT_WINDOW else (selectedProfile?.contextWindowSize ?: 4096)
-        val budgetTokens = ctxTokens - (prompt.length / 4) - 700 - maxTokens - 1000
-        val budgetChars = (budgetTokens * 4).coerceAtLeast(2000)
+        val inputLimit = engineCtx - maxTokens - 200
+        val budgetTokens = inputLimit - (prompt.length / 4) - 900 - 1000
+        val budgetChars = (budgetTokens * 4).coerceAtLeast(600)
+        if (budgetTokens < 0) {
+            android.util.Log.w("Context", "System prompt is too big for this window: budgetTokens=$budgetTokens engineCtx=$engineCtx")
+        }
         lastBudgetChars = budgetChars
         val recentHistory = trimToBudget(
             history.filter { it.createdAt > (chatRow?.summarizedUpTo ?: 0L) },
@@ -776,11 +779,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     var first = -1L
 
                     synchronized(kiwixSources) { kiwixSources.clear() }
-                    conv.sendMessageAsync(finalPrompt).collect { chunk ->
-                        if (first < 0) first = System.currentTimeMillis() - t0
-                        reply += chunk.toString()
-                        messages[replyIdx] = messages[replyIdx].copy(text = reply)
-                    }
                     val campaignIdNow = currentCampaignId
                     if (campaignIdNow != null) {
                         val (refText, refLabels) = campaignContextFor(campaignIdNow, text)
@@ -790,6 +788,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                                 kiwixSources.add("Campaign notes loaded: " + refLabels.joinToString("; "))
                             }
                         }
+                    }
+                    conv.sendMessageAsync(finalPrompt).collect { chunk ->
+                        if (first < 0) first = System.currentTimeMillis() - t0
+                        reply += chunk.toString()
+                        messages[replyIdx] = messages[replyIdx].copy(text = reply)
                     }
 
                     val total = System.currentTimeMillis() - t0
@@ -923,7 +926,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
                 val oldEngine = engine
                 oldEngine?.close()
-
+                engineCtx = profile.contextWindowSize
                 val newEng = Engine(
                     EngineConfig(
                         modelPath = modelPath,
@@ -984,7 +987,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
                 val oldEngine = engine
                 oldEngine?.close()
-
+                engineCtx = contextWindowSize
                 val newEng = Engine(
                     EngineConfig(
                         modelPath = modelPath,
@@ -1174,7 +1177,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
                 val oldEngine = engine
                 oldEngine?.close()
-
+                engineCtx = profileContextWindowDraft
                 val newEng = Engine(
                     EngineConfig(
                         modelPath = modelPath,
@@ -1305,6 +1308,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val modelPath = if (targetFile.exists()) targetFile.absolutePath else File(modelsDir, MODEL_FILE).absolutePath
         conversation?.close()
         engine?.close()
+        engineCtx = ctxSize
         val newEng = Engine(
             EngineConfig(
                 modelPath = modelPath,

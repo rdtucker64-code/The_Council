@@ -13,8 +13,8 @@ object DndConfig {
     const val CONTEXT_WINDOW = 8192
 
     // Settings per job. Edit a number, rebuild, and it applies.
-    val DM_PLAY = GenSettings(temperature = 0.8f, topK = 40, topP = 0.95f, maxTokens = 1536, thinking = false)
-    val DM_HELPER = GenSettings(temperature = 0.8f, topK = 40, topP = 0.95f, maxTokens = 1536, thinking = false)
+    val DM_PLAY = GenSettings(temperature = 0.8f, topK = 40, topP = 0.95f, maxTokens = 900, thinking = false)
+    val DM_HELPER = GenSettings(temperature = 0.8f, topK = 40, topP = 0.95f, maxTokens = 900, thinking = false)
     val WORLD_BUILD = GenSettings(temperature = 0.9f, topK = 50, topP = 0.95f, maxTokens = 2048, thinking = false)
     val SCRIBE = GenSettings(temperature = 0.3f, topK = 20, topP = 0.8f, maxTokens = 1024, thinking = false)
     val SUMMARY = GenSettings(temperature = 0.3f, topK = 20, topP = 0.8f, maxTokens = 600, thinking = false)
