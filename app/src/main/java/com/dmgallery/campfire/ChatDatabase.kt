@@ -37,7 +37,10 @@ data class ChatEntity(
     val title: String,
     val profileId: String?,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val campaignId: String? = null,
+    val summary: String = "",
+    val summarizedUpTo: Long = 0
 )
 
 @Entity(tableName = "messages")
@@ -78,6 +81,14 @@ interface ChatDao {
 
     @Query("DELETE FROM chats WHERE id = :chatId")
     suspend fun delete(chatId: String)
+    @Query("SELECT * FROM chats WHERE campaignId IS NULL ORDER BY updatedAt DESC")
+    fun observeGeneral(): Flow<List<ChatEntity>>
+
+    @Query("SELECT * FROM chats WHERE campaignId = :campaignId ORDER BY updatedAt DESC")
+    fun observeForCampaign(campaignId: String): Flow<List<ChatEntity>>
+
+    @Query("DELETE FROM chats WHERE campaignId = :campaignId")
+    suspend fun deleteForCampaign(campaignId: String)
 }
 
 @Dao
@@ -93,6 +104,8 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE chatId = :chatId")
     suspend fun deleteForChat(chatId: String)
+    @Query("DELETE FROM messages WHERE chatId IN (SELECT id FROM chats WHERE campaignId = :campaignId)")
+    suspend fun deleteForCampaign(campaignId: String)
 }
 
 val MIGRATION_4_5 = object : Migration(4, 5) {
@@ -109,8 +122,9 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         MessageEntity::class,
         KiwixBookEntity::class,
         KbEntryEntity::class,
+        CampaignEntity::class,
     ],
-    version = 7
+    version = 9
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao
@@ -118,6 +132,8 @@ abstract class ChatDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
     abstract fun kiwixBookDao(): KiwixBookDao
     abstract fun kbEntryDao(): KbEntryDao
+
+    abstract fun campaignDao(): CampaignDao
 }
 @Entity(tableName = "kiwix_book_categories")
 data class KiwixBookEntity(
@@ -187,6 +203,8 @@ interface KbEntryDao {
 
     @Query("DELETE FROM kb_entries WHERE id = :id AND kbId = :kbId")
     suspend fun delete(id: String, kbId: String)
+    @Query("DELETE FROM kb_entries WHERE kbId = :kbId")
+    suspend fun deleteAllForKb(kbId: String)
 }
 
 val MIGRATION_6_7 = object : Migration(6, 7) {
@@ -203,5 +221,48 @@ val MIGRATION_6_7 = object : Migration(6, 7) {
                     "updatedAt INTEGER NOT NULL)"
         )
         connection.execSQL("CREATE INDEX IF NOT EXISTS index_kb_entries_kbId ON kb_entries(kbId)")
+    }
+}
+@Entity(tableName = "campaigns")
+data class CampaignEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val premise: String,
+    val createdAt: Long,
+    val updatedAt: Long
+)
+
+@Dao
+interface CampaignDao {
+    @Query("SELECT * FROM campaigns ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<CampaignEntity>>
+
+    @Query("SELECT * FROM campaigns WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): CampaignEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun save(campaign: CampaignEntity)
+
+    @Query("DELETE FROM campaigns WHERE id = :id")
+    suspend fun delete(id: String)
+}
+
+val MIGRATION_7_8 = object : Migration(7, 8) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL(
+            "CREATE TABLE IF NOT EXISTS campaigns (" +
+                    "id TEXT NOT NULL PRIMARY KEY, " +
+                    "name TEXT NOT NULL, " +
+                    "premise TEXT NOT NULL, " +
+                    "createdAt INTEGER NOT NULL, " +
+                    "updatedAt INTEGER NOT NULL)"
+        )
+        connection.execSQL("ALTER TABLE chats ADD COLUMN campaignId TEXT")
+    }
+}
+val MIGRATION_8_9 = object : Migration(8, 9) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE chats ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE chats ADD COLUMN summarizedUpTo INTEGER NOT NULL DEFAULT 0")
     }
 }
