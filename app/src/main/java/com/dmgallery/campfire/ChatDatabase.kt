@@ -50,8 +50,10 @@ data class MessageEntity(
     val fromUser: Boolean,
     val text: String,
     val stats: String = "",
-    val createdAt: Long
+    val createdAt: Long,
+    val thinking: String = ""
 )
+
 
 @Dao
 interface ProfileDao {
@@ -81,6 +83,10 @@ interface ChatDao {
 
     @Query("DELETE FROM chats WHERE id = :chatId")
     suspend fun delete(chatId: String)
+
+    @Query("DELETE FROM chats WHERE id NOT IN (SELECT DISTINCT chatId FROM messages)")
+    suspend fun deleteEmptyChats()
+
     @Query("SELECT * FROM chats WHERE campaignId IS NULL ORDER BY updatedAt DESC")
     fun observeGeneral(): Flow<List<ChatEntity>>
 
@@ -124,7 +130,7 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         KbEntryEntity::class,
         CampaignEntity::class,
     ],
-    version = 9
+    version = 10
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao
@@ -264,5 +270,10 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
     override suspend fun migrate(connection: SQLiteConnection) {
         connection.execSQL("ALTER TABLE chats ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
         connection.execSQL("ALTER TABLE chats ADD COLUMN summarizedUpTo INTEGER NOT NULL DEFAULT 0")
+    }
+}
+val MIGRATION_9_10 = object : Migration(9, 10) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE messages ADD COLUMN thinking TEXT NOT NULL DEFAULT ''")
     }
 }

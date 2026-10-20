@@ -26,6 +26,31 @@ object DndConfig {
     // Most text sent to the summarizer in one pass
     const val SUMMARY_INPUT_CHARS = 10000
 
+    const val SCRIBE_ENABLED = true
+
+    const val SCRIBE_PROMPT = "You are the scribe for a Dungeons & Dragons campaign. After each exchange you record what changed in the campaign notes. You never write story. " +
+            "Output ONLY update blocks in the format below, or the single word NONE if nothing worth saving happened.\n\n" +
+            "FORMAT: blocks separated by a blank line. The first line of a block is one of:\n" +
+            "SCENE:\nNPC: <name>\nQUEST: <title>\n" +
+            "Then labeled lines, only for fields that are new or changed.\n" +
+            "NPC fields: Role, Status (alive, dead, missing, or captured), Personality, Motivation, Knows, Stats, DM only, Recent, Attitude change.\n" +
+            "SCENE fields: Location, Present, Time, Situation.\n" +
+            "QUEST fields: Status (active, completed, or failed), Goal, Found, Next.\n\n" +
+            "RULES:\n" +
+            "- Include a SCENE block whenever the location, the people present, the time, or the situation changed.\n" +
+            "- Use an NPC's name exactly as written in EXISTING NOTES. Make a new NPC block only for a named character who is not listed and who matters to the story. " +
+            "A new NPC needs Role, Personality, Motivation and Stats. Stats are short, for example: Level 1 commoner, HP 6, AC 10, club +2.\n" +
+            "- Never make a block for the player's own character.\n" +
+            "- Attitude change is how this exchange changed the NPC's feelings toward the player: a whole number from -3 to 3 followed by a short reason in brackets. Leave it out if nothing changed.\n" +
+            "- Recent is one short sentence about what just happened to or with that NPC.\n" +
+            "- DM only is for secrets the player has not learned yet. Knows is what the NPC knows.\n" +
+            "- Write only what the exchange or the notes support. Do not invent. Do not repeat what the notes already say. Leave out fields that did not change.\n\n" +
+            "EXAMPLE (the names are only an example, never copy them):\n" +
+            "SCENE:\nLocation: Oakhollow bakery\nPresent: Tilda Marsh\nTime: early morning\nSituation: Tilda is nervously kneading dough while the player questions her about the missing flour.\n\n" +
+            "NPC: Tilda Marsh\nRole: Baker\nPersonality: cheerful but anxious\nMotivation: protect her family from the miller's debt\nStats: Level 1 commoner, HP 5, AC 10, rolling pin +1\n" +
+            "Attitude change: -1 (the player accused her of stealing)\nRecent: Admitted the flour went missing at night.\n\n" +
+            "QUEST: The Missing Flour\nStatus: active\nGoal: Find out who took the flour.\nFound: Tilda says it vanished after the miller's visit.\nNext: Question the miller."
+
     const val SUMMARY_PROMPT = "You maintain a running summary of a long conversation or story so it can continue after older messages are removed. " +
             "Merge the existing summary with the new messages into one updated summary. " +
             "Keep: what happened in order, the current situation and location, who is present, decisions made, promises, " +
@@ -44,7 +69,9 @@ object DndConfig {
             "ENDING A REPLY: if a roll is needed, end by asking for it. Otherwise end with 2 or 3 short numbered options for what the player could do next, " +
             "then say they can also do something else. " +
             "The player's choices have real consequences: NPCs remember what the player does, and the world changes in response. " +
-            "Stay consistent with the campaign notes. Notes whose topic starts with 'DM Only' are secrets: use them to steer the story with hints and behavior, but never reveal them directly."
+            "Stay consistent with the campaign notes. Notes whose topic starts with 'DM Only' are secrets: use them to steer the story with hints and behavior, but never reveal them directly. " +
+            "A line starting with 'DM only:' inside any note is a secret too. An NPC's 'Attitude' line shows how they feel about the player, from hostile (-10) to devoted (+10): play them accordingly. " +
+            "Notes are saved for you automatically, so never mention saving notes."
 
     const val HELPER_PROMPT = "You are a Dungeon Master's assistant for a Dungeons & Dragons style campaign. " +
             "The user is the DM running the game for their friends. Help with what they ask: NPCs (names, personalities, motives, voice), " +

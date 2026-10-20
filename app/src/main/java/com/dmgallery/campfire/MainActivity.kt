@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
@@ -41,12 +43,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import com.dmgallery.campfire.ui.theme.CampfireTheme
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.AndroidViewModel
+import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
@@ -75,6 +83,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.text.font.FontFamily
 import com.google.ai.edge.litertlm.tool
 
+
 const val MODEL_FILE = "gemma-4-E2B-it.litertlm"
 const val KB_TEST_ENABLED = true
  const val GENERAL_KB_ID = "general"
@@ -99,7 +108,7 @@ enum class AppScreen {
     DND_CAMPAIGN
 }
 
-data class ChatMessage(val fromUser: Boolean, val text: String, val stats: String = "")
+data class ChatMessage(val fromUser: Boolean, val text: String, val stats: String = "", val thinking: String = "")
 
 class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val database = DatabaseProvider.get(app)
@@ -310,16 +319,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             try {
-                val now = System.currentTimeMillis()
-                chatDao.save(
-                    ChatEntity(
-                        id = currentChatId,
-                        title = "New chat",
-                        profileId = null,
-                        createdAt = now,
-                        updatedAt = now
-                    )
-                )
+                chatDao.deleteEmptyChats()
             } catch (t: Throwable) {
                 status = "Database error: ${t.message}"
                 return@launch
@@ -533,7 +533,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 e.initialize()
                 engine = e
                 activeLoadedModelName = file.name
-                conversation = newConversation(e)
+                val savedMessages = messageDao.observeForChat(currentChatId).first()
+                conversation = newConversation(e, savedMessages)
                 status = "Ready"
                 ready = true
             } catch (t: Throwable) {
@@ -706,7 +707,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                                         } else {
                                             requestKbApproval(proposal)
                                         }
-                                    }
+
+                                    },
+                                            allowWrites = campaign == null || profileId == HELPER_PROFILE_ID
                                 )
                             )
                         )
@@ -749,7 +752,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         chatId = chatId,
                         fromUser = false,
                         text = "",
-                        createdAt = System.currentTimeMillis()
+                        createdAt = System.currentTimeMillis(),
+
                     )
                 )
 
@@ -773,6 +777,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
                 var finalPrompt = text
 
+                var thought = ""
+
                 var reply = ""
                 try {
                     val t0 = System.currentTimeMillis()
@@ -792,7 +798,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     conv.sendMessageAsync(finalPrompt).collect { chunk ->
                         if (first < 0) first = System.currentTimeMillis() - t0
                         reply += chunk.toString()
-                        messages[replyIdx] = messages[replyIdx].copy(text = reply)
+                        val t = chunk.channels["thought"].orEmpty()
+                        if (t.isNotEmpty()) {
+                            thought = if (thought.isNotEmpty() && t.startsWith(thought)) t else thought + t
+                        }
+                        messages[replyIdx] = messages[replyIdx].copy(text = reply, thinking = thought)
                     }
 
                     val total = System.currentTimeMillis() - t0
@@ -812,11 +822,105 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             chatId = chatId,
                             fromUser = false,
                             text = reply,
-                            stats = stats,
-                            createdAt = now + 1
+                            createdAt = now + 1,
+                            thinking = thought
                         )
                     )
+                    suspend fun scribeCall(e: Engine, input: String): String {
+                        val s = DndConfig.SCRIBE
+                        var out = ""
+                        e.createConversation(
+                            ConversationConfig(
+                                systemInstruction = Contents.of(DndConfig.SCRIBE_PROMPT),
+                                thinkingConfig = ThinkingConfig(enableThinking = false),
+                                samplerConfig = SamplerConfig(
+                                    topK = s.topK,
+                                    topP = s.topP.toDouble(),
+                                    temperature = s.temperature.toDouble()
+                                ),
+                                maxOutputToken = s.maxTokens
+                            )
+                        ).use { c ->
+                            c.sendMessageAsync(input).collect { out += it.toString() }
+                        }
+                        return out.trim()
+                    }
+
+                    suspend fun runScribe(chatId: String, playerText: String, dmReply: String): List<String> {
+                        val e = engine ?: return emptyList()
+                        val campaignId = currentCampaignId ?: return emptyList()
+                        if (!DndConfig.SCRIBE_ENABLED || currentProfileId == HELPER_PROFILE_ID) return emptyList()
+                        if (dmReply.isBlank() || dmReply.contains("[ERROR:")) return emptyList()
+                        val kbId = campaignKbId(campaignId)
+
+                        return try {
+                            status = "Updating campaign notes..."
+                            val all = kbEntryDao.getAllForKb(kbId)
+                            val scene = all.firstOrNull { it.topic == "Scene" }
+                            val others = all.filter { it.topic != "Scene" && !it.topic.startsWith("DM Only", ignoreCase = true) }
+                            val names = others.take(40).joinToString(", ") { "${it.title} [${it.topic}]" }
+
+                            val exchange = (playerText + " " + dmReply).lowercase()
+                            val relevant = others.filter { e2 ->
+                                val t = e2.title.lowercase()
+                                val first = t.substringBefore(' ')
+                                exchange.contains(t) || (first.length >= 4 && exchange.contains(first))
+                            }.take(3)
+
+                            val input = buildString {
+                                append("CURRENT SCENE:\n").append(scene?.content?.take(600) ?: "(none yet)")
+                                append("\n\nEXISTING NOTES: ").append(if (names.isBlank()) "(none yet)" else names)
+                                if (relevant.isNotEmpty()) {
+                                    append("\n\nRELEVANT NOTES:\n")
+                                    relevant.forEach { append("## ${it.title}\n${it.content.take(600)}\n\n") }
+                                }
+                                append("\nEXCHANGE:\nPLAYER: ").append(playerText.take(800))
+                                append("\nDM: ").append(dmReply.take(3000))
+                                append("\n\nWrite the update blocks now, or NONE.")
+                            }
+
+                            var out = scribeCall(e, input)
+                            var blocks = NoteFormat.parsePatch(out)
+                            val saidNone = out.trim('.', ' ', '\n').equals("NONE", ignoreCase = true)
+                            if (blocks.isEmpty() && out.isNotBlank() && !saidNone) {
+                                out = scribeCall(
+                                    e,
+                                    input + "\n\nYour last answer was not in the required format. Output only update blocks, or the single word NONE."
+                                )
+                                blocks = NoteFormat.parsePatch(out)
+                            }
+                            if (blocks.isEmpty()) {
+                                android.util.Log.d("Scribe", "nothing to apply. raw=${out.take(300)}")
+                                return emptyList()
+                            }
+                            val changes = ScribeApplier(kbEntryDao).apply(kbId, blocks)
+                            android.util.Log.d("Scribe", "raw=${out.take(500)} changes=$changes")
+                            changes
+                        } catch (t: Throwable) {
+                            android.util.Log.d("Scribe", "failed: ${t.message}")
+                            emptyList()
+                        } finally {
+                            if (status.startsWith("Updating campaign notes")) status = "Ready"
+                        }
+                    }
+
 // Rebuild the conversation from the clean saved messages so
+                    val scribeChanges = runScribe(chatId, text, reply)
+                    if (scribeChanges.isNotEmpty()) {
+                        val newStats = stats + "\n" + scribeChanges.take(6).joinToString("\n") { "Scribe: $it" }
+                        messages[replyIdx] = messages[replyIdx].copy(stats = newStats)
+                        messageDao.save(
+                            MessageEntity(
+                                id = assistantMessageId,
+                                chatId = chatId,
+                                fromUser = false,
+                                text = reply,
+                                stats = newStats,
+                                createdAt = now + 1
+                            )
+                        )
+                    }
+                    rebuildContext(chatId)
 // article text from the Kiwix tool is dropped before the next question
                     rebuildContext(chatId)
                     if (needsTitle) {
@@ -835,7 +939,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             chatId = chatId,
                             fromUser = false,
                             text = reply,
-                            createdAt = now + 1
+                            createdAt = now + 1,
+                            thinking = thought
                         )
                     )
                 }
@@ -875,7 +980,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (busy) return
 
         scope.launch {
-            val now = System.currentTimeMillis()
             val newId = java.util.UUID.randomUUID().toString()
 
             try {
@@ -883,17 +987,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 if (!stayInCampaign && currentCampaignId != null) {
                     currentCampaignId = null
                     currentProfileId = "general"
-                }
-                if (!stayInCampaign) {
-                    chatDao.save(
-                        ChatEntity(
-                            id = newId,
-                            title = "New chat",
-                            profileId = currentProfileId,
-                            createdAt = now,
-                            updatedAt = now
-                        )
-                    )
                 }
 
                 currentChatId = newId
@@ -947,7 +1040,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         ChatMessage(
                             fromUser = saved.fromUser,
                             text = saved.text,
-                            stats = saved.stats
+                            stats = saved.stats,
+                            thinking = saved.thinking
                         )
                     }
                 )
@@ -1554,7 +1648,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme {
+            CampfireTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
@@ -1644,275 +1738,169 @@ fun HomeScreen(
     vm: ChatViewModel,
     onNavigateToScreen: (AppScreen) -> Unit
 ) {
-    val selectedProfile = vm.profiles.firstOrNull { it.id == vm.currentProfileId }
-    var profileMenuExpanded by remember { mutableStateOf(false) }
-    var kiwixResult by remember { mutableStateOf("") }
-    var kiwixLoading by remember { mutableStateOf(false) }
-    val kiwixScope = rememberCoroutineScope()
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
 
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Surface(
-                            modifier = Modifier.size(36.dp),
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primaryContainer
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text("🔥", fontSize = 18.sp)
-                            }
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Column {
-                            Text("Campfire", fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                            Text("On-Device AI Assistant", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                },
-                actions = {
-                    // Model status pill
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (vm.ready) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
-                        modifier = Modifier.padding(end = 12.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(if (vm.ready) Color(0xFF4CAF50) else Color(0xFFFF9800))
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                if (vm.ready) "Ready" else vm.status.take(15),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
-                }
-            )
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            // Welcome Card with Persona Selection
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant
-                ),
-                shape = RoundedCornerShape(20.dp)
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerContainerColor = MaterialTheme.colorScheme.surface,
+                drawerShape = RoundedCornerShape(0.dp)
             ) {
-                Column(modifier = Modifier.padding(18.dp)) {
-                    Text(
-                        "Welcome to Campfire",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "Run powerful local AI directly on your device without cloud connection.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    Spacer(Modifier.height(14.dp))
-
-                    // Active Profile Selector Pill
-                    Box {
-                        OutlinedButton(
-                            onClick = { profileMenuExpanded = true },
-                            enabled = vm.ready && !vm.busy,
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.Person,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text("Active Profile: ${selectedProfile?.name ?: "Loading..."}")
+                Spacer(Modifier.height(24.dp))
+                Text(
+                    "Campfire Menu",
+                    modifier = Modifier.padding(16.dp),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+                NavigationDrawerItem(
+                    label = { Text("D&D Mode") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        onNavigateToScreen(AppScreen.DND_LIST)
+                    },
+                    shape = RoundedCornerShape(0.dp)
+                )
+                NavigationDrawerItem(
+                    label = { Text("Knowledge Base") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        vm.openKb(GENERAL_KB_ID)
+                        onNavigateToScreen(AppScreen.KB_BROWSER)
+                    },
+                    shape = RoundedCornerShape(0.dp)
+                )
+                NavigationDrawerItem(
+                    label = { Text("Kiwix Library") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        onNavigateToScreen(AppScreen.KIWIX_LIBRARY)
+                    },
+                    shape = RoundedCornerShape(0.dp)
+                )
+                NavigationDrawerItem(
+                    label = { Text("Manage AI Profiles") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        onNavigateToScreen(AppScreen.CREATE_PROFILE)
+                    },
+                    shape = RoundedCornerShape(0.dp)
+                )
+            }
+        }
+    ) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text("Campfire", fontWeight = FontWeight.Bold) },
+                    navigationIcon = {
+                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                            Icon(Icons.Default.Menu, contentDescription = "Menu")
                         }
-
-                        DropdownMenu(
-                            expanded = profileMenuExpanded,
-                            onDismissRequest = { profileMenuExpanded = false }
+                    },
+                    actions = {
+                        // Ready status pill in top right
+                        Surface(
+                            shape = RoundedCornerShape(0.dp),
+                            color = if (vm.ready) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.padding(end = 12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
                         ) {
-                            vm.profiles.forEach { profile ->
-                                DropdownMenuItem(
-                                    text = { Text(profile.name) },
-                                    onClick = {
-                                        profileMenuExpanded = false
-                                        vm.switchProfile(profile.id)
-                                    }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .background(if (vm.ready) Color(0xFF4CAF50) else Color(0xFFFF9800))
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    if (vm.ready) "Ready" else vm.status.take(15),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium
                                 )
                             }
                         }
                     }
-                }
-            }
-
-            Text(
-                "Quick Actions",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-
-            // 1. START NEW CHAT BUTTON
-            ActionCard(
-                title = "Start New Chat",
-                subtitle = "Launch a clean conversation session",
-                icon = Icons.Default.Add,
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                onClick = {
-                    if (vm.ready && !vm.busy) {
-                        vm.newChat()
-                        onNavigateToScreen(AppScreen.CHAT)
-                    }
-                }
-            )
-
-            // 2. MODEL MANAGER BUTTON
-            ActionCard(
-                title = "Model Manager",
-                subtitle = "Download, install, and switch LiteRT models",
-                icon = Icons.Default.Storage,
-                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                onClick = {
-                    onNavigateToScreen(AppScreen.MODEL_MANAGER)
-                }
-            )
-
-            // 3. MANAGE AI PROFILES BUTTON
-            ActionCard(
-                title = "Manage AI Profiles",
-                subtitle = "Create, edit, and delete personas & parameters",
-                icon = Icons.Default.AutoAwesome,
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                onClick = {
-                    onNavigateToScreen(AppScreen.CREATE_PROFILE)
-                }
-            )
-
-            // 4. OPEN RECENT CHAT FROM LOGS BUTTON
-            ActionCard(
-                title = "Recent Chat Logs",
-                subtitle = "Browse saved conversation transcripts and history",
-                icon = Icons.Default.History,
-                containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                onClick = {
-                    onNavigateToScreen(AppScreen.RECENT_CHATS)
-                }
-            )
-
-            // 5. KIWIX LIBRARY MANAGER BUTTON
-            ActionCard(
-                title = "Kiwix Library Manager",
-                subtitle = "Manage & categorize offline zim books (127.0.0.1:8888)",
-                icon = Icons.Default.Book,
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                onClick = {
-                    onNavigateToScreen(AppScreen.KIWIX_LIBRARY)
-                }
-            )
-            ActionCard(
-                title = "Knowledge Base",
-                subtitle = "Notes Campfire keeps about you and your projects",
-                icon = Icons.Default.Psychology,
-                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                onClick = {
-                    vm.openKb(GENERAL_KB_ID)
-                    onNavigateToScreen(AppScreen.KB_BROWSER)
-                }
-            )
-
-            ActionCard(
-                title = "D&D Campaigns",
-                subtitle = "Build worlds, play with Gemma as your DM, or get DM help",
-                icon = Icons.Default.Person,
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                onClick = {
-                    onNavigateToScreen(AppScreen.DND_LIST)
-                }
-            )
-
-
-
-
-            Spacer(Modifier.height(8.dp))
-
-            // RECENT CONVERSATIONS PREVIEW
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "Recent Conversations",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
                 )
-                TextButton(
-                    onClick = { onNavigateToScreen(AppScreen.RECENT_CHATS) }
-                ) {
-                    Text("View All")
-                }
             }
-
-            if (vm.chats.isEmpty()) {
-                Card(
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(24.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            "No saved chats yet. Start a new chat above!",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.outline
-                        )
-                    }
-                }
-            } else {
-                vm.chats.take(4).forEach { chat ->
-                    RecentChatRowItem(
-                        chat = chat,
+                    HomeBigButton(
+                        text = "NEW CHAT",
                         onClick = {
                             if (vm.ready && !vm.busy) {
-                                vm.openChat(chat.id)
+                                vm.newChat()
                                 onNavigateToScreen(AppScreen.CHAT)
                             }
-                        },
-                        onDelete = { vm.deleteChat(chat.id) }
+                        }
+                    )
+
+                    HomeBigButton(
+                        text = "MODEL MANAGER",
+                        onClick = {
+                            onNavigateToScreen(AppScreen.MODEL_MANAGER)
+                        }
+                    )
+
+                    HomeBigButton(
+                        text = "RECENT CHATS",
+                        onClick = {
+                            onNavigateToScreen(AppScreen.RECENT_CHATS)
+                        }
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun HomeBigButton(
+    text: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth(0.85f)
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(0.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(vertical = 24.dp, horizontal = 24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 2.sp,
+                color = MaterialTheme.colorScheme.onSurface
+            )
         }
     }
 }
@@ -2124,11 +2112,12 @@ fun ActionCard(
     Card(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(0.dp),
         colors = CardDefaults.cardColors(
             containerColor = containerColor,
             contentColor = contentColor
-        )
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
     ) {
         Row(
             modifier = Modifier.padding(20.dp),
@@ -2136,15 +2125,15 @@ fun ActionCard(
         ) {
             Surface(
                 modifier = Modifier.size(48.dp),
-                shape = CircleShape,
-                color = contentColor.copy(alpha = 0.15f)
+                shape = RoundedCornerShape(0.dp),
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         icon,
                         contentDescription = null,
                         modifier = Modifier.size(24.dp),
-                        tint = contentColor
+                        tint = MaterialTheme.colorScheme.primary
                     )
                 }
             }
@@ -2153,18 +2142,19 @@ fun ActionCard(
                 Text(
                     title,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    color = contentColor
                 )
                 Text(
                     subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = contentColor.copy(alpha = 0.8f)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             Icon(
                 Icons.Default.ChevronRight,
                 contentDescription = null,
-                tint = contentColor.copy(alpha = 0.6f)
+                tint = MaterialTheme.colorScheme.outline
             )
         }
     }
@@ -2179,7 +2169,12 @@ fun RecentChatRowItem(
     Card(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp)
+        shape = RoundedCornerShape(0.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface,
+            contentColor = MaterialTheme.colorScheme.onSurface
+        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
     ) {
         Row(
             modifier = Modifier
@@ -2783,7 +2778,7 @@ fun ActiveChatScreen(
     var activeThinking by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.thinkingEnabled ?: true) }
     var activeMtp by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.mtpEnabled ?: true) }
 
-    LaunchedEffect(vm.messages.size, vm.messages.lastOrNull()?.text) {
+    LaunchedEffect(vm.messages.size, vm.messages.lastOrNull()?.text, vm.messages.lastOrNull()?.thinking) {
         if (vm.messages.isNotEmpty()) {
             listState.scrollToItem(vm.messages.lastIndex)
         }
@@ -2964,7 +2959,8 @@ fun ActiveChatScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 8.dp),
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(0.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
                     color = MaterialTheme.colorScheme.secondaryContainer
                 ) {
                     Text(
@@ -2986,36 +2982,34 @@ fun ActiveChatScreen(
                         modifier = Modifier.fillMaxWidth(),
                         contentAlignment = if (m.fromUser) Alignment.CenterEnd else Alignment.CenterStart
                     ) {
-                        Surface(
-                            modifier = Modifier.widthIn(max = 320.dp),
-                            shape = RoundedCornerShape(
-                                topStart = 16.dp,
-                                topEnd = 16.dp,
-                                bottomStart = if (m.fromUser) 16.dp else 4.dp,
-                                bottomEnd = if (m.fromUser) 4.dp else 16.dp
-                            ),
-                            color = if (m.fromUser) {
-                                MaterialTheme.colorScheme.primaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.surfaceVariant
-                            }
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                SelectionContainer {
+                        SelectionContainer {
+                            Surface(
+                                modifier = Modifier.widthIn(max = 320.dp),
+                                shape = RoundedCornerShape(0.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+                                color = if (m.fromUser) {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.surface
+                                }
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
                                     Text(
                                         text = if (m.text.isEmpty() && !m.fromUser) "..." else m.text,
                                         style = MaterialTheme.typography.bodyMedium
                                     )
-                                }
-                                if (m.stats.isNotBlank()) {
-                                    Spacer(Modifier.height(4.dp))
-                                    SelectionContainer {
+                                    if (m.stats.isNotBlank()) {
+                                        Spacer(Modifier.height(4.dp))
                                         Text(
                                             m.stats,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.outline
                                         )
                                     }
+                                }
+                                if (!m.fromUser && m.thinking.isNotBlank()) {
+                                    ThinkingBlock(m.thinking, streaming = vm.busy && m.text.isEmpty())
+                                    Spacer(Modifier.height(8.dp))
                                 }
                             }
                         }
@@ -3078,6 +3072,49 @@ fun formatTimestamp(timestamp: Long): String {
         else -> SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(timestamp))
     }
 }
+
+@Composable
+fun ThinkingBlock(thinking: String, streaming: Boolean) {
+    var expanded by remember { mutableStateOf(false) }
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.5f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    if (streaming) "Thinking..." else "Thought process",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (expanded) "Hide thinking" else "Show thinking",
+                    tint = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            AnimatedVisibility(visible = expanded) {
+                SelectionContainer {
+                    Text(
+                        thinking.trim(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp)
+                    )
+                }
+            }
+        }
+    }
+}
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun KbScreen(
@@ -3088,7 +3125,7 @@ fun KbScreen(
     var editing by remember { mutableStateOf<KbEntryEntity?>(null) }
     var creating by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<KbEntryEntity?>(null) }
-
+    var showSpoilers by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -3096,6 +3133,14 @@ fun KbScreen(
                 navigationIcon = {
                     IconButton(onClick = onNavigateHome) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { showSpoilers = !showSpoilers }) {
+                        Icon(
+                            if (showSpoilers) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                            contentDescription = "Show or hide DM-only lines"
+                        )
                     }
                 }
             )
@@ -3190,9 +3235,9 @@ fun KbScreen(
                                         }
                                     }
                                     Text(
-                                        entry.content,
+                                        NoteFormat.preview(entry.content, showSpoilers),
                                         style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 2,
+                                        maxLines = 4,
                                         overflow = TextOverflow.Ellipsis,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

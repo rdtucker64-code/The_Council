@@ -28,7 +28,8 @@ class KbTools(
     private val kbId: String,
     private val dao: KbEntryDao,
     private val onSources: (String, List<String>) -> Unit = { _, _ -> },
-    private val requestApproval: (KbProposal) -> KbDecision = { KbDecision(false, "", "", "") }
+    private val requestApproval: (KbProposal) -> KbDecision = { KbDecision(false, "", "", "") },
+    private val allowWrites: Boolean = true
 ) : ToolSet {
 
     private var proposalCount = 0
@@ -103,6 +104,7 @@ class KbTools(
         @ToolParam(description = "The note: 1 to 5 plain sentences of facts the user stated") content: String
     ): String {
         Log.d("KbTool", "kbWrite called: title=$title")
+        if (!allowWrites) return "Notes are saved automatically by the scribe. Do not save notes yourself."
         if (proposalCount >= 2) return "You already proposed notes this reply. Do not propose more."
         if (title.isBlank() || content.isBlank()) return "A title and content are required."
         if (content.length > 1500) return "That note is too long. Shorten it to under 1500 characters and try again."
@@ -144,6 +146,7 @@ class KbTools(
         @ToolParam(description = "The complete new text of the note, 1 to 5 plain sentences") newContent: String
     ): String {
         Log.d("KbTool", "kbEdit called: number=$number")
+        if (!allowWrites) return "Notes are saved automatically by the scribe. Do not save notes yourself."
         if (proposalCount >= 2) return "You already proposed notes this reply. Do not propose more."
         val entry = lastResults.getOrNull(number - 1)
             ?: return "No note with that number. Run kbSearch first."
