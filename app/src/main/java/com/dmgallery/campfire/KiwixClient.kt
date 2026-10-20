@@ -138,29 +138,3 @@ object KiwixClient {
             if (text.length > maxChars) text.take(maxChars) + "…" else text
         }
 }
-
-suspend fun retrieveKiwixContext(
-    engine: Any?,
-    userQuery: String,
-    categories: List<String>,
-    categoryMap: Map<String, String> = emptyMap(),
-    maxArticles: Int = 2
-): String {
-    if (categories.isEmpty()) return ""
-    val fetchedContexts = mutableListOf<String>()
-
-    for (category in categories) {
-        val hits = KiwixClient.search(category.trim(), userQuery, categoryMap, max = maxArticles)
-        for (hit in hits) {
-            val articleText = KiwixClient.fetchArticleText(hit, maxChars = 2500)
-            if (articleText.isNotBlank()) {
-                fetchedContexts.add("--- Reference Article: ${hit.title} ---\n$articleText")
-            }
-            if (fetchedContexts.size >= maxArticles) break
-        }
-        if (fetchedContexts.size >= maxArticles) break
-    }
-
-    if (fetchedContexts.isEmpty()) return ""
-    return "\n\n[Kiwix Offline Knowledge Reference]:\n" + fetchedContexts.joinToString("\n\n")
-}

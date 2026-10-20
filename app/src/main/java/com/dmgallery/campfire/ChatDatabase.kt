@@ -130,7 +130,7 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         KbEntryEntity::class,
         CampaignEntity::class,
     ],
-    version = 10
+    version = 11
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao
@@ -235,7 +235,8 @@ data class CampaignEntity(
     val name: String,
     val premise: String,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val buildState: String = ""
 )
 
 @Dao
@@ -275,5 +276,10 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
 val MIGRATION_9_10 = object : Migration(9, 10) {
     override suspend fun migrate(connection: SQLiteConnection) {
         connection.execSQL("ALTER TABLE messages ADD COLUMN thinking TEXT NOT NULL DEFAULT ''")
+    }
+}
+val MIGRATION_10_11 = object : Migration(10, 11) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE campaigns ADD COLUMN buildState TEXT NOT NULL DEFAULT ''")
     }
 }

@@ -1,6 +1,7 @@
 package com.dmgallery.campfire
 
 import android.app.Application
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -51,6 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.AndroidViewModel
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.filled.ExpandLess
@@ -79,9 +81,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.text.font.FontFamily
 import com.google.ai.edge.litertlm.tool
+import org.json.JSONArray
+import org.json.JSONObject
 
 
 const val MODEL_FILE = "gemma-4-E2B-it.litertlm"
@@ -105,10 +110,21 @@ enum class AppScreen {
 
     DND_LIST,
 
-    DND_CAMPAIGN
+    DND_CAMPAIGN,
+    DND_BUILDER,
+    DND_BUILDING,
+    LOCAL_DREAM
 }
 
 data class ChatMessage(val fromUser: Boolean, val text: String, val stats: String = "", val thinking: String = "")
+
+data class PresetModelInfo(
+    val name: String,
+    val description: String,
+    val fileName: String,
+    val downloadUrl: String,
+    val sizeText: String
+)
 
 class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val database = DatabaseProvider.get(app)
@@ -132,6 +148,216 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     var pendingKbProposal by mutableStateOf<KbProposal?>(null)
         private set
     private var proposalDeferred: CompletableDeferred<KbDecision>? = null
+    var buildSteps by mutableStateOf<List<BuildStep>>(emptyList())
+        private set
+    var buildLive by mutableStateOf("")
+        private set
+    var buildError by mutableStateOf<String?>(null)
+        private set
+    var buildRunning by mutableStateOf(false)
+        private set
+    var buildFinished by mutableStateOf(false)
+        private set
+    var buildCampaignId by mutableStateOf<String?>(null)
+        private set
+    private var buildJob: Job? = null
+
+    private fun stepsFromState(state: String): List<BuildStep> {
+        val done = HashSet<String>()
+        try {
+            JSONObject(state.ifBlank { "{}" }).optJSONArray("done")?.let {
+                for (i in 0 until it.length()) done.add(it.getString(i))
+            }
+        } catch (t: Throwable) { }
+        return CampaignBuilder.ROUNDS.map { BuildStep(it.id, it.label, if (it.id in done) 2 else 0) }
+    }
+
+    private suspend fun builderCall(e: Engine, system: String, input: String, s: GenSettings): String {
+        var out = ""
+        buildLive = ""
+        e.createConversation(
+            ConversationConfig(
+                systemInstruction = Contents.of(system),
+                thinkingConfig = ThinkingConfig(enableThinking = s.thinking),
+                samplerConfig = SamplerConfig(
+                    topK = s.topK,
+                    topP = s.topP.toDouble(),
+                    temperature = s.temperature.toDouble()
+                ),
+                maxOutputToken = s.maxTokens
+            )
+        ).use { c ->
+            c.sendMessageAsync(input).collect { chunk ->
+                out += chunk.toString()
+                buildLive = out.takeLast(500)
+            }
+        }
+        android.util.Log.d("Builder", "round output: ${out.take(600)}")
+        return out.trim()
+    }
+
+    private suspend fun runBuild(id: String) {
+        try {
+            conversation?.close()
+            conversation = null
+            val e = reloadEngine(DndConfig.CONTEXT_WINDOW)
+            val builder = CampaignBuilder(
+                dao = kbEntryDao,
+                campaignDao = campaignDao,
+                call = { system, input, s -> builderCall(e, system, input, s) },
+                onStep = { stepId, st ->
+                    buildSteps = buildSteps.map { if (it.id == stepId) it.copy(state = st) else it }
+                }
+            )
+            builder.run(id)
+            buildFinished = true
+        } catch (c: CancellationException) {
+            buildError = "Stopped. Your progress is saved. Tap Resume to continue."
+        } catch (t: Throwable) {
+            buildError = t.message ?: t::class.simpleName
+        } finally {
+            stopBuildService()
+            engine?.let { eng ->
+                try { conversation = newConversation(eng) } catch (t: Throwable) { }
+            }
+            buildRunning = false
+            busy = false
+            buildLive = ""
+        }
+    }
+
+    private fun startBuildService() {
+        try {
+            val context = getApplication<Application>()
+            val intent = Intent(context, CampaignBuildService::class.java)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun stopBuildService() {
+        try {
+            val context = getApplication<Application>()
+            context.stopService(Intent(context, CampaignBuildService::class.java))
+        } catch (_: Throwable) {}
+    }
+
+    fun startCampaignBuild(input: BuildInput) {
+        if (!ready || busy || buildRunning) return
+        startBuildService()
+        val id = java.util.UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val state = JSONObject().put("input", input.toJson()).put("done", JSONArray()).toString()
+        buildCampaignId = id
+        buildSteps = stepsFromState(state)
+        buildError = null
+        buildFinished = false
+        buildLive = ""
+        buildRunning = true
+        busy = true
+        buildJob = scope.launch {
+            try {
+                campaignDao.save(
+                    CampaignEntity(
+                        id = id,
+                        name = input.name.ifBlank { "New campaign" },
+                        premise = input.idea.take(300),
+                        createdAt = now,
+                        updatedAt = now,
+                        buildState = state
+                    )
+                )
+            } catch (t: Throwable) {
+                buildError = "Could not start: ${t.message}"
+                buildRunning = false
+                busy = false
+                stopBuildService()
+                return@launch
+            }
+            runBuild(id)
+        }
+    }
+
+    fun resumeCampaignBuild(id: String) {
+        if (!ready || busy || buildRunning) return
+        startBuildService()
+        buildCampaignId = id
+        buildError = null
+        buildFinished = false
+        buildLive = ""
+        buildRunning = true
+        busy = true
+        buildJob = scope.launch {
+            buildSteps = stepsFromState(campaignDao.getById(id)?.buildState.orEmpty())
+            runBuild(id)
+        }
+    }
+
+    fun openBuildProgress(id: String) {
+        if (buildRunning) return
+        buildCampaignId = id
+        buildError = null
+        buildLive = ""
+        scope.launch {
+            val c = campaignDao.getById(id)
+            buildSteps = stepsFromState(c?.buildState.orEmpty())
+            buildFinished = c != null && !c.buildIncomplete()
+        }
+    }
+
+    fun cancelBuild() {
+        buildJob?.cancel()
+    }
+
+    fun startBuiltCampaign(campaignId: String) {
+        if (busy || buildRunning) return
+        scope.launch {
+            try {
+                val camp = campaignDao.getById(campaignId) ?: return@launch
+                val opening = try {
+                    JSONObject(camp.buildState.ifBlank { "{}" }).optString("opening")
+                } catch (t: Throwable) { "" }
+                val now = System.currentTimeMillis()
+                val chatId = java.util.UUID.randomUUID().toString()
+                chatDao.save(
+                    ChatEntity(
+                        id = chatId,
+                        title = "Session 1",
+                        profileId = DM_PROFILE_ID,
+                        createdAt = now,
+                        updatedAt = now,
+                        campaignId = campaignId
+                    )
+                )
+                messageDao.save(
+                    MessageEntity(
+                        id = java.util.UUID.randomUUID().toString(),
+                        chatId = chatId,
+                        fromUser = true,
+                        text = "Begin the campaign.",
+                        createdAt = now
+                    )
+                )
+                messageDao.save(
+                    MessageEntity(
+                        id = java.util.UUID.randomUUID().toString(),
+                        chatId = chatId,
+                        fromUser = false,
+                        text = opening.ifBlank { "The story begins." },
+                        createdAt = now + 1
+                    )
+                )
+                selectCampaign(campaignId)
+                openChat(chatId)
+            } catch (t: Throwable) {
+                status = "Could not start the campaign: ${t.message}"
+            }
+        }
+    }
+
 
     fun requestKbApproval(proposal: KbProposal): KbDecision {
         val deferred = CompletableDeferred<KbDecision>()
@@ -460,49 +686,122 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val context = getApplication<Application>()
         val dir = context.getExternalFilesDir(null)
         installedModels = dir?.listFiles { file ->
-            file.isFile && (file.name.endsWith(".litertlm") || file.name.endsWith(".bin") || file.name.endsWith(".tflite"))
+            file.isFile && (file.name.endsWith(".litertlm") || file.name.endsWith(".bin") || file.name.endsWith(".tflite") || file.name.endsWith(".safetensors"))
         }?.toList() ?: emptyList()
     }
 
-    fun downloadModel(urlStr: String, fileName: String) {
-        if (downloadingModel || urlStr.isBlank() || fileName.isBlank()) return
+    fun downloadModel(urlStr: String, fileName: String, hfToken: String? = null) {
+        android.util.Log.d("ModelDownload", "downloadModel called: url=$urlStr file=$fileName")
+        if (downloadingModel || urlStr.isBlank() || fileName.isBlank()) {
+            android.util.Log.d("ModelDownload", "downloadModel blocked: downloadingModel=$downloadingModel")
+            return
+        }
         downloadingModel = true
         downloadProgress = 0f
         downloadStatus = "Connecting..."
 
         scope.launch(Dispatchers.IO) {
+            var inputStream: java.io.InputStream? = null
+            var outputStream: java.io.OutputStream? = null
+            var connection: HttpURLConnection? = null
+
             try {
                 val context = getApplication<Application>()
                 val targetFile = File(context.getExternalFilesDir(null), fileName)
-                val url = URL(urlStr)
-                val connection = url.openConnection() as HttpURLConnection
-                connection.connect()
-                val totalSize = connection.contentLength
-                val inputStream = connection.inputStream
-                val outputStream = targetFile.outputStream()
 
-                val buffer = ByteArray(8192)
+                var currentUrl = urlStr
+                var redirects = 0
+                val maxRedirects = 10
+
+                while (redirects < maxRedirects) {
+                    val url = URL(currentUrl)
+                    connection = (url.openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 15000
+                        readTimeout = 30000
+                        instanceFollowRedirects = true
+                        setRequestProperty("User-Agent", "Mozilla/5.0 (Android; Mobile; rv:120.0) CampfireApp/1.0")
+                        setRequestProperty("Accept", "*/*")
+                        setRequestProperty("Connection", "close")
+                        if (!hfToken.isNullOrBlank() && url.host.contains("huggingface.co")) {
+                            setRequestProperty("Authorization", "Bearer ${hfToken.trim()}")
+                        }
+                    }
+
+                    val responseCode = connection.responseCode
+                    if (responseCode == HttpURLConnection.HTTP_MOVED_PERM ||
+                        responseCode == HttpURLConnection.HTTP_MOVED_TEMP ||
+                        responseCode == HttpURLConnection.HTTP_SEE_OTHER ||
+                        responseCode == 307 || responseCode == 308
+                    ) {
+                        val location = connection.getHeaderField("Location")
+                        if (location != null) {
+                            currentUrl = if (location.startsWith("http://") || location.startsWith("https://")) {
+                                location
+                            } else {
+                                URL(url, location).toString()
+                            }
+                            redirects++
+                            connection.disconnect()
+                            continue
+                        }
+                    }
+
+                    if (responseCode !in 200..299) {
+                        val msg = if (responseCode == 401) {
+                            "HTTP 401 Unauthorized: Model requires Hugging Face Access Token."
+                        } else {
+                            "HTTP $responseCode: ${connection.responseMessage}"
+                        }
+                        throw java.io.IOException(msg)
+                    }
+                    break
+                }
+
+                if (redirects >= maxRedirects) {
+                    throw java.io.IOException("Too many redirects")
+                }
+
+                val activeConnection = connection ?: throw java.io.IOException("Failed to connect")
+                val totalSizeHeader = activeConnection.getHeaderField("Content-Length")
+                val totalSize = totalSizeHeader?.toLongOrNull() ?: activeConnection.contentLength.toLong()
+
+                inputStream = activeConnection.inputStream
+                outputStream = targetFile.outputStream()
+
+                val buffer = ByteArray(65536)
                 var bytesRead: Int
                 var downloadedBytes = 0L
+                var lastProgressUpdate = 0L
 
                 while (inputStream.read(buffer).also { bytesRead = it } != -1) {
                     outputStream.write(buffer, 0, bytesRead)
                     downloadedBytes += bytesRead
-                    if (totalSize > 0) {
-                        downloadProgress = downloadedBytes.toFloat() / totalSize
-                        downloadStatus = "Downloading... ${(downloadProgress * 100).toInt()}%"
-                    } else {
-                        downloadStatus = "Downloading... ${downloadedBytes / (1024 * 1024)} MB"
+
+                    val now = System.currentTimeMillis()
+                    if (now - lastProgressUpdate > 200 || downloadedBytes == totalSize) {
+                        lastProgressUpdate = now
+                        if (totalSize > 0) {
+                            downloadProgress = (downloadedBytes.toDouble() / totalSize.toDouble()).toFloat()
+                            val pct = (downloadProgress * 100).toInt()
+                            val downloadedMb = downloadedBytes / (1024 * 1024)
+                            val totalMb = totalSize / (1024 * 1024)
+                            downloadStatus = "Downloading... $pct% ($downloadedMb / $totalMb MB)"
+                        } else {
+                            val downloadedMb = downloadedBytes / (1024 * 1024)
+                            downloadStatus = "Downloading... $downloadedMb MB"
+                        }
                     }
                 }
-                outputStream.close()
-                inputStream.close()
+                outputStream.flush()
 
                 downloadStatus = "Download complete!"
                 refreshInstalledModels()
             } catch (t: Throwable) {
-                downloadStatus = "Failed: ${t.message}"
+                downloadStatus = "Failed: ${t.localizedMessage ?: t.message}"
             } finally {
+                try { outputStream?.close() } catch (_: Exception) {}
+                try { inputStream?.close() } catch (_: Exception) {}
+                try { connection?.disconnect() } catch (_: Exception) {}
                 downloadingModel = false
             }
         }
@@ -822,6 +1121,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             chatId = chatId,
                             fromUser = false,
                             text = reply,
+                            stats = stats,
                             createdAt = now + 1,
                             thinking = thought
                         )
@@ -920,7 +1220,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             )
                         )
                     }
-                    rebuildContext(chatId)
 // article text from the Kiwix tool is dropped before the next question
                     rebuildContext(chatId)
                     if (needsTitle) {
@@ -1699,6 +1998,9 @@ fun CampfireApp(vm: ChatViewModel) {
             vm = vm,
             onNavigateHome = { currentScreen = AppScreen.HOME }
         )
+        AppScreen.LOCAL_DREAM -> LocalDreamScreen(
+            onNavigateHome = { currentScreen = AppScreen.HOME }
+        )
         AppScreen.KB_BROWSER -> KbScreen(
             vm = vm,
             title = if (vm.activeKbId == GENERAL_KB_ID) "Knowledge Base" else "Campaign Notes",
@@ -1712,6 +2014,26 @@ fun CampfireApp(vm: ChatViewModel) {
             onOpenCampaign = { id ->
                 vm.selectCampaign(id)
                 currentScreen = AppScreen.DND_CAMPAIGN
+            },
+            onBuild = { currentScreen = AppScreen.DND_BUILDER },
+            onOpenBuild = { id ->
+                vm.openBuildProgress(id)
+                currentScreen = AppScreen.DND_BUILDING
+            }
+        )
+        AppScreen.DND_BUILDER -> DndBuilderScreen(
+            vm = vm,
+            onBack = { currentScreen = AppScreen.DND_LIST },
+            onStarted = { currentScreen = AppScreen.DND_BUILDING }
+        )
+        AppScreen.DND_BUILDING -> DndBuildProgressScreen(
+            vm = vm,
+            onBack = { currentScreen = AppScreen.DND_LIST },
+            onStartPlaying = { currentScreen = AppScreen.CHAT },
+            onOpenNotes = { id ->
+                vm.selectCampaign(id)
+                vm.openKb(campaignKbId(id))
+                currentScreen = AppScreen.KB_BROWSER
             }
         )
         AppScreen.DND_CAMPAIGN -> DndCampaignScreen(
@@ -1758,11 +2080,29 @@ fun HomeScreen(
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
                 NavigationDrawerItem(
-                    label = { Text("D&D Mode") },
+                    label = { Text("D&D") },
                     selected = false,
                     onClick = {
                         scope.launch { drawerState.close() }
                         onNavigateToScreen(AppScreen.DND_LIST)
+                    },
+                    shape = RoundedCornerShape(0.dp)
+                )
+                NavigationDrawerItem(
+                    label = { Text("D&D Builder") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        onNavigateToScreen(AppScreen.DND_BUILDER)
+                    },
+                    shape = RoundedCornerShape(0.dp)
+                )
+                NavigationDrawerItem(
+                    label = { Text("D&D Building Status") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        onNavigateToScreen(AppScreen.DND_BUILDING)
                     },
                     shape = RoundedCornerShape(0.dp)
                 )
@@ -1791,6 +2131,15 @@ fun HomeScreen(
                     onClick = {
                         scope.launch { drawerState.close() }
                         onNavigateToScreen(AppScreen.CREATE_PROFILE)
+                    },
+                    shape = RoundedCornerShape(0.dp)
+                )
+                NavigationDrawerItem(
+                    label = { Text("Local Dream") },
+                    selected = false,
+                    onClick = {
+                        scope.launch { drawerState.close() }
+                        onNavigateToScreen(AppScreen.LOCAL_DREAM)
                     },
                     shape = RoundedCornerShape(0.dp)
                 )
@@ -1911,8 +2260,118 @@ fun ModelManagerScreen(
     vm: ChatViewModel,
     onNavigateHome: () -> Unit
 ) {
-    var modelUrl by remember { mutableStateOf("https://huggingface.co/lite-rt/gemma-4-E2B-it-litertlm/resolve/main/gemma-4-E2B-it.litertlm") }
-    var fileName by remember { mutableStateOf("gemma-4-E2B-it.litertlm") }
+    var selectedTab by remember { mutableStateOf(0) } // 0: Text Generation, 1: Image Generation
+    var showCustomUrlDialog by remember { mutableStateOf(false) }
+    var customModelUrl by remember { mutableStateOf("") }
+    var customFileName by remember { mutableStateOf("") }
+    var customHfToken by remember { mutableStateOf("") }
+    var downloadingTargetFile by remember { mutableStateOf<String?>(null) }
+
+    val textPresets = remember {
+        listOf(
+            PresetModelInfo(
+                name = "Qwen 3 0.6B-it (Small)",
+                description = "Ultra-fast, lightweight 0.6B model designed for small memory devices and fast response.",
+                fileName = "Qwen3-0.6B-Instruct.litertlm",
+                downloadUrl = "https://huggingface.co/emmkei/Qwen3-0.6B.litertlm/resolve/main/Qwen3-0.6B.litertlm",
+                sizeText = "~614 MB"
+            ),
+            PresetModelInfo(
+                name = "Gemma 4 E2B-it (Medium)",
+                description = "Balanced 2B parameter instruct model optimized for local mobile execution.",
+                fileName = "gemma-4-E2B-it.litertlm",
+                downloadUrl = "https://huggingface.co/Manoj-1Kumar/gemma-4-E2B-it-litertlm/resolve/main/gemma-4-E2B-it.litertlm",
+                sizeText = "~2.5 GB"
+            ),
+            PresetModelInfo(
+                name = "Gemma 4 E4B-it (Large)",
+                description = "Higher capacity 4B parameter instruct model for expanded capability and reasoning.",
+                fileName = "gemma-4-E4B-it.litertlm",
+                downloadUrl = "https://huggingface.co/chjian007/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
+                sizeText = "~3.6 GB"
+            )
+        )
+    }
+
+    val imagePresets = remember {
+        listOf(
+            PresetModelInfo(
+                name = "Realistic Vision V5.1 (Small)",
+                description = "Optimized SD 1.5 checkpoint for high quality photorealistic image generation.",
+                fileName = "realistic-vision-v5.1-small.safetensors",
+                downloadUrl = "https://huggingface.co/SG161222/Realistic_Vision_V5.1_noVAE/resolve/main/Realistic_Vision_V5.1_fp16-no-ema.safetensors",
+                sizeText = "~2.1 GB"
+            ),
+            PresetModelInfo(
+                name = "Realistic Vision V5.1 Full (Large)",
+                description = "Full precision photorealistic SD 1.5 checkpoint for maximum fidelity.",
+                fileName = "realistic-vision-v5.1-large.safetensors",
+                downloadUrl = "https://huggingface.co/SG161222/Realistic_Vision_V5.1_noVAE/resolve/main/Realistic_Vision_V5.1.safetensors",
+                sizeText = "~4.2 GB"
+            )
+        )
+    }
+
+    if (showCustomUrlDialog) {
+        AlertDialog(
+            onDismissRequest = { showCustomUrlDialog = false },
+            title = { Text("Download Custom Build / URL", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        "Enter a direct download link for custom or experimental models (.litertlm, .safetensors, .tflite).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = customModelUrl,
+                        onValueChange = { customModelUrl = it },
+                        label = { Text("Model Download URL") },
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 3,
+                        shape = RoundedCornerShape(0.dp)
+                    )
+                    OutlinedTextField(
+                        value = customFileName,
+                        onValueChange = { customFileName = it },
+                        label = { Text("File Name on Device") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(0.dp)
+                    )
+                    OutlinedTextField(
+                        value = customHfToken,
+                        onValueChange = { customHfToken = it },
+                        label = { Text("Hugging Face Token (optional)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(0.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (customModelUrl.isNotBlank() && customFileName.isNotBlank()) {
+                            downloadingTargetFile = customFileName
+                            vm.downloadModel(
+                                customModelUrl.trim(),
+                                customFileName.trim(),
+                                customHfToken.trim().ifBlank { null }
+                            )
+                            showCustomUrlDialog = false
+                        }
+                    },
+                    enabled = customModelUrl.isNotBlank() && customFileName.isNotBlank() && !vm.downloadingModel,
+                    shape = RoundedCornerShape(0.dp)
+                ) { Text("Download") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCustomUrlDialog = false }) { Text("Cancel") }
+            },
+            shape = RoundedCornerShape(0.dp)
+        )
+    }
 
     Scaffold(
         topBar = {
@@ -1924,6 +2383,16 @@ fun ModelManagerScreen(
                     }
                 }
             )
+        },
+        floatingActionButton = {
+            SmallFloatingActionButton(
+                onClick = { showCustomUrlDialog = true },
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                shape = RoundedCornerShape(0.dp)
+            ) {
+                Icon(Icons.Default.Add, contentDescription = "Custom URL Download")
+            }
         }
     ) { innerPadding ->
         Column(
@@ -1934,68 +2403,186 @@ fun ModelManagerScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // DOWNLOAD SECTION
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp)
+            // Tabs for Text Generation vs Image Generation
+            TabRow(
+                selectedTabIndex = selectedTab,
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Default.Download,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = { Text("Text Generation", fontWeight = FontWeight.Bold) }
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = { Text("Image Generation", fontWeight = FontWeight.Bold) }
+                )
+            }
+
+            // Global download status if active
+            if (vm.downloadingModel) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(0.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.Download,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "Downloading Model...",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { vm.downloadProgress },
+                            modifier = Modifier.fillMaxWidth()
                         )
-                        Spacer(Modifier.width(8.dp))
                         Text(
-                            "Download Model from URL / Hugging Face",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
+                            vm.downloadStatus,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-
-                    OutlinedTextField(
-                        value = modelUrl,
-                        onValueChange = { modelUrl = it },
-                        label = { Text("Model Direct Download URL (.litertlm)") },
-                        modifier = Modifier.fillMaxWidth(),
-                        maxLines = 3
+                }
+            } else if (vm.downloadStatus.isNotBlank()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(0.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                ) {
+                    Text(
+                        vm.downloadStatus,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(12.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
 
-                    OutlinedTextField(
-                        value = fileName,
-                        onValueChange = { fileName = it },
-                        label = { Text("File Name on Device") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
+            val currentPresets = if (selectedTab == 0) textPresets else imagePresets
+            Text(
+                if (selectedTab == 0) "Text Generation Presets (LiteRT LLMs)" else "Image Generation Presets (SD 1.5 / SDXL)",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
 
-                    if (vm.downloadingModel) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            LinearProgressIndicator(
-                                progress = { vm.downloadProgress },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Text(vm.downloadStatus, style = MaterialTheme.typography.labelSmall)
-                        }
-                    } else {
-                        Button(
-                            onClick = { vm.downloadModel(modelUrl, fileName) },
-                            enabled = modelUrl.isNotBlank() && fileName.isNotBlank(),
-                            modifier = Modifier.fillMaxWidth()
+            currentPresets.forEach { preset ->
+                val installedFile = vm.installedModels.firstOrNull { it.name.equals(preset.fileName, ignoreCase = true) }
+                val isInstalled = installedFile != null
+                val isLoaded = isInstalled && installedFile.name == vm.activeLoadedModelName
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(0.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (isLoaded) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f) else MaterialTheme.colorScheme.surface
+                    ),
+                    border = BorderStroke(1.dp, if (isLoaded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Download & Install Model")
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    preset.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    "${preset.sizeText} • ${preset.fileName}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.outline
+                                )
+                            }
+
+                            if (isLoaded) {
+                                Surface(
+                                    shape = RoundedCornerShape(0.dp),
+                                    color = MaterialTheme.colorScheme.primary
+                                ) {
+                                    Text(
+                                        "Active",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                }
+                            } else if (isInstalled) {
+                                Surface(
+                                    shape = RoundedCornerShape(0.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer
+                                ) {
+                                    Text(
+                                        "Installed",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                }
+                            }
                         }
-                        if (vm.downloadStatus.isNotBlank()) {
-                            Text(
-                                vm.downloadStatus,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (vm.downloadStatus.startsWith("Failed")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                            )
+
+                        Text(
+                            preset.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (isInstalled && !isLoaded && selectedTab == 0) {
+                                Button(
+                                    onClick = { vm.loadModel(installedFile) },
+                                    enabled = vm.ready && !vm.busy,
+                                    shape = RoundedCornerShape(0.dp)
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Load Model")
+                                }
+                            } else if (!isInstalled) {
+                                Button(
+                                    onClick = {
+                                        downloadingTargetFile = preset.fileName
+                                        vm.downloadModel(preset.downloadUrl, preset.fileName)
+                                    },
+                                    enabled = !vm.downloadingModel,
+                                    shape = RoundedCornerShape(0.dp)
+                                ) {
+                                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Download")
+                                }
+                            }
                         }
                     }
                 }
             }
 
+            // INSTALLED MODELS ON DEVICE SECTION
             Text(
                 "Installed Models on Device",
                 style = MaterialTheme.typography.titleMedium,
@@ -2005,7 +2592,9 @@ fun ModelManagerScreen(
             if (vm.installedModels.isEmpty()) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(0.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
                 ) {
                     Box(
                         modifier = Modifier
@@ -2027,10 +2616,11 @@ fun ModelManagerScreen(
 
                     Card(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(0.dp),
                         colors = CardDefaults.cardColors(
-                            containerColor = if (isLoaded) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
-                        )
+                            containerColor = if (isLoaded) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f) else MaterialTheme.colorScheme.surface
+                        ),
+                        border = BorderStroke(1.dp, if (isLoaded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
                     ) {
                         Row(
                             modifier = Modifier
@@ -2049,7 +2639,7 @@ fun ModelManagerScreen(
                                     if (isLoaded) {
                                         Spacer(Modifier.width(8.dp))
                                         Surface(
-                                            shape = RoundedCornerShape(6.dp),
+                                            shape = RoundedCornerShape(0.dp),
                                             color = MaterialTheme.colorScheme.primary
                                         ) {
                                             Text(
@@ -2069,7 +2659,7 @@ fun ModelManagerScreen(
                                 )
                             }
 
-                            if (!isLoaded) {
+                            if (!isLoaded && file.name.endsWith(".litertlm")) {
                                 IconButton(
                                     onClick = { vm.loadModel(file) },
                                     enabled = vm.ready && !vm.busy
@@ -3451,7 +4041,8 @@ fun KbProposalDialog(vm: ChatViewModel) {
 fun DndListScreen(
     vm: ChatViewModel,
     onNavigateHome: () -> Unit,
-    onOpenCampaign: (String) -> Unit
+    onOpenCampaign: (String) -> Unit,
+    onBuild: () -> Unit, onOpenBuild: (String) -> Unit
 ) {
     var creating by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<CampaignEntity?>(null) }
@@ -3459,67 +4050,76 @@ fun DndListScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("D&D Campaigns", fontWeight = FontWeight.Bold) },
+                title = { Text("D&D", fontWeight = FontWeight.Bold) },
                 navigationIcon = {
                     IconButton(onClick = onNavigateHome) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
+                },
+                actions = {
+                    IconButton(onClick = { creating = true }) {
+                        Icon(Icons.Default.Add, contentDescription = "Blank campaign")
+                    }
                 }
             )
-        },
-        floatingActionButton = {
-            FloatingActionButton(onClick = { creating = true }) {
-                Icon(Icons.Default.Add, contentDescription = "New campaign")
-            }
         }
     ) { innerPadding ->
-        if (vm.campaigns.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        Icons.Default.Person,
-                        contentDescription = null,
-                        modifier = Modifier.size(48.dp),
-                        tint = MaterialTheme.colorScheme.outline
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        "No campaigns yet",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.outline
-                    )
-                    Text(
-                        "Tap + to start one.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.outline
-                    )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            HomeBigButton(
+                text = "CREATE A CAMPAIGN",
+                onClick = onBuild
+            )
+
+            Text(
+                "Campaigns",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+
+            if (vm.campaigns.isEmpty()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(0.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "No campaigns yet. Tap 'Create a campaign' above to start one.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    }
                 }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(top = 12.dp, bottom = 88.dp)
-            ) {
-                items(vm.campaigns, key = { it.id }) { campaign ->
+            } else {
+                vm.campaigns.forEach { campaign ->
                     Card(
-                        onClick = { onOpenCampaign(campaign.id) },
+                        onClick = {
+                            if (campaign.buildIncomplete()) onOpenBuild(campaign.id) else onOpenCampaign(campaign.id)
+                        },
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp)
+                        shape = RoundedCornerShape(0.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp),
+                                .padding(16.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
@@ -3529,6 +4129,13 @@ fun DndListScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (campaign.buildIncomplete()) {
+                                    Text(
+                                        "Build unfinished. Tap to resume.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
                                 if (campaign.premise.isNotBlank()) {
                                     Text(
                                         campaign.premise,
@@ -3585,7 +4192,8 @@ fun DndListScreen(
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error
-                    )
+                    ),
+                    shape = RoundedCornerShape(0.dp)
                 ) { Text("Delete") }
             },
             dismissButton = {
@@ -3777,4 +4385,314 @@ fun CampaignDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
+}
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun DndBuilderScreen(
+    vm: ChatViewModel,
+    onBack: () -> Unit,
+    onStarted: () -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    var idea by remember { mutableStateOf("") }
+    var genres by remember { mutableStateOf(setOf<String>()) }
+    var length by remember { mutableStateOf("Short arc") }
+    var ownCharacter by remember { mutableStateOf(false) }
+    var charName by remember { mutableStateOf("") }
+    var charRace by remember { mutableStateOf("") }
+    var charClass by remember { mutableStateOf("") }
+    var charHp by remember { mutableStateOf("") }
+    var charNotes by remember { mutableStateOf("") }
+
+    val allGenres = listOf(
+        "High fantasy", "Dark fantasy", "Murder mystery", "Cyberpunk", "Space opera",
+        "Western", "Horror", "Political intrigue", "Post-apocalyptic", "Pirates"
+    )
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Build a Campaign", fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                "Describe the game you want, as little or as much as you like. Gemma will build the world, factions, places, NPCs, " +
+                        "a story with secrets and clues, and your character. It takes a while, so plan on 10 to 20 minutes.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Campaign name (optional)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            OutlinedTextField(
+                value = idea,
+                onValueChange = { idea = it },
+                label = { Text("Your idea (leave empty to be surprised)") },
+                minLines = 5,
+                maxLines = 12,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Text("Genre hints (optional)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                allGenres.forEach { g ->
+                    FilterChip(
+                        selected = g in genres,
+                        onClick = { genres = if (g in genres) genres - g else genres + g },
+                        label = { Text(g) }
+                    )
+                }
+            }
+
+            Text("Length", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("One-shot", "Short arc", "Long campaign").forEach { l ->
+                    FilterChip(
+                        selected = length == l,
+                        onClick = { length = l },
+                        label = { Text(l) }
+                    )
+                }
+            }
+
+            HorizontalDivider()
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("I'll create my character", fontWeight = FontWeight.Bold)
+                    Text(
+                        if (ownCharacter) "Fill in what you want. Anything you leave blank, Gemma chooses."
+                        else "Off: Gemma creates a character that fits the story.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = ownCharacter, onCheckedChange = { ownCharacter = it })
+            }
+
+            if (ownCharacter) {
+                OutlinedTextField(
+                    value = charName,
+                    onValueChange = { charName = it },
+                    label = { Text("Character name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = charRace,
+                        onValueChange = { charRace = it },
+                        label = { Text("Race") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = charClass,
+                        onValueChange = { charClass = it },
+                        label = { Text("Class") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                OutlinedTextField(
+                    value = charHp,
+                    onValueChange = { charHp = it },
+                    label = { Text("HP") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = charNotes,
+                    onValueChange = { charNotes = it },
+                    label = { Text("Anything else about them (optional)") },
+                    minLines = 2,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Button(
+                onClick = {
+                    vm.startCampaignBuild(
+                        BuildInput(
+                            name = name.trim(),
+                            idea = idea.trim(),
+                            genres = genres.toList(),
+                            length = length,
+                            ownCharacter = ownCharacter,
+                            charName = charName.trim(),
+                            charRace = charRace.trim(),
+                            charClass = charClass.trim(),
+                            charHp = charHp.trim(),
+                            charNotes = charNotes.trim()
+                        )
+                    )
+                    onStarted()
+                },
+                enabled = vm.ready && !vm.busy && !vm.buildRunning,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Build campaign")
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DndBuildProgressScreen(
+    vm: ChatViewModel,
+    onBack: () -> Unit,
+    onStartPlaying: () -> Unit,
+    onOpenNotes: (String) -> Unit
+) {
+    val view = LocalView.current
+    DisposableEffect(vm.buildRunning) {
+        view.keepScreenOn = vm.buildRunning
+        onDispose { view.keepScreenOn = false }
+    }
+    val id = vm.buildCampaignId
+    val campaign = vm.campaigns.firstOrNull { it.id == id }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        campaign?.name ?: "Building campaign",
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                when {
+                    vm.buildRunning -> "Building. Keep the app open and the screen on; progress is saved after every step."
+                    vm.buildFinished -> "Your campaign is ready."
+                    else -> "The build is not finished."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            vm.buildSteps.forEach { step ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(modifier = Modifier.width(28.dp), contentAlignment = Alignment.Center) {
+                        when (step.state) {
+                            1 -> CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            2 -> Text("✓", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                            3 -> Text("✗", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                            else -> Text("○", color = MaterialTheme.colorScheme.outline)
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        step.label,
+                        fontWeight = if (step.state == 1) FontWeight.Bold else FontWeight.Normal,
+                        color = if (step.state == 0) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            if (vm.buildRunning && vm.buildLive.isNotBlank()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("Gemma is writing...", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            vm.buildLive,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            vm.buildError?.let { err ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                ) {
+                    Text(
+                        err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+
+            when {
+                vm.buildRunning -> OutlinedButton(
+                    onClick = { vm.cancelBuild() },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Stop (progress is kept)") }
+
+                vm.buildFinished && id != null -> {
+                    Button(
+                        onClick = {
+                            vm.startBuiltCampaign(id)
+                            onStartPlaying()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Start playing") }
+                    OutlinedButton(
+                        onClick = { onOpenNotes(id) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("View campaign notes") }
+                }
+
+                id != null -> Button(
+                    onClick = { vm.resumeCampaignBuild(id) },
+                    enabled = vm.ready && !vm.busy,
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Resume build") }
+            }
+        }
+    }
 }
