@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Helper script to prepare Qualcomm QNN SDK runtime libraries for Campfire
-# Adapted from LocalDream (https://github.com/xororz/local-dream) under Apache 2.0 / MIT
+#
+# Adapted from LocalDream (https://github.com/xororz/local-dream)
+# Licensed under Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)
+# https://github.com/xororz/local-dream/blob/master/LICENSE
+# Copyright (c) 2024 xororz
+#
+# Modifications:
+# - Target directory updated to app/src/main/jniLibs/arm64-v8a for Android 10+ W^X native execution.
 
 set -euo pipefail
 
@@ -15,7 +22,7 @@ if [ ! -d "${QNN_SDK_ROOT}" ]; then
     exit 1
 fi
 
-DEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/app/src/main/assets/qnnlibs"
+DEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "${DEST_DIR}"
 
 echo "Preparing QNN libraries from ${QNN_SDK_ROOT} into ${DEST_DIR}..."
@@ -38,4 +45,4 @@ for arch in "${FOR_ARCHS[@]}"; do
     fi
 done
 
-echo "QNN libraries successfully prepared!"
+echo "QNN libraries successfully prepared in ${DEST_DIR}!"

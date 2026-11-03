@@ -72,6 +72,36 @@ android {
     }
 }
 
+abstract class VerifyQnnPackagingTask : DefaultTask() {
+    @get:InputDirectory
+    abstract val jniDir: DirectoryProperty
+
+    @TaskAction
+    fun verify() {
+        val dir = jniDir.get().asFile
+        val requiredFiles = listOf(
+            "libstable_diffusion_core.so",
+            "libQnnHtp.so",
+            "libQnnSystem.so",
+            "libQnnHtpV79Stub.so"
+        )
+
+        val missing = requiredFiles.filter { !File(dir, it).exists() }
+        if (missing.isNotEmpty()) {
+            println("WARNING [QNN Packaging]: Missing required QNN binaries in ${dir.absolutePath}: $missing")
+            println("Follow docs/QNN_SETUP.md and run ./scripts/prepare_qnn_libs.sh to prepare QNN SDK libraries.")
+        } else {
+            println("SUCCESS [QNN Packaging]: All QNN binaries verified in ${dir.absolutePath}")
+        }
+    }
+}
+
+tasks.register<VerifyQnnPackagingTask>("verifyQnnPackaging") {
+    group = "verification"
+    description = "Verifies that QNN NPU native libraries and core binary exist in jniLibs/arm64-v8a."
+    jniDir.set(layout.projectDirectory.dir("src/main/jniLibs/arm64-v8a"))
+}
+
 room3 {
     schemaDirectory("$projectDir/schemas")
 }

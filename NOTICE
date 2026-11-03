@@ -1,12 +1,18 @@
-Campfire Third-Party Notices
-=============================
+Campfire Third-Party Notices & Attribution
+===========================================
 
-This project incorporates code and architectural patterns adapted from:
+This project incorporates architectural patterns, documentation, and code adapted from:
 
 LocalDream
 Repository: https://github.com/xororz/local-dream
-License: Apache License 2.0 / MIT License
-Copyright (c) 2024 xororz
+License: Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)
+License Link: https://github.com/xororz/local-dream/blob/master/LICENSE
+Creator / Copyright (c) 2024 xororz
+
+Modifications:
+- Adapted QNN process management and localhost HTTP client into Kotlin (`QnnDreamEngine.kt`).
+- Updated library extraction and native execution paths to `applicationInfo.nativeLibraryDir` for Android 10+ compliance.
+- Added helper script (`scripts/prepare_qnn_libs.sh`) to organize QNN SDK binaries.
 
 Qualcomm QNN AI Engine Direct SDK
 Vendor: Qualcomm Technologies, Inc.

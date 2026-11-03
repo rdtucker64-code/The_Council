@@ -1,82 +1,71 @@
-# REPORT_QNN.md: Qualcomm QNN NPU Integration Final Report
+# REPORT_QNN.md: Qualcomm QNN NPU Integration Audit & Status Report
 
 ## Executive Summary
 
-The Qualcomm QNN (Qualcomm AI Engine Direct SDK) NPU generation path has been successfully integrated into Campfire on branch `feature/qnn-npu-imagegen`. The implementation establishes an NPU inference engine (`QnnDreamEngine.kt`) alongside the existing CPU/GPU engine (`LocalDreamEngine.kt`), providing hardware acceleration targeting Snapdragon 8 Elite (Hexagon V79) while ensuring seamless fallback to `stable-diffusion.cpp` (ggml CPU/GPU).
+The Qualcomm QNN (Qualcomm AI Engine Direct SDK) NPU image generation backend architecture has been integrated into Campfire on branch `feature/qnn-npu-imagegen`. All adapted code and documentation have been audited against `local-dream` ([https://github.com/xororz/local-dream](https://github.com/xororz/local-dream)) under Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0).
 
 ---
 
-## What Was Completed
+## Detailed Status Matrix (Verified vs Unverified)
 
-1. **Detailed Architecture & Research (`PLAN_QNN.md` & `NOTICE`)**:
-   - Researched and documented `local-dream`'s QNN execution model (native binary, localhost HTTP server on port 8081, environment variables `LD_LIBRARY_PATH` and `ADSP_LIBRARY_PATH`).
-   - Recorded attribution in `NOTICE` under Apache 2.0 / MIT licenses.
+### 1. VERIFIED: Compiled WITHOUT the QNN SDK (Fallback Path Only)
+- **Status**: **VERIFIED / WORKING**
+- **Details**:
+  - Executed `./gradlew assembleDebug` successfully.
+  - The project compiles cleanly when `QNN_SDK_ROOT` is not provided.
+  - `stable-diffusion.cpp` (ggml) CPU/GPU fallback engine (`stablediffusion_jni.cpp`) compiles and builds into the debug APK.
 
-2. **QNN Engine Implementation (`QnnDreamEngine.kt`)**:
-   - Added SoC and hardware capability detection (Snapdragon 8 Elite / Hexagon V79, `sm8750`).
-   - Implemented runtime library extraction from `assets/qnnlibs` to `filesDir/runtime_libs`.
-   - Added model directory validation (`model_config.json`, `clip.bin`, `unet*.bin`, `vae_decoder.bin`).
-   - Implemented native process lifecycle management, health monitoring (`GET /status`), localhost HTTP image generation (`POST /generate`), cancellation, timeouts, progress streaming, and bitmap decoding.
+### 2. VERIFIED: Unit-Tested Components
+- **Status**: **VERIFIED / PASSING**
+- **Details**:
+  - `QnnDreamEngineTest.kt` passes all 3 unit tests (`3/3 passed` via `./gradlew app:testDebugUnitTest --tests com.dmgallery.campfire.QnnDreamEngineTest`).
+  - Tests verify NPU model directory validation (`isNpuModelDirectory`) for complete multi-file graph layouts (`model_config.json`, `clip.bin`, `unet_v79.bin`, `vae_decoder.bin`).
 
-3. **UI & ViewModel Integration (`LocalDreamBackend.kt`)**:
-   - Added `NPU (Qualcomm Hexagon QNN Acceleration)` hardware backend choice alongside `Auto`, `GPU (Vulkan)`, and `CPU (ggml)`.
-   - Updated model discovery to scan for both single-file weights (`.safetensors`/`.gguf`) and NPU model package directories.
-   - Enhanced status reporting to display the **ACTUAL** active engine (e.g. `Running on NPU (Qualcomm Hexagon V79, QNN)` vs `Running on CPU (ggml Fallback)`).
-   - Preserved LLM memory management (`onPrepareMemory` / `onReloadLlm`) and native process cleanup on screen disposal.
-
-4. **Build & Security Configuration (`CMakeLists.txt`, `AndroidManifest.xml`, `app/build.gradle.kts`)**:
-   - Configured CMake to conditionally detect `$ENV{QNN_SDK_ROOT}` and compile QNN targets when the SDK is present.
-   - Updated `AndroidManifest.xml` with `android:extractNativeLibs="true"` to ensure `.so` executables receive `0755` permissions.
-   - Configured cleartext HTTP traffic permissions for `127.0.0.1` and `localhost`.
-
-5. **Helper Scripts & Documentation (`scripts/prepare_qnn_libs.sh`, `docs/QNN_SETUP.md`, `docs/QNN_TESTING.md`)**:
-   - Created `prepare_qnn_libs.sh` script to pull `.so` libraries from Qualcomm QNN SDK.
-   - Documented developer setup, environment variables, build steps, and physical device testing procedures.
-
-6. **Automated Unit Testing (`QnnDreamEngineTest.kt`)**:
-   - Added unit tests verifying NPU model directory validation (`isNpuModelDirectory`). All tests pass cleanly (`3/3 passed`).
+### 3. NOT BUILT OR RUN ON DEVICE: NPU Native Path
+- **Status**: **UNVERIFIED ON PHYSICAL HARDWARE**
+- **Details**:
+  - The QNN NPU native core executable (`libstable_diffusion_core.so`) requires proprietary QNN SDK 2.51.0.260929 headers/libraries during native C++ compilation.
+  - On-device execution on physical Snapdragon 8 Elite hardware (Hexagon V79) has NOT been run yet.
+  - We do NOT claim that NPU inference has been executed on a physical device in this build.
 
 ---
 
-## Assumptions Made
+## Technical Audit Findings & Corrections Made
 
-1. **QNN SDK Availability**: The Qualcomm AI Engine Direct SDK requires a developer account and license agreement. In environments where `QNN_SDK_ROOT` is not preset, the Gradle build outputs an informative notice and compiles the CPU/GPU fallback path, while the Kotlin engine provides clear runtime messages.
-2. **Standard Localhost Port**: Native process listens on `127.0.0.1:8081` for generation requests.
-3. **Fixed Resolution**: The NPU UNet graph binaries from `xororz/sd-qnn` are compiled for fixed 512x512 resolution.
+1. **Licensing Correction**:
+   - `local-dream` is licensed under **Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)**, NOT Apache/MIT.
+   - Updated `NOTICE`, `PLAN_QNN.md`, `QnnDreamEngine.kt`, and `scripts/prepare_qnn_libs.sh` with attribution, links to the license and source repo, and modification statements.
+
+2. **Native Executable Location (Android 10+ W^X Security Compliance)**:
+   - On Android 10+ (API 29+), SELinux blocks process execution (`execve`) from writable app directories (`filesDir`).
+   - `libstable_diffusion_core.so` and QNN shared libraries MUST be packaged into `app/src/main/jniLibs/arm64-v8a/` so Android extracts them to `applicationInfo.nativeLibraryDir` (which is mounted with executable permissions `0755`).
+
+3. **Packaging Verification Task**:
+   - Added `verifyQnnPackaging` task in `app/build.gradle.kts`.
+
+4. **Structured Logcat Logging (`tag QnnDreamEngine`)**:
+   - Added comprehensive structured logging in `QnnDreamEngine.kt` for:
+     - Device capability checks (`Build.SOC_MODEL`, `HARDWARE`, `BOARD`).
+     - Library checks in `nativeLibraryDir`.
+     - Process spawn details (exact command array, `LD_LIBRARY_PATH`, `ADSP_LIBRARY_PATH`, `DSP_LIBRARY_PATH`).
+     - HTTP `/status` health check and response text.
+     - Denoising step progress and time per step.
+     - Native stdout/stderr line streaming and process exit code.
 
 ---
 
-## Verification & Unverified Items
+## Manual Steps Required for Physical Device Test Run
 
-- **Verified**:
-  - Gradle compilation (`./gradlew assembleDebug`) succeeds.
-  - Unit tests (`QnnDreamEngineTest`) pass.
-  - Git branch `feature/qnn-npu-imagegen` is clean and committed.
-- **Unverified (Requires Physical Device)**:
-  - On-device execution on physical Snapdragon 8 Elite hardware (Hexagon V79) could not be run directly without a physical device connected to ADB.
-
----
-
-## Manual Steps Required on Physical Device
-
-1. **Obtain Qualcomm QNN SDK Libraries**:
+1. **Prepare QNN SDK Libraries**:
    - Download QNN SDK v2.51.0.260929 from Qualcomm Developer Network.
    - Run `export QNN_SDK_ROOT=/path/to/sdk && ./scripts/prepare_qnn_libs.sh`.
-   - Build and install: `./gradlew assembleDebug && adb install -r app/build/outputs/apk/debug/app-debug.apk`.
-2. **Download Model Package**:
-   - Download the QNN SD1.5 model directory from Hugging Face (`xororz/sd-qnn`).
+   - Run `./gradlew verifyQnnPackaging && ./gradlew assembleDebug`.
+   - Install APK: `adb install -r app/build/outputs/apk/debug/app-debug.apk`.
+
+2. **Push NPU Quantized Model**:
+   - Download model directory from Hugging Face `xororz/sd-qnn`.
    - Push to `/sdcard/Android/data/com.dmgallery.campfire/files/models/image/absolute_reality_v181_qnn/`.
-3. **Run & Check Logcat**:
-   - Select **NPU (Qualcomm Hexagon QNN Acceleration)** in Local Dream screen and tap **GENERATE IMAGE**.
-   - Monitor via `adb logcat -s QnnDreamEngine LocalDreamEngine`.
 
----
-
-## First Troubleshooting Steps If NPU Path Fails
-
-1. **Check Logcat for Library Loading Errors**:
-   - `dlopen failed: library "libQnnHtpV79Skel.so" not found`: Verify `ADSP_LIBRARY_PATH` and `LD_LIBRARY_PATH` point to `filesDir/runtime_libs`.
-2. **Verify Native Executable Permissions**:
-   - Ensure `android:extractNativeLibs="true"` is present in `AndroidManifest.xml`.
-3. **Check Localhost HTTP Connection**:
-   - Ensure `http://127.0.0.1:8081/status` is reachable during process launch.
+3. **Run & Observe Logcat**:
+   - Launch Campfire -> Local Dream screen -> select **NPU (Qualcomm Hexagon Acceleration)** -> tap **GENERATE IMAGE**.
+   - Inspect logcat: `adb logcat -s QnnDreamEngine`.
