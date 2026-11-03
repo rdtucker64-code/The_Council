@@ -1,0 +1,399 @@
+package com.dmgallery.campfire
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+val ABILITY_NAMES = listOf("STR", "DEX", "CON", "INT", "WIS", "CHA")
+
+fun signed(n: Int): String = if (n >= 0) "+$n" else "$n"
+
+data class SkillEntry(val name: String, val mod: Int)
+data class Attack(val name: String, val bonus: Int, val damage: String)
+data class SpellEntry(val name: String, val level: Int)
+data class ItemEntry(val name: String, val qty: Int = 1)
+
+private fun JSONArray?.objs(): List<JSONObject> =
+    if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
+
+private fun JSONArray?.ints(size: Int, def: Int): List<Int> = List(size) { i -> this?.optInt(i, def) ?: def }
+
+private fun JSONArray?.strings(): List<String> =
+    if (this == null) emptyList() else (0 until length()).map { optString(it) }
+
+data class CharacterSheet(
+    val name: String = "Adventurer",
+    val race: String = "",
+    val cls: String = "",
+    val level: Int = 1,
+    val hpMax: Int = 10,
+    val hp: Int = 10,
+    val tempHp: Int = 0,
+    val ac: Int = 10,
+    val speed: Int = 30,
+    val abilities: List<Int> = List(6) { 10 },
+    val skills: List<SkillEntry> = emptyList(),
+    val attacks: List<Attack> = emptyList(),
+    val slotsMax: List<Int> = List(9) { 0 },
+    val slotsUsed: List<Int> = List(9) { 0 },
+    val spells: List<SpellEntry> = emptyList(),
+    val inventory: List<ItemEntry> = emptyList(),
+    val gold: Int = 0,
+    val conditions: List<String> = emptyList(),
+    val notes: String = "",
+    val saveProfs: List<String> = emptyList(),
+    val xp: Int = 0,
+    val deathSaveSuccesses: Int = 0,
+    val deathSaveFailures: Int = 0,
+    val hitDiceMax: Int = level,
+    val hitDiceUsed: Int = 0,
+    val featureUses: Map<String, Int> = emptyMap(),
+    val isRaging: Boolean = false,
+    val rageRoundsLeft: Int = 0
+) {
+    fun mod(i: Int): Int = Math.floorDiv(abilities.getOrElse(i) { 10 } - 10, 2)
+    val profBonus: Int get() = 2 + (level - 1) / 4
+
+    // ---- changes ----
+    fun withHpChange(delta: Int): CharacterSheet {
+        if (delta >= 0) {
+            val newHp = (hp + delta).coerceAtMost(hpMax)
+            val isWaking = (hp == 0 && newHp > 0)
+            val isAboveHalf = (newHp > hpMax / 2)
+            var newConditions = conditions
+            if (isWaking) {
+                newConditions = newConditions.filterNot {
+                    it.equals("unconscious", ignoreCase = true) || it.equals("bleeding", ignoreCase = true)
+                }
+            }
+            if (isAboveHalf) {
+                newConditions = newConditions.filterNot { it.equals("bloodied", ignoreCase = true) }
+            }
+            return copy(
+                hp = newHp,
+                deathSaveSuccesses = if (isWaking) 0 else deathSaveSuccesses,
+                deathSaveFailures = if (isWaking) 0 else deathSaveFailures,
+                conditions = newConditions
+            )
+        }
+        var dmg = -delta
+        var temp = tempHp
+        val absorbed = minOf(temp, dmg)
+        temp -= absorbed
+        dmg -= absorbed
+        val finalHp = (hp - dmg).coerceAtLeast(0)
+        var newConditions = conditions
+        if (finalHp <= hpMax / 2 && finalHp > 0) {
+            if (!newConditions.any { it.equals("bloodied", ignoreCase = true) }) {
+                newConditions = newConditions + "bloodied"
+            }
+        }
+        val ragingStill = if (finalHp == 0) false else isRaging
+        return copy(
+            tempHp = temp,
+            hp = finalHp,
+            conditions = newConditions,
+            isRaging = ragingStill,
+            rageRoundsLeft = if (finalHp == 0) 0 else rageRoundsLeft
+        )
+    }
+
+    fun withItem(item: ItemEntry): CharacterSheet {
+        val i = inventory.indexOfFirst { it.name.equals(item.name, ignoreCase = true) }
+        return if (i < 0) copy(inventory = inventory + item)
+        else copy(inventory = inventory.toMutableList().also { it[i] = it[i].copy(qty = it[i].qty + item.qty) })
+    }
+
+    fun withItemAdded(itemName: String, qty: Int = 1): CharacterSheet =
+        if (itemName.isBlank()) this else withItem(ItemEntry(itemName.trim(), qty.coerceAtLeast(1)))
+
+    fun withGoldChange(delta: Int): CharacterSheet =
+        copy(gold = (gold + delta).coerceAtLeast(0))
+
+    fun withXpAdded(delta: Int): CharacterSheet =
+        copy(xp = (xp + delta).coerceAtLeast(0))
+
+    fun levelUp(): CharacterSheet {
+        val newLevel = (level + 1).coerceAtMost(20)
+        if (newLevel <= level) return this
+        val hitDie = DndRules.classHitDieInfo(cls)
+        val conMod = mod(2)
+        val hpGain = (hitDie.avgRoll + conMod).coerceAtLeast(1)
+        val newHpMax = hpMax + hpGain
+        return copy(
+            level = newLevel,
+            hpMax = newHpMax,
+            hp = (hp + hpGain).coerceAtMost(newHpMax),
+            hitDiceMax = newLevel
+        )
+    }
+
+    fun withoutItem(item: ItemEntry): CharacterSheet {
+        if (item.name.isBlank()) return this
+        val i = inventory.indexOfFirst {
+            it.name.equals(item.name, ignoreCase = true) ||
+                    it.name.contains(item.name, ignoreCase = true) ||
+                    item.name.contains(it.name, ignoreCase = true)
+        }
+        if (i < 0) return this
+        val left = inventory[i].qty - item.qty
+        return copy(inventory = inventory.toMutableList().also {
+            if (left > 0) it[i] = it[i].copy(qty = left) else it.removeAt(i)
+        })
+    }
+
+    fun withCondition(c: String): CharacterSheet {
+        val v = c.trim().lowercase().take(24)
+        return if (v.isBlank() || conditions.contains(v)) this else copy(conditions = conditions + v)
+    }
+
+    fun withoutCondition(c: String): CharacterSheet =
+        copy(conditions = conditions.filterNot { it.equals(c.trim(), ignoreCase = true) })
+
+    fun useSlot(level: Int): CharacterSheet {
+        val i = level - 1
+        if (i !in 0..8) return this
+        val used = slotsUsed.toMutableList()
+        used[i] = (used[i] + 1).coerceAtMost(slotsMax[i])
+        return copy(slotsUsed = used)
+    }
+
+    fun shortRest(hitDiceToSpend: Int): CharacterSheet {
+        val available = (hitDiceMax - hitDiceUsed).coerceAtLeast(0)
+        if (available <= 0 || hitDiceToSpend <= 0) return this
+        val count = hitDiceToSpend.coerceAtMost(available)
+        val hitDie = DndRules.classHitDieInfo(cls)
+        val conMod = mod(2)
+        var healed = 0
+        for (i in 0 until count) {
+            val roll = (1..hitDie.dieSides).random()
+            healed += (roll + conMod).coerceAtLeast(1)
+        }
+        val newHp = (hp + healed).coerceAtMost(hpMax)
+        return copy(
+            hp = newHp,
+            hitDiceUsed = (hitDiceUsed + count).coerceAtMost(hitDiceMax)
+        )
+    }
+
+    fun longRest(): CharacterSheet {
+        val recoveredDice = (hitDiceMax / 2).coerceAtLeast(1)
+        val newHitDiceUsed = (hitDiceUsed - recoveredDice).coerceAtLeast(0)
+        val newConditions = conditions.mapNotNull { cond ->
+            if (cond.startsWith("exhaustion", ignoreCase = true)) {
+                val exLevel = Regex("\\d+").find(cond)?.value?.toIntOrNull() ?: 1
+                if (exLevel > 1) "exhaustion ${exLevel - 1}" else null
+            } else cond
+        }
+        return copy(
+            hp = hpMax,
+            hitDiceUsed = newHitDiceUsed,
+            slotsUsed = List(9) { 0 },
+            conditions = newConditions,
+            deathSaveSuccesses = 0,
+            deathSaveFailures = 0,
+            tempHp = 0
+        )
+    }
+
+    // ---- text for the DM ----
+    fun statusLine(): String {
+        val slots = (0 until 9).filter { slotsMax[it] > 0 }
+            .joinToString(", ") { "L${it + 1} ${slotsMax[it] - slotsUsed[it]}/${slotsMax[it]}" }
+        return "HP $hp/$hpMax" + (if (tempHp > 0) " (+$tempHp temp)" else "") + ", AC $ac" +
+                (if (conditions.isNotEmpty()) ", conditions: ${conditions.joinToString(", ")}" else "") +
+                (if (slots.isNotEmpty()) ", spell slots left: $slots" else "") + ", gold $gold" + ", XP $xp" +
+                (if (isRaging) ", RAGING" else "")
+    }
+
+    fun promptText(): String = buildString {
+        append("Name: $name ($race $cls, level $level)\n")
+        append(statusLine()).append(", speed $speed\n")
+        if (attacks.isNotEmpty()) append("Attacks: ").append(attacks.joinToString(", ") { it.name }).append('\n')
+        if (spells.isNotEmpty()) append("Spells: ").append(spells.joinToString(", ") { it.name + if (it.level == 0) " (cantrip)" else " (L${it.level})" }).append('\n')
+        append("Inventory: ").append(if (inventory.isEmpty()) "nothing" else inventory.joinToString(", ") { if (it.qty > 1) "${it.name} x${it.qty}" else it.name })
+        if (notes.isNotBlank()) append("\nNotes: ").append(notes.take(300))
+    }
+
+    // ---- saving ----
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("name", name); put("race", race); put("cls", cls); put("level", level)
+        put("hpMax", hpMax); put("hp", hp); put("tempHp", tempHp); put("ac", ac); put("speed", speed)
+        put("abilities", JSONArray(abilities))
+        put("skills", JSONArray(skills.map { JSONObject().put("n", it.name).put("m", it.mod) }))
+        put("attacks", JSONArray(attacks.map { JSONObject().put("n", it.name).put("b", it.bonus).put("d", it.damage) }))
+        put("slotsMax", JSONArray(slotsMax)); put("slotsUsed", JSONArray(slotsUsed))
+        put("spells", JSONArray(spells.map { JSONObject().put("n", it.name).put("l", it.level) }))
+        put("inventory", JSONArray(inventory.map { JSONObject().put("n", it.name).put("q", it.qty) }))
+        put("gold", gold); put("conditions", JSONArray(conditions)); put("notes", notes)
+        put("saveProfs", JSONArray(saveProfs))
+        put("xp", xp)
+        put("deathSaveSuccesses", deathSaveSuccesses)
+        put("deathSaveFailures", deathSaveFailures)
+        put("hitDiceMax", hitDiceMax)
+        put("hitDiceUsed", hitDiceUsed)
+        val fuObj = JSONObject()
+        for ((k, v) in featureUses) {
+            fuObj.put(k, v)
+        }
+        put("featureUses", fuObj)
+        put("isRaging", isRaging)
+        put("rageRoundsLeft", rageRoundsLeft)
+    }
+
+    companion object {
+        fun fromJson(jsonStr: String): CharacterSheet =
+            runCatching { fromJson(JSONObject(jsonStr)) }.getOrDefault(CharacterSheet())
+
+        fun fromJson(o: JSONObject): CharacterSheet {
+            val lvl = o.optInt("level", 1)
+            val fuMap = mutableMapOf<String, Int>()
+            o.optJSONObject("featureUses")?.let { obj ->
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    fuMap[k] = obj.optInt(k, 0)
+                }
+            }
+            return CharacterSheet(
+                name = o.optString("name", "Adventurer"), race = o.optString("race"), cls = o.optString("cls"),
+                level = lvl, hpMax = o.optInt("hpMax", 10), hp = o.optInt("hp", 10),
+                tempHp = o.optInt("tempHp", 0), ac = o.optInt("ac", 10), speed = o.optInt("speed", 30),
+                abilities = o.optJSONArray("abilities").ints(6, 10),
+                skills = o.optJSONArray("skills").objs().map { SkillEntry(it.optString("n"), it.optInt("m")) },
+                attacks = o.optJSONArray("attacks").objs().map { Attack(it.optString("n"), it.optInt("b"), it.optString("d")) },
+                slotsMax = o.optJSONArray("slotsMax").ints(9, 0),
+                slotsUsed = o.optJSONArray("slotsUsed").ints(9, 0),
+                spells = o.optJSONArray("spells").objs().map { SpellEntry(it.optString("n"), it.optInt("l")) },
+                inventory = o.optJSONArray("inventory").objs().map { ItemEntry(it.optString("n"), it.optInt("q", 1)) },
+                gold = o.optInt("gold"), conditions = o.optJSONArray("conditions").strings(), notes = o.optString("notes"),
+                saveProfs = o.optJSONArray("saveProfs").strings(),
+                xp = o.optInt("xp", 0),
+                deathSaveSuccesses = o.optInt("deathSaveSuccesses", 0),
+                deathSaveFailures = o.optInt("deathSaveFailures", 0),
+                hitDiceMax = o.optInt("hitDiceMax", lvl),
+                hitDiceUsed = o.optInt("hitDiceUsed", 0),
+                featureUses = fuMap,
+                isRaging = o.optBoolean("isRaging", false),
+                rageRoundsLeft = o.optInt("rageRoundsLeft", 0)
+            )
+        }
+
+        fun parseItem(text: String): ItemEntry? {
+            val t = text.trim().trim('.', ' ')
+            if (t.isEmpty() || t.equals("none", ignoreCase = true)) return null
+            Regex("^(.+?)\\s*\\((?:x)?(\\d+)\\)$").find(t)?.let {
+                return ItemEntry(it.groupValues[1].trim(), it.groupValues[2].toInt().coerceIn(1, 999))
+            }
+            Regex("^(\\d+)\\s*x?\\s+(.+)$").find(t)?.let {
+                return ItemEntry(it.groupValues[2].trim(), it.groupValues[1].toInt().coerceIn(1, 999))
+            }
+            return ItemEntry(t.take(40), 1)
+        }
+
+        /** f has lowercase keys: race, class, level, hp, ac, speed, abilities, skills, attacks, spells, spell slots, inventory/equipment, gold... */
+        fun fromFields(name: String, f: Map<String, String>): CharacterSheet {
+            fun num(key: String, def: Int): Int = Regex("-?\\d+").find(f[key].orEmpty())?.value?.toIntOrNull() ?: def
+            fun parts(s: String?): List<String> =
+                s.orEmpty().split(';', ',', '\n').map { it.trim() }.filter { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
+
+            val abilities = ABILITY_NAMES.map { a ->
+                Regex("$a\\s*[:=]?\\s*(\\d+)", RegexOption.IGNORE_CASE).find(f["abilities"].orEmpty())
+                    ?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 30) ?: 10
+            }
+            val skills = Regex("([A-Za-z][A-Za-z ]*?)\\s*([+-]\\d+)").findAll(f["skills"].orEmpty())
+                .map { SkillEntry(it.groupValues[1].trim(), it.groupValues[2].toInt()) }.toList()
+            val lvl = num("level", 1).coerceIn(1, 20)
+            val prof = 2 + (lvl - 1) / 4
+            val strMod = Math.floorDiv(abilities[0] - 10, 2)
+            val dexMod = Math.floorDiv(abilities[1] - 10, 2)
+
+            val attacks = f["attacks"].orEmpty().split(';', '\n').map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
+                .map { s ->
+                    val m = Regex("^(.+?)\\s*([+-]\\d+)\\s*\\((.*)\\)\\s*$").find(s)
+                    if (m != null) {
+                        Attack(m.groupValues[1].trim(), m.groupValues[2].toInt(), m.groupValues[3].trim())
+                    } else {
+                        val wName = s.take(40).trim()
+                        val wInfo = DndRules.findWeaponInfo(wName)
+                        if (wInfo != null) {
+                            val abMod = when {
+                                wInfo.isRanged -> dexMod
+                                wInfo.isFinesse -> maxOf(strMod, dexMod)
+                                else -> strMod
+                            }
+                            val dmgParts = wInfo.damageDice.split(" ", limit = 2)
+                            val dicePart = dmgParts[0]
+                            val typePart = dmgParts.getOrElse(1) { "slashing" }
+                            val modStr = when {
+                                abMod > 0 -> "+$abMod"
+                                abMod < 0 -> "$abMod"
+                                else -> ""
+                            }
+                            Attack(wName, abMod + prof, "$dicePart$modStr $typePart".trim())
+                        } else {
+                            Attack(wName, strMod + prof, "1d6${if (strMod > 0) "+$strMod" else if (strMod < 0) "$strMod" else ""} bludgeoning")
+                        }
+                    }
+                }
+            val spells = parts(f["spells"]).map { s ->
+                val m = Regex("^(.+?)\\s*\\((\\d)\\)").find(s)
+                if (m != null) {
+                    SpellEntry(m.groupValues[1].trim(), m.groupValues[2].toInt())
+                } else {
+                    val spName = s.take(40).trim()
+                    val spRule = DndRules.findSpellRule(spName)
+                    SpellEntry(spName, spRule?.level ?: 1)
+                }
+            }
+            val slots = MutableList(9) { 0 }
+            slots[0] = num("spell slots", 0).coerceIn(0, 9)
+            val hpMax = num("hp", 10).coerceAtLeast(1)
+
+            val rawSaves = f["saves"].orEmpty()
+            val parsedSaves = ABILITY_NAMES.filter { abbrev ->
+                val regex = Regex("\\b${abbrev}\\b", RegexOption.IGNORE_CASE)
+                regex.containsMatchIn(rawSaves)
+            }
+            val clsName = f["class"].orEmpty()
+            val saveProfs = if (parsedSaves.isNotEmpty()) parsedSaves else classDefaultSaves(clsName)
+
+            return CharacterSheet(
+                name = name.ifBlank { "Adventurer" },
+                race = f["race"].orEmpty(), cls = clsName,
+                level = lvl,
+                hpMax = hpMax, hp = hpMax, ac = num("ac", 10), speed = num("speed", 30),
+                abilities = abilities, skills = skills, attacks = attacks,
+                slotsMax = slots, spells = spells,
+                inventory = parts(f["inventory"] ?: f["equipment"]).mapNotNull { parseItem(it) },
+                gold = num("gold", 0).coerceAtLeast(0),
+                notes = listOf(f["background"], f["personality"], f["goal"]).filter { !it.isNullOrBlank() }.joinToString(" "),
+                saveProfs = saveProfs,
+                hitDiceMax = lvl,
+                hitDiceUsed = 0
+            )
+        }
+
+        fun classDefaultSaves(className: String): List<String> {
+            val c = CampaignAliasResolver.resolveClass(className).lowercase()
+            return when {
+                c.contains("barbarian") -> listOf("STR", "CON")
+                c.contains("bard") -> listOf("DEX", "CHA")
+                c.contains("cleric") -> listOf("WIS", "CHA")
+                c.contains("druid") -> listOf("INT", "WIS")
+                c.contains("fighter") -> listOf("STR", "CON")
+                c.contains("monk") -> listOf("STR", "DEX")
+                c.contains("paladin") -> listOf("WIS", "CHA")
+                c.contains("ranger") -> listOf("STR", "DEX")
+                c.contains("rogue") -> listOf("DEX", "INT")
+                c.contains("sorcerer") -> listOf("CON", "CHA")
+                c.contains("warlock") -> listOf("WIS", "CHA")
+                c.contains("wizard") -> listOf("INT", "WIS")
+                else -> emptyList()
+            }
+        }
+
+        fun fromNote(title: String, content: String): CharacterSheet =
+            fromFields(title, NoteFormat.parseContent(content).mapKeys { it.key.lowercase() })
+    }
+}

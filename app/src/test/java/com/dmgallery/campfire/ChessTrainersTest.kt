@@ -20,10 +20,32 @@ class ChessTrainersTest {
     }
 
     @Test
+    fun testAllSeedLichessPuzzlesAreSolvable() {
+        assertEquals(40, ChessSeedData.SEED_PUZZLES.size)
+        for (puzzle in ChessSeedData.SEED_PUZZLES) {
+            var state = ChessTacticsTrainer.startPuzzle(puzzle)
+            assertNotNull("Puzzle ${puzzle.id} failed to start", state)
+            assertTrue("Puzzle ${puzzle.id} should start on user turn", state.isUserTurn)
+            assertFalse("Puzzle ${puzzle.id} should not start already solved", state.isSolved)
+            val legalMoves = ChessRulesEngine.generateLegalMoves(state.boardState)
+            assertTrue("Puzzle ${puzzle.id} must have legal moves at start", legalMoves.isNotEmpty())
+
+            while (!state.isSolved) {
+                val expectedUci = state.solutionMovesUci[state.currentSolutionIndex]
+                val move = ChessRulesEngine.uciToMove(state.boardState, expectedUci)
+                assertNotNull("Puzzle ${puzzle.id} expected move $expectedUci should be legal", move)
+                state = ChessTacticsTrainer.handleUserMove(state, move!!)
+                assertFalse("Puzzle ${puzzle.id} failed on expected move $expectedUci", state.isFailed)
+            }
+            assertTrue("Puzzle ${puzzle.id} should be solved", state.isSolved)
+        }
+    }
+
+    @Test
     fun testTacticsTrainerMyBlunderPuzzle() {
         val blunderPuzzle = ChessPuzzleEntity(
             id = "blunder_1",
-            fen = "6kk/5ppp/8/8/8/8/5PPP/1R4K1 w - - 0 1",
+            fen = "6k1/5ppp/8/8/8/8/5PPP/1R4K1 w - - 0 1",
             solutionMovesUci = "b1b8",
             rating = 1200,
             themes = "My Blunders, Mate in 1",

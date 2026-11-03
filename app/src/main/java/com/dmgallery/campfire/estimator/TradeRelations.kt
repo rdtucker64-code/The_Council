@@ -1,0 +1,587 @@
+package com.dmgallery.campfire.estimator
+
+/**
+ * CONSTRUCTION RELATION TABLES (BILL OF MATERIALS BINDINGS)
+ * ─────────────────────────────────────────────────────────────────────────────
+ * Binds incidental, fastener, adhesive, fitting, and finishing items directly
+ * to trigger items in a 1-hop deterministic relationship.
+ *
+ * Prevents LLM hallucination and unbounded recursion:
+ * - Studs & framing require nails and anchors.
+ * - Joists require joist hangers and hanger nails.
+ * - Rafters require hurricane ties.
+ * - Drywall requires screws, mud, tape, and sandpaper.
+ * - Drains require PVC pipe, P-traps, primer & solvent cement.
+ * - Receptacles/switches require wall plates, boxes, and wire nuts.
+ * - Painting requires tape, roller covers, brushes, and drop cloths.
+ */
+object TradeRelations {
+
+    data class RelationalItem(
+        val description: String,
+        val unit: String,
+        val defaultPrice: Double,
+        val phase: String,
+        val trade: String,
+        val computeQty: (parentQty: Double) -> Double
+    )
+
+    /**
+     * Inspects a primary item's description, trade, and quantity, and returns
+     * all deterministic incidental items that must accompany it.
+     */
+    fun findIncidentalItems(
+        parentDesc: String,
+        parentPhase: String,
+        parentQty: Double,
+        parentUnit: String
+    ): List<CalcLine> {
+        val descLower = parentDesc.lowercase()
+        if (parentPhase.equals(Phases.CLEANUP, ignoreCase = true) || descLower.contains("cleanup")) {
+            return emptyList()
+        }
+        val out = mutableListOf<CalcLine>()
+
+        // ── 1. FRAMING RELATIONS ─────────────────────────────────────────────
+        if (parentPhase.equals(Phases.FRAMING, ignoreCase = true) || descLower.contains("fram") || descLower.contains("stud")) {
+            // Studs / Wall framing -> 16d nails
+            if (descLower.contains("stud") || descLower.contains("wall framing") || descLower.contains("partition")) {
+                val nailLbs = Math.max(1.0, Math.ceil(parentQty * 0.25))
+                out += CalcLine(
+                    phase = Phases.FRAMING,
+                    trade = "carpenter",
+                    description = "16d framing sinker nails (3-1/2 in. common, 30 lb box or bulk)",
+                    qty = nailLbs,
+                    unit = "lbs",
+                    materialUnitCost = 3.25,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.05,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
+
+            // Bottom plate / sill plate -> concrete anchor bolts or Tapcons
+            if (descLower.contains("plate") || descLower.contains("sill") || descLower.contains("sole plate")) {
+                val anchorCount = Math.max(4.0, Math.ceil(parentQty / 4.0))
+                out += CalcLine(
+                    phase = Phases.FRAMING,
+                    trade = "carpenter",
+                    description = "1/2 in. x 7 in. wedge anchor bolts / Tapcon concrete screws",
+                    qty = anchorCount,
+                    unit = "ea",
+                    materialUnitCost = 2.15,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.05,
+                    confidence = 0.90,
+                    source = LineSource.CALCULATOR
+                )
+            }
+
+            // Joists -> Joist hangers + hanger nails
+            if (descLower.contains("joist") && !descLower.contains("hanger")) {
+                val hangerCount = Math.max(2.0, Math.ceil(parentQty * 2.0))
+                out += CalcLine(
+                    phase = Phases.FRAMING,
+                    trade = "carpenter",
+                    description = "Simpson Strong-Tie joist hangers (2x8 / 2x10 galvanized)",
+                    qty = hangerCount,
+                    unit = "ea",
+                    materialUnitCost = 2.45,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.05,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                val nailCount = Math.max(1.0, Math.ceil(hangerCount * 0.15))
+                out += CalcLine(
+                    phase = Phases.FRAMING,
+                    trade = "carpenter",
+                    description = "10d 1-1/2 in. structural connector joist hanger nails",
+                    qty = nailCount,
+                    unit = "lbs",
+                    materialUnitCost = 4.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.05,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
+
+            // Rafters / Trusses -> Hurricane ties + connector nails
+            if ((descLower.contains("rafter") || descLower.contains("truss")) && !descLower.contains("tie")) {
+                val tieCount = Math.max(2.0, Math.ceil(parentQty))
+                out += CalcLine(
+                    phase = Phases.FRAMING,
+                    trade = "carpenter",
+                    description = "Simpson Strong-Tie hurricane ties (H2.5A galvanized)",
+                    qty = tieCount,
+                    unit = "ea",
+                    materialUnitCost = 1.65,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.05,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                val nails = Math.max(1.0, Math.ceil(tieCount * 0.10))
+                out += CalcLine(
+                    phase = Phases.FRAMING,
+                    trade = "carpenter",
+                    description = "8d 1-1/2 in. structural connector nails",
+                    qty = nails,
+                    unit = "lbs",
+                    materialUnitCost = 4.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.05,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
+
+            // Sheathing / OSB / Subfloor -> 8d nails + adhesive
+            if (descLower.contains("sheathing") || descLower.contains("osb") || descLower.contains("subfloor") || descLower.contains("plywood")) {
+                val nailLbs = Math.max(1.0, Math.ceil(parentQty * 0.35))
+                out += CalcLine(
+                    phase = Phases.FRAMING,
+                    trade = "carpenter",
+                    description = "8d ring-shank common sheathing nails",
+                    qty = nailLbs,
+                    unit = "lbs",
+                    materialUnitCost = 3.25,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.05,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                val adhesiveTubes = Math.max(1.0, Math.ceil(parentQty * 0.30))
+                out += CalcLine(
+                    phase = Phases.FRAMING,
+                    trade = "carpenter",
+                    description = "Heavy-duty subfloor and construction adhesive (28 oz tube)",
+                    qty = adhesiveTubes,
+                    unit = "ea",
+                    materialUnitCost = 9.85,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.90,
+                    source = LineSource.CALCULATOR
+                )
+            }
+        }
+
+        // ── 2. DRYWALL RELATIONS ─────────────────────────────────────────────
+        if (parentPhase.equals(Phases.DRYWALL, ignoreCase = true) || descLower.contains("drywall") || descLower.contains("sheetrock")) {
+            if (descLower.contains("sheet") || descLower.contains("panel") || descLower.contains("board") || parentUnit.equals("sheet", ignoreCase = true) || descLower.contains("drywall")) {
+                val sheets = if (parentUnit.equals("sheet", ignoreCase = true)) parentQty else Math.max(1.0, Math.ceil(parentQty / 32.0))
+                
+                // Screws
+                val screwLbs = Math.max(1.0, Math.ceil(sheets * 0.30))
+                out += CalcLine(
+                    phase = Phases.DRYWALL,
+                    trade = "drywall",
+                    description = "1-1/4 in. coarse-thread drywall screws (1 lb / 5 lb box)",
+                    qty = screwLbs,
+                    unit = "lbs",
+                    materialUnitCost = 4.25,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.05,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+
+                // Joint tape
+                val tapeRolls = Math.max(1.0, Math.ceil(sheets / 10.0))
+                out += CalcLine(
+                    phase = Phases.DRYWALL,
+                    trade = "drywall",
+                    description = "Paper drywall joint tape (250 ft roll)",
+                    qty = tapeRolls,
+                    unit = "roll",
+                    materialUnitCost = 4.95,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+
+                // All-purpose joint compound (mud)
+                val mudBuckets = Math.max(1.0, Math.ceil(sheets / 12.0))
+                out += CalcLine(
+                    phase = Phases.DRYWALL,
+                    trade = "drywall",
+                    description = "All-purpose joint compound (4.5 gal pre-mixed bucket)",
+                    qty = mudBuckets,
+                    unit = "ea",
+                    materialUnitCost = 19.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.05,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+
+                // Sanding sponges / sandpaper
+                val sandingSponges = Math.max(2.0, Math.ceil(sheets / 6.0))
+                out += CalcLine(
+                    phase = Phases.DRYWALL,
+                    trade = "drywall",
+                    description = "Drywall dual-grit sanding sponges (medium / fine)",
+                    qty = sandingSponges,
+                    unit = "ea",
+                    materialUnitCost = 3.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
+        }
+
+        // ── 3. PLUMBING RELATIONS ────────────────────────────────────────────
+        if (parentPhase.equals(Phases.PLUMBING, ignoreCase = true) || descLower.contains("plumb") || descLower.contains("drain")) {
+            // Drain / Waste / Relocation
+            if (descLower.contains("drain") || descLower.contains("waste") || descLower.contains("pvc")) {
+                out += CalcLine(
+                    phase = Phases.PLUMBING,
+                    trade = "plumber",
+                    description = "2 in. PVC P-trap with cleanout union",
+                    qty = 1.0,
+                    unit = "ea",
+                    materialUnitCost = 7.25,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.PLUMBING,
+                    trade = "plumber",
+                    description = "2 in. PVC DWV fittings pack (elbows, 45s, sanitary tee, couplings)",
+                    qty = 1.0,
+                    unit = "lot",
+                    materialUnitCost = 18.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.PLUMBING,
+                    trade = "plumber",
+                    description = "PVC purple primer and medium solvent cement combo pack (8 oz)",
+                    qty = 1.0,
+                    unit = "ea",
+                    materialUnitCost = 14.25,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.PLUMBING,
+                    trade = "plumber",
+                    description = "Pipe suspension J-hooks and galvanized hanger straps",
+                    qty = 1.0,
+                    unit = "lot",
+                    materialUnitCost = 8.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
+
+            // Supply lines / Valves
+            if (descLower.contains("supply") || descLower.contains("pex") || descLower.contains("valve") || descLower.contains("rough-in")) {
+                out += CalcLine(
+                    phase = Phases.PLUMBING,
+                    trade = "plumber",
+                    description = "1/2 in. brass quarter-turn ball shutoff valves",
+                    qty = 2.0,
+                    unit = "ea",
+                    materialUnitCost = 11.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.PLUMBING,
+                    trade = "plumber",
+                    description = "1/2 in. PEX crimp rings & brass elbow fittings pack",
+                    qty = 1.0,
+                    unit = "lot",
+                    materialUnitCost = 16.00,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.PLUMBING,
+                    trade = "plumber",
+                    description = "PTFE thread seal tape (Teflon tape)",
+                    qty = 1.0,
+                    unit = "ea",
+                    materialUnitCost = 2.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
+        }
+
+        // ── 4. ELECTRICAL RELATIONS ──────────────────────────────────────────
+        if (parentPhase.equals(Phases.ELECTRICAL, ignoreCase = true) || descLower.contains("electr") || descLower.contains("outlet")) {
+            // Receptacles / Outlets -> faceplates + boxes + wire nuts
+            if (descLower.contains("outlet") || descLower.contains("receptacle")) {
+                val count = Math.max(1.0, parentQty)
+                out += CalcLine(
+                    phase = Phases.ELECTRICAL,
+                    trade = "electrician",
+                    description = "Duplex / decorator unbreakable wall faceplates (white)",
+                    qty = count,
+                    unit = "ea",
+                    materialUnitCost = 1.25,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.ELECTRICAL,
+                    trade = "electrician",
+                    description = "Single-gang electrical box (18 cu. in. new/old work)",
+                    qty = count,
+                    unit = "ea",
+                    materialUnitCost = 1.85,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.ELECTRICAL,
+                    trade = "electrician",
+                    description = "Assorted wire nuts & grounding pig-tail screws pack",
+                    qty = 1.0,
+                    unit = "lot",
+                    materialUnitCost = 6.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
+
+            // Switches -> faceplates + switch boxes
+            if (descLower.contains("switch")) {
+                val count = Math.max(1.0, parentQty)
+                out += CalcLine(
+                    phase = Phases.ELECTRICAL,
+                    trade = "electrician",
+                    description = "Single-pole toggle / rocker switch wall faceplates (white)",
+                    qty = count,
+                    unit = "ea",
+                    materialUnitCost = 1.25,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.ELECTRICAL,
+                    trade = "electrician",
+                    description = "Single-gang electrical switch box",
+                    qty = count,
+                    unit = "ea",
+                    materialUnitCost = 1.85,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
+        }
+
+        // ── 5. PAINTING RELATIONS ────────────────────────────────────────────
+        if (parentPhase.equals(Phases.PAINT, ignoreCase = true) || descLower.contains("paint")) {
+            if (descLower.contains("wall") || descLower.contains("ceiling") || descLower.contains("interior") || descLower.contains("paint")) {
+                val sqft = if (parentUnit.equals("sqft", ignoreCase = true)) parentQty else 250.0
+                val tapeRolls = Math.max(1.0, Math.ceil(sqft / 150.0))
+                out += CalcLine(
+                    phase = Phases.PAINT,
+                    trade = "painter",
+                    description = "1.88 in. blue multi-surface painter's masking tape (60 yd roll)",
+                    qty = tapeRolls,
+                    unit = "roll",
+                    materialUnitCost = 7.95,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                val rollers = Math.max(1.0, Math.ceil(sqft / 300.0))
+                out += CalcLine(
+                    phase = Phases.PAINT,
+                    trade = "painter",
+                    description = "9 in. x 3/8 in. microfiber paint roller cover sleeves (3-pack)",
+                    qty = rollers,
+                    unit = "pack",
+                    materialUnitCost = 11.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.PAINT,
+                    trade = "painter",
+                    description = "2.5 in. angled sash synthetic trim paintbrush",
+                    qty = 1.0,
+                    unit = "ea",
+                    materialUnitCost = 12.00,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.PAINT,
+                    trade = "painter",
+                    description = "Heavyweight 9 ft x 12 ft plastic drop cloths & surface protection",
+                    qty = 1.0,
+                    unit = "lot",
+                    materialUnitCost = 9.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
+        }
+
+        // ── 5B. FINISH CARPENTRY & TRIM RELATIONS ─────────────────────────────
+        if (parentPhase.equals(Phases.FINISH_CARPENTRY, ignoreCase = true) || descLower.contains("baseboard") || descLower.contains("trim") || descLower.contains("molding") || descLower.contains("casing")) {
+            val lf = if (parentUnit.equals("lf", ignoreCase = true)) parentQty else 80.0
+
+            val nailBoxes = Math.max(1.0, Math.ceil(lf / 150.0))
+            out += CalcLine(
+                phase = Phases.FINISH_CARPENTRY,
+                trade = "carpenter",
+                description = "18-gauge 2 in. galvanized finish brad nails (1,000 count box)",
+                qty = nailBoxes,
+                unit = "box",
+                materialUnitCost = 12.50,
+                laborUnitCost = 0.0,
+                wastePct = 0.0,
+                confidence = 0.95,
+                source = LineSource.CALCULATOR
+            )
+
+            val caulkTubes = Math.max(1.0, Math.ceil(lf / 50.0))
+            out += CalcLine(
+                phase = Phases.FINISH_CARPENTRY,
+                trade = "carpenter",
+                description = "Premium acrylic latex painter's caulk with silicone (10.1 oz tube)",
+                qty = caulkTubes,
+                unit = "ea",
+                materialUnitCost = 3.85,
+                laborUnitCost = 0.0,
+                wastePct = 0.0,
+                confidence = 0.95,
+                source = LineSource.CALCULATOR
+            )
+
+            out += CalcLine(
+                phase = Phases.FINISH_CARPENTRY,
+                trade = "carpenter",
+                description = "Interior water-based wood filler & spackling putty (8 oz tub)",
+                qty = 1.0,
+                unit = "ea",
+                materialUnitCost = 6.25,
+                laborUnitCost = 0.0,
+                wastePct = 0.0,
+                confidence = 0.95,
+                source = LineSource.CALCULATOR
+            )
+
+            out += CalcLine(
+                phase = Phases.FINISH_CARPENTRY,
+                trade = "carpenter",
+                description = "Dual-grit sanding block and fine abrasive sheets",
+                qty = 1.0,
+                unit = "pack",
+                materialUnitCost = 4.50,
+                laborUnitCost = 0.0,
+                wastePct = 0.0,
+                confidence = 0.95,
+                source = LineSource.CALCULATOR
+            )
+
+            if (descLower.contains("paint") || descLower.contains("stain") || descLower.contains("finish") || descLower.contains("repainting")) {
+                val paintCans = Math.max(1.0, Math.ceil(lf / 120.0))
+                out += CalcLine(
+                    phase = Phases.FINISH_CARPENTRY,
+                    trade = "painter",
+                    description = "1 Qt. Semi-Gloss Enamel Trim Paint / Stain",
+                    qty = paintCans,
+                    unit = "can",
+                    materialUnitCost = 24.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
+        }
+
+        // ── 6. FLOORING RELATIONS ────────────────────────────────────────────
+        if (parentPhase.equals(Phases.FLOORING, ignoreCase = true) || descLower.contains("floor") || descLower.contains("lvp") || descLower.contains("vinyl plank")) {
+            val isSalvagedOrReused = descLower.contains("salvage") || descLower.contains("reinstall") || descLower.contains("reuse") || descLower.contains("keep") || descLower.contains("existing") || descLower.contains("repurpose") || descLower.contains("reinstalled")
+            val sqft = if (parentUnit.equals("sqft", ignoreCase = true)) parentQty else 200.0
+            if (!isSalvagedOrReused) {
+                out += CalcLine(
+                    phase = Phases.FLOORING,
+                    trade = "carpenter",
+                    description = "Acoustic vapor barrier flooring underlayment (100 sq ft roll)",
+                    qty = Math.max(1.0, Math.ceil(sqft * 1.05 / 100.0)),
+                    unit = "roll",
+                    materialUnitCost = 35.00,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.05,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.FLOORING,
+                    trade = "carpenter",
+                    description = "Matching 4-in-1 multi-purpose transition molding / threshold (72 in.)",
+                    qty = 2.0,
+                    unit = "ea",
+                    materialUnitCost = 28.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.90,
+                    source = LineSource.CALCULATOR
+                )
+            }
+            if (descLower.contains("patch") || descLower.contains("repair") || descLower.contains("level") || descLower.contains("uneven")) {
+                out += CalcLine(
+                    phase = Phases.FLOORING,
+                    trade = "carpenter",
+                    description = "Feather-finish floor patch compound (25 lb bag)",
+                    qty = 1.0,
+                    unit = "bag",
+                    materialUnitCost = 18.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.90,
+                    source = LineSource.CALCULATOR
+                )
+            }
+        }
+
+        return out
+    }
+}

@@ -13,6 +13,7 @@ import androidx.room3.Index
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
 import kotlinx.coroutines.flow.Flow
+import com.dmgallery.campfire.estimator.*
 
 @Entity(tableName = "profiles")
 data class ProfileEntity(
@@ -27,8 +28,11 @@ data class ProfileEntity(
     val topP: Float = 0.95f,
     val maxTokens: Int = 1024,
     val contextWindowSize: Int = 4096,
+    val toolsEnabled: Boolean = false,
+    val webSearchEnabled: Boolean = false,
     val kiwixEnabled: Boolean = false,
-    val kiwixCategories: String = ""
+    val kiwixCategories: String = "",
+    val kbEnabled: Boolean = false
 )
 
 @Entity(tableName = "chats")
@@ -51,7 +55,8 @@ data class MessageEntity(
     val text: String,
     val stats: String = "",
     val createdAt: Long,
-    val thinking: String = ""
+    val thinking: String = "",
+    val imagePath: String = ""
 )
 
 
@@ -112,6 +117,8 @@ interface MessageDao {
     suspend fun deleteForChat(chatId: String)
     @Query("DELETE FROM messages WHERE chatId IN (SELECT id FROM chats WHERE campaignId = :campaignId)")
     suspend fun deleteForCampaign(campaignId: String)
+    @Query("DELETE FROM messages WHERE id = :messageId")
+    suspend fun deleteById(messageId: String)
 }
 
 val MIGRATION_4_5 = object : Migration(4, 5) {
@@ -127,19 +134,123 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         ChatEntity::class,
         MessageEntity::class,
         KiwixBookEntity::class,
+        KiwixCategoryEntity::class,
         KbEntryEntity::class,
         CampaignEntity::class,
+        CharacterEntity::class,
+        ChessGameEntity::class,
+        ChessPuzzleEntity::class,
+        ChessOpeningEntity::class,
+        PuzzleAttemptEntity::class,
+        RelationEntity::class,
+        // ── estimator ──
+        ProjectEntity::class,
+        EstimateEntity::class,
+        EstimateLineEntity::class,
+        EstimateFeeEntity::class,
+        ScopeItemEntity::class,
+        ReceiptEntity::class,
+        ReceiptItemEntity::class,
+        ProjectPhotoEntity::class,
+        CostBookEntity::class,
+        PriceObservationEntity::class,
+        TakeoffInputEntity::class,
+        GenerationRunEntity::class,
+        YearArchiveEntity::class,
+        // ── story state (v21) ──
+        StoryStateEntity::class,
+        LocationEntity::class,
+        LocationEdgeEntity::class,
+        NpcEntity::class,
+        FactionEntity::class,
+        QuestEntity::class,
+        QuestStepEntity::class,
+        ClueEntity::class,
+        StoryEventEntity::class,
+        ProposalEntity::class
     ],
-    version = 11
+    version = 23
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao
     abstract fun chatDao(): ChatDao
     abstract fun messageDao(): MessageDao
     abstract fun kiwixBookDao(): KiwixBookDao
+    abstract fun kiwixCategoryDao(): KiwixCategoryDao
     abstract fun kbEntryDao(): KbEntryDao
+    abstract fun relationDao(): RelationDao
 
     abstract fun campaignDao(): CampaignDao
+    abstract fun characterDao(): CharacterDao
+    abstract fun chessDao(): ChessDao
+    abstract fun storyDao(): StoryDao
+
+    // ── estimator ──
+    abstract fun projectDao(): ProjectDao
+    abstract fun estimateDao(): EstimateDao
+    abstract fun estimateLineDao(): EstimateLineDao
+    abstract fun estimateFeeDao(): EstimateFeeDao
+    abstract fun scopeItemDao(): ScopeItemDao
+    abstract fun receiptDao(): ReceiptDao
+    abstract fun receiptItemDao(): ReceiptItemDao
+    abstract fun projectPhotoDao(): ProjectPhotoDao
+    abstract fun costBookDao(): CostBookDao
+    abstract fun priceObservationDao(): PriceObservationDao
+    abstract fun takeoffInputDao(): TakeoffInputDao
+    abstract fun generationRunDao(): GenerationRunDao
+    abstract fun yearArchiveDao(): YearArchiveDao
+}
+
+val MIGRATION_13_14 = object : Migration(13, 14) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE messages ADD COLUMN imagePath TEXT NOT NULL DEFAULT ''")
+    }
+}
+
+val MIGRATION_14_15 = object : Migration(14, 15) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE profiles ADD COLUMN toolsEnabled INTEGER NOT NULL DEFAULT 0")
+        connection.execSQL("ALTER TABLE profiles ADD COLUMN webSearchEnabled INTEGER NOT NULL DEFAULT 0")
+        connection.execSQL("ALTER TABLE profiles ADD COLUMN kbEnabled INTEGER NOT NULL DEFAULT 0")
+        connection.execSQL(
+            "CREATE TABLE IF NOT EXISTS puzzle_attempts (" +
+                    "id TEXT NOT NULL PRIMARY KEY, " +
+                    "puzzleId TEXT NOT NULL, " +
+                    "themes TEXT NOT NULL, " +
+                    "passed INTEGER NOT NULL, " +
+                    "ratingChange INTEGER NOT NULL, " +
+                    "timestamp INTEGER NOT NULL)"
+        )
+    }
+}
+
+val MIGRATION_15_16 = object : Migration(15, 16) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("CREATE TABLE IF NOT EXISTS kiwix_categories (name TEXT NOT NULL PRIMARY KEY)")
+        connection.execSQL("INSERT OR IGNORE INTO kiwix_categories (name) VALUES ('General')")
+        connection.execSQL("INSERT OR IGNORE INTO kiwix_categories (name) VALUES ('Shop')")
+        connection.execSQL("INSERT OR IGNORE INTO kiwix_categories (name) VALUES ('Medical')")
+    }
+}
+
+@Entity(tableName = "kiwix_categories")
+data class KiwixCategoryEntity(
+    @PrimaryKey val name: String
+)
+
+@Dao
+interface KiwixCategoryDao {
+    @Query("SELECT * FROM kiwix_categories ORDER BY name")
+    fun observeAll(): Flow<List<KiwixCategoryEntity>>
+
+    @Query("SELECT * FROM kiwix_categories ORDER BY name")
+    suspend fun getAllList(): List<KiwixCategoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun save(entity: KiwixCategoryEntity)
+
+    @Query("DELETE FROM kiwix_categories WHERE name = :name")
+    suspend fun delete(name: String)
 }
 @Entity(tableName = "kiwix_book_categories")
 data class KiwixBookEntity(
@@ -157,6 +268,9 @@ interface KiwixBookDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun save(entity: KiwixBookEntity)
+
+    @Query("DELETE FROM kiwix_book_categories WHERE bookName = :bookName")
+    suspend fun deleteByBookName(bookName: String)
 }
 
 val MIGRATION_5_6 = object : Migration(5, 6) {
@@ -180,7 +294,8 @@ data class KbEntryEntity(
     val content: String,
     val pinned: Boolean = false,
     val createdAt: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val data: String = ""
 )
 
 @Dao
@@ -211,6 +326,66 @@ interface KbEntryDao {
     suspend fun delete(id: String, kbId: String)
     @Query("DELETE FROM kb_entries WHERE kbId = :kbId")
     suspend fun deleteAllForKb(kbId: String)
+}
+
+@Entity(
+    tableName = "relations",
+    indices = [Index("kbId")]
+)
+data class RelationEntity(
+    @PrimaryKey val id: String,
+    val kbId: String,
+    val fromName: String,
+    val rel: String,
+    val toName: String,
+    val secret: Boolean = false,
+    val note: String = "",
+    val createdAt: Long,
+    val updatedAt: Long
+)
+
+@Dao
+interface RelationDao {
+    @Query("SELECT * FROM relations WHERE kbId = :kbId ORDER BY updatedAt DESC")
+    fun observeForKb(kbId: String): Flow<List<RelationEntity>>
+
+    @Query("SELECT * FROM relations WHERE kbId = :kbId ORDER BY updatedAt DESC")
+    suspend fun getAllForKb(kbId: String): List<RelationEntity>
+
+    @Query(
+        "SELECT * FROM relations WHERE kbId = :kbId AND " +
+                "(LOWER(fromName) IN (:namesLower) OR LOWER(toName) IN (:namesLower)) " +
+                "ORDER BY updatedAt DESC LIMIT :limit"
+    )
+    suspend fun getTouching(kbId: String, namesLower: List<String>, limit: Int): List<RelationEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun save(relation: RelationEntity)
+
+    @Query("DELETE FROM relations WHERE id = :id")
+    suspend fun delete(id: String)
+
+    @Query("DELETE FROM relations WHERE kbId = :kbId")
+    suspend fun deleteAllForKb(kbId: String)
+}
+
+val MIGRATION_16_17 = object : Migration(16, 17) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE kb_entries ADD COLUMN data TEXT NOT NULL DEFAULT ''")
+        connection.execSQL(
+            "CREATE TABLE IF NOT EXISTS relations (" +
+                    "id TEXT NOT NULL PRIMARY KEY, " +
+                    "kbId TEXT NOT NULL, " +
+                    "fromName TEXT NOT NULL, " +
+                    "rel TEXT NOT NULL, " +
+                    "toName TEXT NOT NULL, " +
+                    "secret INTEGER NOT NULL DEFAULT 0, " +
+                    "note TEXT NOT NULL DEFAULT '', " +
+                    "createdAt INTEGER NOT NULL, " +
+                    "updatedAt INTEGER NOT NULL)"
+        )
+        connection.execSQL("CREATE INDEX IF NOT EXISTS index_relations_kbId ON relations(kbId)")
+    }
 }
 
 val MIGRATION_6_7 = object : Migration(6, 7) {
@@ -281,5 +456,38 @@ val MIGRATION_9_10 = object : Migration(9, 10) {
 val MIGRATION_10_11 = object : Migration(10, 11) {
     override suspend fun migrate(connection: SQLiteConnection) {
         connection.execSQL("ALTER TABLE campaigns ADD COLUMN buildState TEXT NOT NULL DEFAULT ''")
+    }
+}
+
+@Entity(tableName = "characters")
+data class CharacterEntity(
+    @PrimaryKey val campaignId: String,
+    val json: String,
+    val updatedAt: Long
+)
+
+@Dao
+interface CharacterDao {
+    @Query("SELECT * FROM characters WHERE campaignId = :campaignId LIMIT 1")
+    suspend fun getForCampaign(campaignId: String): CharacterEntity?
+
+    @Query("SELECT * FROM characters WHERE campaignId = :campaignId LIMIT 1")
+    fun observeForCampaign(campaignId: String): Flow<CharacterEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun save(character: CharacterEntity)
+
+    @Query("DELETE FROM characters WHERE campaignId = :campaignId")
+    suspend fun deleteForCampaign(campaignId: String)
+}
+
+val MIGRATION_11_12 = object : Migration(11, 12) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL(
+            "CREATE TABLE IF NOT EXISTS characters (" +
+                    "campaignId TEXT NOT NULL PRIMARY KEY, " +
+                    "json TEXT NOT NULL, " +
+                    "updatedAt INTEGER NOT NULL)"
+        )
     }
 }

@@ -1,0 +1,358 @@
+package com.dmgallery.campfire
+
+// Static 5e (2014 SRD-style) reference data: classes, spell slots, weapons, armor.
+// Plain data + small helpers. Does not touch DndRules.kt, so nothing existing breaks.
+
+enum class CasterType { NONE, FULL, HALF, PACT }
+
+data class ClassFeature(val name: String, val description: String)
+
+data class ClassProfile(
+    val name: String,
+    val hitDie: Int,
+    val saves: List<String>,
+    val caster: CasterType,
+    val spellAbility: String,          // "INT", "WIS", "CHA" or "" for non-casters
+    val armorProfs: Set<String>,       // "light", "medium", "heavy", "shield"
+    val features: Map<Int, List<ClassFeature>>
+) {
+    val asiLevels: List<Int>
+        get() = when (name) {
+            "Fighter" -> listOf(4, 6, 8, 12, 14, 16, 19)
+            "Rogue" -> listOf(4, 8, 10, 12, 16, 19)
+            else -> listOf(4, 8, 12, 16, 19)
+        }
+
+    fun featuresAt(level: Int): List<ClassFeature> = features[level].orEmpty()
+
+    fun featuresThrough(level: Int): List<ClassFeature> =
+        features.filterKeys { it <= level }.toSortedMap().flatMap { it.value }
+}
+
+data class WeaponStats(
+    val name: String,
+    val dice: String,
+    val damageType: String,
+    val category: String,              // simple melee, simple ranged, martial melee, martial ranged
+    val properties: Set<String> = emptySet(),
+    val versatileDice: String = "",
+    val costGp: Double = 0.0
+) {
+    val isFinesse: Boolean get() = "finesse" in properties
+    val isRanged: Boolean get() = category.endsWith("ranged")
+
+    /** Which ability modifier a character would normally attack with. */
+    fun attackMod(strMod: Int, dexMod: Int): Int = when {
+        isRanged -> dexMod
+        isFinesse -> maxOf(strMod, dexMod)
+        else -> strMod
+    }
+}
+
+data class ArmorStats(
+    val name: String,
+    val category: String,              // light, medium, heavy
+    val baseAc: Int,
+    val dexCap: Int?,                  // null = no cap (light), 2 = medium, 0 = heavy
+    val minStr: Int = 0,
+    val stealthDisadvantage: Boolean = false,
+    val costGp: Int = 0
+)
+
+object DndData {
+
+    private fun f(name: String, desc: String) = ClassFeature(name, desc)
+
+    // ---------------------------------------------------------------- CLASSES
+    // Features listed for levels 1-5 (non-subclass). Extend the maps to go higher.
+    val CLASSES: List<ClassProfile> = listOf(
+        ClassProfile("Barbarian", 12, listOf("STR", "CON"), CasterType.NONE, "",
+            setOf("light", "medium", "shield"),
+            mapOf(
+                1 to listOf(f("Rage", "Bonus damage and resistance to physical damage while raging."), f("Unarmored Defense", "AC = 10 + DEX + CON when unarmored.")),
+                2 to listOf(f("Reckless Attack", "Advantage on your attacks, enemies get advantage on you."), f("Danger Sense", "Advantage on DEX saves against effects you can see.")),
+                3 to listOf(f("Primal Path", "Choose a subclass.")),
+                4 to listOf(f("Ability Score Improvement", "+2 to one score or +1 to two.")),
+                5 to listOf(f("Extra Attack", "Attack twice per Attack action."), f("Fast Movement", "+10 ft speed without heavy armor."))
+            )),
+        ClassProfile("Bard", 8, listOf("DEX", "CHA"), CasterType.FULL, "CHA",
+            setOf("light"),
+            mapOf(
+                1 to listOf(f("Spellcasting", "CHA-based spellcasting."), f("Bardic Inspiration", "Give an ally a d6 to add to a roll.")),
+                2 to listOf(f("Jack of All Trades", "Add half proficiency to unproficient checks."), f("Song of Rest", "Extra healing on short rests.")),
+                3 to listOf(f("Bard College", "Choose a subclass."), f("Expertise", "Double proficiency in two skills.")),
+                4 to listOf(f("Ability Score Improvement", "+2 to one score or +1 to two.")),
+                5 to listOf(f("Bardic Inspiration (d8)", "Inspiration die becomes d8."), f("Font of Inspiration", "Inspiration recharges on short rest."))
+            )),
+        ClassProfile("Cleric", 8, listOf("WIS", "CHA"), CasterType.FULL, "WIS",
+            setOf("light", "medium", "shield"),
+            mapOf(
+                1 to listOf(f("Spellcasting", "WIS-based spellcasting."), f("Divine Domain", "Choose a subclass.")),
+                2 to listOf(f("Channel Divinity", "One use per rest."), f("Turn Undead", "Undead nearby must save or flee.")),
+                4 to listOf(f("Ability Score Improvement", "+2 to one score or +1 to two.")),
+                5 to listOf(f("Destroy Undead", "Turned undead of CR 1/2 or lower are destroyed."))
+            )),
+        ClassProfile("Druid", 8, listOf("INT", "WIS"), CasterType.FULL, "WIS",
+            setOf("light", "medium", "shield"),
+            mapOf(
+                1 to listOf(f("Druidic", "Secret druid language."), f("Spellcasting", "WIS-based spellcasting.")),
+                2 to listOf(f("Wild Shape", "Turn into a beast, 2 uses per short rest."), f("Druid Circle", "Choose a subclass.")),
+                4 to listOf(f("Wild Shape Improvement", "Can take swimming-speed beast forms."), f("Ability Score Improvement", "+2 to one score or +1 to two."))
+            )),
+        ClassProfile("Fighter", 10, listOf("STR", "CON"), CasterType.NONE, "",
+            setOf("light", "medium", "heavy", "shield"),
+            mapOf(
+                1 to listOf(f("Fighting Style", "Pick a combat specialty."), f("Second Wind", "Heal 1d10 + level once per short rest.")),
+                2 to listOf(f("Action Surge", "One extra action once per short rest.")),
+                3 to listOf(f("Martial Archetype", "Choose a subclass.")),
+                4 to listOf(f("Ability Score Improvement", "+2 to one score or +1 to two.")),
+                5 to listOf(f("Extra Attack", "Attack twice per Attack action."))
+            )),
+        ClassProfile("Monk", 8, listOf("STR", "DEX"), CasterType.NONE, "",
+            emptySet(),
+            mapOf(
+                1 to listOf(f("Unarmored Defense", "AC = 10 + DEX + WIS when unarmored."), f("Martial Arts", "DEX unarmed strikes, d4 damage, bonus-action strike.")),
+                2 to listOf(f("Ki", "Ki points fuel Flurry of Blows, Patient Defense, Step of the Wind."), f("Unarmored Movement", "+10 ft speed.")),
+                3 to listOf(f("Monastic Tradition", "Choose a subclass."), f("Deflect Missiles", "Reduce ranged weapon damage as a reaction.")),
+                4 to listOf(f("Slow Fall", "Reduce fall damage."), f("Ability Score Improvement", "+2 to one score or +1 to two.")),
+                5 to listOf(f("Extra Attack", "Attack twice per Attack action."), f("Stunning Strike", "Spend ki to stun a hit target (CON save)."))
+            )),
+        ClassProfile("Paladin", 10, listOf("WIS", "CHA"), CasterType.HALF, "CHA",
+            setOf("light", "medium", "heavy", "shield"),
+            mapOf(
+                1 to listOf(f("Divine Sense", "Detect celestials, fiends, undead."), f("Lay on Hands", "Pool of healing equal to 5 x level.")),
+                2 to listOf(f("Fighting Style", "Pick a combat specialty."), f("Spellcasting", "CHA-based, half caster."), f("Divine Smite", "Spend a slot for extra radiant damage on a hit.")),
+                3 to listOf(f("Divine Health", "Immune to disease."), f("Sacred Oath", "Choose a subclass.")),
+                4 to listOf(f("Ability Score Improvement", "+2 to one score or +1 to two.")),
+                5 to listOf(f("Extra Attack", "Attack twice per Attack action."))
+            )),
+        ClassProfile("Ranger", 10, listOf("STR", "DEX"), CasterType.HALF, "WIS",
+            setOf("light", "medium", "shield"),
+            mapOf(
+                1 to listOf(f("Favored Enemy", "Bonus tracking and lore vs a chosen enemy type."), f("Natural Explorer", "Bonus when traveling in a favored terrain.")),
+                2 to listOf(f("Fighting Style", "Pick a combat specialty."), f("Spellcasting", "WIS-based, half caster.")),
+                3 to listOf(f("Ranger Archetype", "Choose a subclass."), f("Primeval Awareness", "Sense certain creature types nearby.")),
+                4 to listOf(f("Ability Score Improvement", "+2 to one score or +1 to two.")),
+                5 to listOf(f("Extra Attack", "Attack twice per Attack action."))
+            )),
+        ClassProfile("Rogue", 8, listOf("DEX", "INT"), CasterType.NONE, "",
+            setOf("light"),
+            mapOf(
+                1 to listOf(f("Expertise", "Double proficiency in two skills."), f("Sneak Attack", "Extra damage with advantage or an adjacent ally."), f("Thieves' Cant", "Secret rogue language.")),
+                2 to listOf(f("Cunning Action", "Dash, Disengage or Hide as a bonus action.")),
+                3 to listOf(f("Roguish Archetype", "Choose a subclass.")),
+                4 to listOf(f("Ability Score Improvement", "+2 to one score or +1 to two.")),
+                5 to listOf(f("Uncanny Dodge", "Halve damage from an attack you can see."))
+            )),
+        ClassProfile("Sorcerer", 6, listOf("CON", "CHA"), CasterType.FULL, "CHA",
+            emptySet(),
+            mapOf(
+                1 to listOf(f("Spellcasting", "CHA-based spellcasting."), f("Sorcerous Origin", "Choose a subclass.")),
+                2 to listOf(f("Font of Magic", "Sorcery points convert to and from spell slots.")),
+                3 to listOf(f("Metamagic", "Two Metamagic options to twist spells.")),
+                4 to listOf(f("Ability Score Improvement", "+2 to one score or +1 to two."))
+            )),
+        ClassProfile("Warlock", 8, listOf("WIS", "CHA"), CasterType.PACT, "CHA",
+            setOf("light"),
+            mapOf(
+                1 to listOf(f("Otherworldly Patron", "Choose a subclass."), f("Pact Magic", "Few slots, all one level, refresh on short rest.")),
+                2 to listOf(f("Eldritch Invocations", "Two magical customizations.")),
+                3 to listOf(f("Pact Boon", "Blade, Chain, or Tome.")),
+                4 to listOf(f("Ability Score Improvement", "+2 to one score or +1 to two."))
+            )),
+        ClassProfile("Wizard", 6, listOf("INT", "WIS"), CasterType.FULL, "INT",
+            emptySet(),
+            mapOf(
+                1 to listOf(f("Spellcasting", "INT-based, uses a spellbook."), f("Arcane Recovery", "Recover slots on a short rest.")),
+                2 to listOf(f("Arcane Tradition", "Choose a subclass.")),
+                4 to listOf(f("Ability Score Improvement", "+2 to one score or +1 to two."))
+            ))
+    )
+
+    fun findClass(name: String): ClassProfile? {
+        val resolved = CampaignAliasResolver.resolveClass(name)
+        val n = resolved.trim().lowercase()
+        if (n.isEmpty()) return null
+        return CLASSES.firstOrNull { it.name.lowercase() == n }
+            ?: CLASSES.firstOrNull { n.contains(it.name.lowercase()) }
+    }
+
+    // ------------------------------------------------------------ SPELL SLOTS
+    // Each string is one digit per spell level: "432" = 4 L1, 3 L2, 2 L3 slots. Index 0 = character level 1.
+    private val FULL_CASTER = listOf(
+        "2", "3", "42", "43", "432", "433", "4331", "4332", "43331", "43332",
+        "433321", "433321", "4333211", "4333211", "43332111", "43332111",
+        "433321111", "433331111", "433332111", "433332211"
+    )
+    private val HALF_CASTER = listOf(
+        "", "2", "3", "3", "42", "42", "43", "43", "432", "432",
+        "433", "433", "4331", "4331", "4332", "4332", "43331", "43331", "43332", "43332"
+    )
+    // Warlock Pact Magic: (slot count, slot level) per character level
+    private val PACT = listOf(
+        1 to 1, 2 to 1, 2 to 2, 2 to 2, 2 to 3, 2 to 3, 2 to 4, 2 to 4, 2 to 5, 2 to 5,
+        3 to 5, 3 to 5, 3 to 5, 3 to 5, 3 to 5, 3 to 5, 4 to 5, 4 to 5, 4 to 5, 4 to 5
+    )
+
+    /** Max spell slots for spell levels 1..9 (always a list of 9), matching CharacterSheet.slotsMax. */
+    fun slotsFor(className: String, level: Int): List<Int> {
+        val out = MutableList(9) { 0 }
+        val cls = findClass(className) ?: return out
+        val idx = (level.coerceIn(1, 20)) - 1
+        when (cls.caster) {
+            CasterType.FULL -> FULL_CASTER[idx].forEachIndexed { i, c -> out[i] = c.digitToInt() }
+            CasterType.HALF -> HALF_CASTER[idx].forEachIndexed { i, c -> out[i] = c.digitToInt() }
+            CasterType.PACT -> { val (count, slotLevel) = PACT[idx]; out[slotLevel - 1] = count }
+            CasterType.NONE -> {}
+        }
+        return out
+    }
+
+    // ---------------------------------------------------------------- WEAPONS
+    private fun w(name: String, dice: String, type: String, cat: String, props: String = "", vers: String = "", cost: Double = 0.0) =
+        WeaponStats(name, dice, type, cat, props.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet(), vers, cost)
+
+    val WEAPONS: List<WeaponStats> = listOf(
+        // Simple melee
+        w("Club", "1d4", "bludgeoning", "simple melee", "light", cost = 0.1),
+        w("Dagger", "1d4", "piercing", "simple melee", "finesse,light,thrown", cost = 2.0),
+        w("Greatclub", "1d8", "bludgeoning", "simple melee", "two-handed", cost = 0.2),
+        w("Handaxe", "1d6", "slashing", "simple melee", "light,thrown", cost = 5.0),
+        w("Javelin", "1d6", "piercing", "simple melee", "thrown", cost = 0.5),
+        w("Light Hammer", "1d4", "bludgeoning", "simple melee", "light,thrown", cost = 2.0),
+        w("Mace", "1d6", "bludgeoning", "simple melee", cost = 5.0),
+        w("Quarterstaff", "1d6", "bludgeoning", "simple melee", "versatile", "1d8", 0.2),
+        w("Sickle", "1d4", "slashing", "simple melee", "light", cost = 1.0),
+        w("Spear", "1d6", "piercing", "simple melee", "thrown,versatile", "1d8", 1.0),
+        // Simple ranged
+        w("Light Crossbow", "1d8", "piercing", "simple ranged", "ammunition,loading,two-handed", cost = 25.0),
+        w("Dart", "1d4", "piercing", "simple ranged", "finesse,thrown", cost = 0.05),
+        w("Shortbow", "1d6", "piercing", "simple ranged", "ammunition,two-handed", cost = 25.0),
+        w("Sling", "1d4", "bludgeoning", "simple ranged", "ammunition", cost = 0.1),
+        // Martial melee
+        w("Battleaxe", "1d8", "slashing", "martial melee", "versatile", "1d10", 10.0),
+        w("Flail", "1d8", "bludgeoning", "martial melee", cost = 10.0),
+        w("Glaive", "1d10", "slashing", "martial melee", "heavy,reach,two-handed", cost = 20.0),
+        w("Greataxe", "1d12", "slashing", "martial melee", "heavy,two-handed", cost = 30.0),
+        w("Greatsword", "2d6", "slashing", "martial melee", "heavy,two-handed", cost = 50.0),
+        w("Halberd", "1d10", "slashing", "martial melee", "heavy,reach,two-handed", cost = 20.0),
+        w("Lance", "1d12", "piercing", "martial melee", "reach,special", cost = 10.0),
+        w("Longsword", "1d8", "slashing", "martial melee", "versatile", "1d10", 15.0),
+        w("Maul", "2d6", "bludgeoning", "martial melee", "heavy,two-handed", cost = 10.0),
+        w("Morningstar", "1d8", "piercing", "martial melee", cost = 15.0),
+        w("Pike", "1d10", "piercing", "martial melee", "heavy,reach,two-handed", cost = 5.0),
+        w("Rapier", "1d8", "piercing", "martial melee", "finesse", cost = 25.0),
+        w("Scimitar", "1d6", "slashing", "martial melee", "finesse,light", cost = 25.0),
+        w("Shortsword", "1d6", "piercing", "martial melee", "finesse,light", cost = 10.0),
+        w("Trident", "1d6", "piercing", "martial melee", "thrown,versatile", "1d8", 5.0),
+        w("War Pick", "1d8", "piercing", "martial melee", cost = 5.0),
+        w("Warhammer", "1d8", "bludgeoning", "martial melee", "versatile", "1d10", 15.0),
+        w("Whip", "1d4", "slashing", "martial melee", "finesse,reach", cost = 2.0),
+        // Martial ranged
+        w("Hand Crossbow", "1d6", "piercing", "martial ranged", "ammunition,light,loading", cost = 75.0),
+        w("Heavy Crossbow", "1d10", "piercing", "martial ranged", "ammunition,heavy,loading,two-handed", cost = 50.0),
+        w("Longbow", "1d8", "piercing", "martial ranged", "ammunition,heavy,two-handed", cost = 50.0)
+    )
+
+    fun findWeapon(name: String): WeaponStats? {
+        val resolved = CampaignAliasResolver.resolveWeapon(name)
+        val n = resolved.trim().lowercase()
+        if (n.isEmpty()) return null
+        return WEAPONS.firstOrNull { it.name.lowercase() == n }
+            ?: WEAPONS.filter { n.contains(it.name.lowercase()) }.maxByOrNull { it.name.length }
+    }
+
+    /** Builds a sheet Attack for a weapon, assuming proficiency. Damage string matches the app's "1d8+3 slashing" format. */
+    fun attackFor(sheet: CharacterSheet, weapon: WeaponStats): Attack {
+        val mod = weapon.attackMod(sheet.mod(0), sheet.mod(1))
+        val dmgMod = if (mod == 0) "" else if (mod > 0) "+$mod" else "$mod"
+        return Attack(weapon.name, mod + sheet.profBonus, "${weapon.dice}$dmgMod ${weapon.damageType}")
+    }
+
+    // ------------------------------------------------------------------ ARMOR
+    val ARMOR: List<ArmorStats> = listOf(
+        ArmorStats("Padded", "light", 11, null, 0, true, 5),
+        ArmorStats("Leather", "light", 11, null, 0, false, 10),
+        ArmorStats("Studded Leather", "light", 12, null, 0, false, 45),
+        ArmorStats("Hide", "medium", 12, 2, 0, false, 10),
+        ArmorStats("Chain Shirt", "medium", 13, 2, 0, false, 50),
+        ArmorStats("Scale Mail", "medium", 14, 2, 0, true, 50),
+        ArmorStats("Breastplate", "medium", 14, 2, 0, false, 400),
+        ArmorStats("Half Plate", "medium", 15, 2, 0, true, 750),
+        ArmorStats("Ring Mail", "heavy", 14, 0, 0, true, 30),
+        ArmorStats("Chain Mail", "heavy", 16, 0, 13, true, 75),
+        ArmorStats("Splint", "heavy", 17, 0, 15, true, 200),
+        ArmorStats("Plate", "heavy", 18, 0, 15, true, 1500)
+    )
+    const val SHIELD_BONUS = 2
+
+    fun findArmor(name: String): ArmorStats? {
+        val resolved = CampaignAliasResolver.resolveArmor(name)
+        val n = resolved.trim().lowercase()
+        if (n.isEmpty()) return null
+        when (n) {
+            "light" -> return ARMOR.first { it.name == "Leather" }
+            "medium" -> return ARMOR.first { it.name == "Scale Mail" }
+            "heavy" -> return ARMOR.first { it.name == "Chain Mail" }
+        }
+        return ARMOR.firstOrNull { it.name.lowercase() == n }
+            ?: ARMOR.filter { n.contains(it.name.lowercase()) }.maxByOrNull { it.name.length }
+    }
+
+    /** Armor class from worn armor (null = unarmored). Applies the DEX cap for medium/heavy armor. */
+    fun computeAc(armor: ArmorStats?, dexMod: Int, shield: Boolean = false): Int {
+        val base = if (armor == null) 10 + dexMod else {
+            val cap = armor.dexCap
+            armor.baseAc + if (cap == null) dexMod else dexMod.coerceAtMost(cap)
+        }
+        return base + if (shield) SHIELD_BONUS else 0
+    }
+
+    /** Unarmored Defense for Barbarian (CON) and Monk (WIS). Returns null for other classes. */
+    fun unarmoredDefenseAc(className: String, sheet: CharacterSheet, shield: Boolean = false): Int? {
+        val extra = when (findClass(className)?.name) {
+            "Barbarian" -> sheet.mod(2)
+            "Monk" -> if (shield) return null else sheet.mod(4)
+            else -> return null
+        }
+        return 10 + sheet.mod(1) + extra + if (shield) SHIELD_BONUS else 0
+    }
+
+    // --------------------------------------------------------------- LEVEL UP
+    /**
+     * Applies one level to the sheet: average HP + CON mod (min 1), new spell slot maxes
+     * (used slots kept, clamped), hit dice, level. Returns the new sheet and a list of notes
+     * for the UI, including what still needs a manual choice (ASI, subclass, new features).
+     */
+    fun levelUp(sheet: CharacterSheet): Pair<CharacterSheet, List<String>> {
+        if (sheet.level >= 20) return sheet to listOf("Already level 20.")
+        val cls = findClass(sheet.cls)
+        val newLevel = sheet.level + 1
+        val notes = mutableListOf<String>()
+
+        val die = cls?.hitDie ?: 8
+        val hpGain = (die / 2 + 1 + sheet.mod(2)).coerceAtLeast(1)
+        notes.add("HP +$hpGain")
+
+        val newMax = slotsFor(sheet.cls, newLevel)
+        val newUsed = sheet.slotsUsed.mapIndexed { i, used -> used.coerceAtMost(newMax[i]) }
+        if (newMax != sheet.slotsMax) notes.add("Spell slots updated")
+
+        if (cls != null) {
+            cls.featuresAt(newLevel).forEach { notes.add("New feature: ${it.name}") }
+            if (newLevel in cls.asiLevels) notes.add("Ability Score Improvement available (choose manually)")
+        } else {
+            notes.add("Class not recognized: features and slots not updated")
+        }
+
+        val leveled = sheet.copy(
+            level = newLevel,
+            hpMax = sheet.hpMax + hpGain,
+            hp = sheet.hp + hpGain,
+            slotsMax = newMax,
+            slotsUsed = newUsed,
+            hitDiceMax = newLevel
+        )
+        return leveled to notes
+    }
+}

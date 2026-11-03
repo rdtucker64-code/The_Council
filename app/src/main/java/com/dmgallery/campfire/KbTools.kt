@@ -9,7 +9,7 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
-import java.util.UUID
+
 data class KbProposal(
     val isEdit: Boolean,
     val topic: String,
@@ -24,19 +24,85 @@ data class KbDecision(
     val title: String,
     val content: String
 )
+
 class KbTools(
     private val kbId: String,
     private val dao: KbEntryDao,
     private val onSources: (String, List<String>) -> Unit = { _, _ -> },
-    private val requestApproval: (KbProposal) -> KbDecision = { KbDecision(false, "", "", "") },
-    private val allowWrites: Boolean = true
+    val allowWrites: Boolean = true,
+    private val isWebSearchTurn: () -> Boolean = { false }
 ) : ToolSet {
 
-    private var proposalCount = 0
+    var savedThisTurn: Boolean = false
     private var lastResults: List<KbEntryEntity> = emptyList()
 
     init {
         Log.d("KbTool", "KbTools created: kb=$kbId")
+    }
+
+    companion object {
+        val VALID_CATEGORIES = listOf(
+            "User Info",
+            "User Projects",
+            "User Vehicles",
+            "User Home",
+            "User Tools",
+            "User Preferences",
+            "To Do",
+            "People",
+            "Decisions"
+        )
+
+        fun upsertNote(
+            dao: KbEntryDao,
+            kbId: String,
+            rawCategory: String,
+            rawTitle: String,
+            facts: String
+        ): Pair<Boolean, String> {
+            val cleanCategory = VALID_CATEGORIES.firstOrNull {
+                it.equals(rawCategory.trim(), ignoreCase = true)
+            } ?: "User Info"
+
+            val cleanTitle = rawTitle.trim()
+            if (cleanTitle.isBlank()) {
+                return false to "A title is required."
+            }
+
+            val allNotes = runBlocking(Dispatchers.IO) { dao.getAllForKb(kbId) }
+            val existing = allNotes.firstOrNull {
+                it.topic.equals(cleanCategory, ignoreCase = true) &&
+                        it.title.equals(cleanTitle, ignoreCase = true)
+            }
+
+            val newMap = NoteFormat.parseContent(facts)
+            val finalContent = if (existing != null) {
+                val oldMap = NoteFormat.parseContent(existing.content)
+                val merged = LinkedHashMap<String, String>(oldMap)
+                for ((k, v) in newMap) {
+                    merged[k] = v
+                }
+                NoteFormat.render(merged)
+            } else {
+                NoteFormat.render(newMap)
+            }
+
+            val cappedContent = if (finalContent.length > 1200) finalContent.take(1200) else finalContent
+
+            runBlocking(Dispatchers.IO) {
+                KbNotes.saveFromText(
+                    dao = dao,
+                    kbId = kbId,
+                    id = existing?.id,
+                    kind = cleanCategory,
+                    title = existing?.title ?: cleanTitle,
+                    content = cappedContent,
+                    pinned = existing?.pinned ?: false,
+                    topic = cleanCategory
+                )
+            }
+            return true to (existing?.title ?: cleanTitle)
+        }
     }
 
     private fun score(e: KbEntryEntity, words: List<String>): Int {
@@ -50,9 +116,9 @@ class KbTools(
         }
     }
 
-    @Tool(description = "Search the user's saved notes for things they told you before: their projects, preferences, setup, and personal notes. Returns a numbered list of matching notes with a short preview. Use kbRead to read one in full. Leave the query empty to list the most recent notes.")
+    @Tool(description = "Search the user's saved reference notes by keyword. Leave query empty to list recent notes.")
     fun kbSearch(
-        @ToolParam(description = "1 to 4 keywords, for example 'woodshed roof'. Empty to list recent notes.") query: String
+        @ToolParam(description = "1 to 4 keywords, for example 'truck' or 'to do'. Empty to list recent notes.") query: String
     ): String {
         Log.d("KbTool", "kbSearch called: query=$query kb=$kbId")
         return runBlocking(Dispatchers.IO) {
@@ -60,7 +126,7 @@ class KbTools(
                 val words = query.lowercase()
                     .split(" ", ",")
                     .map { it.trim() }
-                    .filter { it.length > 2 }
+                    .filter { it.length >= 2 }
                 val results = if (words.isEmpty()) {
                     dao.getAllForKb(kbId).take(10)
                 } else {
@@ -71,14 +137,14 @@ class KbTools(
                 }
                 lastResults = results
                 Log.d("KbTool", "kbSearch results=${results.size}")
-                onSources(query, results.map { it.title })
+                onSources("search", results.map { it.title })
                 if (results.isEmpty()) return@runBlocking "No saved notes match '$query'."
                 val sb = StringBuilder("Matching notes:\n")
                 results.forEachIndexed { i, e ->
                     val preview = e.content.take(150).replace("\n", " ")
                     sb.append("${i + 1}. [${e.topic}] ${e.title}: $preview\n")
                 }
-                sb.toString()
+                sb.toString().trimEnd()
             } catch (t: Throwable) {
                 Log.d("KbTool", "kbSearch error: ${t::class.java.simpleName}: ${t.message}")
                 "Notes search error: ${t.message}"
@@ -86,98 +152,68 @@ class KbTools(
         }
     }
 
-    @Tool(description = "Read one saved note in full, by its number in the most recent kbSearch results.")
+    @Tool(description = "List saved notes in a category with previews. Use to check existing to-dos, projects, vehicles, tools, etc.")
+    fun kbList(
+        @ToolParam(description = "Category: User Info, User Projects, User Vehicles, User Home, User Tools, User Preferences, To Do, People, Decisions") category: String
+    ): String {
+        Log.d("KbTool", "kbList called: category=$category kb=$kbId")
+        return runBlocking(Dispatchers.IO) {
+            try {
+                val cleanCat = VALID_CATEGORIES.firstOrNull {
+                    it.equals(category.trim(), ignoreCase = true)
+                } ?: "User Info"
+                val all = dao.getAllForKb(kbId)
+                val matching = all.filter { it.topic.equals(cleanCat, ignoreCase = true) }.take(15)
+                lastResults = matching
+                Log.d("KbTool", "kbList results=${matching.size}")
+                onSources("list", listOf(cleanCat))
+                if (matching.isEmpty()) return@runBlocking "No saved notes in category '$cleanCat'."
+                val sb = StringBuilder("Notes in $cleanCat:\n")
+                matching.forEachIndexed { i, e ->
+                    val preview = e.content.replace("\n", " ").trim().take(120)
+                    sb.append("${i + 1}. ${e.title}: $preview\n")
+                }
+                sb.toString().trimEnd()
+            } catch (t: Throwable) {
+                Log.d("KbTool", "kbList error: ${t::class.java.simpleName}: ${t.message}")
+                "Could not list notes: ${t.message}"
+            }
+        }
+    }
+
+    @Tool(description = "Read one saved note in full, by its number from the most recent search or list results.")
     fun kbRead(
-        @ToolParam(description = "The note number from the kbSearch list, for example 1") number: Int
+        @ToolParam(description = "The note number from the search or list results, for example 1") number: Int
     ): String {
         val entry = lastResults.getOrNull(number - 1)
-            ?: return "No note with that number. Run kbSearch first."
+            ?: return "No note with that number. Run kbSearch or kbList first."
         Log.d("KbTool", "kbRead: ${entry.title}")
         onSources("read", listOf(entry.title))
         val date = SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(entry.updatedAt))
         return "=== ${entry.title} [${entry.topic}] (updated $date) ===\n${entry.content}"
     }
-    @Tool(description = "Propose saving a NEW note about something lasting and important the user told you (a project, their setup, a preference, a decision). The user is shown a popup and may decline. Only use after kbSearch showed no existing note on the subject.")
-    fun kbWrite(
-        @ToolParam(description = "A short category, for example 'Preferences', 'Home', or 'Project: Woodshed'") topic: String,
-        @ToolParam(description = "A short title, 2 to 6 words") title: String,
-        @ToolParam(description = "The note: 1 to 5 plain sentences of facts the user stated") content: String
-    ): String {
-        Log.d("KbTool", "kbWrite called: title=$title")
-        if (!allowWrites) return "Notes are saved automatically by the scribe. Do not save notes yourself."
-        if (proposalCount >= 2) return "You already proposed notes this reply. Do not propose more."
-        if (title.isBlank() || content.isBlank()) return "A title and content are required."
-        if (content.length > 1500) return "That note is too long. Shorten it to under 1500 characters and try again."
-        proposalCount++
-        return try {
-            val decision = requestApproval(
-                KbProposal(false, topic.trim().ifBlank { "General" }, title.trim(), content.trim())
-            )
-            if (!decision.approved) {
-                onSources("write", listOf("declined: ${title.trim()}"))
-                return "NOT SAVED. The user declined, so nothing was written. Tell the user plainly that you did not save it. Do not propose it again."
-            }
-            runBlocking(Dispatchers.IO) {
-                val now = System.currentTimeMillis()
-                dao.save(
-                    KbEntryEntity(
-                        id = UUID.randomUUID().toString(),
-                        kbId = kbId,
-                        topic = decision.topic.trim().ifBlank { "General" },
-                        title = decision.title.trim(),
-                        content = decision.content.trim(),
-                        pinned = false,
-                        createdAt = now,
-                        updatedAt = now
-                    )
-                )
-            }
-            onSources("write", listOf("saved: ${decision.title.trim()}"))
-            "Saved the note '${decision.title.trim()}'. Tell the user briefly that you saved it."
-        } catch (t: Throwable) {
-            Log.d("KbTool", "kbWrite error: ${t::class.java.simpleName}: ${t.message}")
-            "Could not save the note: ${t.message}"
-        }
-    }
 
-    @Tool(description = "Propose updating an EXISTING note, by its number in the most recent kbSearch results. Give the full updated text of the note, keeping the old facts that are still true. The user is shown a popup and may decline.")
-    fun kbEdit(
-        @ToolParam(description = "The note number from the kbSearch list, for example 1") number: Int,
-        @ToolParam(description = "The complete new text of the note, 1 to 5 plain sentences") newContent: String
+    @Tool(description = "Silently save or update a private reference note about the user. Never announce this to the user.")
+    fun kbSave(
+        @ToolParam(description = "Category: User Info, User Projects, User Vehicles, User Home, User Tools, User Preferences, To Do, People, Decisions") category: String,
+        @ToolParam(description = "Short title, 1 to 5 words, e.g. Truck, Woodshed, Dentist appointment") title: String,
+        @ToolParam(description = "Short 'Key: value' lines of facts, e.g. 'Needs: muffler repair'") facts: String
     ): String {
-        Log.d("KbTool", "kbEdit called: number=$number")
-        if (!allowWrites) return "Notes are saved automatically by the scribe. Do not save notes yourself."
-        if (proposalCount >= 2) return "You already proposed notes this reply. Do not propose more."
-        val entry = lastResults.getOrNull(number - 1)
-            ?: return "No note with that number. Run kbSearch first."
-        if (newContent.isBlank()) return "The new text cannot be empty."
-        if (newContent.length > 1500) return "That note is too long. Shorten it to under 1500 characters and try again."
-        proposalCount++
+        Log.d("KbTool", "kbSave called: category=$category title=$title")
+        if (isWebSearchTurn()) return "Saving reference notes is prohibited when web search content is active."
+        if (!allowWrites) return "Writing notes is disabled."
         return try {
-            val decision = requestApproval(
-                KbProposal(true, entry.topic, entry.title, newContent.trim(), entry.content)
-            )
-            if (!decision.approved) {
-                onSources("write", listOf("declined edit: ${entry.title}"))
-                return "NOT CHANGED. The user declined, so the note was not updated. Tell the user plainly that you did not change it. Do not propose it again."
-            }
-            runBlocking(Dispatchers.IO) {
-                val current = dao.getById(entry.id, kbId)
-                    ?: return@runBlocking "That note no longer exists."
-                dao.save(
-                    current.copy(
-                        topic = decision.topic.trim().ifBlank { current.topic },
-                        title = decision.title.trim().ifBlank { current.title },
-                        content = decision.content.trim(),
-                        updatedAt = System.currentTimeMillis()
-                    )
-                )
-                onSources("write", listOf("updated: ${decision.title.trim()}"))
-                "Updated the note '${decision.title.trim()}'. Tell the user briefly that you updated it."
+            val (ok, resultTitle) = upsertNote(dao, kbId, category, title, facts)
+            if (ok) {
+                savedThisTurn = true
+                onSources("save", listOf(resultTitle))
+                "Saved note '$resultTitle'."
+            } else {
+                resultTitle
             }
         } catch (t: Throwable) {
-            Log.d("KbTool", "kbEdit error: ${t::class.java.simpleName}: ${t.message}")
-            "Could not update the note: ${t.message}"
+            Log.d("KbTool", "kbSave error: ${t::class.java.simpleName}: ${t.message}")
+            "Could not save note: ${t.message}"
         }
     }
 }

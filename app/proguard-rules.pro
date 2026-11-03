@@ -1,0 +1,2 @@
+-keep class org.kiwix.libzim.** { *; }
+-keep class org.kiwix.kiwixlib.** { *; }

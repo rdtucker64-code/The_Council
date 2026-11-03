@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Campfire FileProvider paths.
+
+    Receipts and project photos are written under filesDir/receipts and
+    filesDir/project_photos so they survive cache eviction and app updates.
+    filesDir is the only one of the four roots that is guaranteed permanent.
+
+    If you also want to share a receipt PDF out via an ACTION_SEND intent later,
+    it will already be covered by this config.
+-->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- filesDir/ — the permanent location for all user media -->
+    <files-path
+        name="campfire_files"
+        path="." />
+
+    <!-- Narrower aliases, useful if you ever scope a share to one folder -->
+    <files-path
+        name="receipts"
+        path="receipts/" />
+
+    <files-path
+        name="project_photos"
+        path="project_photos/" />
+
+    <!--
+        Deliberately NOT included:
+          <cache-path>   — photos here can be evicted mid-job
+          <external-path> — exposes the whole shared SD card; use <external-files-path>
+                            with a subpath if you ever need external storage
+    -->
+
+</paths>
