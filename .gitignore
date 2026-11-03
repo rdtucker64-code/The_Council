@@ -13,3 +13,11 @@
 .externalNativeBuild
 .cxx
 local.properties
+/app/src/main/cpp/stable-diffusion/
+.artifacts/
+qnnlibs/
+*.so
+*.bin
+*.safetensors
+*.gguf
+*.ckpt

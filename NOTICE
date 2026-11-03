@@ -1,0 +1,14 @@
+Campfire Third-Party Notices
+=============================
+
+This project incorporates code and architectural patterns adapted from:
+
+LocalDream
+Repository: https://github.com/xororz/local-dream
+License: Apache License 2.0 / MIT License
+Copyright (c) 2024 xororz
+
+Qualcomm QNN AI Engine Direct SDK
+Vendor: Qualcomm Technologies, Inc.
+Website: https://www.qualcomm.com/developer/software/qualcomm-ai-engine-direct-sdk
+Subject to Qualcomm Developer Network License Terms.
