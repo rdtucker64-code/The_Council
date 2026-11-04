@@ -154,6 +154,155 @@ fun DndCombatCard(
     }
 }
 
+data class CombatSessionGroup(
+    val sessionId: String,
+    val encounterLabel: String,
+    val rounds: Int,
+    val messages: List<ChatMessage>,
+    val isEnded: Boolean
+)
+
+sealed class DndChatItem {
+    data class SingleMessage(val message: ChatMessage) : DndChatItem()
+    data class CombatGroup(val sessionGroup: CombatSessionGroup) : DndChatItem()
+}
+
+fun groupDndMessages(messages: List<ChatMessage>, isDndMode: Boolean): List<DndChatItem> {
+    if (!isDndMode || messages.isEmpty()) {
+        return messages.map { DndChatItem.SingleMessage(it) }
+    }
+
+    val result = mutableListOf<DndChatItem>()
+    val currentCombatMsgs = mutableListOf<ChatMessage>()
+    var combatCounter = 1
+
+    for (m in messages) {
+        val isCombat = m.text.startsWith("[COMBAT]") || m.stats.contains("combat_session") || m.text.contains("[ENCOUNTER:")
+        if (isCombat) {
+            currentCombatMsgs.add(m)
+        } else {
+            if (currentCombatMsgs.isNotEmpty()) {
+                val group = CombatSessionGroup(
+                    sessionId = "session_$combatCounter",
+                    encounterLabel = "Encounter $combatCounter",
+                    rounds = maxOf(1, currentCombatMsgs.size / 2),
+                    messages = ArrayList(currentCombatMsgs),
+                    isEnded = true
+                )
+                result.add(DndChatItem.CombatGroup(group))
+                currentCombatMsgs.clear()
+                combatCounter++
+            }
+            result.add(DndChatItem.SingleMessage(m))
+        }
+    }
+
+    if (currentCombatMsgs.isNotEmpty()) {
+        val group = CombatSessionGroup(
+            sessionId = "session_$combatCounter",
+            encounterLabel = "Encounter $combatCounter",
+            rounds = maxOf(1, currentCombatMsgs.size / 2),
+            messages = ArrayList(currentCombatMsgs),
+            isEnded = false
+        )
+        result.add(DndChatItem.CombatGroup(group))
+    }
+
+    return result
+}
+
+@Composable
+fun CollapsibleCombatLogCard(
+    sessionGroup: CombatSessionGroup,
+    modifier: Modifier = Modifier
+) {
+    var isExpanded by rememberSaveable { mutableStateOf(false) }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            // Header: Clickable to expand/collapse
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { isExpanded = !isExpanded },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "⚔️ Combat Encounter: ${sessionGroup.encounterLabel}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    Text(
+                        text = if (sessionGroup.isEnded) "Resolved in ${sessionGroup.rounds} round(s) · ${sessionGroup.messages.size} combat log turns" else "Active · Round ${sessionGroup.rounds}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f)
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f))
+                ) {
+                    Text(
+                        text = if (isExpanded) "Collapse ▲" else "Expand ▼",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            // Expanded view: Scrollable log of combat turns
+            if (isExpanded) {
+                Spacer(Modifier.height(4.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.error.copy(alpha = 0.2f))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 280.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    sessionGroup.messages.forEach { m ->
+                        val isDm = !m.fromUser
+                        val rawText = m.text.removePrefix("[COMBAT]").trim()
+                        val narration = DmReplyParser.parse(rawText).narration
+
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isDm) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (narration.isNotBlank()) narration else rawText,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(8.dp),
+                                color = if (isDm) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun LootCard(
     loot: LootReward,

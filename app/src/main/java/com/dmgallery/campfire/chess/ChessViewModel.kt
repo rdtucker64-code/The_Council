@@ -265,8 +265,9 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         isLoadingBundledPuzzles = true
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                // Remove old broken p_* seed puzzles from earlier versions
+                // Remove old broken p_* seed puzzles and duplicate legacy blunder puzzles
                 chessDao.deleteLegacySeedPuzzles()
+                chessDao.deleteUnsolvedLegacyBlunderPuzzles()
 
                 val lichessCount = chessDao.getLichessPuzzleCount()
                 if (lichessCount < 1000 || forceReload) {
@@ -282,14 +283,15 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
                                 bundledLoadTarget = 15000
                                 bundledLoadProgress = 1
                             }
-                            val inputStream = res.openRawResource(rawId)
-                            val sequence = ChessTacticsTrainer.parseLichessCsvStream(inputStream)
-                            var loadedCount = 0
-                            sequence.chunked(2500).forEach { chunk ->
-                                chessDao.insertPuzzles(chunk)
-                                loadedCount += chunk.size
-                                withContext(Dispatchers.Main) {
-                                    bundledLoadProgress = loadedCount
+                            res.openRawResource(rawId).use { inputStream ->
+                                val sequence = ChessTacticsTrainer.parseLichessCsvStream(inputStream)
+                                var loadedCount = 0
+                                sequence.chunked(2500).forEach { chunk ->
+                                    chessDao.insertPuzzles(chunk)
+                                    loadedCount += chunk.size
+                                    withContext(Dispatchers.Main) {
+                                        bundledLoadProgress = loadedCount
+                                    }
                                 }
                             }
                             withContext(Dispatchers.Main) {
@@ -667,20 +669,26 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         val fenAfter = ChessRulesEngine.toFen(nextBoard)
 
         val record = MoveRecord(move, san, fenBefore, fenAfter)
+        val isReviewing = currentPly < moveHistory.size
         val newHistory = moveHistory + record
         moveHistory = newHistory
-        currentPly = newHistory.size
-        boardState = nextBoard
-        selectedSquare = null
-        legalMovesForSelected = emptyList()
-        currentHintUci = null
-        precalculatedHintUci = null
 
-        isGameOver = false
-        currentAnalysis = null
+        if (!isReviewing) {
+            currentPly = newHistory.size
+            boardState = nextBoard
+            selectedSquare = null
+            legalMovesForSelected = emptyList()
+            currentHintUci = null
+            precalculatedHintUci = null
 
-        updateStatus(nextBoard)
-        checkEndGameAndAutoSave(nextBoard)
+            isGameOver = false
+            currentAnalysis = null
+
+            updateStatus(nextBoard)
+            checkEndGameAndAutoSave(nextBoard)
+        } else {
+            statusMessage = "Engine played $san — return to present to view."
+        }
 
         if (!isGameOver) {
             triggerEngineMoveIfNeeded()
@@ -1135,6 +1143,18 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         selectedSquare = null
         legalMovesForSelected = emptyList()
         isFlipped = (state.userColor == ChessColor.BLACK)
+
+        val setupMove = state.setupMove
+        val history = mutableListOf<MoveRecord>()
+        if (setupMove != null) {
+            val baseBoard = state.initialBoardState ?: ChessRulesEngine.parseFen(puzzle.fen)
+            val san = ChessRulesEngine.moveToSan(baseBoard, setupMove)
+            val fenBefore = ChessRulesEngine.toFen(baseBoard)
+            val fenAfter = ChessRulesEngine.toFen(state.boardState)
+            history.add(MoveRecord(setupMove, san, fenBefore, fenAfter))
+        }
+        moveHistory = history
+        currentPly = history.size
     }
 
     private fun handleTacticsSquareClick(square: Square) {
@@ -1189,6 +1209,28 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         boardState = newState.boardState
         selectedSquare = null
         legalMovesForSelected = emptyList()
+
+        val setupMove = newState.setupMove
+        val fullSequence = if (setupMove != null) listOf(setupMove.uci) + newState.solutionMovesUci else newState.solutionMovesUci
+        val baseBoard = newState.initialBoardState ?: ChessRulesEngine.parseFen(newState.puzzle.fen)
+        val history = mutableListOf<MoveRecord>()
+        var currBoard = baseBoard
+        val playedCount = if (setupMove != null) 1 + newState.currentSolutionIndex else newState.currentSolutionIndex
+        val clampedCount = playedCount.coerceIn(0, fullSequence.size)
+        for (i in 0 until clampedCount) {
+            val uci = fullSequence[i]
+            val m = ChessRulesEngine.uciToMove(currBoard, uci)
+            if (m != null) {
+                val san = ChessRulesEngine.moveToSan(currBoard, m)
+                val fenBefore = ChessRulesEngine.toFen(currBoard)
+                val nextBoard = ChessRulesEngine.applyMove(currBoard, m)
+                val fenAfter = ChessRulesEngine.toFen(nextBoard)
+                history.add(MoveRecord(m, san, fenBefore, fenAfter))
+                currBoard = nextBoard
+            }
+        }
+        moveHistory = history
+        currentPly = history.size
 
         val shouldRecordSolved = newState.isSolved && !state.isSolved
         val shouldRecordFailed = newState.isFailed && !wasAlreadyFailed
@@ -1248,12 +1290,12 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         isCoachThinking = true
         coachExplanationText = ""
 
-        val prompt = "Puzzle Position (FEN): ${ChessRulesEngine.toFen(state.boardState)}\nSolution Moves (UCI): ${state.solutionMovesUci.joinToString(" ")}\nThemes: ${state.puzzle.themes}\nExplain in 2 to 3 sentences why this tactical sequence works."
+        val prompt = "Puzzle Position (FEN): ${ChessRulesEngine.toFen(state.boardState)}\nSolution Moves (UCI): ${state.solutionMovesUci.joinToString(" ")}\nThemes: ${state.puzzle.themes}\nExplain in 3 to 4 sentences why this tactical sequence works."
 
         coachJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 chatVm.askChessCoach(
-                    systemPrompt = ChessCoachPromptBuilder.SYSTEM_PROMPT,
+                    systemPrompt = ChessCoachPromptBuilder.PUZZLE_COACH_SYSTEM_PROMPT,
                     userPrompt = prompt,
                     onChunk = { chunk -> coachExplanationText += chunk }
                 )
@@ -1301,7 +1343,7 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         isCoachThinking = true
         coachExplanationText = ""
 
-        val systemPrompt = "You are an expert chess opening author and Chessable course creator. Break down the user's selected opening line move-by-move. For each move in the sequence, explain its tactical and positional purpose (what squares it controls, what pawn structures it creates, and the overarching strategic goal of the opening) in clear, concise bullet points, just like a high-quality chess opening book."
+        val systemPrompt = ChessCoachPromptBuilder.OPENING_COACH_SYSTEM_PROMPT
         val userPrompt = "Opening Name: ${opening.name} (ECO: ${opening.eco}, Color: ${opening.userColor})\nMove Sequence: ${opening.pgnMoves}\nProvide a move-by-move Chessable-style strategic breakdown."
 
         coachJob = viewModelScope.launch(Dispatchers.IO) {
@@ -1462,6 +1504,8 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var continuationPreviewBoard by mutableStateOf<BoardState?>(null)
         private set
+    var previewIsRefutation by mutableStateOf(false)
+        private set
 
     fun previewNextContinuationStep(startBoard: BoardState, uciMoves: List<String>) {
         if (uciMoves.isEmpty()) return
@@ -1479,7 +1523,17 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun previewRefutationStep(startBoard: BoardState, uciMoves: List<String>, stepIndex: Int) {
+        previewIsRefutation = true
+        previewContinuationStepInternal(startBoard, uciMoves, stepIndex)
+    }
+
     fun previewContinuationStep(startBoard: BoardState, uciMoves: List<String>, stepIndex: Int) {
+        previewIsRefutation = false
+        previewContinuationStepInternal(startBoard, uciMoves, stepIndex)
+    }
+
+    private fun previewContinuationStepInternal(startBoard: BoardState, uciMoves: List<String>, stepIndex: Int) {
         if (stepIndex < 0 || stepIndex >= uciMoves.size) {
             clearContinuationPreview()
             return
@@ -1507,6 +1561,7 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
     fun clearContinuationPreview() {
         continuationPreviewStep = null
         continuationPreviewBoard = null
+        previewIsRefutation = false
         val analysis = currentAnalysis
         if (analysis != null) {
             if (currentPly == 0) {
@@ -1531,11 +1586,27 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
             clearCoachMessage()
         }
         currentPly = clamped
-        val board = getBoardAtPly(clamped)
-        boardState = board
+
+        val activePuzzle = activePuzzleState
+        if (activePuzzle != null) {
+            val updatedTrainer = ChessTacticsTrainer.syncToPly(activePuzzle, clamped)
+            activePuzzleState = updatedTrainer
+            boardState = updatedTrainer.boardState
+        } else {
+            val activeOpening = activeOpeningState
+            if (activeOpening != null) {
+                val updatedTrainer = ChessOpeningsTrainer.syncToPly(activeOpening, clamped)
+                activeOpeningState = updatedTrainer
+                boardState = updatedTrainer.boardState
+            } else {
+                val board = getBoardAtPly(clamped)
+                boardState = board
+            }
+        }
+
         selectedSquare = null
         legalMovesForSelected = emptyList()
-        updateStatus(board)
+        updateStatus(boardState)
 
         // Sync eval bar scores if analysis is available
         val analysis = currentAnalysis
@@ -1587,9 +1658,10 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         val trimmed = input.trim()
         if (trimmed.isBlank()) return
 
+        val isFen = trimmed.split(Regex("\\s+")).let { it.size == 6 && it[0].contains('/') }
         viewModelScope.launch {
             try {
-                if (trimmed.startsWith("r") || trimmed.contains(" w ") || trimmed.contains(" b ")) {
+                if (isFen) {
                     val board = ChessRulesEngine.parseFen(trimmed)
                     boardState = board
                     moveHistory = emptyList()
@@ -1665,9 +1737,7 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         val hintEng = persistentHintEngine
         activeEngine = null
         persistentHintEngine = null
-        viewModelScope.launch(Dispatchers.IO) {
-            try { eng?.shutdown() } catch (_: Exception) {}
-            try { hintEng?.shutdown() } catch (_: Exception) {}
-        }
+        try { eng?.forceKill() } catch (_: Exception) {}
+        try { hintEng?.forceKill() } catch (_: Exception) {}
     }
 }

@@ -1,24 +1,18 @@
 package com.dmgallery.campfire
 
 object DmHistoryStripper {
+    private val SENTENCE_BOUNDARY_REGEX = Regex("(?<=[.!?])\\s+(?=[A-Z\"'])")
+
     fun stripMessage(text: String): String {
         return DmReplyParser.parse(text).narration
     }
 
     fun trimToSentences(text: String, count: Int): String {
         val clean = text.trim()
-        if (clean.isEmpty()) return ""
-        var found = 0
-        val sb = StringBuilder()
-        for (i in clean.indices) {
-            val ch = clean[i]
-            sb.append(ch)
-            if (ch == '.' || ch == '!' || ch == '?') {
-                found++
-                if (found >= count) break
-            }
-        }
-        return sb.toString().trim()
+        if (clean.isEmpty() || count <= 0) return ""
+        val parts = clean.split(SENTENCE_BOUNDARY_REGEX)
+        if (parts.size <= count) return clean
+        return parts.take(count).joinToString(" ").trim()
     }
 
     fun prepareHistory(messages: List<MessageEntity>, forSummarizer: Boolean = false): List<MessageEntity> {

@@ -19,10 +19,12 @@ data class ConditionRule(
     val grantsDisadvantageToAttacksVsTarget: Boolean = false,
     val causesDisadvantageOnChecks: Boolean = false,
     val causesDisadvantageOnSightPerception: Boolean = false,
+    val causesDisadvantageOnHearingChecks: Boolean = false,
     val causesDisadvantageOnDexSaves: Boolean = false,
     val autoFailsStrDexSaves: Boolean = false,
     val cannotAct: Boolean = false,
-    val meleeHitsAreCrits: Boolean = false
+    val meleeHitsAreCrits: Boolean = false,
+    val blocksMovement: Boolean = false
 )
 
 data class WeaponInfo(
@@ -108,9 +110,17 @@ object DndRules {
             grantsAdvantageToAttacksVsTarget = true,
             causesDisadvantageOnSightPerception = true
         ),
+        ConditionRule("charmed", "Can't attack charmer or target charmer with harmful abilities; charmer has advantage on social ability checks against target."
+        ),
+        ConditionRule("deafened", "Can't hear and automatically fails ability checks that require hearing.",
+            causesDisadvantageOnHearingChecks = true
+        ),
         ConditionRule("frightened", "Disadvantage on checks and attacks while source is visible.",
             grantsDisadvantageToAttacker = true,
             causesDisadvantageOnChecks = true
+        ),
+        ConditionRule("grappled", "Speed 0. No inherent penalty to attack rolls.",
+            blocksMovement = true
         ),
         ConditionRule("poisoned", "Disadvantage on attack rolls and ability checks.",
             grantsDisadvantageToAttacker = true,
@@ -119,10 +129,11 @@ object DndRules {
         ConditionRule("prone", "Disadvantage on attacks. Attacks vs you have advantage if melee, disadvantage if ranged.",
             grantsDisadvantageToAttacker = true
         ),
-        ConditionRule("restrained", "Disadvantage on attacks and DEX saves. Attacks vs you have advantage.",
+        ConditionRule("restrained", "Disadvantage on attacks and DEX saves. Attacks vs you have advantage. Speed 0.",
             grantsDisadvantageToAttacker = true,
             grantsAdvantageToAttacksVsTarget = true,
-            causesDisadvantageOnDexSaves = true
+            causesDisadvantageOnDexSaves = true,
+            blocksMovement = true
         ),
         ConditionRule("stunned", "Incapacitated, auto-fail STR/DEX saves. Attacks vs you have advantage.",
             autoFailsStrDexSaves = true,
@@ -134,6 +145,11 @@ object DndRules {
             cannotAct = true,
             grantsAdvantageToAttacksVsTarget = true,
             meleeHitsAreCrits = true
+        ),
+        ConditionRule("petrified", "Transformed to stone. Incapacitated, unaware, auto-fail STR/DEX saves. Attacks vs you have advantage.",
+            autoFailsStrDexSaves = true,
+            cannotAct = true,
+            grantsAdvantageToAttacksVsTarget = true
         ),
         ConditionRule("unconscious", "Incapacitated, auto-fail STR/DEX saves. Attacks vs you have advantage. Melee hits are crits.",
             autoFailsStrDexSaves = true,
@@ -327,6 +343,62 @@ object DndRules {
         return result
     }
 
+    fun casterSpellSlots(className: String, level: Int): List<Int> {
+        val c = CampaignAliasResolver.resolveClass(className).lowercase()
+        val lvl = level.coerceIn(1, 20)
+        return when {
+            c.contains("wizard") || c.contains("sorcerer") || c.contains("cleric") || c.contains("druid") || c.contains("bard") -> {
+                when {
+                    lvl == 1 -> listOf(2, 0, 0, 0, 0, 0, 0, 0, 0)
+                    lvl == 2 -> listOf(3, 0, 0, 0, 0, 0, 0, 0, 0)
+                    lvl == 3 -> listOf(4, 2, 0, 0, 0, 0, 0, 0, 0)
+                    lvl == 4 -> listOf(4, 3, 0, 0, 0, 0, 0, 0, 0)
+                    lvl == 5 -> listOf(4, 3, 2, 0, 0, 0, 0, 0, 0)
+                    lvl == 6 -> listOf(4, 3, 3, 0, 0, 0, 0, 0, 0)
+                    lvl == 7 -> listOf(4, 3, 3, 1, 0, 0, 0, 0, 0)
+                    lvl == 8 -> listOf(4, 3, 3, 2, 0, 0, 0, 0, 0)
+                    lvl == 9 -> listOf(4, 3, 3, 3, 1, 0, 0, 0, 0)
+                    lvl == 10 -> listOf(4, 3, 3, 3, 2, 0, 0, 0, 0)
+                    lvl in 11..12 -> listOf(4, 3, 3, 3, 2, 1, 0, 0, 0)
+                    lvl in 13..14 -> listOf(4, 3, 3, 3, 2, 1, 1, 0, 0)
+                    lvl in 15..16 -> listOf(4, 3, 3, 3, 2, 1, 1, 1, 0)
+                    else -> listOf(4, 3, 3, 3, 2, 1, 1, 1, 1)
+                }
+            }
+            c.contains("paladin") || c.contains("ranger") -> {
+                when {
+                    lvl < 2 -> listOf(0, 0, 0, 0, 0, 0, 0, 0, 0)
+                    lvl == 2 -> listOf(2, 0, 0, 0, 0, 0, 0, 0, 0)
+                    lvl in 3..4 -> listOf(3, 0, 0, 0, 0, 0, 0, 0, 0)
+                    lvl in 5..6 -> listOf(4, 2, 0, 0, 0, 0, 0, 0, 0)
+                    lvl in 7..8 -> listOf(4, 3, 0, 0, 0, 0, 0, 0, 0)
+                    lvl in 9..10 -> listOf(4, 3, 2, 0, 0, 0, 0, 0, 0)
+                    lvl in 11..12 -> listOf(4, 3, 3, 0, 0, 0, 0, 0, 0)
+                    lvl in 13..14 -> listOf(4, 3, 3, 1, 0, 0, 0, 0, 0)
+                    lvl in 15..16 -> listOf(4, 3, 3, 2, 0, 0, 0, 0, 0)
+                    else -> listOf(4, 3, 3, 3, 0, 0, 0, 0, 0)
+                }
+            }
+            c.contains("warlock") -> {
+                val slotLvl = when {
+                    lvl >= 9 -> 5
+                    lvl >= 7 -> 4
+                    lvl >= 5 -> 3
+                    lvl >= 3 -> 2
+                    else -> 1
+                }
+                val count = when {
+                    lvl >= 17 -> 4
+                    lvl >= 11 -> 3
+                    lvl >= 2 -> 2
+                    else -> 1
+                }
+                List(9) { i -> if (i == slotLvl - 1) count else 0 }
+            }
+            else -> List(9) { 0 }
+        }
+    }
+
     fun featuresForClassAndLevel(clsName: String, level: Int): List<FeatureRule> {
         val c = CampaignAliasResolver.resolveClass(clsName).trim().lowercase()
         val features = mutableListOf<FeatureRule>()
@@ -373,6 +445,12 @@ object DndRules {
         }
 
         if (c.contains("paladin")) {
+            if (level >= 1) {
+                features.add(FeatureRule("Lay on Hands", "Paladin", 1, "Heal 5 HP per paladin level once per long rest.", isAutomated = true, usesMax = level, resetOn = "long"))
+            }
+            if (level >= 2) {
+                features.add(FeatureRule("Divine Smite", "Paladin", 2, "Expend a spell slot to deal +2d8 radiant damage on melee hit.", isAutomated = true))
+            }
             if (level >= 5) {
                 features.add(FeatureRule("Extra Attack", "Paladin", 5, "Two attacks per attack action.", isAutomated = true))
             }
@@ -381,6 +459,43 @@ object DndRules {
         if (c.contains("ranger")) {
             if (level >= 5) {
                 features.add(FeatureRule("Extra Attack", "Ranger", 5, "Two attacks per attack action.", isAutomated = true))
+            }
+        }
+
+        if (c.contains("cleric")) {
+            if (level >= 1) {
+                features.add(FeatureRule("Disciple of Life", "Cleric", 1, "Healing spells restore an additional 2 + spell level HP.", isAutomated = true))
+            }
+            if (level >= 2) {
+                features.add(FeatureRule("Channel Divinity: Preserve Life", "Cleric", 2, "Heal allies for 5 x level HP once per short rest.", isAutomated = true, usesMax = 1, resetOn = "short"))
+            }
+        }
+
+        if (c.contains("bard")) {
+            if (level >= 1) {
+                features.add(FeatureRule("Bardic Inspiration", "Bard", 1, "Grant inspiration die (1d6) once per short rest.", isAutomated = true, usesMax = 3, resetOn = "short"))
+            }
+        }
+
+        if (c.contains("druid")) {
+            if (level >= 2) {
+                features.add(FeatureRule("Wild Shape", "Druid", 2, "Transform into beast gaining temp HP (4 x level) twice per short rest.", isAutomated = true, usesMax = 2, resetOn = "short"))
+                features.add(FeatureRule("Natural Recovery", "Druid", 2, "Regain spell slots on short rest once per long rest.", isAutomated = true, usesMax = 1, resetOn = "long"))
+            }
+        }
+
+        if (c.contains("warlock")) {
+            if (level >= 1) {
+                features.add(FeatureRule("Hex", "Warlock", 1, "Deal +1d6 necrotic damage on hits.", isAutomated = true))
+            }
+            if (level >= 2) {
+                features.add(FeatureRule("Eldritch Invocations", "Warlock", 2, "Add CHA modifier to Eldritch Blast damage.", isAutomated = true))
+            }
+        }
+
+        if (c.contains("wizard")) {
+            if (level >= 1) {
+                features.add(FeatureRule("Arcane Recovery", "Wizard", 1, "Regain expended spell slots equal to half Wizard level once per long rest.", isAutomated = true, usesMax = 1, resetOn = "long"))
             }
         }
 

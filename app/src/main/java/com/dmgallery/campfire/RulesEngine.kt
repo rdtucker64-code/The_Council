@@ -31,29 +31,33 @@ object RulesEngine {
         val adv = mutableListOf<String>()
         val dis = mutableListOf<String>()
 
-        val atkCondNames = ctx.attackerConditions.map { it.name.lowercase() }
         val tgtCondNames = ctx.targetConditions.map { it.name.lowercase() }
         val labelLower = ctx.label.lowercase()
 
         // 1. Attacker Conditions
         if (ctx.rollType == RollType.ATTACK) {
-            if (atkCondNames.contains("poisoned")) dis.add("Attacker is poisoned")
-            if (atkCondNames.contains("frightened")) dis.add("Attacker is frightened")
-            if (atkCondNames.contains("restrained")) dis.add("Attacker is restrained")
-            if (atkCondNames.contains("prone")) dis.add("Attacker is prone")
-            if (atkCondNames.contains("invisible")) adv.add("Attacker is invisible")
-            if (atkCondNames.contains("hidden")) adv.add("Attacker is hidden")
+            ctx.attackerConditions.forEach { c ->
+                val rule = DndRules.findConditionRule(c.name)
+                if (rule != null) {
+                    if (rule.grantsDisadvantageToAttacker) dis.add("Attacker is ${rule.name}")
+                    if (rule.grantsAdvantageToAttacker) adv.add("Attacker is ${rule.name}")
+                }
+            }
 
             // Target Conditions vs Attack
             if (tgtCondNames.contains("prone")) {
                 if (ctx.isMelee) adv.add("Target is prone (melee)")
                 if (ctx.isRanged) dis.add("Target is prone (ranged)")
             }
-            if (tgtCondNames.any { it in setOf("restrained", "blinded", "stunned", "paralyzed", "unconscious") }) {
-                val found = tgtCondNames.first { it in setOf("restrained", "blinded", "stunned", "paralyzed", "unconscious") }
-                adv.add("Target is $found")
+            ctx.targetConditions.forEach { c ->
+                if (c.name.lowercase() != "prone") {
+                    val rule = DndRules.findConditionRule(c.name)
+                    if (rule != null) {
+                        if (rule.grantsAdvantageToAttacksVsTarget) adv.add("Target is ${rule.name}")
+                        if (rule.grantsDisadvantageToAttacksVsTarget) dis.add("Target is ${rule.name}")
+                    }
+                }
             }
-            if (tgtCondNames.contains("invisible")) dis.add("Target is invisible")
 
             if (ctx.isRanged && ctx.hasAdjacentEnemy) {
                 dis.add("Ranged attack with enemy in melee")
@@ -62,17 +66,31 @@ object RulesEngine {
 
         // 2. Ability Checks
         if (ctx.rollType == RollType.CHECK) {
-            if (atkCondNames.contains("poisoned")) dis.add("Poisoned")
-            if (atkCondNames.contains("frightened")) dis.add("Frightened")
-            if (atkCondNames.contains("blinded") && labelLower.contains("perception")) {
-                dis.add("Blinded (sight Perception)")
+            ctx.attackerConditions.forEach { c ->
+                val rule = DndRules.findConditionRule(c.name)
+                val cName = c.name.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+                if (rule != null) {
+                    if (rule.causesDisadvantageOnChecks) dis.add("$cName on checks")
+                    if (rule.causesDisadvantageOnSightPerception && labelLower.contains("perception")) {
+                        dis.add("$cName (sight Perception)")
+                    }
+                    if (rule.causesDisadvantageOnHearingChecks && labelLower.contains("perception")) {
+                        dis.add("$cName (hearing Perception)")
+                    }
+                }
             }
         }
 
         // 3. Saving Throws
         if (ctx.rollType == RollType.SAVE) {
-            if (atkCondNames.contains("restrained") && (labelLower.contains("dex") || labelLower.contains("dexterity"))) {
-                dis.add("Restrained (DEX save)")
+            ctx.attackerConditions.forEach { c ->
+                val rule = DndRules.findConditionRule(c.name)
+                val cName = c.name.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+                if (rule != null) {
+                    if (rule.causesDisadvantageOnDexSaves && (labelLower.contains("dex") || labelLower.contains("dexterity"))) {
+                        dis.add("$cName (DEX save)")
+                    }
+                }
             }
         }
 
@@ -94,21 +112,18 @@ object RulesEngine {
     }
 
     fun autoFailsSave(conditions: List<ActiveCondition>, saveLabel: String): Boolean {
-        val names = conditions.map { it.name.lowercase() }
         val labelLower = saveLabel.lowercase()
         val isStrOrDex = labelLower.contains("str") || labelLower.contains("strength") || labelLower.contains("dex") || labelLower.contains("dexterity")
-        return isStrOrDex && names.any { it in setOf("unconscious", "paralyzed", "stunned") }
+        return isStrOrDex && conditions.any { c -> DndRules.findConditionRule(c.name)?.autoFailsStrDexSaves == true }
     }
 
     fun cannotAct(conditions: List<ActiveCondition>): Boolean {
-        val names = conditions.map { it.name.lowercase() }
-        return names.any { it in setOf("incapacitated", "paralyzed", "stunned", "unconscious") }
+        return conditions.any { c -> DndRules.findConditionRule(c.name)?.cannotAct == true }
     }
 
     fun isAutoCrit(targetConditions: List<ActiveCondition>, isMelee: Boolean): Boolean {
         if (!isMelee) return false
-        val names = targetConditions.map { it.name.lowercase() }
-        return names.any { it in setOf("paralyzed", "unconscious") }
+        return targetConditions.any { c -> DndRules.findConditionRule(c.name)?.meleeHitsAreCrits == true }
     }
 
     fun passivePerception(sheet: CharacterSheet): Int {
@@ -131,6 +146,7 @@ object RulesEngine {
         mode: RollMode,
         isCrit: Boolean,
         hasDisadvantageSources: Boolean,
+        hasAllyAdjacent: Boolean = false,
         random: Random = Random.Default
     ): Pair<Int, String>? {
         val resolvedCls = CampaignAliasResolver.resolveClass(sheet.cls)
@@ -142,8 +158,8 @@ object RulesEngine {
                 weaponName.lowercase().contains("bow") || weaponName.lowercase().contains("rapier")
 
         if (!isFinesseOrRanged) return null
-        if (hasDisadvantageSources) return null
-        if (mode != RollMode.ADVANTAGE) return null
+        if (hasDisadvantageSources || mode == RollMode.DISADVANTAGE) return null
+        if (mode != RollMode.ADVANTAGE && !hasAllyAdjacent) return null
 
         val diceCountBase = (sheet.level + 1) / 2
         val diceCount = if (isCrit) diceCountBase * 2 else diceCountBase
@@ -200,8 +216,8 @@ object RulesEngine {
         val rollRes = RollEngine.roll(ResolvedRoll("Stealth", mod, RollSource.SHEET_SKILL), Difficulty.MEDIUM, RollMode.NORMAL, random)
 
         val highestEnemyPP = enemies.filter { !it.isDown }
-            .map { 10 + it.initMod }
-            .maxOrNull() ?: 11
+            .map { it.passivePerception }
+            .maxOrNull() ?: 10
 
         val success = rollRes.d20.total >= highestEnemyPP
         val msg = if (success) {

@@ -81,6 +81,42 @@ object ChessTacticsTagger {
             tags.add("LOST_VALUE_$materialLoss")
         }
 
+        // Detector D: Trapped Piece Detector
+        for (i in refutationPv.indices) {
+            val m = refutationPv[i]
+            val boardBeforeCapture = boardSequence[i]
+            val targetPiece = boardBeforeCapture.pieceAt(m.to)
+            if (targetPiece != null && targetPiece.color == moverColor && targetPiece.type != PieceType.KING) {
+                if (i > 0) {
+                    val pieceName = targetPiece.type.name.lowercase()
+                    val squareName = m.to.name
+                    tags.add("TRAPPED_PIECE:$pieceName:$squareName")
+
+                    val candidateSquares = mutableListOf<String>()
+                    val escapeSquares = mutableListOf<String>()
+                    for (f in 0..7) {
+                        for (r in 0..7) {
+                            val candidateSquare = Square(f, r)
+                            if (isPieceAttackingSquare(boardBeforeCapture, m.to, targetPiece, candidateSquare)) {
+                                val destPiece = boardBeforeCapture.pieceAt(candidateSquare)
+                                if (destPiece?.color != moverColor) {
+                                    candidateSquares.add(candidateSquare.name)
+                                    val isAttacked = ChessRulesEngine.isSquareAttacked(boardBeforeCapture, candidateSquare, opponentColor)
+                                    if (!isAttacked) {
+                                        escapeSquares.add(candidateSquare.name)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (escapeSquares.size <= 1 && candidateSquares.isNotEmpty()) {
+                        tags.add("TRAP_ESCAPES:${candidateSquares.joinToString(",")}")
+                    }
+                    break
+                }
+            }
+        }
+
         return tags
     }
 

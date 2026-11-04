@@ -27,7 +27,8 @@ data class Enemy(
     val rangedDamageExpr: String = "",
     val rangedRangeSpaces: Int = 0,
     val speedSpaces: Int = 6,
-    val bonusActionName: String = ""
+    val bonusActionName: String = "",
+    val passivePerception: Int = 10
 ) {
     val isDown: Boolean get() = hp <= 0
     val isBloodied: Boolean get() = hp > 0 && hp <= hpMax / 2
@@ -57,6 +58,7 @@ data class Enemy(
         put("rangedRangeSpaces", rangedRangeSpaces)
         put("speedSpaces", speedSpaces)
         put("bonusActionName", bonusActionName)
+        put("passivePerception", passivePerception)
     }
 
     companion object {
@@ -96,7 +98,8 @@ data class Enemy(
                 rangedDamageExpr = o.optString("rangedDamageExpr", tpl.rangedDamageExpr),
                 rangedRangeSpaces = o.optInt("rangedRangeSpaces", tpl.rangedRangeSpaces),
                 speedSpaces = o.optInt("speedSpaces", tpl.speedSpaces),
-                bonusActionName = o.optString("bonusActionName", tpl.bonusActionName)
+                bonusActionName = o.optString("bonusActionName", tpl.bonusActionName),
+                passivePerception = o.optInt("passivePerception", tpl.passivePerception)
             )
         }
     }
@@ -114,7 +117,8 @@ data class EnemyStats(
     val rangedRangeSpaces: Int = 0,
     val speedSpaces: Int = 6,
     val bonusActionName: String = "",
-    val initMod: Int = 1
+    val initMod: Int = 1,
+    val passivePerception: Int = 10
 )
 
 data class DamageRollResult(
@@ -276,6 +280,9 @@ object CombatEngine {
         val atkBonus = atkMatch?.groupValues?.get(2)?.toIntOrNull() ?: tpl.attackBonus
         val dmgExpr = atkMatch?.groupValues?.get(3)?.trim()?.ifBlank { null } ?: tpl.damageExpr
 
+        val ppMatch = Regex("(?:PP|Passive\\s*Perception)\\s*(\\d+)", RegexOption.IGNORE_CASE).find(statsText)
+        val passivePerception = ppMatch?.groupValues?.get(1)?.toIntOrNull() ?: tpl.passivePerception
+
         return if (parsedWeaponName != null && DndRules.isRangedWeapon(parsedWeaponName)) {
             val wInfo = DndRules.findWeaponInfo(parsedWeaponName)
             EnemyStats(
@@ -290,7 +297,8 @@ object CombatEngine {
                 rangedRangeSpaces = wInfo?.normalRangeSpaces ?: 12,
                 speedSpaces = tpl.speedSpaces,
                 bonusActionName = tpl.bonusActionName,
-                initMod = tpl.initMod
+                initMod = tpl.initMod,
+                passivePerception = passivePerception
             )
         } else {
             val meleeWeapon = parsedWeaponName ?: tpl.attackName
@@ -308,7 +316,8 @@ object CombatEngine {
                 rangedRangeSpaces = if (tpl.rangedAttackName.isNotBlank()) tpl.rangedRangeSpaces else if (hasThrown) (wInfo?.normalRangeSpaces ?: 4) else 0,
                 speedSpaces = tpl.speedSpaces,
                 bonusActionName = tpl.bonusActionName,
-                initMod = tpl.initMod
+                initMod = tpl.initMod,
+                passivePerception = passivePerception
             )
         }
     }
@@ -322,12 +331,15 @@ object CombatEngine {
         targetHp: Int,
         targetHpMax: Int,
         mode: RollMode = RollMode.NORMAL,
-        random: Random = Random.Default
+        random: Random = Random.Default,
+        targetConditions: List<ActiveCondition> = emptyList(),
+        isMelee: Boolean = true
     ): AttackResolution {
         val d20 = DiceRoller.rollD20(attackBonus, mode, random)
-        val isCrit = d20.kept == 20
+        val isNat20 = d20.kept == 20
         val isNat1 = d20.kept == 1
-        val isHit = if (isCrit) true else if (isNat1) false else (d20.total >= targetAc)
+        val isHit = if (isNat20) true else if (isNat1) false else (d20.total >= targetAc)
+        val isCrit = isNat20 || (isHit && RulesEngine.isAutoCrit(targetConditions, isMelee))
 
         val damageResult = if (isHit) {
             parseAndRollDamage(damageExpr, isCrit, random)

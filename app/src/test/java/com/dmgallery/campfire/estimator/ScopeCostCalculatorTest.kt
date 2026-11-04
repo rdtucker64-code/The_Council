@@ -475,4 +475,205 @@ class ScopeCostCalculatorTest {
         assertTrue("Must generate painter's caulk", result.lines.any { it.description.contains("caulk", ignoreCase = true) })
         assertTrue("Must generate trim paint", result.lines.any { it.description.contains("paint", ignoreCase = true) || it.description.contains("enamel", ignoreCase = true) })
     }
+
+    @Test
+    fun testDemoPhaseDoesNotBillNewLvpOrBaseboards() = runBlocking {
+        val workflow = ScopeWorkflow(
+            projectId = "p_demo",
+            projectName = "Demo Job",
+            brief = "Tear out 400 sqft lvp flooring and remove existing baseboards",
+            phases = listOf(
+                WorkflowPhase(
+                    id = Phases.DEMO,
+                    name = "Demolition",
+                    order = 1,
+                    isIncluded = true,
+                    items = listOf(
+                        ScopeTaskItem(
+                            phaseId = Phases.DEMO,
+                            description = "Tear out 400 sqft LVP flooring and remove baseboard trim",
+                            trade = "demo",
+                            qty = 400.0,
+                            unit = "sqft"
+                        )
+                    )
+                )
+            )
+        )
+
+        val result = ScopeCostCalculator.calculate(
+            projectId = "p_demo",
+            estimateId = "est_demo",
+            scope = workflow,
+            costBookDao = FakeCostBookDao()
+        )
+
+        val hasNewLvpCartons = result.lines.any { it.description.contains("Cartons", ignoreCase = true) || it.description.contains("Plank", ignoreCase = true) }
+        val hasNewMdfBaseboard = result.lines.any { it.description.contains("Primed MDF Baseboard", ignoreCase = true) }
+
+        assertFalse("Demo phase must NOT bill new LVP flooring cartons", hasNewLvpCartons)
+        assertFalse("Demo phase must NOT bill new MDF baseboard molding", hasNewMdfBaseboard)
+    }
+
+    @Test
+    fun testPhaseWideSalvagedBaseboardDoesNotBillNewMdfStockAndPreservesIncidentals() = runBlocking {
+        val workflow = ScopeWorkflow(
+            projectId = "p_salvage",
+            projectName = "Salvage Trim",
+            brief = "Reinstall baseboards in living room",
+            phases = listOf(
+                WorkflowPhase(
+                    id = Phases.FINISH_CARPENTRY,
+                    name = "Finish Carpentry",
+                    order = 1,
+                    isIncluded = true,
+                    items = listOf(
+                        ScopeTaskItem(
+                            phaseId = Phases.FINISH_CARPENTRY,
+                            description = "Measure, miter, and fit baseboard trim",
+                            trade = "carpenter",
+                            qty = 80.0,
+                            unit = "lf"
+                        ),
+                        ScopeTaskItem(
+                            phaseId = Phases.FINISH_CARPENTRY,
+                            description = "Reinstall baseboards with finish nails",
+                            trade = "carpenter",
+                            qty = 80.0,
+                            unit = "lf"
+                        )
+                    )
+                )
+            )
+        )
+
+        val result = ScopeCostCalculator.calculate(
+            projectId = "p_salvage",
+            estimateId = "est_salvage",
+            scope = workflow,
+            costBookDao = FakeCostBookDao()
+        )
+
+        val hasNewMdfBaseboard = result.lines.any { it.description.contains("Primed MDF Baseboard Trim Molding", ignoreCase = true) }
+        val hasPlaceholderLine = result.lines.any { it.description.contains("Fasteners & refinishing supplies for salvaged item", ignoreCase = true) }
+
+        assertFalse("Salvaged baseboards must NOT bill new MDF baseboard stock", hasNewMdfBaseboard)
+        assertFalse("Salvaged baseboards must NOT emit a redundant $0.00 placeholder line", hasPlaceholderLine)
+
+        val bradNails = result.lines.firstOrNull { it.description.contains("brad nails", ignoreCase = true) }
+        val caulk = result.lines.firstOrNull { it.description.contains("caulk", ignoreCase = true) }
+
+        assertNotNull("Must generate finish brad nails scaled to lf", bradNails)
+        assertNotNull("Must generate caulk scaled to lf", caulk)
+        assertTrue("Brad nails must be billable (> $0)", bradNails!!.materialTotal > 0.0)
+    }
+
+    @Test
+    fun testClientSuppliesMaterialsZeroesPrimaryBulkOnlyAndKeepsIncidentals() = runBlocking {
+        val workflow = ScopeWorkflow(
+            projectId = "p_client_mat",
+            projectName = "Client Supplied LVP",
+            brief = "Install LVP flooring",
+            phases = listOf(
+                WorkflowPhase(
+                    id = "flooring",
+                    name = "Flooring",
+                    order = 1,
+                    isIncluded = true,
+                    items = listOf(
+                        ScopeTaskItem(
+                            phaseId = "flooring",
+                            description = "Install luxury vinyl click-lock flooring planks (400 sq ft)",
+                            trade = "carpenter",
+                            qty = 400.0,
+                            unit = "sqft"
+                        )
+                    )
+                )
+            )
+        )
+
+        val answerEffects = AnswerEffects(
+            flags = mapOf("client_supplies_materials" to true)
+        )
+
+        val result = ScopeCostCalculator.calculate(
+            projectId = "p_client_mat",
+            estimateId = "est_client_mat",
+            scope = workflow,
+            costBookDao = FakeCostBookDao(),
+            answerEffects = answerEffects
+        )
+
+        val primaryBulk = result.lines.firstOrNull { it.unit != "HRS" && (it.description.contains("Flooring Cartons", ignoreCase = true) || it.description.contains("Luxury Vinyl", ignoreCase = true)) }
+        val underlayment = result.lines.firstOrNull { it.description.contains("underlayment", ignoreCase = true) }
+
+        assertNotNull("Primary LVP line must exist", primaryBulk)
+        assertEquals("Primary bulk material unit cost must be $0 when client supplied", 0.0, primaryBulk!!.materialUnitCost, 0.001)
+        assertTrue("Primary bulk line description must note client supplied", primaryBulk.description.contains("client supplied", ignoreCase = true))
+
+        assertNotNull("Contractor underlayment/incidental line must exist", underlayment)
+        assertTrue("Contractor underlayment/incidental must remain priced (> $0)", underlayment!!.materialUnitCost > 0.0)
+    }
+
+    @Test
+    fun testCostBookLookupRequiresMatchingUnitAndSkipsZeroPriceItems() = runBlocking {
+        val dao = FakeCostBookDao()
+        dao.upsert(
+            CostBookEntity(
+                key = "cb_lvp_carton",
+                canonicalName = "Luxury Vinyl Plank Flooring Cartons",
+                unit = "carton",
+                trade = "carpenter",
+                lastUnitCost = 58.00
+            )
+        )
+
+        val sqftMatch = ScopeCostCalculator.lookupCostBookPrice("Luxury Vinyl Plank Flooring", "sqft", dao)
+        val cartonMatch = ScopeCostCalculator.lookupCostBookPrice("Luxury Vinyl Plank Flooring", "carton", dao)
+        val zeroPriceSkip = ScopeCostCalculator.lookupCostBookPrice("Luxury Vinyl Plank Flooring (client supplied)", "carton", dao, materialUnitCost = 0.0)
+
+        assertNull("Cost book lookup must NOT match when unit basis differs (sqft vs carton)", sqftMatch)
+        assertEquals("Cost book lookup MUST match when unit matches (carton vs carton)", 58.00, cartonMatch!!, 0.001)
+        assertNull("Cost book lookup MUST skip zero-unitCost or client-supplied items", zeroPriceSkip)
+    }
+
+    @Test
+    fun testUpdateWithAnswersDisablesTransitionsAndUnderlaymentWhenRequested() {
+        val workflow = ScopeWorkflow(
+            projectId = "p_opt",
+            projectName = "Opt-Out Test",
+            brief = "Install LVP flooring",
+            phases = listOf(
+                WorkflowPhase(
+                    id = "flooring",
+                    name = "Flooring",
+                    order = 1,
+                    items = listOf(
+                        ScopeTaskItem(phaseId = "flooring", description = "Lay LVP flooring planks", qty = 400.0, unit = "sqft"),
+                        ScopeTaskItem(phaseId = "flooring", description = "Install underlayment roll", qty = 400.0, unit = "sqft"),
+                        ScopeTaskItem(phaseId = "flooring", description = "Install doorway transition strips", qty = 2.0, unit = "ea")
+                    )
+                )
+            )
+        )
+
+        val answerEffects = AnswerEffects(
+            flags = mapOf(
+                "no_transitions" to true,
+                "no_underlayment" to true
+            )
+        )
+
+        val updated = ScopeGenerator.updateWithAnswers(workflow, answerEffects)
+        val items = updated.phases[0].items
+
+        val mainPlank = items.first { it.description.contains("planks", ignoreCase = true) }
+        val underlaymentTask = items.first { it.description.contains("underlayment", ignoreCase = true) }
+        val transitionTask = items.first { it.description.contains("transition", ignoreCase = true) }
+
+        assertTrue("Main flooring task must remain included", mainPlank.isIncluded)
+        assertFalse("Underlayment task must be unchecked when no_underlayment is set", underlaymentTask.isIncluded)
+        assertFalse("Transition task must be unchecked when no_transitions is set", transitionTask.isIncluded)
+    }
 }

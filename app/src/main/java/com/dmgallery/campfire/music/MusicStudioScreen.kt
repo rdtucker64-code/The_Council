@@ -3,6 +3,7 @@ package com.dmgallery.campfire.music
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import com.dmgallery.campfire.ChatViewModel
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -40,6 +42,9 @@ fun MusicStudioScreen(
 
     var userPrompt by remember { mutableStateOf("") }
     var isComposing by remember { mutableStateOf(false) }
+    var usePresetBpm by remember { mutableStateOf(false) }
+    var presetBpmValue by remember { mutableFloatStateOf(120f) }
+    var presetsExpanded by remember { mutableStateOf(false) }
 
     val songsList = remember { mutableStateListOf<SavedSongItem>() }
 
@@ -99,7 +104,8 @@ fun MusicStudioScreen(
 
     fun applyPreset(style: String) {
         selectedPreset = style
-        val mml = MusicTools.getPresetMml(style)          // fresh variation every press
+        val targetBpm = if (usePresetBpm) presetBpmValue.roundToInt() else null
+        val mml = MusicTools.getPresetMml(style, targetBpm = targetBpm) // fresh variation every press
         val title = presetLabel(style) + " Preset"
         val existing = songsList.firstOrNull { it.source == "Preset" && it.title.equals(title, ignoreCase = true) }
         val songToPlay = if (existing != null) {
@@ -126,22 +132,22 @@ fun MusicStudioScreen(
         }
 
         isComposing = true
-        statusText = "AI is composing 16-bit MML notation for: '$prompt'..."
+        statusText = "AI is composing 16-bit music for: '$prompt'..."
         stopPlayback()
 
         scope.launch {
             try {
-                val generatedMml = vm.composeMusicFromPrompt(prompt)
-                if (generatedMml.isNotBlank()) {
+                val result = vm.composeMusicFromPrompt(prompt)
+                if (result.mml.isNotBlank()) {
                     val newSong = SavedSongItem(
-                        title = prompt,
-                        mmlCode = generatedMml,
+                        title = result.title,
+                        mmlCode = result.mml,
                         source = "AI Generated"
                     )
                     // Persistent addition to bottom of list and disk storage
                     songsList.add(newSong)
                     MusicStore.add(context, newSong)
-                    statusText = "AI composition finished! Saved to list."
+                    statusText = "Generated '${result.title}'! Saved to list."
                     playSong(newSong)
                     userPrompt = ""
                 } else {
@@ -246,25 +252,115 @@ fun MusicStudioScreen(
                 }
             }
 
-            // Presets Selector: scenes (what's happening) and genres (how it sounds)
-            Text("Scenes", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-            FlowRow(
+            // Presets Selector (collapsible tab)
+            Card(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                shape = RoundedCornerShape(0.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
             ) {
-                MusicComposer.sceneNames().forEach { key ->
-                    PresetButton(presetLabel(key), selectedPreset == key) { applyPreset(key) }
-                }
-            }
-            Text("Genres", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                MusicComposer.genreNames().forEach { key ->
-                    PresetButton(presetLabel(key), selectedPreset == key) { applyPreset(key) }
+                Column(
+                    modifier = Modifier.padding(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { presetsExpanded = !presetsExpanded },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Preset Styles", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            if (selectedPreset.isNotBlank()) {
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    "(${presetLabel(selectedPreset)})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        IconButton(onClick = { presetsExpanded = !presetsExpanded }) {
+                            Icon(
+                                imageVector = if (presetsExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                contentDescription = if (presetsExpanded) "Hide Presets" else "Show Presets"
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = presetsExpanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            // Preset Custom BPM Toggle and Slider
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(0.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = if (usePresetBpm) "Preset Tempo: ${presetBpmValue.roundToInt()} BPM" else "Preset Tempo: Style Default",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = if (usePresetBpm) "Custom" else "Auto",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                modifier = Modifier.padding(end = 4.dp)
+                                            )
+                                            Switch(
+                                                checked = usePresetBpm,
+                                                onCheckedChange = { usePresetBpm = it }
+                                            )
+                                        }
+                                    }
+                                    if (usePresetBpm) {
+                                        Slider(
+                                            value = presetBpmValue,
+                                            onValueChange = { presetBpmValue = it },
+                                            valueRange = 50f..220f,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            }
+
+                            Text("Scenes", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                MusicComposer.sceneNames().forEach { key ->
+                                    PresetButton(presetLabel(key), selectedPreset == key) { applyPreset(key) }
+                                }
+                            }
+                            Text("Genres", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                MusicComposer.genreNames().forEach { key ->
+                                    PresetButton(presetLabel(key), selectedPreset == key) { applyPreset(key) }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

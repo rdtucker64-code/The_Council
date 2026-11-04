@@ -119,11 +119,14 @@ data class CharacterSheet(
         val conMod = mod(2)
         val hpGain = (hitDie.avgRoll + conMod).coerceAtLeast(1)
         val newHpMax = hpMax + hpGain
+        val newSlotsMax = DndRules.casterSpellSlots(cls, newLevel)
+        val finalSlotsMax = if (newSlotsMax.any { it > 0 }) newSlotsMax else slotsMax
         return copy(
             level = newLevel,
             hpMax = newHpMax,
             hp = (hp + hpGain).coerceAtMost(newHpMax),
-            hitDiceMax = newLevel
+            hitDiceMax = newLevel,
+            slotsMax = finalSlotsMax
         )
     }
 
@@ -154,6 +157,14 @@ data class CharacterSheet(
         if (i !in 0..8) return this
         val used = slotsUsed.toMutableList()
         used[i] = (used[i] + 1).coerceAtMost(slotsMax[i])
+        return copy(slotsUsed = used)
+    }
+
+    fun recoverSlot(level: Int): CharacterSheet {
+        val i = level - 1
+        if (i !in 0..8) return this
+        val used = slotsUsed.toMutableList()
+        used[i] = (used[i] - 1).coerceAtLeast(0)
         return copy(slotsUsed = used)
     }
 
@@ -278,13 +289,20 @@ data class CharacterSheet(
             )
         }
 
+        private val ITEM_PAREN_REGEX = Regex("^(.+?)\\s*\\((?:x)?(\\d+)\\)$")
+        private val ITEM_PREFIX_REGEX = Regex("^(\\d+)\\s*x?\\s+(.+)$")
+        private val NUM_REGEX = Regex("-?\\d+")
+        private val SKILL_PAIR_REGEX = Regex("([A-Za-z][A-Za-z ]*?)\\s*([+-]\\d+)")
+        private val ATTACK_PARSE_REGEX = Regex("^(.+?)\\s*([+-]\\d+)\\s*\\((.*)\\)\\s*$")
+        private val SPELL_PAREN_REGEX = Regex("^(.+?)\\s*\\((\\d)\\)")
+
         fun parseItem(text: String): ItemEntry? {
             val t = text.trim().trim('.', ' ')
             if (t.isEmpty() || t.equals("none", ignoreCase = true)) return null
-            Regex("^(.+?)\\s*\\((?:x)?(\\d+)\\)$").find(t)?.let {
+            ITEM_PAREN_REGEX.find(t)?.let {
                 return ItemEntry(it.groupValues[1].trim(), it.groupValues[2].toInt().coerceIn(1, 999))
             }
-            Regex("^(\\d+)\\s*x?\\s+(.+)$").find(t)?.let {
+            ITEM_PREFIX_REGEX.find(t)?.let {
                 return ItemEntry(it.groupValues[2].trim(), it.groupValues[1].toInt().coerceIn(1, 999))
             }
             return ItemEntry(t.take(40), 1)
@@ -292,7 +310,7 @@ data class CharacterSheet(
 
         /** f has lowercase keys: race, class, level, hp, ac, speed, abilities, skills, attacks, spells, spell slots, inventory/equipment, gold... */
         fun fromFields(name: String, f: Map<String, String>): CharacterSheet {
-            fun num(key: String, def: Int): Int = Regex("-?\\d+").find(f[key].orEmpty())?.value?.toIntOrNull() ?: def
+            fun num(key: String, def: Int): Int = NUM_REGEX.find(f[key].orEmpty())?.value?.toIntOrNull() ?: def
             fun parts(s: String?): List<String> =
                 s.orEmpty().split(';', ',', '\n').map { it.trim() }.filter { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
 
@@ -300,17 +318,18 @@ data class CharacterSheet(
                 Regex("$a\\s*[:=]?\\s*(\\d+)", RegexOption.IGNORE_CASE).find(f["abilities"].orEmpty())
                     ?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 30) ?: 10
             }
-            val skills = Regex("([A-Za-z][A-Za-z ]*?)\\s*([+-]\\d+)").findAll(f["skills"].orEmpty())
+            val skills = SKILL_PAIR_REGEX.findAll(f["skills"].orEmpty())
                 .map { SkillEntry(it.groupValues[1].trim(), it.groupValues[2].toInt()) }.toList()
             val lvl = num("level", 1).coerceIn(1, 20)
             val prof = 2 + (lvl - 1) / 4
             val strMod = Math.floorDiv(abilities[0] - 10, 2)
             val dexMod = Math.floorDiv(abilities[1] - 10, 2)
+            val clsName = f["class"].orEmpty()
 
             val attacks = f["attacks"].orEmpty().split(';', '\n').map { it.trim() }
                 .filter { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
                 .map { s ->
-                    val m = Regex("^(.+?)\\s*([+-]\\d+)\\s*\\((.*)\\)\\s*$").find(s)
+                    val m = ATTACK_PARSE_REGEX.find(s)
                     if (m != null) {
                         Attack(m.groupValues[1].trim(), m.groupValues[2].toInt(), m.groupValues[3].trim())
                     } else {
@@ -337,7 +356,7 @@ data class CharacterSheet(
                     }
                 }
             val spells = parts(f["spells"]).map { s ->
-                val m = Regex("^(.+?)\\s*\\((\\d)\\)").find(s)
+                val m = SPELL_PAREN_REGEX.find(s)
                 if (m != null) {
                     SpellEntry(m.groupValues[1].trim(), m.groupValues[2].toInt())
                 } else {
@@ -346,8 +365,12 @@ data class CharacterSheet(
                     SpellEntry(spName, spRule?.level ?: 1)
                 }
             }
-            val slots = MutableList(9) { 0 }
-            slots[0] = num("spell slots", 0).coerceIn(0, 9)
+            val defaultSlots = DndRules.casterSpellSlots(clsName, lvl)
+            val slots = defaultSlots.toMutableList()
+            val specifiedSlots = num("spell slots", -1)
+            if (specifiedSlots > 0 && slots[0] == 0) {
+                slots[0] = specifiedSlots.coerceIn(0, 9)
+            }
             val hpMax = num("hp", 10).coerceAtLeast(1)
 
             val rawSaves = f["saves"].orEmpty()
@@ -355,7 +378,6 @@ data class CharacterSheet(
                 val regex = Regex("\\b${abbrev}\\b", RegexOption.IGNORE_CASE)
                 regex.containsMatchIn(rawSaves)
             }
-            val clsName = f["class"].orEmpty()
             val saveProfs = if (parsedSaves.isNotEmpty()) parsedSaves else classDefaultSaves(clsName)
 
             return CharacterSheet(

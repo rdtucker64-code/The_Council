@@ -25,6 +25,43 @@ data class TurnEconomy(
 ) {
     val actionAvailable: Boolean get() = !actionUsed || extraActions > 0 || attacksLeft > 0
     val canStartAction: Boolean get() = !actionUsed || extraActions > 0
+
+    fun toJson(): org.json.JSONObject = org.json.JSONObject().apply {
+        put("actionUsed", actionUsed)
+        put("bonusUsed", bonusUsed)
+        put("reactionUsed", reactionUsed)
+        put("attacksLeft", attacksLeft)
+        put("extraActions", extraActions)
+        put("dodging", dodging)
+        put("dashed", dashed)
+        put("disengaged", disengaged)
+        put("sneakUsed", sneakUsed)
+        put("readiedReaction", readiedReaction)
+        put("acBonus", acBonus)
+        put("movementLeft", movementLeft)
+        put("movementMax", movementMax)
+    }
+
+    companion object {
+        fun fromJson(o: org.json.JSONObject?): TurnEconomy {
+            if (o == null) return TurnEconomy()
+            return TurnEconomy(
+                actionUsed = o.optBoolean("actionUsed", false),
+                bonusUsed = o.optBoolean("bonusUsed", false),
+                reactionUsed = o.optBoolean("reactionUsed", false),
+                attacksLeft = o.optInt("attacksLeft", 0),
+                extraActions = o.optInt("extraActions", 0),
+                dodging = o.optBoolean("dodging", false),
+                dashed = o.optBoolean("dashed", false),
+                disengaged = o.optBoolean("disengaged", false),
+                sneakUsed = o.optBoolean("sneakUsed", false),
+                readiedReaction = o.optString("readiedReaction", ""),
+                acBonus = o.optInt("acBonus", 0),
+                movementLeft = o.optInt("movementLeft", 6),
+                movementMax = o.optInt("movementMax", 6)
+            )
+        }
+    }
 }
 
 data class TurnState(
@@ -35,6 +72,36 @@ data class TurnState(
 ) {
     fun note(ui: String, dm: String = ""): TurnState =
         copy(log = log + ui, dmPieces = if (dm.isBlank()) dmPieces else dmPieces + dm)
+
+    fun toJson(): org.json.JSONObject = org.json.JSONObject().apply {
+        put("economy", economy.toJson())
+        put("allies", org.json.JSONArray(allies.map { it.toJson() }))
+        put("log", org.json.JSONArray(log.takeLast(20)))
+        put("dmPieces", org.json.JSONArray(dmPieces.takeLast(20)))
+    }
+
+    companion object {
+        fun fromJson(o: org.json.JSONObject?): TurnState {
+            if (o == null) return TurnState()
+            val econ = TurnEconomy.fromJson(o.optJSONObject("economy"))
+            val alliesList = o.optJSONArray("allies")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { Enemy.fromJson(it) } }
+            } ?: emptyList()
+            val logList = o.optJSONArray("log")?.let { arr ->
+                (0 until arr.length()).map { arr.optString(it) }
+            } ?: emptyList()
+            val dmPiecesList = o.optJSONArray("dmPieces")?.let { arr ->
+                (0 until arr.length()).map { arr.optString(it) }
+            } ?: emptyList()
+
+            return TurnState(
+                economy = econ,
+                allies = alliesList,
+                log = logList,
+                dmPieces = dmPiecesList
+            )
+        }
+    }
 }
 
 data class TurnOutcome(
@@ -72,6 +139,16 @@ object CombatTurns {
     private fun Ctx.say(ui: String, dm: String = "") { turn = turn.note(ui, dm) }
 
     // ------------------------------------------------------------------ helpers
+    fun enemySaveModifier(enemy: Enemy, saveAbility: String): Int {
+        val ab = saveAbility.lowercase()
+        return when {
+            ab.contains("dex") -> enemy.initMod
+            ab.contains("str") || ab.contains("con") -> (enemy.hpMax / 10).coerceIn(0, 5)
+            ab.contains("wis") || ab.contains("int") || ab.contains("cha") -> 1
+            else -> enemy.initMod
+        }
+    }
+
     fun damageTypeOf(expr: String): String =
         DAMAGE_TYPES.firstOrNull { expr.contains(it, ignoreCase = true) } ?: ""
 
@@ -165,7 +242,10 @@ object CombatTurns {
         var t = turn.copy(
             economy = TurnEconomy(
                 movementLeft = baseMoveSpaces,
-                movementMax = baseMoveSpaces
+                movementMax = baseMoveSpaces,
+                acBonus = 0,
+                reactionUsed = false,
+                readiedReaction = ""
             )
         )
         if (s.isRaging) {
@@ -350,7 +430,9 @@ object CombatTurns {
 
         val r = CombatEngine.resolveAttack(
             sheet.name, target.label, attack.bonus, effectiveAc, attack.damage,
-            target.hp, target.hpMax, finalMode, random
+            target.hp, target.hpMax, finalMode, random,
+            targetConditions = target.activeConditions,
+            isMelee = !ranged
         )
         var s = sheet
         if (s.conditions.any { it.equals("hidden", ignoreCase = true) }) s = s.withoutCondition("hidden")
@@ -368,7 +450,10 @@ object CombatTurns {
         val extras = mutableListOf<String>()
         if (s.isRaging && !ranged) { dmg += 2; extras.add("rage +2") }
         if (!e.sneakUsed) {
-            val sneak = RulesEngine.calculateSneakAttack(s, attack.name, finalMode, r.isCrit, finalMode == RollMode.DISADVANTAGE, random)
+            val hasAllyAdjacent = turn.allies.any { !it.isDown && BattleMap.chebyshevDistance(it.x, it.y, target.x, target.y) <= 1 }
+            val sneak = RulesEngine.calculateSneakAttack(
+                s, attack.name, finalMode, r.isCrit, finalMode == RollMode.DISADVANTAGE, hasAllyAdjacent, random
+            )
             if (sneak != null) {
                 dmg += sneak.first
                 extras.add("sneak attack +${sneak.first}")
@@ -523,7 +608,8 @@ object CombatTurns {
                     dmg = r.damageResult?.total ?: 0
                     detail = "(${r.d20Result} vs AC ${target.ac}, ${dist * 5} ft)"
                 } else if (rule.isSave) {
-                    val save = random.nextInt(1, 21)
+                    val saveMod = enemySaveModifier(target, rule.saveAbility)
+                    val save = random.nextInt(1, 21) + saveMod
                     val saved = save >= dc
                     dmg = CombatEngine.parseAndRollDamage(dice, false, random).total
                     if (saved) {
@@ -614,7 +700,8 @@ object CombatTurns {
 
         val baseRoll = CombatEngine.parseAndRollDamage(dice, false, random).total
         for (foe in affected) {
-            val save = random.nextInt(1, 21)
+            val saveMod = enemySaveModifier(foe, rule?.saveAbility.orEmpty())
+            val save = random.nextInt(1, 21) + saveMod
             val saved = save >= dc
             val dmg = if (saved) {
                 if (spell.level >= 1) baseRoll / 2 else 0
@@ -670,6 +757,49 @@ object CombatTurns {
                 if (e.bonusUsed) return fail(combat, turn, sheet, "Bonus action already used.")
                 if (option !in listOf("Hide", "Dash", "Disengage")) return fail(combat, turn, sheet, "Choose Hide, Dash or Disengage.")
                 return applyStandard(option, e.copy(bonusUsed = true), combat, t, s, random)
+            }
+            "Lay on Hands" -> {
+                if (e.bonusUsed) return fail(combat, turn, sheet, "Bonus action already used.")
+                e = e.copy(bonusUsed = true)
+                val before = s.hp
+                s = s.withHpChange((s.level * 5).coerceAtLeast(5))
+                t = t.note("💚 Lay on Hands heals ${s.hp - before} HP.", "Healing warmth flows through you.")
+            }
+            "Divine Smite" -> {
+                if (s.slotsMax.getOrElse(0) { 0 } - s.slotsUsed.getOrElse(0) { 0 } <= 0) return fail(combat, turn, sheet, "No 1st-level spell slots left for Divine Smite.")
+                s = s.useSlot(1)
+                t = t.note("✨ Divine Smite readied (+2d8 radiant damage on next hit).", "Your weapon gleams with holy energy.")
+            }
+            "Channel Divinity: Preserve Life" -> {
+                if (e.bonusUsed) return fail(combat, turn, sheet, "Bonus action already used.")
+                e = e.copy(bonusUsed = true)
+                val before = s.hp
+                s = s.withHpChange((s.level * 5).coerceAtLeast(5))
+                t = t.note("✨ Preserve Life restores ${s.hp - before} HP.", "Divine energy heals your wounds.")
+            }
+            "Bardic Inspiration" -> {
+                if (e.bonusUsed) return fail(combat, turn, sheet, "Bonus action already used.")
+                e = e.copy(bonusUsed = true)
+                t = t.note("🎵 Bardic Inspiration (+1d6 to next attack or save).", "An inspiring melody fills the air.")
+            }
+            "Wild Shape" -> {
+                if (e.bonusUsed) return fail(combat, turn, sheet, "Bonus action already used.")
+                e = e.copy(bonusUsed = true)
+                val tempHp = s.level * 4
+                s = s.copy(tempHp = maxOf(s.tempHp, tempHp))
+                t = t.note("🐻 Wild Shape (+${tempHp} temp HP).", "You assume a beast shape.")
+            }
+            "Natural Recovery", "Arcane Recovery" -> {
+                s = s.recoverSlot(1)
+                t = t.note("🔮 $featureName restores 1st level spell slot.", "Arcane energies replenish your magic.")
+            }
+            "Hex" -> {
+                if (e.bonusUsed) return fail(combat, turn, sheet, "Bonus action already used.")
+                e = e.copy(bonusUsed = true)
+                t = t.note("👁️ Hex (+1d6 necrotic damage on hits).", "You place a curse on the target.")
+            }
+            "Eldritch Invocations" -> {
+                t = t.note("⚡ Agonizing Blast (+CHA mod to Eldritch Blast).", "Your Eldritch Blast crackles with force.")
             }
             else -> return fail(combat, turn, sheet, "$featureName is passive or not automated.")
         }

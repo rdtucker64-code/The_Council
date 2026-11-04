@@ -9,10 +9,18 @@ object ChessCoachPromptBuilder {
     const val SYSTEM_PROMPT = """You are an expert chess coach explaining move evaluations and blunders to the player in clear, conversational English. You receive a JSON payload containing the exact facts of the position and move.
 STRICT RULES:
 1. Address the player directly ("You played...", "Your move...").
-2. Write 2-3 concise sentences.
-3. Explain why the played move was inaccurate or blundered based on the 'tactical_tags' (e.g. hanging pieces, fork threats, king exposure, or allowed mate).
-4. Explain how playing 'best_move' and following the 5-move continuation ('best_continuation_5_moves') solves the issue or improves the evaluation.
-5. DO NOT mention any board squares that are not explicitly provided in the JSON payload (in move_played_uci, best_move_uci, or continuation). Never invent board states."""
+2. For a BLUNDER, MISTAKE, or MISS: Write 3–5 sentences.
+   - Sentence 1: State what move was played and its tactical mechanism (e.g. "You played Nc7, which loses material to a trap" or "...which allows Black a mating attack").
+   - Sentence 2: Explicitly reference 'refutation_continuation_5_moves' if non-empty (e.g. "Black responds with [continuation], and your knight on a8 is trapped — its escape squares b6 and c7 are covered.").
+   - Sentence 3: Explain what you should have played ('best_move') and why.
+   - Sentences 4-5 (optional): Name the tactical pattern (fork, pin, trapped piece, back-rank) if present in 'tactical_tags'.
+3. For GOOD, EXCELLENT, or BEST moves: Write 1–2 concise sentences praising the move and strategic idea.
+4. When 'refutation_continuation_5_moves' is non-empty, cite the specific move sequence. If 'tactical_tags' contains TRAPPED_PIECE, explain why the piece has no escape squares.
+5. DO NOT mention any board squares that are not explicitly provided in the JSON payload. Never invent board states."""
+
+    const val PUZZLE_COACH_SYSTEM_PROMPT = """You are an expert chess tactics coach. Explain the key tactical motif and calculation steps of the puzzle in 3–4 concise sentences based on the FEN, user's side to move, solution line, and themes. Address the user directly in conversational English."""
+
+    const val OPENING_COACH_SYSTEM_PROMPT = """You are an expert chess opening author and Chessable course creator. Break down the user's selected opening line move-by-move. Explain tactical and positional purposes in clear, concise bullet points."""
 
     private val SQUARE_REGEX = Regex("\\b[a-h][1-8]\\b")
 
@@ -38,6 +46,8 @@ STRICT RULES:
             put("win_probability_lost", String.format(Locale.US, "%.2f", winProbLost))
             put("tactical_tags", JSONArray(ply.tacticalTags))
             put("best_continuation_5_moves", ply.bestPvSan.take(5).joinToString(" "))
+            put("refutation_continuation_5_moves", ply.refutationPvSan.take(5).joinToString(" "))
+            put("refutation_uci", ply.refutationPvUci.take(5).joinToString(" "))
             put("eval_current", String.format(Locale.US, "%+.1f", ply.evalAfterCp / 100f))
             put("eval_projected_5_moves", String.format(Locale.US, "%+.1f", ply.projectedEval5MovesCp / 100f))
         }
@@ -56,7 +66,7 @@ STRICT RULES:
             === USER QUESTION ===
             "$question"
 
-            Answer the user's question directly in 1 or 2 concise, plain English sentences based strictly on the JSON facts above.
+            Answer the user's question directly in 2 to 4 concise, plain English sentences based strictly on the JSON facts above.
         """.trimIndent()
     }
 
@@ -76,6 +86,21 @@ STRICT RULES:
             validSquares.addAll(extractSquaresFromUci(uci))
         }
 
+        for (tag in ply.tacticalTags) {
+            if (tag.startsWith("TRAPPED_PIECE:")) {
+                val parts = tag.split(":")
+                if (parts.size >= 3) {
+                    validSquares.add(parts[2].lowercase())
+                }
+            } else if (tag.startsWith("TRAP_ESCAPES:")) {
+                val squaresStr = tag.removePrefix("TRAP_ESCAPES:")
+                val squares = squaresStr.split(",")
+                for (s in squares) {
+                    if (s.isNotBlank()) validSquares.add(s.trim().lowercase())
+                }
+            }
+        }
+
         val invalidSquares = mentionedSquares.filter { it !in validSquares }
         if (invalidSquares.isNotEmpty()) {
             return getFallbackTemplate(ply)
@@ -88,6 +113,13 @@ STRICT RULES:
         val tags = ply.tacticalTags
         val best = ply.bestMoveSan
         return when {
+            tags.any { it.startsWith("TRAPPED_PIECE:") } -> {
+                val tag = tags.first { it.startsWith("TRAPPED_PIECE:") }
+                val parts = tag.split(":")
+                val piece = if (parts.size >= 2) parts[1] else "piece"
+                val square = if (parts.size >= 3) parts[2] else ""
+                "That move trapped your $piece on $square. Playing $best maintains square control and keeps your pieces safe."
+            }
             tags.any { it.startsWith("ALLOWS_MATE_IN_") } ->
                 "That move allowed a forced checkmate sequence. Instead, $best defends your king and keeps the game alive."
             tags.contains("HANGING_PIECE") || tags.contains("MATERIAL_LOST") ->

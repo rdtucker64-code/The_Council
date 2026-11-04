@@ -283,15 +283,15 @@ class RollEngineTest {
 
     @Test
     fun testNatural20BelowDcAndNatural1AboveDc() {
-        // Nat 20 with total below DC is FAIL, not a crit
+        // Nat 20 is automatic critical success regardless of modifier vs DC
         val nat20BelowDc = RollEngine.degreeFor(kept = 20, total = 12, dc = 15)
-        assertFalse(nat20BelowDc.first)
-        assertEquals(Degree.FAIL, nat20BelowDc.second)
+        assertTrue(nat20BelowDc.first)
+        assertEquals(Degree.CRITICAL_SUCCESS, nat20BelowDc.second)
 
-        // Nat 1 with total at or above DC is still a SUCCESS
+        // Nat 1 is automatic critical failure regardless of modifier vs DC
         val nat1AboveDc = RollEngine.degreeFor(kept = 1, total = 15, dc = 15)
-        assertTrue(nat1AboveDc.first)
-        assertEquals(Degree.SUCCESS, nat1AboveDc.second)
+        assertFalse(nat1AboveDc.first)
+        assertEquals(Degree.CRITICAL_FAIL, nat1AboveDc.second)
     }
 
     @Test

@@ -24,9 +24,16 @@ data class SynthNote(
     val duty: Float = 0.5f,           // pulse width for SQUARE
     val gate: Float = 1f,             // fraction of durationMs that actually sounds (articulation)
     val vibrato: Boolean = false,
-    val drums: List<DrumType> = emptyList()
+    val overdrive: Boolean = false,
+    val drums: List<DrumType> = emptyList(),
+    val chordFrequencies: List<Double> = emptyList(),
+    val instrument: Int = 0,
+    val filterCutoffHz: Double = 18000.0,
+    val lfoRateHz: Double = 0.0,
+    val slideSemitones: Double = 0.0
 ) {
-    val isRest: Boolean get() = frequencyHz <= 0.0 && drums.isEmpty()
+    val isRest: Boolean get() = frequencyHz <= 0.0 && chordFrequencies.isEmpty() && drums.isEmpty()
+    val allFrequencies: List<Double> get() = if (chordFrequencies.isNotEmpty()) chordFrequencies else if (frequencyHz > 0.0) listOf(frequencyHz) else emptyList()
 }
 
 data class MusicChannel(
@@ -41,7 +48,9 @@ data class MusicTrack(
     val title: String,
     val bpm: Int = 120,
     val channels: List<MusicChannel> = emptyList(),
-    val isLooping: Boolean = true
+    val isLooping: Boolean = true,
+    val swingPercent: Float = 0f,
+    val styleName: String = ""
 ) {
     val totalDurationMs: Long get() = channels.maxOfOrNull { chan -> chan.notes.sumOf { it.durationMs } } ?: 0L
 }

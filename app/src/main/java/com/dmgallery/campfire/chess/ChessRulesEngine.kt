@@ -1,5 +1,7 @@
 package com.dmgallery.campfire
 
+import android.util.Log
+
 enum class ChessColor {
     WHITE, BLACK;
     val opposite: ChessColor get() = if (this == WHITE) BLACK else WHITE
@@ -635,9 +637,16 @@ object ChessRulesEngine {
 
         // Strip headers
         var moveText = pgnText.replace(headerRegex, "")
-        // Strip comments {...} and (...)
+        // Strip comments {...}
         moveText = moveText.replace(Regex("\\{[^}]*\\}"), "")
-        moveText = moveText.replace(Regex("\\([^)]*\\)"), "")
+        // Strip NAG tokens e.g. $1, $14
+        moveText = moveText.replace(Regex("\\$\\d+"), " ")
+        // Recursively strip nested variations (...)
+        var prev: String
+        do {
+            prev = moveText
+            moveText = moveText.replace(Regex("\\([^()]*\\)"), "")
+        } while (moveText != prev)
         // Strip move numbers e.g. 1. 2. 1...
         moveText = moveText.replace(Regex("\\d+\\.+"), " ")
 
@@ -649,7 +658,11 @@ object ChessRulesEngine {
         val moveRecords = mutableListOf<MoveRecord>()
 
         for (token in tokens) {
-            val move = sanToMove(currentState, token) ?: break
+            val move = sanToMove(currentState, token)
+            if (move == null) {
+                Log.d("CampfireChess", "Unparsable PGN token: '$token' in FEN: '${toFen(currentState)}'")
+                break
+            }
             val san = moveToSan(currentState, move)
             val fenBefore = toFen(currentState)
             val nextState = applyMove(currentState, move)

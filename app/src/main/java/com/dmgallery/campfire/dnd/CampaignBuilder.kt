@@ -66,7 +66,8 @@ data class BuildPlan(
     val drive: String = "hidden answer",
     val clockUnit: String = "none",
     val tone: String = "serious",
-    val naming: String = "real-world"
+    val naming: String = "real-world",
+    val secretsCount: Int = 3
 ) {
     val knobs: CampaignKnobs
         get() = CampaignKnobs(
@@ -119,6 +120,7 @@ data class BuildPlan(
         put("archetype", archetype)
         put("scale", scale); put("shape", shape); put("drive", drive)
         put("clockUnit", clockUnit); put("tone", tone); put("naming", naming)
+        put("secretsCount", secretsCount)
     }
 
     companion object {
@@ -139,7 +141,8 @@ data class BuildPlan(
                 drive = o.optString("drive", "hidden answer"),
                 clockUnit = o.optString("clockUnit", "none"),
                 tone = o.optString("tone", "serious"),
-                naming = o.optString("naming", "real-world")
+                naming = o.optString("naming", "real-world"),
+                secretsCount = o.optInt("secretsCount", 3)
             )
     }
 }
@@ -337,7 +340,7 @@ object BuilderPrompts {
     fun npcs(p: BuildPlan): String {
         val form = "NPC: <name>\nRole: <job or relationship>\n" +
                 (if (p.factions) "Faction: <faction name or none>\n" else "") +
-                "Found at: <place name>\nPersonality: <how they act>\nMotivation: <what they want or fear right now>\n" +
+                "Found at: <place name>\nPersonality: <how they act>\nVoice: <their speaking tone and speech patterns>\nMotivation: <what they want or fear right now>\n" +
                 (if (p.isMystery) "Alibi: <what they claim they were doing>\n" else "") +
                 "Knows: <useful facts or operational info they share willingly>\n" +
                 "Stats: <short stat line, for example: Level 1 commoner, HP 6, AC 10, fists +1>\nDM only: <their real secret>"
@@ -392,7 +395,7 @@ object BuilderPrompts {
             "Next: <the first concrete step with at least 2 ways to approach it>\n\n" +
             "Keep every field to one or two sentences. Output only the blocks."
         } else {
-            "Then at least one block:\n" + questForm +
+            "Then 3 QUEST blocks (1 active Main Quest + 2 offered Side Quests tied to specific NPCs and places) like:\n" + questForm +
             "Keep every field to one or two sentences. Output only the blocks."
         }
 
@@ -612,10 +615,10 @@ class CampaignBuilder(
                 }
             }
 
-            // 2. Check secret cap (<= 3)
+            // 2. Check secret cap (<= plan.secretsCount)
             val secrets = blocks.filter { it.kind == "SECRET" && it.name.isNotBlank() }
-            if (secrets.size > 3) {
-                violations.add("Too many secrets (${secrets.size}); maximum allowed is 3.")
+            if (secrets.size > plan.secretsCount) {
+                violations.add("Too many secrets (${secrets.size}); maximum allowed is ${plan.secretsCount}.")
             }
 
             // 3. Check each secret is reachable by at least 2 clues
@@ -683,11 +686,11 @@ class CampaignBuilder(
                         } else if (key.isNotBlank() && value.isNotBlank()) {
                             // Strip the offending gate clause while keeping the field key valid
                             val cleanedVal = value
-                                .replace(Regex("\\bdemands\\b[^.;]*", RegexOption.IGNORE_CASE), "shares what they know")
+                                .replace(Regex("\\bdemands\\b[^.;]*", RegexOption.IGNORE_CASE), "insists on a trade or favor for")
                                 .replace(Regex("\\bonly if\\b[^.;]*", RegexOption.IGNORE_CASE), "through investigation or dialogue")
                                 .replace(Regex("\\bmust pass an? [a-z]*\\s*check\\b[^.;]*", RegexOption.IGNORE_CASE), "via search, talk, skill, or item")
                                 .replace(Regex("\\bwill only reveal\\b[^.;]*", RegexOption.IGNORE_CASE), "can be learned")
-                                .replace(Regex("\\brefuses to [a-z ]+ unless\\b[^.;]*", RegexOption.IGNORE_CASE), "cooperates when approached")
+                                .replace(Regex("\\brefuses to [a-z ]+ unless\\b[^.;]*", RegexOption.IGNORE_CASE), "drives a hard bargain before helping, though other routes exist")
                                 .replace(Regex("\\bonly way to\\b[^.;]*", RegexOption.IGNORE_CASE), "one way to")
                                 .replace(Regex("\\bcannot proceed unless\\b[^.;]*", RegexOption.IGNORE_CASE), "can proceed by multiple routes")
                                 .trim()
@@ -733,7 +736,7 @@ class CampaignBuilder(
                         kind = "CLUE",
                         name = "${secTitle} Lead ${matching.size + 1}",
                         body = listOf(
-                            "Clue: Evidence pointing toward $secTitle ($secTruth)",
+                            "Clue: Observable trace pointing toward $secTitle",
                             "Found at: $pickedLoc",
                             "Route: $pickedRoute",
                             "Points to: $secTitle"
@@ -1237,9 +1240,8 @@ class CampaignBuilder(
                 "PLACES:\n${digest(entries, "Locations", listOf("Description"))}"
         val rawBlocks = generate(BuilderPrompts.npcs(plan), prompt, DndConfig.WORLD_BUILD, "NPC", plan.cast)
         val deduped = deduplicateSurnames(rawBlocks, existingNames)
-        val cleaned = stripAndRepairStoryBlocks(deduped)
         clearTopics(kbId, "NPCs")
-        cleaned.take(9).forEach { b ->
+        deduped.take(9).forEach { b ->
             if (b.name.isNotBlank()) {
                 val m = fieldsOf(b)
                 if (plan.isEscapeOrSiege && !m.containsKey("Attitude")) {

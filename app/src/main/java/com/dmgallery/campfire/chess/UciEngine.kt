@@ -229,6 +229,16 @@ class UciEngine {
         }
     }
 
+    fun forceKill() {
+        try { process?.destroyForcibly() } catch (_: Exception) {}
+        try { writer?.close() } catch (_: Exception) {}
+        try { reader?.close() } catch (_: Exception) {}
+        writer = null
+        reader = null
+        process = null
+        isRunning = false
+    }
+
     private fun shutdownInternal() {
         try { sendLine("quit") } catch (_: Exception) {}
         try { writer?.close() } catch (_: Exception) {}

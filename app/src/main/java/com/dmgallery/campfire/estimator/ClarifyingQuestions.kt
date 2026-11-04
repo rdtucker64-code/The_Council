@@ -1171,6 +1171,13 @@ object QuestionEngine {
             val prompt = o.optString("prompt", "").trim()
             if (prompt.isEmpty()) continue
 
+            val pLower = prompt.lowercase()
+            if (pLower.contains("sheen") || pLower.contains("color") || pLower.contains("gloss") ||
+                pLower.contains("eggshell") || pLower.contains("shade") || pLower.contains("tint")
+            ) {
+                continue
+            }
+
             val id = o.optString("id", "").trim().ifBlank {
                 "qm_" + UUID.randomUUID().toString().take(8)
             }

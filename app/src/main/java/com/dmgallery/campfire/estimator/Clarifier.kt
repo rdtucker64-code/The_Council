@@ -222,6 +222,7 @@ class Clarifier(private val llm: LlmSession) {
               disposal, connectors/hardware, trim, paint on new surfaces,
               protection of existing finishes, inspection, access.
             - Never ask about a trade the brief already excludes.
+            - NEVER ask about paint sheen (flat, eggshell, satin, semi-gloss), paint color, stain color, plank color, or brand preferences unless it fundamentally changes the installation method or unit price.
             - Measurement questions are the exception, not the rule: at most two of them,
               and only when a rough number is genuinely needed to price the job.
 

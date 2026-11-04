@@ -194,21 +194,49 @@ object ScopeCostCalculator {
 
     data class MaterialSpec(val name: String, val unit: String, val qty: Double, val defaultPrice: Double)
 
-    fun resolveMaterialRequirement(item: ScopeTaskItem, phaseId: String): MaterialSpec {
+    fun resolveMaterialRequirement(
+        item: ScopeTaskItem,
+        phaseId: String,
+        contextBrief: String = "",
+        isPhaseSalvaged: Boolean = false
+    ): MaterialSpec {
         val desc = item.description.lowercase()
         val phase = phaseId.lowercase()
         val trade = item.trade.lowercase()
+        val contextLower = contextBrief.lowercase()
 
+        // 1. CLEANUP check
         if (phase == Phases.CLEANUP || phase.contains("cleanup") || desc.contains("cleanup") || desc.contains("sweep") || desc.contains("vacuum") || desc.contains("walkthrough")) {
             return MaterialSpec("Heavy-Duty 42-Gal. Contractor Trash Bags", "pack", 1.0, 33.17)
         }
 
-        val isSalvagedOrReused = desc.contains("salvage") || desc.contains("reinstall") || desc.contains("reuse") || desc.contains("keep") || desc.contains("existing") || desc.contains("repurpose") || desc.contains("reinstalled")
+        // 2. SITEPREP check
+        if (phase == Phases.SITEPREP || phase.contains("site_prep") || phase.contains("prep") || phase.contains("staging")) {
+            return if (desc.contains("runner") || desc.contains("protection")) {
+                MaterialSpec("Floor protection runner / Ram Board (100 ft roll)", "roll", 1.0, 38.00)
+            } else {
+                MaterialSpec("Poly dust barrier plastic & zipper kit", "lot", 1.0, 28.50)
+            }
+        }
+
+        // 3. DEMO check
+        if (phase == Phases.DEMO || phase.contains("demo") || desc.contains("demolish") || desc.contains("tear out") || desc.contains("remove")) {
+            return if (desc.contains("dumpster") || desc.contains("dump fee") || desc.contains("disposal")) {
+                MaterialSpec("Debris disposal and dump fee", "lot", 1.0, 150.00)
+            } else {
+                MaterialSpec("Heavy-Duty 42-Gal. Contractor Trash Bags", "pack", 1.0, 33.17)
+            }
+        }
+
+        // 4. SALVAGED / REUSED Check (task-level or phase-wide)
+        val isTaskSalvaged = desc.contains("salvage") || desc.contains("reinstall") || desc.contains("reuse") || desc.contains("keep") || desc.contains("existing") || desc.contains("repurpose") || desc.contains("reinstalled")
+        val isSalvagedOrReused = isTaskSalvaged || isPhaseSalvaged || contextLower.contains("reinstall baseboard") || contextLower.contains("salvage baseboard")
+
         if (isSalvagedOrReused && (phase.contains("floor") || desc.contains("floor") || phase == Phases.FINISH_CARPENTRY || desc.contains("baseboard") || desc.contains("trim"))) {
             if (desc.contains("paint") || desc.contains("enamel") || desc.contains("finish")) {
                 return MaterialSpec("1 Qt. Semi-Gloss Enamel Trim Paint", "can", 1.0, 24.50)
             }
-            return MaterialSpec("Fasteners & refinishing supplies for salvaged item", item.unit, 1.0, 0.0)
+            return MaterialSpec("", "", 0.0, 0.0)
         }
 
         return when {
@@ -309,23 +337,7 @@ object ScopeCostCalculator {
                 }
             }
 
-            // Site Prep
-            phase == Phases.SITEPREP || phase.contains("site_prep") || phase.contains("prep") || phase.contains("staging") -> {
-                if (desc.contains("runner") || desc.contains("protection")) {
-                    MaterialSpec("Floor protection runner / Ram Board (100 ft roll)", "roll", 1.0, 38.00)
-                } else {
-                    MaterialSpec("Poly dust barrier plastic & zipper kit", "lot", 1.0, 28.50)
-                }
-            }
 
-            // Demo
-            phase == Phases.DEMO || phase.contains("demo") || desc.contains("demolish") || desc.contains("tear out") -> {
-                if (desc.contains("dumpster") || desc.contains("dump fee") || desc.contains("disposal")) {
-                    MaterialSpec("Debris disposal and dump fee", "lot", 1.0, 150.00)
-                } else {
-                    MaterialSpec("Heavy-Duty 42-Gal. Contractor Trash Bags", "pack", 1.0, 33.17)
-                }
-            }
 
             // Framing / Structural Timber
             phase == Phases.FRAMING || phase.contains("framing") || phase.contains("structural") || phase.contains("timber") ||
@@ -435,28 +447,56 @@ object ScopeCostCalculator {
         }
     }
 
-    suspend fun lookupCostBookPrice(productName: String, unit: String, costBookDao: CostBookDao): Double? {
+    suspend fun lookupCostBookPrice(
+        productName: String,
+        unit: String,
+        costBookDao: CostBookDao,
+        materialUnitCost: Double = 1.0
+    ): Double? {
+        val d = productName.lowercase()
+        if (materialUnitCost == 0.0 ||
+            d.contains("client supplied") || d.contains("supplied by client") || d.contains("client-supplied") ||
+            d.contains("salvage") || d.contains("reinstall") || d.contains("reuse") || d.contains("keep existing")
+        ) {
+            return null
+        }
+
         val keywords = productName.lowercase()
             .split(Regex("""[^a-z0-9]+"""))
             .filter { it.length >= 4 }
 
         for (kw in keywords) {
             val hit = try { costBookDao.findByName(kw) } catch (_: Throwable) { null }
-            if (hit != null && hit.lastUnitCost > 0.0) {
+            if (hit != null && hit.lastUnitCost > 0.0 && hit.unit.equals(unit, ignoreCase = true)) {
                 return hit.lastUnitCost
             }
         }
         return null
     }
 
-    suspend fun isCostBookMatch(productName: String, costBookDao: CostBookDao): Boolean {
+    suspend fun isCostBookMatch(
+        productName: String,
+        unit: String,
+        costBookDao: CostBookDao,
+        materialUnitCost: Double = 1.0
+    ): Boolean {
+        val d = productName.lowercase()
+        if (materialUnitCost == 0.0 ||
+            d.contains("client supplied") || d.contains("supplied by client") || d.contains("client-supplied") ||
+            d.contains("salvage") || d.contains("reinstall") || d.contains("reuse") || d.contains("keep existing")
+        ) {
+            return false
+        }
+
         val keywords = productName.lowercase()
             .split(Regex("""[^a-z0-9]+"""))
             .filter { it.length >= 4 }
 
         for (kw in keywords) {
             val hit = try { costBookDao.findByName(kw) } catch (_: Throwable) { null }
-            if (hit != null && hit.lastUnitCost > 0.0) return true
+            if (hit != null && hit.lastUnitCost > 0.0 && hit.unit.equals(unit, ignoreCase = true)) {
+                return true
+            }
         }
         return false
     }

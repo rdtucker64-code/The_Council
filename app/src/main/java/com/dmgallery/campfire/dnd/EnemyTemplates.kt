@@ -14,7 +14,8 @@ data class EnemyTemplate(
     val rangedRangeSpaces: Int = 0,
     val speedSpaces: Int = 6,
     val bonusActionName: String = "",
-    val role: String = "minion"
+    val role: String = "minion",
+    val passivePerception: Int = 10
 )
 
 object EnemyTemplates {

@@ -90,4 +90,20 @@ class ChessRulesEngineTest {
         val exported = ChessRulesEngine.exportPgn(parsed.headers, parsed.moves)
         assertTrue(exported.contains("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6"))
     }
+
+    @Test
+    fun testPgnParsingNagsAndNestedVariations() {
+        val pgnWithNagsAndNested = """
+            [Event "NAG and Nested Test"]
+            1. d4 $1 d5 $14 (1... Nf6 (1... e6 2. c4) 2. c4) 2. c4 e6 3. Nc3 *
+        """.trimIndent()
+
+        val parsed = ChessRulesEngine.parsePgn(pgnWithNagsAndNested)
+        assertEquals(5, parsed.moves.size)
+        assertEquals("d4", parsed.moves[0].san)
+        assertEquals("d5", parsed.moves[1].san)
+        assertEquals("c4", parsed.moves[2].san)
+        assertEquals("e6", parsed.moves[3].san)
+        assertEquals("Nc3", parsed.moves[4].san)
+    }
 }

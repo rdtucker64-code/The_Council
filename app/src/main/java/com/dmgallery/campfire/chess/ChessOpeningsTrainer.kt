@@ -21,6 +21,41 @@ data class ActiveOpeningState(
 
 object ChessOpeningsTrainer {
 
+    fun syncToPly(state: ActiveOpeningState, ply: Int): ActiveOpeningState {
+        val clampedPly = ply.coerceIn(0, state.bookMoves.size)
+        var currBoard = ChessRulesEngine.initialBoard()
+        val history = mutableListOf<MoveRecord>()
+
+        for (i in 0 until clampedPly) {
+            val m = state.bookMoves[i]
+            val san = ChessRulesEngine.moveToSan(currBoard, m)
+            val fenBefore = ChessRulesEngine.toFen(currBoard)
+            val nextBoard = ChessRulesEngine.applyMove(currBoard, m)
+            val fenAfter = ChessRulesEngine.toFen(nextBoard)
+            history.add(MoveRecord(m, san, fenBefore, fenAfter))
+            currBoard = nextBoard
+        }
+
+        val isCompleted = clampedPly >= state.bookMoves.size
+        val isUserTurn = if (isCompleted) false else {
+            if (state.userColor == ChessColor.WHITE) (clampedPly % 2 == 0) else (clampedPly % 2 == 1)
+        }
+
+        val msg = when {
+            isCompleted -> "🎉 Opening Complete! Great job!"
+            else -> if (isUserTurn) "Your turn!" else "Opponent's turn..."
+        }
+
+        return state.copy(
+            boardState = currBoard,
+            moveHistory = history,
+            currentMoveIndex = clampedPly,
+            isCompleted = isCompleted,
+            isUserTurn = isUserTurn,
+            feedbackMessage = msg
+        )
+    }
+
     fun startOpeningDrill(opening: ChessOpeningEntity, mode: OpeningMode): ActiveOpeningState {
         val parsed = ChessRulesEngine.parsePgn(opening.pgnMoves)
         val bookMoves = parsed.moves.map { it.move }

@@ -10,26 +10,30 @@ data class ScribeBlock(
 )
 
 object NoteFormat {
+    private val ATTITUDE_SCORE_REGEX = Regex("\\(([+-]?\\d+)\\)")
+    private val FIELD_REGEX = Regex("^([A-Za-z][A-Za-z \\-_]{0,24}):\\s*(.*)$")
+    private val MARKDOWN_CODE_REGEX = Regex("```(?:json)?")
+
     private val KNOWN = listOf(
-        "Role", "Status", "Attitude", "Attitude change", "Personality", "Motivation", "Knows", "Stats",
+        "Role", "Status", "Attitude", "Attitude change", "Personality", "Voice", "Motivation", "Knows", "Stats",
         "DM only", "Points of interest", "Recent", "History", "Location", "Present", "Time", "Situation",
         "Goal", "Steps", "Routes", "Reward", "Deadline", "Giver", "Target place", "Found", "Next", "Notes",
         "From", "Relation", "To", "Secret", "Ended"
     )
     private val ORDER = listOf(
-        "Role", "Status", "Attitude", "Personality", "Motivation", "Knows", "Stats", "DM only", "Points of interest",
+        "Role", "Status", "Attitude", "Personality", "Voice", "Motivation", "Knows", "Stats", "DM only", "Points of interest",
         "Recent", "History", "Location", "Present", "Time", "Situation",
         "Goal", "Giver", "Target place", "Steps", "Routes", "Reward", "Deadline", "Found", "Next"
     )
     private val ALLOWED = mapOf(
-        "NPC" to setOf("Role", "Status", "Personality", "Motivation", "Knows", "Stats", "DM only", "Recent", "Attitude change"),
+        "NPC" to setOf("Role", "Status", "Personality", "Voice", "Motivation", "Knows", "Stats", "DM only", "Recent", "Attitude change"),
         "SCENE" to setOf("Location", "Present", "Time", "Situation"),
         "QUEST" to setOf("Status", "Goal", "Found", "Next"),
-        "PROPOSE" to setOf("Type", "type", "Summary", "summary", "Role", "Personality", "Motivation", "Stats", "Description", "Goal"),
+        "PROPOSE" to setOf("Type", "type", "Summary", "summary", "Role", "Personality", "Voice", "Motivation", "Stats", "Description", "Goal"),
         "LINK" to setOf("From", "Relation", "To", "Secret", "Ended")
     )
     val APPEND = setOf("Knows", "DM only", "Found")
-    val SET_ONCE = setOf("Stats", "Personality")
+    val SET_ONCE = setOf("Stats", "Personality", "Voice")
     private val EMPTY = setOf("none", "n/a", "na", "unchanged", "no change", "-", "nothing", "null", "unknown")
 
     fun allowedFor(kind: String): Set<String>? = ALLOWED[kind]
@@ -58,7 +62,7 @@ object NoteFormat {
     }
 
     fun attitudeScore(text: String?): Int =
-        Regex("\\(([+-]?\\d+)\\)").find(text ?: "")?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        ATTITUDE_SCORE_REGEX.find(text ?: "")?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
     fun attitudeText(score: Int): String {
         val s = score.coerceIn(-10, 10)
@@ -68,12 +72,11 @@ object NoteFormat {
     // ---- Reading and writing a note's labeled lines ----
     fun parseContent(content: String): LinkedHashMap<String, String> {
         val map = LinkedHashMap<String, String>()
-        val field = Regex("^([A-Za-z][A-Za-z \\-_]{0,24}):\\s*(.*)$")
         val loose = StringBuilder()
         for (line in content.lines()) {
             val t = line.trim()
             if (t.isEmpty()) continue
-            val m = field.find(t)
+            val m = FIELD_REGEX.find(t)
             if (m != null) {
                 val k = canonKey(m.groupValues[1])
                 val v = m.groupValues[2].trim()
@@ -145,11 +148,72 @@ object NoteFormat {
 
     // ---- Turning the scribe's text output into blocks ----
     fun parsePatch(raw: String): List<ScribeBlock> {
-        val sanitized = raw.replace(Regex("```(?:json)?"), "").replace("```", "").trim()
+        val sanitized = raw.replace(MARKDOWN_CODE_REGEX, "").replace("```", "").trim()
+        if (sanitized.isBlank()) return emptyList()
+
+        val blocks = mutableListOf<ScribeBlock>()
+
+        // Check if raw is a compact JSON object { "scene": ..., "hero": ..., "notes": [...] }
+        val isObject = sanitized.startsWith("{") || (sanitized.contains("{") && (!sanitized.contains("[") || sanitized.indexOf("{") < sanitized.indexOf("[")))
+        if (isObject) {
+            val root = try {
+                val startIdx = sanitized.indexOf('{')
+                val endIdx = sanitized.lastIndexOf('}')
+                if (startIdx >= 0 && endIdx > startIdx) {
+                    org.json.JSONObject(sanitized.substring(startIdx, endIdx + 1))
+                } else null
+            } catch (e: Exception) {
+                null
+            }
+            if (root != null) {
+                val sceneObj = root.optJSONObject("scene")
+                if (sceneObj != null) {
+                    val fieldsList = mutableListOf<Pair<String, String>>()
+                    if (sceneObj.has("location")) fieldsList.add("Location" to sceneObj.optString("location"))
+                    if (sceneObj.has("present")) fieldsList.add("Present" to sceneObj.optString("present"))
+                    if (sceneObj.has("time")) fieldsList.add("Time" to sceneObj.optString("time"))
+                    if (sceneObj.has("situation")) fieldsList.add("Situation" to sceneObj.optString("situation"))
+                    blocks.add(ScribeBlock("SCENE", "Current Scene", fieldsList))
+                }
+                val heroObj = root.optJSONObject("hero")
+                if (heroObj != null) {
+                    val fieldsList = mutableListOf<Pair<String, String>>()
+                    if (heroObj.has("hp_change")) fieldsList.add("HP change" to heroObj.optString("hp_change"))
+                    if (heroObj.has("gold_change")) fieldsList.add("Gold change" to heroObj.optString("gold_change"))
+                    if (heroObj.has("items_gained")) {
+                        val arr = heroObj.optJSONArray("items_gained")
+                        if (arr != null && arr.length() > 0) {
+                            fieldsList.add("Item gained" to arr.optString(0))
+                        }
+                    }
+                    blocks.add(ScribeBlock("PLAYER", "Hero", fieldsList))
+                }
+                val notesArr = root.optJSONArray("notes")
+                if (notesArr != null) {
+                    for (i in 0 until notesArr.length()) {
+                        val obj = notesArr.optJSONObject(i) ?: continue
+                        val kind = obj.optString("kind", "").uppercase()
+                        val id = obj.optString("id", "").trim()
+                        val name = obj.optString("name", "")
+                        val fieldsList = mutableListOf<Pair<String, String>>()
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            if (k == "kind" || k == "id" || k == "name") continue
+                            fieldsList.add(canonKey(k) to obj.optString(k, ""))
+                        }
+                        if (kind.isNotBlank()) {
+                            blocks.add(ScribeBlock(kind, name, fieldsList, id))
+                        }
+                    }
+                }
+                return blocks
+            }
+        }
+
         val cleanRaw = if (sanitized.contains("[")) "[" + sanitized.substringAfter("[").substringBeforeLast("]") + "]" else sanitized.trim()
         if (cleanRaw.isBlank() || cleanRaw == "[]" || !cleanRaw.startsWith("[")) return emptyList()
 
-        val blocks = mutableListOf<ScribeBlock>()
         val array = try {
             org.json.JSONArray(cleanRaw)
         } catch (e: Exception) {

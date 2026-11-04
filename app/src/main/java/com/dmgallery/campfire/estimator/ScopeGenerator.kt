@@ -276,6 +276,7 @@ object ScopeGenerator {
                Supported units: sqft, lf, ea, lot, hrs, sheet, roll, bag, gal.
             7. NO ITEMIZED MATERIALS OR PRICES IN SCOPE TASKS: Do NOT output dollar costs, prices, or itemized material counts/carton listings in scope tasks! Tasks must strictly describe craftsmanship actions, operational procedures, surface prep, installation techniques, fastening, and cleanup steps.
             8. Respect all client-stated requirements, materials, and exclusions.
+            9. NEVER ask about paint sheen (flat, eggshell, satin, semi-gloss), paint color, stain color, plank color, or brand preferences unless it fundamentally changes the installation method or unit price.
 
             OUTPUT FORMAT:
             PHASE: <phase_id> | <Phase Title>
@@ -333,19 +334,16 @@ object ScopeGenerator {
         )
 
         val parsed = parseModelOutput(projectId, projectName, brief, raw, takeoff, answerEffects) ?: return null
-        val gaps = parsed.gaps.toMutableList()
-        val explicitDuration = findExplicitDuration(brief)
-        val hasDuration = explicitDuration != null || TakeoffKeys.DURATION_DAYS in takeoff || TakeoffKeys.DURATION_DAYS in answerEffects.takeoff
+        val deterministicGaps = buildDeterministicGaps(brief, parsed.phases, inputs, answerEffects)
+        val detIds = deterministicGaps.map { it.id }.toSet()
+        val detTargetKeys = deterministicGaps.mapNotNull { it.targetKey }.toSet()
 
-        if (!hasDuration && gaps.none { it.id == "q_duration" }) {
-            val baselineDays = computeBaselineDays(parsed.phases)
-            gaps.add(0, makeDurationQuestion(baselineDays))
+        val filteredModelGaps = parsed.gaps.filterNot { mg ->
+            mg.id in detIds || (mg.targetKey != null && mg.targetKey in detTargetKeys)
         }
-        if (shouldCheckPermit(brief, parsed.phases) && answerEffects.flags["permit"] == null && answerEffects.flags["permit_off"] == null && gaps.none { it.id == "q_permit" }) {
-            val insertIdx = if (gaps.any { it.id == "q_duration" }) 1 else 0
-            gaps.add(insertIdx.coerceAtMost(gaps.size), makePermitQuestion())
-        }
-        return parsed.copy(gaps = gaps, phases = ensureMinimumScopeDetail(parsed.phases))
+
+        val finalGaps = (deterministicGaps + filteredModelGaps).distinctBy { it.id }
+        return parsed.copy(gaps = finalGaps, phases = ensureMinimumScopeDetail(parsed.phases))
     }
 
     fun parseModelOutput(
@@ -438,12 +436,17 @@ object ScopeGenerator {
                     if (prompt.isBlank() || (prompt.contains("<") && prompt.contains(">"))) {
                         return@forEach
                     }
+                    val pLower = prompt.lowercase()
+                    if (pLower.contains("sheen") || pLower.contains("color") || pLower.contains("gloss") ||
+                        pLower.contains("eggshell") || pLower.contains("shade") || pLower.contains("tint")
+                    ) {
+                        return@forEach
+                    }
                     if (help.contains("<") && help.contains(">")) {
                         help = ""
                     }
 
                     // Check if question asks about an unmentioned trade
-                    val pLower = prompt.lowercase()
                     val tradeInPrompt = when {
                         pLower.contains("electr") || pLower.contains("outlet") || pLower.contains("circuit") -> Phases.ELECTRICAL
                         pLower.contains("plumb") || pLower.contains("pipe") || pLower.contains("drain") -> Phases.PLUMBING
@@ -608,6 +611,246 @@ object ScopeGenerator {
     }
 
     // ─── Deterministic Universal Generator ───────────────────────────────────
+
+    fun buildDeterministicGaps(
+        brief: String,
+        phases: List<WorkflowPhase>,
+        inputs: TakeoffInputs,
+        answerEffects: AnswerEffects = AnswerEffects()
+    ): List<Question> {
+        val gaps = mutableListOf<Question>()
+        val lowerBrief = brief.lowercase()
+        val phaseIds = phases.map { it.id.lowercase() }.toSet()
+        val hasPhase = { id: String -> phaseIds.any { it.contains(id) } }
+
+        val sqftMatch = Regex("""(\d+(?:\.\d+)?)\s*(?:sq\s*ft|sqft|sf|square\s*feet)""", RegexOption.IGNORE_CASE).find(lowerBrief)
+        val extractedSqft = sqftMatch?.groupValues?.get(1)?.toDoubleOrNull()
+
+        // 1. Flooring Domain Questions
+        val isFlooring = lowerBrief.contains("floor") || lowerBrief.contains("lvp") ||
+            lowerBrief.contains("vinyl") || lowerBrief.contains("plank") ||
+            lowerBrief.contains("laminate") || lowerBrief.contains("hardwood") || hasPhase("floor")
+
+        if (isFlooring) {
+            val floorSqft = answerEffects.takeoff[TakeoffKeys.FLOOR_SQFT]
+                ?: inputs.v(TakeoffKeys.FLOOR_SQFT).takeIf { it > 0.0 }
+                ?: extractedSqft
+
+            if (floorSqft == null && answerEffects.raw["q_floor_sqft"] == null) {
+                gaps.add(
+                    Question(
+                        id = "q_floor_sqft",
+                        prompt = "What is the total floor area to cover (sq ft)?",
+                        help = "Needed to calculate flooring cartons, underlayment rolls, and labor hours.",
+                        kind = QuestionKind.MEASUREMENT,
+                        targetKey = TakeoffKeys.FLOOR_SQFT,
+                        emoji = "📐",
+                        options = listOf(
+                            QuestionOption("fl_250", "250 sq ft", numeric = 250.0),
+                            QuestionOption("fl_400", "400 sq ft", numeric = 400.0, isRecommended = true),
+                            QuestionOption("fl_600", "600 sq ft", numeric = 600.0),
+                            QuestionOption("fl_1000", "1,000 sq ft", numeric = 1000.0)
+                        )
+                    )
+                )
+            }
+
+            // Material Supplier Question
+            val supplierSpecified = lowerBrief.contains("client") || lowerBrief.contains("homeowner") ||
+                lowerBrief.contains("furnish") || lowerBrief.contains("contractor provide") ||
+                lowerBrief.contains("supplying") || lowerBrief.contains("supplied")
+            if (!supplierSpecified && answerEffects.flags["client_supplies_materials"] == null &&
+                answerEffects.flags["contractor_supplies_materials"] == null && answerEffects.raw["q_material_supplier"] == null
+            ) {
+                gaps.add(
+                    Question(
+                        id = "q_material_supplier",
+                        prompt = "Who supplies the primary materials (e.g. flooring, trim, lumber)?",
+                        help = "Determines whether primary materials are billed or client-supplied.",
+                        kind = QuestionKind.CHOICE,
+                        emoji = "📦",
+                        options = listOf(
+                            QuestionOption("mat_contractor", "Contractor supplies primary materials", isRecommended = true, implies = listOf("flag:contractor_supplies_materials=on")),
+                            QuestionOption("mat_client", "Client / Homeowner supplies primary materials", implies = listOf("flag:client_supplies_materials=on"))
+                        )
+                    )
+                )
+            }
+
+            // Doorway Transitions Question
+            if (answerEffects.flags["include_transitions"] == null && answerEffects.flags["no_transitions"] == null && answerEffects.raw["q_transitions"] == null) {
+                gaps.add(
+                    Question(
+                        id = "q_transitions",
+                        prompt = "Are doorway transition strips / threshold moldings needed?",
+                        help = "Includes transition T-moldings at doorways or room thresholds.",
+                        kind = QuestionKind.CHOICE,
+                        emoji = "🚪",
+                        options = listOf(
+                            QuestionOption("trans_yes", "Yes, include doorway transition strips", isRecommended = true, implies = listOf("flag:include_transitions=on")),
+                            QuestionOption("trans_no", "No transitions needed", implies = listOf("flag:no_transitions=on"))
+                        )
+                    )
+                )
+            }
+
+            // Underlayment Question
+            if (answerEffects.flags["include_underlayment"] == null && answerEffects.flags["no_underlayment"] == null && answerEffects.raw["q_underlayment"] == null) {
+                gaps.add(
+                    Question(
+                        id = "q_underlayment",
+                        prompt = "Does the flooring require a separate acoustic/vapor underlayment roll?",
+                        help = "Includes separate acoustic vapor barrier rolls if needed.",
+                        kind = QuestionKind.CHOICE,
+                        emoji = "📜",
+                        options = listOf(
+                            QuestionOption("und_yes", "Yes, separate underlayment required", isRecommended = true, implies = listOf("flag:include_underlayment=on")),
+                            QuestionOption("und_no", "No, pre-attached padding / not needed", implies = listOf("flag:no_underlayment=on"))
+                        )
+                    )
+                )
+            }
+        }
+
+        // 2. Demo & Disposal Questions
+        val hasDemoOrRemodel = lowerBrief.contains("demo") || lowerBrief.contains("tear out") ||
+            lowerBrief.contains("remove") || lowerBrief.contains("convert") || isFlooring ||
+            hasPhase("demo") || hasPhase("siteprep")
+        val dumpsterSpecified = lowerBrief.contains("dumpster") || lowerBrief.contains("haul") || lowerBrief.contains("myself")
+        if (hasDemoOrRemodel && !dumpsterSpecified &&
+            answerEffects.flags["no_dumpster"] == null && answerEffects.flags["dumpster_rental"] == null &&
+            answerEffects.flags["contractor_haul_off"] == null && answerEffects.raw["q_dumpster"] == null && answerEffects.raw["q_disposal"] == null
+        ) {
+            gaps.add(
+                Question(
+                    id = "q_dumpster",
+                    prompt = "How is tear-out debris being hauled away?",
+                    help = "Determines disposal fee, dumpster rental, or truck haul-off.",
+                    kind = QuestionKind.CHOICE,
+                    emoji = "🗑️",
+                    options = listOf(
+                        QuestionOption("dump_haul", "Contractor truck haul-off", isRecommended = true, implies = listOf("flag:contractor_haul_off=on")),
+                        QuestionOption("dump_yes", "Yes, include dumpster rental on site", implies = listOf("phase:demo", "flag:dumpster_rental=on")),
+                        QuestionOption("dump_no", "Homeowner / client disposal (no dumpster)", implies = listOf("flag:no_dumpster=on"))
+                    )
+                )
+            )
+        }
+
+        // 3. Fine Woodworking
+        val isWoodworking = lowerBrief.contains("woodworking") || lowerBrief.contains("milling") ||
+            lowerBrief.contains("chess") || lowerBrief.contains("furniture") || hasPhase("milling") || hasPhase("joinery")
+        if (isWoodworking && answerEffects.raw["q_wood_species"] == null) {
+            gaps.add(
+                Question(
+                    id = "q_wood_species",
+                    prompt = "Which hardwood species combo should be used?",
+                    help = "Determines hardwood lumber stock costs.",
+                    kind = QuestionKind.CHOICE,
+                    emoji = "🪵",
+                    options = listOf(
+                        QuestionOption("wood_wm", "Walnut & Hard Maple", isRecommended = true),
+                        QuestionOption("wood_cm", "Cherry & Hard Maple"),
+                        QuestionOption("wood_wo", "White Oak & Walnut")
+                    )
+                )
+            )
+        }
+
+        // 4. Drywall
+        val hasDrywall = lowerBrief.contains("drywall") || lowerBrief.contains("sheetrock") ||
+            lowerBrief.contains("patch") || lowerBrief.contains("greenboard") || lowerBrief.contains("backer board") || hasPhase("drywall")
+        if (hasDrywall) {
+            val clarifiedDrywallSqft = answerEffects.takeoff[TakeoffKeys.DRYWALL_SQFT]
+                ?: inputs.v(TakeoffKeys.DRYWALL_SQFT).takeIf { it > 0.0 }
+                ?: extractedSqft
+            if (clarifiedDrywallSqft == null && answerEffects.raw["q_drywall_sqft"] == null) {
+                gaps.add(
+                    Question(
+                        id = "q_drywall_sqft",
+                        prompt = "Wall area needing patch or new backer board (sq ft)?",
+                        help = "Used to estimate backer boards, screws, mesh tape, and waterproofing.",
+                        kind = QuestionKind.MEASUREMENT,
+                        targetKey = TakeoffKeys.DRYWALL_SQFT,
+                        emoji = "🧱",
+                        options = listOf(
+                            QuestionOption("dry_60", "60 sq ft (standard 3-wall alcove)", numeric = 60.0, isRecommended = true),
+                            QuestionOption("dry_100", "100 sq ft (large enclosure)", numeric = 100.0),
+                            QuestionOption("dry_160", "160 sq ft (room patch)", numeric = 160.0)
+                        )
+                    )
+                )
+            }
+        }
+
+        // 5. Fixtures
+        val hasFixtures = lowerBrief.contains("fixture") || lowerBrief.contains("shower") || lowerBrief.contains("tub") ||
+            lowerBrief.contains("vanity") || lowerBrief.contains("toilet") ||
+            Regex("""\bshower\s*stall\b""", RegexOption.IGNORE_CASE).containsMatchIn(lowerBrief) || hasPhase("fixtures")
+        if (hasFixtures) {
+            val supplierSpecified = lowerBrief.contains("client") || lowerBrief.contains("homeowner") ||
+                lowerBrief.contains("furnish") || lowerBrief.contains("contractor provide") ||
+                lowerBrief.contains("supplying") || lowerBrief.contains("supplied")
+            if (!supplierSpecified && answerEffects.flags["customer_supplied_fixtures"] == null &&
+                answerEffects.flags["contractor_supplies_fixtures"] == null && answerEffects.raw["q_fixtures_supply"] == null
+            ) {
+                gaps.add(
+                    Question(
+                        id = "q_fixtures_supply",
+                        prompt = "Who supplies the main fixture unit (e.g. fixtures / vanity / unit)?",
+                        help = "Determines whether fixture purchase cost is included in material total.",
+                        kind = QuestionKind.CHOICE,
+                        emoji = "🚿",
+                        options = listOf(
+                            QuestionOption("fix_contractor", "Contractor supplies fixture", isRecommended = true, implies = listOf("flag:contractor_supplies_fixtures=on")),
+                            QuestionOption("fix_customer_supplied", "Client / homeowner supplies fixture", implies = listOf("flag:customer_supplied_fixtures=on"))
+                        )
+                    )
+                )
+            }
+        }
+
+        // 6. Paint
+        val hasPaint = lowerBrief.contains("paint") || lowerBrief.contains("repaint") || lowerBrief.contains("stain") || hasPhase("paint")
+        if (hasPaint) {
+            val clarifiedPaintSqft = answerEffects.takeoff[TakeoffKeys.PAINT_SQFT]
+                ?: inputs.v(TakeoffKeys.PAINT_SQFT).takeIf { it > 0.0 }
+                ?: extractedSqft
+            if (clarifiedPaintSqft == null && answerEffects.raw["q_paint_sqft"] == null) {
+                gaps.add(
+                    Question(
+                        id = "q_paint_sqft",
+                        prompt = "Area to repaint (sq ft)?",
+                        help = "Determines primer and finish coat paint gallons and labor hours.",
+                        kind = QuestionKind.MEASUREMENT,
+                        targetKey = TakeoffKeys.PAINT_SQFT,
+                        emoji = "🎨",
+                        options = listOf(
+                            QuestionOption("paint_80", "80 sq ft (accent / touchup)", numeric = 80.0),
+                            QuestionOption("paint_180", "180 sq ft (average bathroom walls)", numeric = 180.0, isRecommended = true),
+                            QuestionOption("paint_350", "350 sq ft (large bathroom or room)", numeric = 350.0)
+                        )
+                    )
+                )
+            }
+        }
+
+        // 7. Duration & Permit
+        val explicitDuration = findExplicitDuration(brief)
+        val durationFromInputs = inputs.v(TakeoffKeys.DURATION_DAYS) ?: 0.0
+        val effectiveDuration = if (explicitDuration != null) explicitDuration else if (durationFromInputs > 0.0) durationFromInputs else null
+
+        if (effectiveDuration == null && TakeoffKeys.DURATION_DAYS !in answerEffects.takeoff && gaps.none { it.id == "q_duration" }) {
+            val baselineDays = computeBaselineDays(phases)
+            gaps.add(0, makeDurationQuestion(baselineDays))
+        }
+        if (shouldCheckPermit(brief, phases) && answerEffects.flags["permit"] == null && answerEffects.flags["permit_off"] == null && gaps.none { it.id == "q_permit" }) {
+            val insertIdx = if (gaps.any { it.id == "q_duration" }) 1 else 0
+            gaps.add(insertIdx.coerceAtMost(gaps.size), makePermitQuestion())
+        }
+
+        return gaps
+    }
 
     fun generateDeterministic(
         projectId: String,
@@ -1611,27 +1854,15 @@ object ScopeGenerator {
         )
 
         val filteredPhases = phases.filter { it.id !in answerEffects.excludePhases }
-
-        val explicitDuration = findExplicitDuration(brief)
-        val durationFromInputs = inputs?.v(TakeoffKeys.DURATION_DAYS) ?: 0.0
-        val effectiveDuration = if (explicitDuration != null) explicitDuration else if (durationFromInputs > 0.0) durationFromInputs else null
-
-        if (effectiveDuration == null &&
-            TakeoffKeys.DURATION_DAYS !in answerEffects.takeoff && gaps.none { it.id == "q_duration" }) {
-            val baselineDays = computeBaselineDays(filteredPhases)
-            gaps.add(0, makeDurationQuestion(baselineDays))
-        }
-        if (shouldCheckPermit(brief, filteredPhases) && answerEffects.flags["permit"] == null && answerEffects.flags["permit_off"] == null && gaps.none { it.id == "q_permit" }) {
-            val insertIdx = if (gaps.any { it.id == "q_duration" }) 1 else 0
-            gaps.add(insertIdx.coerceAtMost(gaps.size), makePermitQuestion())
-        }
+        val deterministicGaps = buildDeterministicGaps(brief, filteredPhases, inputs, answerEffects)
+        val finalGaps = (gaps + deterministicGaps).distinctBy { it.id }
 
         return ScopeWorkflow(
             projectId = projectId,
             projectName = projectName,
             brief = brief,
             phases = ensureMinimumScopeDetail(filteredPhases),
-            gaps = gaps
+            gaps = finalGaps
         )
     }
 
@@ -1841,12 +2072,26 @@ object ScopeGenerator {
             answerEffects.raw["q_fixtures_supply"]?.contains("client") == true
         val noDumpster = answerEffects.flags["no_dumpster"] == true ||
             answerEffects.raw["q_dumpster"] == "dump_no"
+        val noTransitions = answerEffects.flags["no_transitions"] == true ||
+            answerEffects.raw["q_transitions"] == "trans_no"
+        val noUnderlayment = answerEffects.flags["no_underlayment"] == true ||
+            answerEffects.raw["q_underlayment"] == "und_no"
 
         val updatedPhases = workflow.phases
             .filter { it.id !in answerEffects.excludePhases }
             .map { phase ->
             val updatedItems = phase.items.map { item ->
                 var updatedItem = item
+
+                // Check no transitions
+                if (noTransitions && (item.description.contains("transition", ignoreCase = true) || item.description.contains("threshold", ignoreCase = true))) {
+                    updatedItem = updatedItem.copy(isIncluded = false)
+                }
+
+                // Check no underlayment
+                if (noUnderlayment && (item.description.contains("underlayment", ignoreCase = true) || item.description.contains("vapor barrier", ignoreCase = true))) {
+                    updatedItem = updatedItem.copy(isIncluded = false)
+                }
 
                 // Check duration on site prep
                 if (durationDays != null && (phase.id == Phases.SITEPREP || item.description.contains("duration", ignoreCase = true) || item.notes.contains("duration", ignoreCase = true))) {

@@ -81,4 +81,63 @@ class ChessTrainersTest {
         assertFalse(nextState.isCompleted)
         assertEquals(2, nextState.currentMoveIndex)
     }
+
+    @Test
+    fun testPlyToTrainerStateMapping() {
+        // 1. Opening User-White
+        val cowWhite = ChessSeedData.SEED_OPENINGS.first { it.id == "cow_white" }
+        val openingWhiteState = ChessOpeningsTrainer.startOpeningDrill(cowWhite, OpeningMode.DRILL)
+        val whiteBookSize = openingWhiteState.bookMoves.size
+        for (ply in 0..whiteBookSize) {
+            val synced = ChessOpeningsTrainer.syncToPly(openingWhiteState, ply)
+            assertEquals(ply, synced.currentMoveIndex)
+            assertEquals(ply >= whiteBookSize, synced.isCompleted)
+            if (!synced.isCompleted) {
+                assertEquals(ply % 2 == 0, synced.isUserTurn)
+            }
+        }
+
+        // 2. Opening User-Black
+        val cowBlack = ChessSeedData.SEED_OPENINGS.first { it.id == "cow_black" }
+        val openingBlackState = ChessOpeningsTrainer.startOpeningDrill(cowBlack, OpeningMode.DRILL)
+        val blackBookSize = openingBlackState.bookMoves.size
+        for (ply in 0..blackBookSize) {
+            val synced = ChessOpeningsTrainer.syncToPly(openingBlackState, ply)
+            assertEquals(ply, synced.currentMoveIndex)
+            assertEquals(ply >= blackBookSize, synced.isCompleted)
+            if (!synced.isCompleted) {
+                assertEquals(ply % 2 == 1, synced.isUserTurn)
+            }
+        }
+
+        // 3. Puzzle Lichess setup move
+        val lichessPuzzle = ChessSeedData.SEED_PUZZLES.first { it.sourceGameId == null && it.solutionMovesUci.trim().split(Regex("\\s+")).size > 1 }
+        val puzzleSetupState = ChessTacticsTrainer.startPuzzle(lichessPuzzle)
+        val setupSolSize = puzzleSetupState.solutionMovesUci.size
+        val setupFullSize = setupSolSize + 1 // setup move is ply 1
+        for (ply in 0..setupFullSize) {
+            val synced = ChessTacticsTrainer.syncToPly(puzzleSetupState, ply)
+            val expectedSolIndex = (ply - 1).coerceIn(0, setupSolSize)
+            assertEquals(expectedSolIndex, synced.currentSolutionIndex)
+            assertEquals(expectedSolIndex >= setupSolSize, synced.isSolved)
+        }
+
+        // 4. Puzzle already user to move (blunder puzzle)
+        val blunderPuzzle = ChessPuzzleEntity(
+            id = "blunder_test",
+            fen = "6k1/5ppp/8/8/8/8/5PPP/1R4K1 w - - 0 1",
+            solutionMovesUci = "b1b8",
+            rating = 1200,
+            themes = "My Blunders, Mate in 1",
+            sourceGameId = "game_123"
+        )
+        val puzzleBlunderState = ChessTacticsTrainer.startPuzzle(blunderPuzzle)
+        val blunderSolSize = puzzleBlunderState.solutionMovesUci.size
+        for (ply in 0..blunderSolSize) {
+            val synced = ChessTacticsTrainer.syncToPly(puzzleBlunderState, ply)
+            val expectedSolIndex = ply.coerceIn(0, blunderSolSize)
+            assertEquals(expectedSolIndex, synced.currentSolutionIndex)
+            assertEquals(expectedSolIndex >= blunderSolSize, synced.isSolved)
+        }
+    }
 }

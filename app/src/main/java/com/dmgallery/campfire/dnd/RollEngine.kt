@@ -610,6 +610,16 @@ object ClueTracker {
     ): TrackedClue? {
         val localUnfound = unrevealedCluesAt(clues, currentLocation, presentNpcs)
         if (localUnfound.isEmpty()) return null
+        val targetLower = actionContext.lowercase()
+        if (targetLower.isNotBlank()) {
+            val poiMatch = localUnfound.firstOrNull { c ->
+                val titleLow = c.title.lowercase()
+                val textLow = c.text.lowercase()
+                val ptsLow = c.pointsTo.lowercase()
+                targetLower.contains(titleLow) || targetLower.contains(textLow) || targetLower.contains(ptsLow)
+            }
+            if (poiMatch != null) return poiMatch
+        }
         val prefRoute = preferredRouteForSkill(skill, actionContext)
         return localUnfound.firstOrNull { it.route.equals(prefRoute, ignoreCase = true) } ?: localUnfound.first()
     }
@@ -887,29 +897,60 @@ object RollEngine {
         return ResolvedRoll(trimmedReq, 0, RollSource.NONE)
     }
 
-    fun degreeFor(kept: Int, total: Int, dc: Int): Pair<Boolean, Degree> {
-        val success = total >= dc
-        if (kept == 20 && success) {
-            return true to Degree.CRITICAL_SUCCESS
-        }
-        if (kept == 1 && !success) {
-            return false to Degree.CRITICAL_FAIL
-        }
+    data class RollEval(
+        val success: Boolean,
+        val degree: Degree,
+        val tier: RollOutcomeTier
+    )
 
-        val degree = when {
-            success -> if (total - dc >= 5) Degree.SUCCESS_CLEAR else Degree.SUCCESS
-            else -> if (dc - total >= 5) Degree.FAIL_BADLY else Degree.FAIL
+    /**
+     * Single source of truth for d20 roll outcome evaluation:
+     * - Nat 20 = automatic success / critical success, regardless of modifier vs DC.
+     * - Nat 1 = automatic failure, regardless of modifier vs DC.
+     * - Otherwise success iff total >= DC; "clear success" iff total - DC >= 5; "near miss" iff missed by 1-3; otherwise plain failure.
+     */
+    fun evaluateRoll(kept: Int, total: Int, dc: Int): RollEval {
+        if (kept == 20) {
+            return RollEval(
+                success = true,
+                degree = Degree.CRITICAL_SUCCESS,
+                tier = RollOutcomeTier.CRIT_SUCCESS
+            )
         }
-        return success to degree
+        if (kept == 1) {
+            return RollEval(
+                success = false,
+                degree = Degree.CRITICAL_FAIL,
+                tier = RollOutcomeTier.NAT_1
+            )
+        }
+        val success = total >= dc
+        return if (success) {
+            val clear = (total - dc) >= 5
+            RollEval(
+                success = true,
+                degree = if (clear) Degree.SUCCESS_CLEAR else Degree.SUCCESS,
+                tier = RollOutcomeTier.SUCCESS
+            )
+        } else {
+            val diff = dc - total
+            val nearMiss = diff in 1..3
+            val badly = diff >= 5
+            RollEval(
+                success = false,
+                degree = if (badly) Degree.FAIL_BADLY else Degree.FAIL,
+                tier = if (nearMiss) RollOutcomeTier.NEAR_MISS else RollOutcomeTier.FAIL
+            )
+        }
+    }
+
+    fun degreeFor(kept: Int, total: Int, dc: Int): Pair<Boolean, Degree> {
+        val eval = evaluateRoll(kept, total, dc)
+        return eval.success to eval.degree
     }
 
     fun outcomeTierFor(kept: Int, total: Int, dc: Int): RollOutcomeTier {
-        val success = total >= dc
-        if (kept == 20 && success) return RollOutcomeTier.CRIT_SUCCESS
-        if (success) return RollOutcomeTier.SUCCESS
-        if (kept == 1) return RollOutcomeTier.NAT_1
-        if (dc - total in 1..3) return RollOutcomeTier.NEAR_MISS
-        return RollOutcomeTier.FAIL
+        return evaluateRoll(kept, total, dc).tier
     }
 
     fun roll(
@@ -921,9 +962,8 @@ object RollEngine {
         val d20 = DiceRoller.rollD20(resolved.modifier, mode, random)
         val dc = difficulty.dc()
         val total = d20.kept + resolved.modifier
-        val (success, degree) = degreeFor(d20.kept, total, dc)
-        val tier = outcomeTierFor(d20.kept, total, dc)
-        return RollResult(resolved, d20, difficulty, dc, success, degree, tier)
+        val eval = evaluateRoll(d20.kept, total, dc)
+        return RollResult(resolved, d20, difficulty, dc, eval.success, eval.degree, eval.tier)
     }
 
     fun dmMessage(r: RollResult, actionContext: String = ""): String {
@@ -1034,6 +1074,7 @@ object RollEngine {
 object AttackDetector {
     private val ATTACK_VERBS = Regex("\\b(attack|shoot|stab|strike|hit|fire at|slash|punch|bash)\\b", RegexOption.IGNORE_CASE)
     private val NEGATIVE_VERBS = Regex("\\b(threaten|draw on|draws on|threatens)\\b", RegexOption.IGNORE_CASE)
+    private val ENVIRONMENTAL_TARGETS = Regex("\\b(door|lock|chest|gate|rope|wall|crate|barrel|box|window|barricade|chain|fence|rock|boulder)\\b", RegexOption.IGNORE_CASE)
 
     val GENERIC_CREATURE_TYPES = setOf(
         "guard", "goblin", "wolf", "bear", "thug", "bandit", "beast", "cultist", "orc", "skeleton", "commoner"
@@ -1043,7 +1084,8 @@ object AttackDetector {
         if (actionText.isBlank()) return false
         val hasAttack = ATTACK_VERBS.containsMatchIn(actionText)
         val hasNegative = NEGATIVE_VERBS.containsMatchIn(actionText)
-        return hasAttack && !hasNegative
+        val isEnvironment = ENVIRONMENTAL_TARGETS.containsMatchIn(actionText)
+        return hasAttack && !hasNegative && !isEnvironment
     }
 
     fun isGenericCreature(name: String): Boolean {

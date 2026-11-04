@@ -16,7 +16,7 @@ object DndConfig {
     const val CONTEXT_WINDOW = 8192
 
     // Settings per job. Edit a number, rebuild, and it applies.
-    val DM_PLAY = GenSettings(temperature = 0.6f, topK = 40, topP = 0.95f, maxTokens = 900, thinking = false)
+    val DM_PLAY = GenSettings(temperature = 0.75f, topK = 40, topP = 0.95f, maxTokens = 900, thinking = false)
     val DM_HELPER = GenSettings(temperature = 0.8f, topK = 40, topP = 0.95f, maxTokens = 900, thinking = false)
     val WORLD_BUILD = GenSettings(temperature = 0.9f, topK = 50, topP = 0.95f, maxTokens = 2048, thinking = false)
     val SCRIBE = GenSettings(temperature = 0.3f, topK = 20, topP = 0.8f, maxTokens = 1024, thinking = false)
@@ -64,62 +64,47 @@ object DndConfig {
         val vocabLine = skin?.toScribeVocabularyLine()?.let { "\n$it\n" } ?: ""
         val rosterSection = if (rosterBlock.isNotBlank()) "\n$rosterBlock\n" else ""
         val linkInstructions = if (RELATIONS_ENABLED) {
-            "- \"LINK\" blocks record relationships between two characters, factions, or places.\n" +
-            "  Fields: From, Relation, To, optional Secret (\"yes\"), optional Ended (\"yes\").\n" +
-            "  Relation MUST be one of: allied_with, enemy_of, works_for, leads, member_of, related_to, loves, fears, owes, lives_in, guards, owns, hunting, protecting, betrayed, secretly_serves.\n" +
-            "  At most 3 LINK blocks. From and To must be names from EXISTING NOTES, an NPC created in this same output, or \"Player\".\n"
+            "- LINK blocks inside \"notes\" record relationships: { \"kind\": \"LINK\", \"name\": \"...\", \"From\": \"...\", \"Relation\": \"...\", \"To\": \"...\" }.\n" +
+            "  Relation MUST be one of: allied_with, enemy_of, works_for, leads, member_of, related_to, loves, fears, owes, lives_in, guards, owns, hunting, protecting, betrayed, secretly_serves.\n"
         } else ""
 
-        val linkExample = if (RELATIONS_ENABLED) {
-            ",\n  {\n    \"kind\": \"LINK\",\n    \"name\": \"Mayor Hale\",\n    \"fields\": {\n      \"From\": \"Mayor Hale\",\n      \"Relation\": \"secretly_serves\",\n      \"To\": \"Cult of Ash\",\n      \"Secret\": \"yes\"\n    }\n  }"
-        } else ""
-
-        return "You are the scribe for a Dungeons & Dragons campaign. After each exchange you record what changed in the campaign notes. You never write story." +
+        return "You are the scribe for a Dungeons & Dragons campaign. After each exchange you record what changed in campaign notes. You never write story." +
                 vocabLine + rosterSection + "\n" +
-                "OUTPUT FORMAT: You MUST output a valid JSON array of objects, and absolutely nothing else. Do not wrap it in markdown. If nothing changed, output an empty array: []\n\n" +
-                "Each object must have these keys:\n" +
-                "\"kind\": \"SCENE\", \"NPC\", \"QUEST\", \"PLAYER\", \"PROPOSE\"${if (RELATIONS_ENABLED) ", or \"LINK\"" else ""}\n" +
-                "\"id\": (optional) The short roster id (e.g. \"Q1\", \"Q1.2\", \"N3\", \"L2\") when updating an entity on the ROSTER\n" +
-                "\"name\": The name of the entity (e.g. \"Tilda Marsh\", \"Current Scene\")\n" +
-                "\"fields\": A JSON object containing ONLY the keys that changed.\n\n" +
-                "EXAMPLE JSON:\n" +
-                "[\n" +
-                "  {\n" +
-                "    \"kind\": \"SCENE\",\n" +
-                "    \"name\": \"Current Scene\",\n" +
-                "    \"fields\": {\n" +
-                "      \"Location\": \"Oakhollow bakery\",\n" +
-                "      \"Present\": \"Tilda Marsh\",\n" +
-                "      \"Time\": \"early morning\",\n" +
-                "      \"Situation\": \"Tilda is nervously kneading dough.\"\n" +
-                "    }\n" +
+                "OUTPUT FORMAT: You MUST output a valid JSON object, and absolutely nothing else. Do not wrap in markdown.\n\n" +
+                "TARGET SCHEMA:\n" +
+                "{\n" +
+                "  \"scene\": {\n" +
+                "    \"location\": \"Oakhollow bakery\",\n" +
+                "    \"present\": \"Tilda Marsh\",\n" +
+                "    \"time\": \"early morning\",\n" +
+                "    \"situation\": \"Tilda is nervously kneading dough.\"\n" +
                 "  },\n" +
-                "  {\n" +
-                "    \"kind\": \"NPC\",\n" +
-                "    \"id\": \"N1\",\n" +
-                "    \"name\": \"Tilda Marsh\",\n" +
-                "    \"fields\": {\n" +
-                "      \"Attitude change\": \"-1 (accused of stealing)\",\n" +
+                "  \"hero\": {\n" +
+                "    \"hp_change\": -3,\n" +
+                "    \"gold_change\": 5,\n" +
+                "    \"items_gained\": [\"Iron Key\"],\n" +
+                "    \"items_lost\": [],\n" +
+                "    \"conditions_added\": [],\n" +
+                "    \"conditions_removed\": [],\n" +
+                "    \"spell_slots_used\": []\n" +
+                "  },\n" +
+                "  \"notes\": [\n" +
+                "    {\n" +
+                "      \"kind\": \"NPC\",\n" +
+                "      \"id\": \"N1\",\n" +
+                "      \"name\": \"Tilda Marsh\",\n" +
+                "      \"attitude\": -1,\n" +
                 "      \"Recent\": \"Admitted the flour went missing.\"\n" +
                 "    }\n" +
-                "  }$linkExample\n" +
-                "]\n\n" +
+                "  ]\n" +
+                "}\n\n" +
                 "RULES:\n" +
-                "- Situation in a SCENE block describes only what is happening right now, in one sentence. Rewrite it completely every time. Never include clues or details from rooms the player has left.\n" +
-                "- Always write a SCENE block when the player moves to a new location.\n" +
-                "- Recent on an NPC records only what that NPC did or said, never the environment.\n" +
-                "- Record a discovered clue or secret only once, in a QUEST block's Found line, in a few words.\n" +
-                "- Include a SCENE block whenever the location, the people present, the time, or the situation changed.\n" +
-                "- Use an NPC's name exactly as written in EXISTING NOTES. Make a new NPC block or PROPOSE block only for a named character who is not listed and who matters to the story. " +
-                "A new NPC needs Role, Personality, Motivation and Stats. Stats are short, for example: Level 1 commoner, HP 6, AC 10, club +2.\n" +
-                "- Never make an NPC block for the player's own character. Use a PLAYER block (nothing after the colon) only when the DM's reply clearly states a change to the player's body or belongings. " +
-                "HP change is a whole number, negative for damage and positive for healing, and only when the reply states the amount. Gained item and Lost item are one item each, with a quantity in brackets if more than one. " +
-                "Gold change is a whole number. Condition added and Condition removed name a condition such as poisoned or prone. Spell slot used is the spell's level. Never guess numbers.\n" +
-                "- Attitude change is how this exchange changed the NPC's feelings toward the player: a whole number from -3 to 3 followed by a short reason in brackets. Leave it out if nothing changed.\n" +
-                "- Recent is one short sentence about what just happened to or with that NPC.\n" +
-                "- DM only is for secrets the player has not learned yet. Knows is what the NPC knows.\n" +
+                "- Include \"scene\" whenever location, present people, time, or situation changed.\n" +
+                "- Include \"hero\" ONLY when HP, gold, items, conditions, or spell slots changed in the exchange.\n" +
+                "- In \"notes\", record updates for NPCs, Quests, or Proposals using their short roster ID when available.\n" +
+                "- Attitude change is -3 to 3. Recent on an NPC is a 1-sentence action summary.\n" +
                 "$linkInstructions" +
-                "- Write only what the exchange or the notes support. Do not invent. Do not repeat what the notes already say. Leave out fields that did not change."
+                "- Output ONLY valid JSON object with keys \"scene\", \"hero\", and \"notes\"."
     }
 
     const val SUMMARY_PROMPT = "You maintain a running summary of a long conversation or story so it can continue after older messages are removed. " +
@@ -135,7 +120,7 @@ object DndConfig {
     ): String {
         val toneLine = knobs.toneLine()
         val activeSkin = skin ?: CampaignSkin.defaultFantasy()
-        val currency = "${activeSkin.currencySingular} and${activeSkin.currencyPlural}"
+        val currency = "${activeSkin.currencySingular} and ${activeSkin.currencyPlural}"
         val enemyNames = activeSkin.allEnemyNamesFlat().ifEmpty {
             listOf("Bandit", "Guard", "Cultist", "Scout", "Thug", "Veteran")
         }.joinToString(", ")
@@ -148,9 +133,9 @@ SKILLS: Athletics, Acrobatics, Sleight of Hand, Stealth, Arcana, History, Invest
 SAVES: STR save, DEX save, CON save, INT save, WIS save, CHA save.
 
 STYLE:
-- Write 2 short paragraphs of plain, concrete prose, then 3 options.
+- Write 2 short paragraphs of immersive, atmospheric prose rich in sensory details, physical NPC body language, and spoken dialogue matching each character's Voice, then 3 options.
 - State what happens directly. Never use "not X, but Y" contrasts, "devoid of", "a look of pure", "almost", "seems to", "a sound like", or "something they shouldn't". At most one simile per reply.
-- Write natural, complete-sentence dialogue with no stammering or trailing ellipses.
+- Write natural, complete-sentence dialogue matching character Voice with no stammering or trailing ellipses.
 
 RULES:
 1. OPTIONS: End every normal turn with 3 distinct, non-repeating numbered options that move the scene forward. Prefix risky options with [Skill, Difficulty] using Easy, Medium, Hard, or Very Hard. Omit brackets for safe actions or talking to allies. Only offer Perception/Investigation if an unrevealed clue exists here.

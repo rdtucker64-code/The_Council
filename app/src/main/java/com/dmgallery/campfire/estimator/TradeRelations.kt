@@ -34,7 +34,8 @@ object TradeRelations {
         parentDesc: String,
         parentPhase: String,
         parentQty: Double,
-        parentUnit: String
+        parentUnit: String,
+        answerEffects: AnswerEffects = AnswerEffects()
     ): List<CalcLine> {
         val descLower = parentDesc.lowercase()
         if (parentPhase.equals(Phases.CLEANUP, ignoreCase = true) || descLower.contains("cleanup")) {
@@ -539,32 +540,39 @@ object TradeRelations {
         // ── 6. FLOORING RELATIONS ────────────────────────────────────────────
         if (parentPhase.equals(Phases.FLOORING, ignoreCase = true) || descLower.contains("floor") || descLower.contains("lvp") || descLower.contains("vinyl plank")) {
             val isSalvagedOrReused = descLower.contains("salvage") || descLower.contains("reinstall") || descLower.contains("reuse") || descLower.contains("keep") || descLower.contains("existing") || descLower.contains("repurpose") || descLower.contains("reinstalled")
+            val noUnderlayment = answerEffects.flags["no_underlayment"] == true || answerEffects.raw["q_underlayment"] == "und_no"
+            val noTransitions = answerEffects.flags["no_transitions"] == true || answerEffects.raw["q_transitions"] == "trans_no"
             val sqft = if (parentUnit.equals("sqft", ignoreCase = true)) parentQty else 200.0
+
             if (!isSalvagedOrReused) {
-                out += CalcLine(
-                    phase = Phases.FLOORING,
-                    trade = "carpenter",
-                    description = "Acoustic vapor barrier flooring underlayment (100 sq ft roll)",
-                    qty = Math.max(1.0, Math.ceil(sqft * 1.05 / 100.0)),
-                    unit = "roll",
-                    materialUnitCost = 35.00,
-                    laborUnitCost = 0.0,
-                    wastePct = 0.05,
-                    confidence = 0.95,
-                    source = LineSource.CALCULATOR
-                )
-                out += CalcLine(
-                    phase = Phases.FLOORING,
-                    trade = "carpenter",
-                    description = "Matching 4-in-1 multi-purpose transition molding / threshold (72 in.)",
-                    qty = 2.0,
-                    unit = "ea",
-                    materialUnitCost = 28.50,
-                    laborUnitCost = 0.0,
-                    wastePct = 0.0,
-                    confidence = 0.90,
-                    source = LineSource.CALCULATOR
-                )
+                if (!noUnderlayment) {
+                    out += CalcLine(
+                        phase = Phases.FLOORING,
+                        trade = "carpenter",
+                        description = "Acoustic vapor barrier flooring underlayment (100 sq ft roll)",
+                        qty = Math.max(1.0, Math.ceil(sqft * 1.05 / 100.0)),
+                        unit = "roll",
+                        materialUnitCost = 35.00,
+                        laborUnitCost = 0.0,
+                        wastePct = 0.05,
+                        confidence = 0.95,
+                        source = LineSource.CALCULATOR
+                    )
+                }
+                if (!noTransitions) {
+                    out += CalcLine(
+                        phase = Phases.FLOORING,
+                        trade = "carpenter",
+                        description = "Matching 4-in-1 multi-purpose transition molding / threshold (72 in.)",
+                        qty = 2.0,
+                        unit = "ea",
+                        materialUnitCost = 28.50,
+                        laborUnitCost = 0.0,
+                        wastePct = 0.0,
+                        confidence = 0.90,
+                        source = LineSource.CALCULATOR
+                    )
+                }
             }
             if (descLower.contains("patch") || descLower.contains("repair") || descLower.contains("level") || descLower.contains("uneven")) {
                 out += CalcLine(

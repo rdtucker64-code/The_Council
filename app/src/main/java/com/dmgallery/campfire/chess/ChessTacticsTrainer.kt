@@ -11,10 +11,51 @@ data class ActivePuzzleState(
     val isFailed: Boolean = false,
     val hintSquare: Square? = null,
     val lastMove: Move? = null,
-    val feedbackMessage: String = ""
+    val feedbackMessage: String = "",
+    val initialBoardState: BoardState? = null,
+    val setupMove: Move? = null
 )
 
 object ChessTacticsTrainer {
+
+    fun syncToPly(state: ActivePuzzleState, ply: Int): ActivePuzzleState {
+        val setupMove = state.setupMove
+        val startPlyOffset = if (setupMove != null) 1 else 0
+        val fullSequence = if (setupMove != null) listOf(setupMove.uci) + state.solutionMovesUci else state.solutionMovesUci
+        val baseBoard = state.initialBoardState ?: ChessRulesEngine.parseFen(state.puzzle.fen)
+
+        val clampedPly = ply.coerceIn(0, fullSequence.size)
+        var currBoard = baseBoard
+        var lastAppliedMove: Move? = null
+        for (i in 0 until clampedPly) {
+            val uci = fullSequence[i]
+            val m = ChessRulesEngine.uciToMove(currBoard, uci)
+            if (m != null) {
+                currBoard = ChessRulesEngine.applyMove(currBoard, m)
+                lastAppliedMove = m
+            }
+        }
+
+        val solIndex = (clampedPly - startPlyOffset).coerceIn(0, state.solutionMovesUci.size)
+        val isSolved = solIndex >= state.solutionMovesUci.size
+        val isUserTurn = if (isSolved) false else if (clampedPly < startPlyOffset) false else ((clampedPly - startPlyOffset) % 2 == 0)
+
+        val msg = when {
+            isSolved -> "🎉 Correct! Puzzle Solved!"
+            clampedPly == 0 && startPlyOffset > 0 -> "Opponent's move..."
+            else -> "Your turn — find the best move for ${state.userColor.name.lowercase().replaceFirstChar { it.titlecase() }}!"
+        }
+
+        return state.copy(
+            boardState = currBoard,
+            currentSolutionIndex = solIndex,
+            isSolved = isSolved,
+            isFailed = if (isSolved) false else state.isFailed,
+            isUserTurn = isUserTurn,
+            lastMove = lastAppliedMove ?: setupMove,
+            feedbackMessage = msg
+        )
+    }
 
     fun startPuzzle(puzzle: ChessPuzzleEntity): ActivePuzzleState {
         val rawMoves = puzzle.solutionMovesUci.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
@@ -32,7 +73,9 @@ object ChessTacticsTrainer {
                 isUserTurn = true,
                 userColor = userColor,
                 lastMove = null,
-                feedbackMessage = "Find the winning move for ${userColor.name.lowercase().replaceFirstChar { it.titlecase() }}!"
+                feedbackMessage = "Find the winning move for ${userColor.name.lowercase().replaceFirstChar { it.titlecase() }}!",
+                initialBoardState = startBoard,
+                setupMove = null
             )
         } else {
             // Lichess format: 1st move is opponent's blunder
@@ -55,7 +98,9 @@ object ChessTacticsTrainer {
                     isUserTurn = true,
                     userColor = userColor,
                     lastMove = oppMove,
-                    feedbackMessage = "Your turn — find the best move for ${userColor.name.lowercase().replaceFirstChar { it.titlecase() }}!"
+                    feedbackMessage = "Your turn — find the best move for ${userColor.name.lowercase().replaceFirstChar { it.titlecase() }}!",
+                    initialBoardState = startBoard,
+                    setupMove = oppMove
                 )
             } else {
                 // Fallback if puzzle FEN is already user-to-move
@@ -68,7 +113,9 @@ object ChessTacticsTrainer {
                     isUserTurn = true,
                     userColor = userColor,
                     lastMove = null,
-                    feedbackMessage = "Your turn — find the best move for ${userColor.name.lowercase().replaceFirstChar { it.titlecase() }}!"
+                    feedbackMessage = "Your turn — find the best move for ${userColor.name.lowercase().replaceFirstChar { it.titlecase() }}!",
+                    initialBoardState = startBoard,
+                    setupMove = null
                 )
             }
         }

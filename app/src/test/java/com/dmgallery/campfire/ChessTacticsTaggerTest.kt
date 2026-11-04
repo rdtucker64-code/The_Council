@@ -57,4 +57,19 @@ class ChessTacticsTaggerTest {
         val tags = ChessTacticsTagger.tagTactics(board, movePlayed, refutationPv)
         assertTrue(tags.contains("HANGING_PIECE"))
     }
+
+    @Test
+    fun testTrappedPieceDetector() {
+        // Position where Knight moves to a8, opponent plays b2b4 then captures on a8
+        val fen = "N1bk4/8/8/8/8/8/8/4K3 w - - 0 1"
+        val board = ChessRulesEngine.parseFen(fen)
+        val movePlayed = Move(Square.parse("a8")!!, Square.parse("b6")!!)
+        val refutationPv = listOf(
+            Move(Square.parse("c8")!!, Square.parse("b7")!!), // opp blocks/prepares capture
+            Move(Square.parse("b7")!!, Square.parse("b6")!!)  // delayed capture of knight on b6
+        )
+
+        val tags = ChessTacticsTagger.tagTactics(board, movePlayed, refutationPv)
+        assertTrue(tags.any { it.startsWith("TRAPPED_PIECE:knight:") })
+    }
 }

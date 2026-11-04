@@ -1058,11 +1058,42 @@ fun EngineContinuationCard(
                     ) {
                         items(plyAnalysis.bestPvSan.take(10).indices.toList()) { index ->
                             val san = plyAnalysis.bestPvSan[index]
-                            val isSelected = (vm.continuationPreviewStep == index)
+                            val isSelected = !vm.previewIsRefutation && (vm.continuationPreviewStep == index)
                             FilterChip(
                                 selected = isSelected,
                                 onClick = {
                                     vm.previewContinuationStep(startBoard, plyAnalysis.bestPvUci, index)
+                                },
+                                label = { Text(san, style = MaterialTheme.typography.labelSmall) },
+                                shape = RoundedCornerShape(0.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Opponent Refutation / Punishment Line (What happens after the blunder)
+            if (plyAnalysis.refutationPvSan.isNotEmpty()) {
+                HorizontalDivider()
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "⚠️ Punishment Line (Opponent's Refutation):",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.error
+                    )
+
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        items(plyAnalysis.refutationPvSan.take(10).indices.toList()) { index ->
+                            val san = plyAnalysis.refutationPvSan[index]
+                            val isSelected = vm.previewIsRefutation && (vm.continuationPreviewStep == index)
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    vm.previewRefutationStep(startBoard, plyAnalysis.refutationPvUci, index)
                                 },
                                 label = { Text(san, style = MaterialTheme.typography.labelSmall) },
                                 shape = RoundedCornerShape(0.dp)

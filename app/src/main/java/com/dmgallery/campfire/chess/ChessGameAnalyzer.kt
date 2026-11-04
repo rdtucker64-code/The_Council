@@ -1,5 +1,6 @@
 package com.dmgallery.campfire
 
+import android.util.Log
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -305,7 +306,26 @@ object ChessGameAnalyzer {
                 val bestMoveUci = topPv1?.moveUci ?: record.move.uci
                 val bestMoveSan = ChessRulesEngine.uciToMove(currentBoard, bestMoveUci)?.let { ChessRulesEngine.moveToSan(currentBoard, it) } ?: bestMoveUci
 
-                val bestPvUci = topPv1?.pvList.orEmpty().ifEmpty { parsePvTokens(topPv1?.moveUci ?: "") }
+                var bestPvUci = topPv1?.pvList.orEmpty().ifEmpty { parsePvTokens(topPv1?.moveUci ?: "") }
+                if (bestPvUci.size < 2) {
+                    val deeperResult = engine.evaluateOrMoveMultiPv(
+                        fen = currentFen,
+                        movesUci = historyUpToBefore,
+                        multiPvCount = 2,
+                        depth = 14,
+                        movetimeMs = 800,
+                        initialFen = initialFen
+                    )
+                    val deeperTop = deeperResult.firstOrNull()
+                    if (deeperTop != null) {
+                        val deeperPv = deeperTop.pvList.ifEmpty { parsePvTokens(deeperTop.moveUci) }
+                        if (deeperPv.size > bestPvUci.size) {
+                            bestPvUci = deeperPv
+                        }
+                    }
+                }
+                Log.d("CampfireChess", "Ply $ply analysis PV length: ${bestPvUci.size}, moves: $bestPvUci")
+
                 val bestPvSan = convertUciPvToSan(currentBoard, bestPvUci)
 
                 // Apply played move
@@ -415,8 +435,9 @@ object ChessGameAnalyzer {
                 if (movingColor == gamePlayerColor &&
                     (classification == MoveClassification.BLUNDER || classification == MoveClassification.MISTAKE || classification == MoveClassification.MISS)
                 ) {
-                    val puzzleId = UUID.randomUUID().toString()
+                    val puzzleId = "blunder_${game.id}_${ply}"
                     val solution = if (bestPvUci.isNotEmpty()) bestPvUci.take(4).joinToString(" ") else bestMoveUci
+                    Log.d("CampfireChess", "Extracted blunder puzzle $puzzleId: solutionSize=${bestPvUci.take(4).size}, solution='$solution'")
                     val puzzle = ChessPuzzleEntity(
                         id = puzzleId,
                         fen = currentFen,
@@ -471,7 +492,9 @@ object ChessGameAnalyzer {
     ): Pair<Int, List<Int>> {
         val evals = mutableListOf<Int>()
         var curr = startBoard
-        var lastEval = baseWhiteCp
+        val initialWhiteMat = ChessTacticsTagger.calculateMaterial(startBoard, ChessColor.WHITE)
+        val initialBlackMat = ChessTacticsTagger.calculateMaterial(startBoard, ChessColor.BLACK)
+        val initialMaterialDiff = (initialWhiteMat - initialBlackMat) * 100
 
         for (i in 0 until 10) {
             if (i < bestPvUci.size) {
@@ -481,20 +504,28 @@ object ChessGameAnalyzer {
                     curr = ChessRulesEngine.applyMove(curr, move)
                     when {
                         ChessRulesEngine.isCheckmate(curr) -> {
-                            lastEval = if (curr.sideToMove == ChessColor.WHITE) -10000 else 10000
+                            val lastEval = if (curr.sideToMove == ChessColor.WHITE) -10000 else 10000
+                            evals.add(lastEval)
+                            continue
                         }
                         ChessRulesEngine.isStalemate(curr) -> {
-                            lastEval = 0
+                            evals.add(0)
+                            continue
                         }
                         else -> {
-                            lastEval = baseWhiteCp
+                            val wMat = ChessTacticsTagger.calculateMaterial(curr, ChessColor.WHITE)
+                            val bMat = ChessTacticsTagger.calculateMaterial(curr, ChessColor.BLACK)
+                            val currentMatDiff = (wMat - bMat) * 100
+                            val matShift = currentMatDiff - initialMaterialDiff
+                            evals.add(baseWhiteCp + matShift)
+                            continue
                         }
                     }
                 }
             }
-            evals.add(lastEval)
+            evals.add(evals.lastOrNull() ?: baseWhiteCp)
         }
-        val projected5Moves = evals.lastOrNull() ?: baseWhiteCp
+        val projected5Moves = evals.getOrNull(4) ?: evals.lastOrNull() ?: baseWhiteCp
         return Pair(projected5Moves, evals)
     }
 

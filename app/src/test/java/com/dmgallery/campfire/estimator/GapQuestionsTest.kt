@@ -71,4 +71,44 @@ class GapQuestionsTest {
             hasLayersOrDamagedSheathing
         )
     }
+
+    @Test
+    fun testFlooringAndRemodelingBriefGeneratesSupplierTransitionsUnderlaymentDisposalQuestions() {
+        val brief = "Tear out LVP flooring and install new vinyl plank flooring"
+        val inputs = TakeoffInputs(emptyMap())
+        val phases = listOf(
+            WorkflowPhase(id = "demo", name = "Demolition", order = 1, items = emptyList()),
+            WorkflowPhase(id = "flooring", name = "Flooring", order = 2, items = emptyList())
+        )
+
+        val generator = ScopeGenerator
+        val gaps = generator.buildDeterministicGaps(brief, phases, inputs)
+
+        val gapIds = gaps.map { it.id }
+        assertTrue("Must generate floor sqft gap question", gapIds.contains("q_floor_sqft"))
+        assertTrue("Must generate material supplier question", gapIds.contains("q_material_supplier"))
+        assertTrue("Must generate transitions question", gapIds.contains("q_transitions"))
+        assertTrue("Must generate underlayment question", gapIds.contains("q_underlayment"))
+        assertTrue("Must generate disposal/dumpster question", gapIds.contains("q_dumpster"))
+    }
+
+    @Test
+    fun testCosmeticQuestionsFilteredFromModelOutput() {
+        val jsonModelOutput = """
+            [
+              { "id": "q_sheen", "prompt": "What paint sheen do you prefer (flat, eggshell, satin)?", "options": [{"label": "Flat"}] },
+              { "id": "q_color", "prompt": "What stain color do you prefer?", "options": [{"label": "Oak"}] },
+              { "id": "q_plank_color", "prompt": "What plank shade/tint do you like?", "options": [{"label": "Dark"}] },
+              { "id": "q_real_gap", "prompt": "What is the total floor area to cover (sq ft)?", "options": [{"label": "400 sq ft"}] }
+            ]
+        """.trimIndent()
+
+        val parsedGaps = QuestionEngine.parseModel(jsonModelOutput)
+        val parsedIds = parsedGaps.map { it.id }
+
+        assertFalse("Must filter paint sheen questions", parsedIds.contains("q_sheen"))
+        assertFalse("Must filter paint color questions", parsedIds.contains("q_color"))
+        assertFalse("Must filter plank color questions", parsedIds.contains("q_plank_color"))
+        assertTrue("Must keep valid technical gap questions", parsedIds.contains("q_real_gap"))
+    }
 }

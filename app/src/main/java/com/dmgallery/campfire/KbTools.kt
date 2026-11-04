@@ -30,7 +30,8 @@ class KbTools(
     private val dao: KbEntryDao,
     private val onSources: (String, List<String>) -> Unit = { _, _ -> },
     val allowWrites: Boolean = true,
-    private val isWebSearchTurn: () -> Boolean = { false }
+    private val isWebSearchTurn: () -> Boolean = { false },
+    val isPlayProfile: Boolean = false
 ) : ToolSet {
 
     var savedThisTurn: Boolean = false
@@ -127,13 +128,18 @@ class KbTools(
                     .split(" ", ",")
                     .map { it.trim() }
                     .filter { it.length >= 2 }
-                val results = if (words.isEmpty()) {
+                val rawResults = if (words.isEmpty()) {
                     dao.getAllForKb(kbId).take(10)
                 } else {
                     words.flatMap { dao.search(kbId, "%$it%", 20) }
                         .distinctBy { it.id }
                         .sortedByDescending { score(it, words) }
                         .take(8)
+                }
+                val results = if (isPlayProfile) {
+                    rawResults.filterNot { it.topic.startsWith("DM Only", ignoreCase = true) }
+                } else {
+                    rawResults
                 }
                 lastResults = results
                 Log.d("KbTool", "kbSearch results=${results.size}")

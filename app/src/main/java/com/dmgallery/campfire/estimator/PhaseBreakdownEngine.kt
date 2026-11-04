@@ -133,6 +133,9 @@ object PhaseBreakdownEngine {
             // B. Material Lines for this phase
             if (!isLaborOnly) {
                 val phaseCalcLines = mutableListOf<CalcLine>()
+                val briefOrPhaseLower = (scope.brief + " " + activeItems.joinToString(" ") { it.description }).lowercase()
+                val isBaseboardSalvagedInPhase = (phase.id == Phases.FINISH_CARPENTRY || phase.id == Phases.FLOORING || briefOrPhaseLower.contains("baseboard") || briefOrPhaseLower.contains("trim")) &&
+                    (briefOrPhaseLower.contains("reinstall") || briefOrPhaseLower.contains("salvage") || briefOrPhaseLower.contains("reuse") || briefOrPhaseLower.contains("keep existing") || briefOrPhaseLower.contains("repurpose"))
 
                 // Check dimensional calculators & exact relations for each task
                 for (item in activeItems) {
@@ -141,36 +144,54 @@ object PhaseBreakdownEngine {
                     }
 
                     val descLower = item.description.lowercase()
-                    val isClientSupplied = descLower.contains("client supplied") ||
+                    val itemIsClientSupplied = descLower.contains("client supplied") ||
                         descLower.contains("supplied by client") ||
                         descLower.contains("client is supplying") ||
                         descLower.contains("client-supplied")
 
                     // 1. Check exact dimensional formulas (e.g., 100 lnft framing, 400 sqft drywall)
-                    val formulaLines = TradeFormulas.matchAndCompute(item.description, phase.id)
+                    val formulaLines = TradeFormulas.matchAndCompute(item.description, phase.id, answerEffects)
                     if (formulaLines != null && formulaLines.isNotEmpty()) {
                         phaseCalcLines.addAll(formulaLines)
                     } else {
                         // 2. Standard resolution from ScopeCostCalculator catalog
-                        val (matName, matUnit, matQty, defaultPrice) = ScopeCostCalculator.resolveMaterialRequirement(item, phase.id)
+                        val (matName, matUnit, matQty, defaultPrice) = ScopeCostCalculator.resolveMaterialRequirement(
+                            item = item,
+                            phaseId = phase.id,
+                            contextBrief = scope.brief,
+                            isPhaseSalvaged = isBaseboardSalvagedInPhase
+                        )
+
+                        val isPrimaryClientSupplied = itemIsClientSupplied || answerEffects.flags["client_supplies_materials"] == true
+
                         if (matName.isNotBlank() && matQty > 0.0) {
                             phaseCalcLines.add(
                                 CalcLine(
                                     phase = phase.id,
                                     trade = trade,
-                                    description = if (isClientSupplied) "$matName (client supplied)" else matName,
+                                    description = if (isPrimaryClientSupplied) "$matName (client supplied)" else matName,
                                     qty = matQty,
                                     unit = matUnit,
-                                    materialUnitCost = if (isClientSupplied) 0.0 else defaultPrice,
+                                    materialUnitCost = if (isPrimaryClientSupplied) 0.0 else defaultPrice,
                                     laborUnitCost = 0.0,
                                     wastePct = if (phase.id in listOf(Phases.PAINT, Phases.DRYWALL, Phases.FRAMING, Phases.FLOORING)) EstimatorDefaults.WASTE_DEFAULT else 0.0,
                                     confidence = 0.80,
                                     source = LineSource.CALCULATOR
                                 )
                             )
+                        }
 
-                            // 3. Attach incidentals, fasteners, and consumables via TradeRelations
-                            val incidentals = TradeRelations.findIncidentalItems(matName, phase.id, matQty, matUnit)
+                        // 3. Attach incidentals, fasteners, and consumables via TradeRelations
+                        val incidentalTrigger = if (matName.isNotBlank()) {
+                            matName
+                        } else if (descLower.contains("baseboard") || descLower.contains("trim") || descLower.contains("molding")) {
+                            "baseboard trim"
+                        } else ""
+
+                        if (incidentalTrigger.isNotBlank()) {
+                            val triggerQty = if (matQty > 0.0) matQty else if (item.unit == "lf") item.qty else 80.0
+                            val triggerUnit = if (matUnit.isNotBlank()) matUnit else if (item.unit.isNotBlank()) item.unit else "lf"
+                            val incidentals = TradeRelations.findIncidentalItems(incidentalTrigger, phase.id, triggerQty, triggerUnit, answerEffects)
                             phaseCalcLines.addAll(incidentals)
                         }
                     }
@@ -179,15 +200,24 @@ object PhaseBreakdownEngine {
                 // Consolidated Primary Material Deduplication before pricing against CostBookDao
                 val distinctLines = consolidatePhaseMaterialLines(phaseCalcLines, phase.id)
                 for (calcLine in distinctLines) {
-                    val isClientSupplied = calcLine.description.contains("client supplied", ignoreCase = true)
-                    val unitCost = if (isClientSupplied) {
+                    val isPrimaryBulk = isPrimaryBulkMaterialKey(primaryMaterialCategoryKey(calcLine.description, phase.id))
+                    val isClientSupplied = calcLine.description.contains("client supplied", ignoreCase = true) ||
+                        (isPrimaryBulk && answerEffects.flags["client_supplies_materials"] == true)
+
+                    val displayDesc = if (isClientSupplied && !calcLine.description.contains("client supplied", ignoreCase = true)) {
+                        "${calcLine.description} (client supplied)"
+                    } else {
+                        calcLine.description
+                    }
+
+                    val unitCost = if (isClientSupplied || calcLine.materialUnitCost == 0.0) {
                         0.0
                     } else {
-                        ScopeCostCalculator.lookupCostBookPrice(calcLine.description, calcLine.unit, costBookDao)
+                        ScopeCostCalculator.lookupCostBookPrice(displayDesc, calcLine.unit, costBookDao, calcLine.materialUnitCost)
                             ?: calcLine.materialUnitCost
                     }
 
-                    val source = if (unitCost > 0.0 && ScopeCostCalculator.isCostBookMatch(calcLine.description, costBookDao)) {
+                    val source = if (unitCost > 0.0 && ScopeCostCalculator.isCostBookMatch(displayDesc, calcLine.unit, costBookDao, calcLine.materialUnitCost)) {
                         LineSource.COST_BOOK
                     } else {
                         calcLine.source
@@ -201,7 +231,7 @@ object PhaseBreakdownEngine {
                             estimateId = estimateId,
                             phase = phase.id,
                             trade = calcLine.trade.ifBlank { trade },
-                            description = calcLine.description,
+                            description = displayDesc,
                             qty = calcLine.qty,
                             unit = calcLine.unit,
                             materialUnitCost = unitCost,

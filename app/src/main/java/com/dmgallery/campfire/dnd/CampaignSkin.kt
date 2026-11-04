@@ -172,6 +172,91 @@ data class CampaignKnobs(
     }
 }
 
+data class SkillDef(
+    val name: String,
+    val ability: String
+)
+
+data class ResourceDef(
+    val name: String,
+    val level: Int = 1,
+    val max: Int = 0,
+    val used: Int = 0
+)
+
+data class CampaignSystem(
+    val name: String = "D&D 5e",
+    val abilities: List<String> = listOf("STR", "DEX", "CON", "INT", "WIS", "CHA"),
+    val skills: List<SkillDef> = DEFAULT_5E_SKILLS,
+    val damageTypes: List<String> = DEFAULT_5E_DAMAGE_TYPES,
+    val resources: List<ResourceDef> = emptyList(),
+    val weaponProperties: List<String> = listOf("finesse", "light", "heavy", "ranged", "thrown", "reach", "versatile", "two-handed")
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("name", name)
+        put("abilities", JSONArray(abilities))
+        put("skills", JSONArray(skills.map { JSONObject().put("name", it.name).put("ability", it.ability) }))
+        put("damageTypes", JSONArray(damageTypes))
+        put("resources", JSONArray(resources.map { JSONObject().put("name", it.name).put("level", it.level).put("max", it.max).put("used", it.used) }))
+        put("weaponProperties", JSONArray(weaponProperties))
+    }
+
+    companion object {
+        val DEFAULT_5E_SKILLS = listOf(
+            SkillDef("Athletics", "STR"), SkillDef("Acrobatics", "DEX"), SkillDef("Sleight of Hand", "DEX"),
+            SkillDef("Stealth", "DEX"), SkillDef("Arcana", "INT"), SkillDef("History", "INT"),
+            SkillDef("Investigation", "INT"), SkillDef("Nature", "INT"), SkillDef("Religion", "INT"),
+            SkillDef("Animal Handling", "WIS"), SkillDef("Insight", "WIS"), SkillDef("Medicine", "WIS"),
+            SkillDef("Perception", "WIS"), SkillDef("Survival", "WIS"), SkillDef("Deception", "CHA"),
+            SkillDef("Intimidation", "CHA"), SkillDef("Performance", "CHA"), SkillDef("Persuasion", "CHA")
+        )
+
+        val DEFAULT_5E_DAMAGE_TYPES = listOf(
+            "bludgeoning", "piercing", "slashing", "fire", "cold", "lightning", "thunder",
+            "acid", "poison", "necrotic", "radiant", "force", "psychic"
+        )
+
+        fun preset5e(): CampaignSystem = CampaignSystem()
+
+        fun fromJson(o: JSONObject?): CampaignSystem {
+            if (o == null) return preset5e()
+            val name = o.optString("name", "D&D 5e")
+            val abArr = o.optJSONArray("abilities")
+            val abList = if (abArr != null && abArr.length() > 0) {
+                (0 until abArr.length()).map { abArr.optString(it) }
+            } else listOf("STR", "DEX", "CON", "INT", "WIS", "CHA")
+
+            val skArr = o.optJSONArray("skills")
+            val skList = if (skArr != null && skArr.length() > 0) {
+                (0 until skArr.length()).mapNotNull { i ->
+                    val obj = skArr.optJSONObject(i)
+                    if (obj != null) SkillDef(obj.optString("name"), obj.optString("ability")) else null
+                }
+            } else DEFAULT_5E_SKILLS
+
+            val dtArr = o.optJSONArray("damageTypes")
+            val dtList = if (dtArr != null && dtArr.length() > 0) {
+                (0 until dtArr.length()).map { dtArr.optString(it) }
+            } else DEFAULT_5E_DAMAGE_TYPES
+
+            val resArr = o.optJSONArray("resources")
+            val resList = if (resArr != null) {
+                (0 until resArr.length()).mapNotNull { i ->
+                    val obj = resArr.optJSONObject(i)
+                    if (obj != null) ResourceDef(obj.optString("name"), obj.optInt("level", 1), obj.optInt("max", 0), obj.optInt("used", 0)) else null
+                }
+            } else emptyList()
+
+            val wpArr = o.optJSONArray("weaponProperties")
+            val wpList = if (wpArr != null) {
+                (0 until wpArr.length()).map { wpArr.optString(it) }
+            } else listOf("finesse", "light", "heavy", "ranged", "thrown", "reach", "versatile", "two-handed")
+
+            return CampaignSystem(name, abList, skList, dtList, resList, wpList)
+        }
+    }
+}
+
 data class CampaignSkin(
     val species: List<String> = listOf("Human", "Elf", "Dwarf", "Halfling"),
     val classNames: Map<String, String> = DndRules.BASE_CLASSES.associateWith { it },
@@ -180,7 +265,8 @@ data class CampaignSkin(
     val armorNames: Map<String, String> = DndRules.BASE_ARMORS.associateWith { it },
     val enemyNames: Map<String, List<String>> = EnemyTemplates.DEFAULT_ROLE_NAMES,
     val currencySingular: String = "gold coin",
-    val currencyPlural: String = "gold coins"
+    val currencyPlural: String = "gold coins",
+    val system: CampaignSystem = CampaignSystem.preset5e()
 ) {
     fun allEnemyDisplayNames(): List<String> =
         enemyNames.values.flatten().map { it.trim() }.filter { it.isNotBlank() }.distinct()
@@ -239,6 +325,7 @@ data class CampaignSkin(
         put("enemyNames", eObj)
         put("currencySingular", currencySingular)
         put("currencyPlural", currencyPlural)
+        put("system", system.toJson())
     }
 
     companion object {
@@ -276,6 +363,9 @@ data class CampaignSkin(
                 }
                 eMap[role] = if (list.isNotEmpty()) list else EnemyTemplates.DEFAULT_ROLE_NAMES[role].orEmpty()
             }
+
+            val sys = CampaignSystem.fromJson(o.optJSONObject("system"))
+
             return CampaignSkin(
                 species = if (sp.isNotEmpty()) sp else listOf("Human", "Elf", "Dwarf", "Halfling"),
                 classNames = readMap("classNames", DndRules.BASE_CLASSES),
@@ -284,7 +374,8 @@ data class CampaignSkin(
                 armorNames = readMap("armorNames", DndRules.BASE_ARMORS),
                 enemyNames = eMap,
                 currencySingular = o.optString("currencySingular", "gold coin").ifBlank { "gold coin" },
-                currencyPlural = o.optString("currencyPlural", "gold coins").ifBlank { "gold coins" }
+                currencyPlural = o.optString("currencyPlural", "gold coins").ifBlank { "gold coins" },
+                system = sys
             )
         }
     }

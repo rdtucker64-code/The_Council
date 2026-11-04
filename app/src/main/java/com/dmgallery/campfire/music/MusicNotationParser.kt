@@ -2,6 +2,7 @@ package com.dmgallery.campfire.music
 
 import java.util.Locale
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 /**
@@ -10,7 +11,10 @@ import kotlin.math.roundToLong
  *     A: lead   B: harmony   C: bass   D: drums
  *   tNNN tempo   oN octave   < >  octave down/up   lN default length   vN volume (0-15)
  *   qN gate (1-8, 8 = full length, lower = staccato)
- *   @N instrument: 0=pulse 12.5%, 1=pulse 25%, 2=pulse 50%, 3=pulse 75%, 4=saw, 5=triangle, 6=sine
+ *   @N instrument:
+ *     0=pulse 12.5%, 1=pulse 25%, 2=pulse 50%, 3=pulse 75%, 4=saw, 5=triangle, 6=sine
+ *     7=steel guitar, 8=electric guitar, 9=piano, 10=flute, 11=harp, 12=brass
+ *   [c e g]4 chords: multiple pitches sounded simultaneously (power chords, piano stabs, pads)
  *   c d e f g a b  (+ '#' sharp, '-' flat), r = rest, trailing '.' = dotted
  *   '&' after a note ties it into the next note of the same pitch:  c4& c8
  *   Drum channel letters (stack them for simultaneous hits, e.g. "kh"):
@@ -76,6 +80,18 @@ object MusicNotationParser {
             .map { it.trim() }
             .filter { it.isNotBlank() && !it.startsWith("//") && !it.startsWith("#") }
 
+        var trackSwing = 0f
+        var trackStyle = ""
+        val headerComments = mmlCode.split("\n", ";")
+            .map { it.trim() }
+            .filter { it.startsWith("//") }
+        for (hc in headerComments) {
+            val text = hc.removePrefix("//").trim()
+            if (text.isNotBlank() && trackStyle.isEmpty()) {
+                trackStyle = text.split(" ").first().lowercase(Locale.ROOT)
+            }
+        }
+
         var globalBpm = 120
         val channels = mutableListOf<MusicChannel>()
         val allRoles = ChannelRole.values()
@@ -106,13 +122,25 @@ object MusicNotationParser {
                 ChannelRole.BASS -> 0.85f
                 ChannelRole.DRUMS -> 1f
             }
-            val env = envFor(role)
+            var env = envFor(role)
+            var overdrive = false
+            var instVibrato = false
+            var filterCutoff = 18000.0
+            var lfoRate = 0.0
+            var slideSemi = 0.0
+            var instNum = when (role) {
+                ChannelRole.LEAD -> 1
+                ChannelRole.HARMONY -> 0
+                ChannelRole.BASS -> 5
+                ChannelRole.DRUMS -> 0
+            }
 
             var octave = 4
             var defaultLength = 4
             var tempo = globalBpm
             var volume = 0.8f
             var cursorMs = 0.0          // exact running time, so all channels stay aligned
+            var cursorBeats = 0.0       // running position in 16th-note beats
             var pendingTie = false
             val notes = mutableListOf<SynthNote>()
             var pos = 0
@@ -120,8 +148,17 @@ object MusicNotationParser {
             fun nextDuration(noteLength: Int, dotted: Boolean): Long {
                 var raw = (60000.0 / tempo) * (4.0 / noteLength)
                 if (dotted) raw *= 1.5
+
+                val steps = (4.0 / noteLength) * (if (dotted) 1.5 else 1.0)
+                if (trackSwing > 0f && noteLength == 16 && !dotted) {
+                    val stepIdx = cursorBeats.roundToInt()
+                    val factor = if (stepIdx % 2 == 0) (1.0 + trackSwing * 0.6) else (1.0 - trackSwing * 0.6)
+                    raw *= factor
+                }
+
                 val start = cursorMs.roundToLong()
                 cursorMs += raw
+                cursorBeats += steps
                 return (cursorMs.roundToLong() - start).coerceAtLeast(1L)
             }
 
@@ -169,18 +206,185 @@ object MusicNotationParser {
                     ch == '@' -> {
                         pos++
                         val (num, np) = readNumber(line, pos)
+                        if (num != null) instNum = num
+                        filterCutoff = 18000.0
+                        lfoRate = 0.0
+                        slideSemi = 0.0
                         when (num) {
-                            0 -> { waveform = Waveform.SQUARE; duty = 0.125f }
-                            1 -> { waveform = Waveform.SQUARE; duty = 0.25f }
-                            2 -> { waveform = Waveform.SQUARE; duty = 0.5f }
-                            3 -> { waveform = Waveform.SQUARE; duty = 0.75f }
-                            4 -> waveform = Waveform.SAWTOOTH
-                            5 -> waveform = Waveform.TRIANGLE
-                            6 -> waveform = Waveform.SINE
+                            0 -> { waveform = Waveform.SQUARE; duty = 0.125f; env = envFor(role); overdrive = false; instVibrato = false }
+                            1 -> { waveform = Waveform.SQUARE; duty = 0.25f; env = envFor(role); overdrive = false; instVibrato = false }
+                            2 -> { waveform = Waveform.SQUARE; duty = 0.5f; env = envFor(role); overdrive = false; instVibrato = false }
+                            3 -> { waveform = Waveform.SQUARE; duty = 0.75f; env = envFor(role); overdrive = false; instVibrato = false }
+                            4 -> { waveform = Waveform.SAWTOOTH; env = envFor(role); overdrive = false; instVibrato = false }
+                            5 -> { waveform = Waveform.TRIANGLE; env = envFor(role); overdrive = false; instVibrato = false }
+                            6 -> { waveform = Waveform.SINE; env = envFor(role); overdrive = false; instVibrato = false }
+                            7 -> { // Steel Guitar
+                                waveform = Waveform.SQUARE
+                                duty = 0.25f
+                                env = Env(attack = 15, decay = 180, sustain = 0.60f, release = 50)
+                                overdrive = false
+                                instVibrato = true
+                                slideSemi = -2.0
+                                filterCutoff = 4800.0
+                            }
+                            8 -> { // Electric Guitar
+                                waveform = Waveform.SAWTOOTH
+                                env = Env(attack = 2, decay = 60, sustain = 0.80f, release = 40)
+                                overdrive = true
+                                instVibrato = false
+                                filterCutoff = 2900.0
+                            }
+                            9 -> { // Piano
+                                waveform = Waveform.TRIANGLE
+                                env = Env(attack = 2, decay = 120, sustain = 0.50f, release = 35)
+                                overdrive = false
+                                instVibrato = false
+                                filterCutoff = 2200.0
+                            }
+                            10 -> { // Flute
+                                waveform = Waveform.SINE
+                                env = Env(attack = 25, decay = 50, sustain = 0.90f, release = 40)
+                                overdrive = false
+                                instVibrato = true
+                                filterCutoff = 1600.0
+                            }
+                            11 -> { // Harp / Acoustic Guitar
+                                waveform = Waveform.TRIANGLE
+                                env = Env(attack = 1, decay = 140, sustain = 0.05f, release = 60)
+                                overdrive = false
+                                instVibrato = false
+                                filterCutoff = 3000.0
+                            }
+                            12 -> { // Brass
+                                waveform = Waveform.SAWTOOTH
+                                env = Env(attack = 35, decay = 60, sustain = 0.85f, release = 30)
+                                overdrive = false
+                                instVibrato = false
+                                filterCutoff = 3800.0
+                            }
+                            13 -> { // Fender Rhodes EP
+                                waveform = Waveform.SINE
+                                env = Env(attack = 2, decay = 160, sustain = 0.45f, release = 50)
+                                overdrive = false
+                                instVibrato = false
+                                lfoRate = 4.5
+                                filterCutoff = 2800.0
+                            }
+                            14 -> { // Dubstep Wobble
+                                waveform = Waveform.SAWTOOTH
+                                env = Env(attack = 3, decay = 40, sustain = 0.90f, release = 30)
+                                overdrive = false
+                                instVibrato = false
+                                lfoRate = 3.5
+                                filterCutoff = 3200.0
+                            }
+                            15 -> { // Hammond Organ
+                                waveform = Waveform.SINE
+                                env = Env(attack = 8, decay = 20, sustain = 0.95f, release = 25)
+                                overdrive = false
+                                instVibrato = false
+                                lfoRate = 6.0
+                                filterCutoff = 4500.0
+                            }
                         }
                         pos = np
                     }
                     ch == '&' -> { pendingTie = true; pos++ }
+
+                    ch == '[' -> {
+                        pos++
+                        val chordFreqs = mutableListOf<Double>()
+                        var chordNoteLength: Int? = null
+                        var chordDotted = false
+                        var insideOctave = octave
+
+                        while (pos < line.length && line[pos] != ']') {
+                            val c = line[pos]
+                            val clc = c.lowercaseChar()
+                            when {
+                                c.isWhitespace() -> pos++
+                                c == '>' -> { insideOctave = (insideOctave + 1).coerceAtMost(8); pos++ }
+                                c == '<' -> { insideOctave = (insideOctave - 1).coerceAtLeast(1); pos++ }
+                                clc == 'o' -> {
+                                    pos++
+                                    val (num, np) = readNumber(line, pos)
+                                    if (num != null && num in 1..8) insideOctave = num
+                                    pos = np
+                                }
+                                clc in 'a'..'g' -> {
+                                    pos++
+                                    var accidental = ""
+                                    if (pos < line.length && (line[pos] == '#' || line[pos] == '+' || line[pos] == '-' || line[pos] == 'b')) {
+                                        accidental = line[pos].toString()
+                                        pos++
+                                    }
+                                    val (lNum, np) = readNumber(line, pos)
+                                    if (lNum != null) {
+                                        chordNoteLength = lNum
+                                        pos = np
+                                    }
+                                    if (pos < line.length && line[pos] == '.') {
+                                        chordDotted = true
+                                        pos++
+                                    }
+                                    val freq = midiToFrequency(noteToMidi(clc, accidental, insideOctave))
+                                    chordFreqs.add(freq)
+                                }
+                                else -> pos++
+                            }
+                        }
+                        octave = insideOctave
+                        if (pos < line.length && line[pos] == ']') pos++
+
+                        val (postLenNum, np) = readNumber(line, pos)
+                        pos = np
+                        val finalLength = (postLenNum ?: chordNoteLength ?: defaultLength).coerceIn(1, 64)
+                        var dotted = chordDotted
+                        if (pos < line.length && line[pos] == '.') { dotted = true; pos++ }
+
+                        var tp = pos
+                        while (tp < line.length && line[tp].isWhitespace()) tp++
+                        var tieAfter = false
+                        if (tp < line.length && line[tp] == '&') { tieAfter = true; pos = tp + 1 }
+
+                        val durationMs = nextDuration(finalLength, dotted)
+
+                        if (chordFreqs.isNotEmpty()) {
+                            val primaryFreq = chordFreqs.first()
+                            val last = notes.lastOrNull()
+                            val noteVib = instVibrato || (role == ChannelRole.LEAD && instNum in listOf(0, 1, 2, 3, 10, 12) && durationMs >= 320)
+                            if (pendingTie && last != null && !last.isRest && last.chordFrequencies == chordFreqs) {
+                                val total = last.durationMs + durationMs
+                                notes[notes.lastIndex] = last.copy(
+                                    durationMs = total,
+                                    vibrato = instVibrato || (role == ChannelRole.LEAD && instNum in listOf(0, 1, 2, 3, 10, 12) && total >= 320)
+                                )
+                            } else {
+                                notes.add(
+                                    SynthNote(
+                                        frequencyHz = primaryFreq,
+                                        durationMs = durationMs,
+                                        volume = volume,
+                                        waveform = waveform,
+                                        attackMs = env.attack,
+                                        releaseMs = env.release,
+                                        decayMs = env.decay,
+                                        sustainLevel = env.sustain,
+                                        duty = duty,
+                                        gate = gate,
+                                        vibrato = noteVib,
+                                        overdrive = overdrive,
+                                        chordFrequencies = chordFreqs,
+                                        instrument = instNum,
+                                        filterCutoffHz = filterCutoff,
+                                        lfoRateHz = lfoRate,
+                                        slideSemitones = slideSemi
+                                    )
+                                )
+                            }
+                        }
+                        pendingTie = tieAfter
+                    }
 
                     // Drum hits (possibly several letters stacked into one simultaneous hit)
                     role == ChannelRole.DRUMS && lc in DRUM_CHARS -> {
@@ -243,11 +447,12 @@ object MusicNotationParser {
                             } else {
                                 val freq = midiToFrequency(noteToMidi(lc, accidental, octave))
                                 val last = notes.lastOrNull()
+                                val noteVib = instVibrato || (role == ChannelRole.LEAD && instNum in listOf(0, 1, 2, 3, 10, 12) && durationMs >= 320)
                                 if (pendingTie && last != null && !last.isRest && last.frequencyHz == freq) {
                                     val total = last.durationMs + durationMs
                                     notes[notes.lastIndex] = last.copy(
                                         durationMs = total,
-                                        vibrato = role == ChannelRole.LEAD && total >= 220
+                                        vibrato = instVibrato || (role == ChannelRole.LEAD && instNum in listOf(0, 1, 2, 3, 10, 12) && total >= 320)
                                     )
                                 } else {
                                     notes.add(
@@ -262,7 +467,12 @@ object MusicNotationParser {
                                             sustainLevel = env.sustain,
                                             duty = duty,
                                             gate = gate,
-                                            vibrato = role == ChannelRole.LEAD && durationMs >= 220
+                                            vibrato = noteVib,
+                                            overdrive = overdrive,
+                                            instrument = instNum,
+                                            filterCutoffHz = filterCutoff,
+                                            lfoRateHz = lfoRate,
+                                            slideSemitones = slideSemi
                                         )
                                     )
                                 }
@@ -287,17 +497,24 @@ object MusicNotationParser {
                         notes = notes,
                         role = role,
                         volume = when (role) {
-                            ChannelRole.LEAD -> 0.42f
-                            ChannelRole.HARMONY -> 0.32f
-                            ChannelRole.BASS -> 0.55f
-                            ChannelRole.DRUMS -> 0.6f
+                            ChannelRole.LEAD -> 0.52f
+                            ChannelRole.HARMONY -> 0.48f
+                            ChannelRole.BASS -> 0.42f
+                            ChannelRole.DRUMS -> 0.48f
                         }
                     )
                 )
             }
         }
 
-        return MusicTrack(title = title, bpm = globalBpm, channels = channels, isLooping = isLooping)
+        return MusicTrack(
+            title = title,
+            bpm = globalBpm,
+            channels = channels,
+            isLooping = isLooping,
+            swingPercent = trackSwing,
+            styleName = trackStyle
+        )
     }
 
     private fun readNumber(str: String, startPos: Int): Pair<Int?, Int> {

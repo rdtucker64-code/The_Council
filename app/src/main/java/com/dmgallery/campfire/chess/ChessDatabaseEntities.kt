@@ -89,6 +89,9 @@ interface ChessDao {
     @Query("DELETE FROM chess_puzzles WHERE id LIKE 'p_%'")
     suspend fun deleteLegacySeedPuzzles()
 
+    @Query("DELETE FROM chess_puzzles WHERE sourceGameId IS NOT NULL AND id NOT LIKE 'blunder_%' AND id NOT IN (SELECT puzzleId FROM puzzle_attempts)")
+    suspend fun deleteUnsolvedLegacyBlunderPuzzles()
+
     @Query("SELECT * FROM chess_puzzles ORDER BY CASE WHEN sourceGameId IS NOT NULL THEN 0 ELSE 1 END, solved ASC, rating ASC LIMIT 400")
     fun observeAllPuzzles(): Flow<List<ChessPuzzleEntity>>
 

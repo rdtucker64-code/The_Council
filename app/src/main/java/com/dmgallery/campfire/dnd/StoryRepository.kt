@@ -59,7 +59,7 @@ data class ScribeValidationOutcome(
 )
 
 class StoryRepository(
-    private val storyDao: StoryDao,
+    val storyDao: StoryDao,
     private val kbDao: KbEntryDao,
     private val campaignDao: CampaignDao? = null,
     private val characterDao: CharacterDao? = null,
@@ -79,6 +79,16 @@ class StoryRepository(
         return primaryKbId to emptyList()
     }
 
+    private val importedCampaignIds = java.util.concurrent.ConcurrentHashMap<String, StoryImportSummary>()
+
+    fun clearCache(campaignId: String? = null) {
+        if (campaignId != null) {
+            importedCampaignIds.remove(campaignId)
+        } else {
+            importedCampaignIds.clear()
+        }
+    }
+
     // =========================================================================
     // PART 2: ONE-TIME LAZY IMPORTER
     // =========================================================================
@@ -87,9 +97,16 @@ class StoryRepository(
         campaignId: String,
         corruptInputHook: (() -> Unit)? = null
     ): StoryImportSummary {
+        if (corruptInputHook == null) {
+            val cached = importedCampaignIds[campaignId]
+            if (cached != null && storyDao.getState(campaignId) != null) {
+                return cached
+            }
+        }
+
         val existing = storyDao.getState(campaignId)
         if (existing != null && existing.schemaVersion >= 1) {
-            return StoryImportSummary(
+            val summary = StoryImportSummary(
                 campaignId = campaignId,
                 legacyMode = existing.legacyMode,
                 locations = storyDao.getLocations(campaignId).size,
@@ -100,6 +117,8 @@ class StoryRepository(
                 questSteps = storyDao.getQuestSteps(campaignId).size,
                 clues = storyDao.getClues(campaignId).size
             )
+            importedCampaignIds[campaignId] = summary
+            return summary
         }
 
         return try {
@@ -1066,10 +1085,19 @@ class StoryRepository(
 
         val locations = storyDao.getLocations(campaignId)
         val npcs = storyDao.getNpcs(campaignId)
+        val edges = storyDao.getEdges(campaignId)
         val curLoc = locations.firstOrNull { it.id == state.currentLocationId }
         val curLocName = curLoc?.name.orEmpty()
         val presentNpcs = npcs.filter { it.lastSeenLocationId == state.currentLocationId && it.metState == "MET" }.map { it.name }
         val pois = curLoc?.let { jsonArrayToStrings(it.pointsOfInterest) }.orEmpty()
+
+        val connectedLocs = if (curLoc != null) {
+            edges.filter { !it.hidden && (it.fromId == curLoc.id || it.toId == curLoc.id) }
+                .mapNotNull { e ->
+                    val otherId = if (e.fromId == curLoc.id) e.toId else e.fromId
+                    locations.firstOrNull { it.id == otherId }?.name
+                }.distinct()
+        } else emptyList()
 
         val clueEntities = storyDao.getClues(campaignId)
         val tracked = clueEntities.map { c ->
@@ -1085,7 +1113,7 @@ class StoryRepository(
                 found = c.found
             )
         }
-        return ClueTracker.buildDmClueStatusLine(tracked, curLocName, presentNpcs, pois)
+        return ClueTracker.buildDmClueStatusLine(tracked, curLocName, presentNpcs, connectedLocations = connectedLocs, pointsOfInterest = pois)
     }
 
     suspend fun generateBattleMapForScene(
@@ -1145,6 +1173,7 @@ class StoryRepository(
         val state = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
         val normReason = reason.trim().lowercase()
 
+        var newLocationId = state.currentLocationId
         val deltaMinutes = minutesOverride ?: when {
             normReason == "ooc" || normReason.startsWith("ooc") -> 0
             normReason.contains("long_rest") || normReason.contains("long rest") -> 480
@@ -1155,10 +1184,16 @@ class StoryRepository(
                 val edges = storyDao.getEdges(campaignId)
                 val fId = fromLocationId ?: state.currentLocationId
                 val tId = toLocationId.orEmpty()
-                val edge = edges.firstOrNull {
-                    (it.fromId == fId && it.toId == tId) || (it.fromId == tId && it.toId == fId)
-                }
-                edge?.travelMinutes ?: 10
+                if (tId.isNotBlank()) {
+                    val edge = edges.firstOrNull { it.fromId == fId && it.toId == tId }
+                    if (edge != null && !edge.locked && !edge.hidden) {
+                        newLocationId = tId
+                        edge.travelMinutes
+                    } else {
+                        // Edge is locked, hidden, or invalid -> movement blocked; 0 minutes pass
+                        0
+                    }
+                } else 10
             }
             else -> 5 // ordinary exploration turn
         }
@@ -1168,7 +1203,7 @@ class StoryRepository(
         val newDay = state.day + dayDelta
         val newMinute = ((totalMinutes % 1440) + 1440) % 1440
 
-        var updatedState = state.copy(day = newDay, minuteOfDay = newMinute)
+        var updatedState = state.copy(day = newDay, minuteOfDay = newMinute, currentLocationId = newLocationId)
         storyDao.saveState(updatedState)
 
         val formatted = formatDayAndTime(newDay, newMinute)
@@ -1223,6 +1258,20 @@ class StoryRepository(
         )
     }
 
+    suspend fun isLegacyEngine(campaignId: String): Boolean {
+        if (campaignDao == null) return false
+        val campaign = campaignDao.getById(campaignId) ?: return false
+        val buildState = campaign.buildState
+        if (buildState.isBlank()) return true
+        return try {
+            val json = org.json.JSONObject(buildState)
+            val engine = json.optString("engine", "v1")
+            engine != "v2" && !json.has("template")
+        } catch (t: Throwable) {
+            true
+        }
+    }
+
     /**
      * Builds the compact ~200-token StoryBlock for the DM prompt:
      * - Day and time of day
@@ -1268,7 +1317,28 @@ class StoryRepository(
         val presentLine = if (presentNpcs.isEmpty()) {
             "none"
         } else {
-            presentNpcs.joinToString(", ") { "${it.name} (${NoteFormat.attitudeLabel(it.attitude)})" }
+            val (_, allEntries) = resolveKbIdAndEntries(campaignId)
+            presentNpcs.joinToString(", ") { npc ->
+                val note = allEntries.firstOrNull {
+                    (it.topic.equals("NPCs", ignoreCase = true) || it.topic.equals("NPC", ignoreCase = true)) &&
+                        it.title.equals(npc.name, ignoreCase = true)
+                }
+                if (note != null) {
+                    val d = KbNotes.getOrUpgradeData(note)
+                    val role = d.fields["Role"]?.toString().orEmpty()
+                    val personality = d.fields["Personality"]?.toString().orEmpty()
+                    val voice = d.fields["Voice"]?.toString().orEmpty()
+                    buildString {
+                        append("${npc.name} (${NoteFormat.attitudeLabel(npc.attitude)}")
+                        if (role.isNotBlank()) append(", Role: $role")
+                        if (personality.isNotBlank()) append(" | Personality: $personality")
+                        if (voice.isNotBlank()) append(" | Voice: $voice")
+                        append(")")
+                    }
+                } else {
+                    "${npc.name} (${NoteFormat.attitudeLabel(npc.attitude)})"
+                }
+            }
         }
 
         val activeQuest = quests.firstOrNull { it.status == "ACTIVE" }
@@ -1278,6 +1348,11 @@ class StoryRepository(
         val currentStep = activeSteps.firstOrNull { it.status == "ACTIVE" || it.status == "PENDING" }
         val routesList = currentStep?.let { jsonArrayToStrings(it.routes) }.orEmpty()
         val deadlineWords = if (activeQuest != null) formatDeadlineTimeLeft(state, activeQuest) else ""
+
+        val offeredQuests = quests.filter { it.status == "OFFERED" }
+        val offeredSuffix = if (offeredQuests.isNotEmpty()) {
+            " | Offered Jobs/Quests: " + offeredQuests.joinToString("; ") { it.title }
+        } else ""
 
         val objectiveLine = if (activeQuest != null) {
             buildString {
@@ -1291,10 +1366,12 @@ class StoryRepository(
                 if (deadlineWords.isNotBlank()) {
                     append(" [$deadlineWords]")
                 }
+                append(offeredSuffix)
             }
         } else {
             val flags = runCatching { JSONObject(state.flags) }.getOrNull()
-            flags?.optString("objective").orEmpty().ifBlank { "Explore and advance the story" }
+            val baseObj = flags?.optString("objective").orEmpty().ifBlank { "Explore and advance the story" }
+            baseObj + offeredSuffix
         }
 
         val exitNames = if (curLoc != null) {
@@ -2279,9 +2356,14 @@ class StoryRepository(
                 val locations = storyDao.getLocations(campaignId)
                 val rosterId = "L${locations.size + 1}"
                 val newLocId = "${campaignId}_$rosterId"
+                val fromLocId = payload.optString("fromLocationId").ifBlank { state.currentLocationId }
+                val fromLocName = locations.firstOrNull { it.id == fromLocId }?.name
                 val fields = LinkedHashMap<String, Any>().apply {
                     put("Description", summary.ifBlank { "Discovered during adventure" })
                     put(WorldMap.VISITED, "yes")
+                    if (!fromLocName.isNullOrBlank()) {
+                        put(WorldMap.CONNECTED, fromLocName)
+                    }
                 }
                 KbNotes.saveFromData(kbDao, kbId, null, NoteData("LOCATION", name, fields), pinned = false, topic = "Locations")
                 val createdNote = kbDao.getAllForKb(kbId).firstOrNull { it.title.equals(name, ignoreCase = true) }
@@ -2299,7 +2381,6 @@ class StoryRepository(
                     autoCreated = true
                 )
                 storyDao.saveLocation(newLoc)
-                val fromLocId = payload.optString("fromLocationId").ifBlank { state.currentLocationId }
                 if (fromLocId.isNotBlank() && fromLocId != newLocId) {
                     val edges = storyDao.getEdges(campaignId)
                     storyDao.saveEdge(
@@ -2379,6 +2460,68 @@ class StoryRepository(
             "campaign='$campaignId' id='$proposalId' kind='${prop.kind}' name='$name' reason='rejected by user'"
         )
         return true
+    }
+
+    suspend fun addLocation(campaignId: String, name: String, parentLocationId: String, region: String = ""): LocationEntity? {
+        val existing = storyDao.getLocations(campaignId)
+        val parent = existing.firstOrNull { it.id == parentLocationId || it.name.equals(parentLocationId, ignoreCase = true) } ?: existing.firstOrNull() ?: return null
+        val newRosterId = "P${existing.size + 1}"
+        val newLoc = LocationEntity(
+            id = "${campaignId}_$newRosterId",
+            campaignId = campaignId,
+            rosterId = newRosterId,
+            name = name.trim(),
+            region = region.ifBlank { "Discovered near ${parent.name}" },
+            visited = true,
+            autoCreated = true
+        )
+        storyDao.saveLocation(newLoc)
+        val edges = storyDao.getEdges(campaignId)
+        storyDao.saveEdge(
+            LocationEdgeEntity(
+                id = "${campaignId}_E${edges.size + 1}",
+                campaignId = campaignId,
+                fromId = parent.id,
+                toId = newLoc.id,
+                travelMinutes = 10
+            )
+        )
+        return newLoc
+    }
+
+    suspend fun addNpc(campaignId: String, name: String, homeLocationId: String, attitude: Int = 0): NpcEntity? {
+        val existing = storyDao.getNpcs(campaignId)
+        val newRosterId = "N${existing.size + 1}"
+        val newNpc = NpcEntity(
+            id = "${campaignId}_$newRosterId",
+            campaignId = campaignId,
+            rosterId = newRosterId,
+            name = name.trim(),
+            homeLocationId = homeLocationId,
+            lastSeenLocationId = homeLocationId,
+            status = "ALIVE",
+            attitude = attitude,
+            metState = "MET"
+        )
+        storyDao.saveNpc(newNpc)
+        return newNpc
+    }
+
+    suspend fun addClue(campaignId: String, title: String, text: String, locationId: String, pointsTo: String): ClueEntity? {
+        val existing = storyDao.getClues(campaignId)
+        val newRosterId = "C${existing.size + 1}"
+        val newClue = ClueEntity(
+            id = "${campaignId}_$newRosterId",
+            campaignId = campaignId,
+            rosterId = newRosterId,
+            title = title.trim(),
+            text = text.trim(),
+            locationId = locationId,
+            pointsTo = pointsTo,
+            found = false
+        )
+        storyDao.saveClue(newClue)
+        return newClue
     }
 
     // =========================================================================
@@ -2586,21 +2729,24 @@ class StoryRepository(
         clues: List<ClueEntity>
     ): Pair<String, String> {
         val lower = stepText.lowercase()
-        val isTalkOrMeet = Regex("\\b(talk|speak|meet|ask|question|report to|interview|confront)\\b").containsMatchIn(lower)
-        if (isTalkOrMeet) {
+        if (TALK_MEET_REGEX.containsMatchIn(lower)) {
             val matchedNpc = npcs.firstOrNull { lower.contains(it.name.lowercase()) || (it.name.split(" ").first().length >= 4 && lower.contains(it.name.split(" ").first().lowercase())) }
             if (matchedNpc != null) return "MEET_NPC" to matchedNpc.id
         }
         val matchedClue = clues.firstOrNull { lower.contains(it.title.lowercase()) }
         if (matchedClue != null) return "CLUE_FOUND" to matchedClue.id
 
+        val isPureMovement = PURE_MOVEMENT_REGEX.containsMatchIn(lower)
+        val isInvestigation = INVESTIGATION_ACTION_REGEX.containsMatchIn(lower)
         val matchedLoc = locations.firstOrNull { lower.contains(WorldMap.normalize(it.name)) || lower.contains(it.name.lowercase()) }
-        if (matchedLoc != null) return "VISIT_LOCATION" to matchedLoc.id
+        if (matchedLoc != null && isPureMovement && !isInvestigation) {
+            return "VISIT_LOCATION" to matchedLoc.id
+        }
 
         val anyNpc = npcs.firstOrNull { lower.contains(it.name.lowercase()) }
         if (anyNpc != null) return "MEET_NPC" to anyNpc.id
 
-        if (Regex("\\b(acquire|obtain|collect|retrieve|find the|pick up)\\b").containsMatchIn(lower)) {
+        if (ACQUIRE_ITEM_REGEX.containsMatchIn(lower)) {
             val itemGuess = stepText.substringAfterLast("the ", "").trim().trimEnd('.')
             if (itemGuess.isNotBlank()) return "HAVE_ITEM" to itemGuess
         }
@@ -2609,23 +2755,22 @@ class StoryRepository(
 
     private fun inferCarryItemName(title: String, goal: String, steps: List<String>): String {
         val combined = "$title $goal ${steps.joinToString(" ")}"
-        val match = Regex("(?:pick up|deliver|transport|carry|collect)\\s+(?:the\\s+)?([A-Za-z0-9][A-Za-z0-9\\s-]{2,24}?)(?:\\s+from|\\s+to|\\s+at|;|\\.|$)", RegexOption.IGNORE_CASE)
-            .find(combined)
+        val match = CARRY_ITEM_REGEX.find(combined)
         return match?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() } ?: "Sealed Cargo"
     }
 
     private fun parseRewardText(raw: String): Triple<Int, Int, JSONArray> {
         if (raw.isBlank()) return Triple(50, 0, JSONArray())
-        val xpMatch = Regex("(\\d+)\\s*xp", RegexOption.IGNORE_CASE).find(raw)
+        val xpMatch = XP_REGEX.find(raw)
         val xp = xpMatch?.groupValues?.get(1)?.toIntOrNull() ?: 50
-        val goldMatch = Regex("(\\d+)\\s*(?:gold|gp|coin|coins|credit|credits|button|buttons|token|tokens|cap|caps|scrip|stud|studs)", RegexOption.IGNORE_CASE).find(raw)
+        val goldMatch = GOLD_REGEX.find(raw)
         val gold = goldMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
         val itemsArr = JSONArray()
         val cleaned = raw
-            .replace(Regex("\\d+\\s*xp", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\d+\\s*(?:gold|gp|coin|coins|credit|credits|button|buttons|token|tokens|cap|caps|scrip|stud|studs)", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\band\\b", RegexOption.IGNORE_CASE), ",")
+            .replace(XP_REGEX, "")
+            .replace(GOLD_REGEX, "")
+            .replace(AND_WORD_REGEX, ",")
         cleaned.split(",", ";").map { it.trim().trim('.', '-', '+') }.filter { it.length >= 3 }.forEach {
             itemsArr.put(it)
         }
@@ -2635,23 +2780,85 @@ class StoryRepository(
     private fun parseDeadlineText(raw: String): Pair<Int?, Int?> {
         val clean = raw.trim().lowercase()
         if (clean.isBlank() || clean == "none" || clean == "n/a" || clean == "no") return null to null
-        val turnMatch = Regex("(\\d+)\\s*turn").find(clean)
+        val turnMatch = TURN_REGEX.find(clean)
         if (turnMatch != null) {
             val turns = turnMatch.groupValues[1].toIntOrNull() ?: return null to null
             return (1000 + turns) to null
         }
-        val dayMatch = Regex("(\\d+)\\s*day").find(clean)
+        val dayMatch = DAY_REGEX.find(clean)
         if (dayMatch != null) {
             val days = dayMatch.groupValues[1].toIntOrNull() ?: return null to null
             return (1 + days) to 1080 // dusk on deadline day
         }
-        val hourMatch = Regex("(\\d+)\\s*hour").find(clean)
+        val hourMatch = HOUR_REGEX.find(clean)
         if (hourMatch != null) {
             val hours = hourMatch.groupValues[1].toIntOrNull() ?: return null to null
             val totalMin = 480 + hours * 60
             return (1 + totalMin / 1440) to (totalMin % 1440)
         }
         return null to null
+    }
+
+    companion object {
+        private val TALK_MEET_REGEX = Regex("\\b(talk|speak|meet|ask|question|report to|interview|confront)\\b", RegexOption.IGNORE_CASE)
+        private val PURE_MOVEMENT_REGEX = Regex("^\\s*(go to|travel to|enter|reach|head to|return to|visit)\\b|\\b(go to|travel to|enter|reach|head to|return to)\\b", RegexOption.IGNORE_CASE)
+        private val INVESTIGATION_ACTION_REGEX = Regex("\\b(search|find|inspect|unlock|disable|defeat|kill|clear|investigate|explore|solve)\\b", RegexOption.IGNORE_CASE)
+        private val ACQUIRE_ITEM_REGEX = Regex("\\b(acquire|obtain|collect|retrieve|find the|pick up)\\b", RegexOption.IGNORE_CASE)
+        private val CARRY_ITEM_REGEX = Regex("(?:pick up|deliver|transport|carry|collect)\\s+(?:the\\s+)?([A-Za-z0-9][A-Za-z0-9\\s-]{2,24}?)(?:\\s+from|\\s+to|\\s+at|;|\\.|$)", RegexOption.IGNORE_CASE)
+        private val XP_REGEX = Regex("(\\d+)\\s*xp", RegexOption.IGNORE_CASE)
+        private val GOLD_REGEX = Regex("(\\d+)\\s*(?:gold|gp|coin|coins|credit|credits|button|buttons|token|tokens|cap|caps|scrip|stud|studs)", RegexOption.IGNORE_CASE)
+        private val AND_WORD_REGEX = Regex("\\band\\b", RegexOption.IGNORE_CASE)
+        private val TURN_REGEX = Regex("(\\d+)\\s*turn", RegexOption.IGNORE_CASE)
+        private val DAY_REGEX = Regex("(\\d+)\\s*day", RegexOption.IGNORE_CASE)
+        private val HOUR_REGEX = Regex("(\\d+)\\s*hour", RegexOption.IGNORE_CASE)
+        private val HHMM_REGEX = Regex("(\\d{1,2}):(\\d{2})\\s*(am|pm)?", RegexOption.IGNORE_CASE)
+
+        fun parseTimeOfDayToMinutes(raw: String): Int {
+            val s = raw.trim().lowercase()
+            val hhmm = HHMM_REGEX.find(s)
+            if (hhmm != null) {
+                var h = hhmm.groupValues[1].toIntOrNull() ?: 8
+                val m = hhmm.groupValues[2].toIntOrNull() ?: 0
+                val ampm = hhmm.groupValues[3]
+                if (ampm == "pm" && h < 12) h += 12
+                if (ampm == "am" && h == 12) h = 0
+                return (h * 60 + m).coerceIn(0, 1439)
+            }
+            return when {
+                s.contains("dawn") || s.contains("sunrise") -> 360   // 6:00 AM
+                s.contains("morning") -> 480                         // 8:00 AM
+                s.contains("noon") || s.contains("midday") -> 720    // 12:00 PM
+                s.contains("afternoon") -> 900                       // 3:00 PM
+                s.contains("dusk") || s.contains("sunset") || s.contains("evening") -> 1080 // 6:00 PM
+                s.contains("midnight") -> 0                          // 12:00 AM
+                s.contains("night") || s.contains("late") -> 1320    // 10:00 PM
+                else -> 480                                          // 8:00 AM default
+            }
+        }
+
+        fun formatClockTime(minuteOfDay: Int): String {
+            val norm = ((minuteOfDay % 1440) + 1440) % 1440
+            val h24 = norm / 60
+            val m = norm % 60
+            val ampm = if (h24 < 12) "AM" else "PM"
+            val h12 = when {
+                h24 == 0 -> 12
+                h24 > 12 -> h24 - 12
+                else -> h24
+            }
+            val period = when (h24) {
+                in 5..6 -> "dawn"
+                in 7..11 -> "morning"
+                12 -> "midday"
+                in 13..16 -> "afternoon"
+                in 17..20 -> "evening"
+                else -> "night"
+            }
+            return String.format("%02d:%02d %s (%s)", h12, m, ampm, period)
+        }
+
+        fun formatDayAndTime(day: Int, minuteOfDay: Int): String =
+            "Day $day, ${formatClockTime(minuteOfDay)}"
     }
 
     private fun formatDeadlineTimeLeft(state: StoryStateEntity, quest: QuestEntity): String {
@@ -2704,54 +2911,5 @@ class StoryRepository(
         val start = raw.indexOf('[')
         val end = raw.lastIndexOf(']')
         return if (start >= 0 && end > start) raw.substring(start, end + 1) else null
-    }
-
-    companion object {
-        fun parseTimeOfDayToMinutes(raw: String): Int {
-            val s = raw.trim().lowercase()
-            val hhmm = Regex("(\\d{1,2}):(\\d{2})\\s*(am|pm)?").find(s)
-            if (hhmm != null) {
-                var h = hhmm.groupValues[1].toIntOrNull() ?: 8
-                val m = hhmm.groupValues[2].toIntOrNull() ?: 0
-                val ampm = hhmm.groupValues[3]
-                if (ampm == "pm" && h < 12) h += 12
-                if (ampm == "am" && h == 12) h = 0
-                return (h * 60 + m).coerceIn(0, 1439)
-            }
-            return when {
-                s.contains("dawn") || s.contains("sunrise") -> 360   // 6:00 AM
-                s.contains("morning") -> 480                         // 8:00 AM
-                s.contains("noon") || s.contains("midday") -> 720    // 12:00 PM
-                s.contains("afternoon") -> 900                       // 3:00 PM
-                s.contains("dusk") || s.contains("sunset") || s.contains("evening") -> 1080 // 6:00 PM
-                s.contains("midnight") -> 0                          // 12:00 AM
-                s.contains("night") || s.contains("late") -> 1320    // 10:00 PM
-                else -> 480                                          // 8:00 AM default
-            }
-        }
-
-        fun formatClockTime(minuteOfDay: Int): String {
-            val norm = ((minuteOfDay % 1440) + 1440) % 1440
-            val h24 = norm / 60
-            val m = norm % 60
-            val ampm = if (h24 < 12) "AM" else "PM"
-            val h12 = when {
-                h24 == 0 -> 12
-                h24 > 12 -> h24 - 12
-                else -> h24
-            }
-            val period = when (h24) {
-                in 5..6 -> "dawn"
-                in 7..11 -> "morning"
-                12 -> "midday"
-                in 13..16 -> "afternoon"
-                in 17..20 -> "evening"
-                else -> "night"
-            }
-            return String.format("%02d:%02d %s (%s)", h12, m, ampm, period)
-        }
-
-        fun formatDayAndTime(day: Int, minuteOfDay: Int): String =
-            "Day $day, ${formatClockTime(minuteOfDay)}"
     }
 }

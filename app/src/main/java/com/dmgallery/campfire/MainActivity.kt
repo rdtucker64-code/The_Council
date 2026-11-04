@@ -1,5 +1,6 @@
 package com.dmgallery.campfire
 
+import com.dmgallery.campfire.dnd.ui.*
 import android.app.Application
 import android.content.Intent
 import android.os.Build
@@ -28,7 +29,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -80,6 +81,8 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -681,6 +684,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (nextClue != null && (tier == RollOutcomeTier.CRIT_SUCCESS || tier == RollOutcomeTier.SUCCESS || tier == RollOutcomeTier.NEAR_MISS)) {
             revealedClue = nextClue
             val updatedClues = ClueTracker.markClueFound(clues, nextClue)
+            if (campaignId.isNotBlank()) {
+                scope.launch(Dispatchers.IO) {
+                    val dbClues = storyDao.getClues(campaignId)
+                    val dbMatch = dbClues.firstOrNull { it.title.equals(nextClue.title, ignoreCase = true) && !it.found }
+                    if (dbMatch != null) {
+                        storyDao.saveClue(dbMatch.copy(found = true))
+                    }
+                }
+            }
             if (clueTrailNote != null) {
                 val trailData = NoteData("LORE", "Clue Trail", LinkedHashMap<String, Any>().apply {
                     put("DM only", ClueTracker.renderClueTrail(updatedClues))
@@ -710,6 +722,27 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         )
 
         val altRoute = if (tier == RollOutcomeTier.FAIL || tier == RollOutcomeTier.NAT_1) {
+            if (isInvestigative) {
+                scope.launch(Dispatchers.IO) {
+                    val st = storyDao.getState(campaignId)
+                    storyDao.saveEvent(
+                        StoryEventEntity(
+                            id = java.util.UUID.randomUUID().toString(),
+                            campaignId = campaignId,
+                            day = st?.day ?: 1,
+                            minute = st?.minuteOfDay ?: 0,
+                            type = "SEARCH_FAILED",
+                            payload = JSONObject().apply {
+                                put("skill", rollResult.resolved.label)
+                                put("context", actionContext)
+                                put("location", currentLocation)
+                            }.toString(),
+                            source = "APP",
+                            applied = true
+                        )
+                    )
+                }
+            }
             ClueTracker.chooseAlternativeRoute(
                 targetClue = nextClue,
                 failedSkill = rollResult.resolved.label,
@@ -741,11 +774,40 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var playerFallen by mutableStateOf(false)
         private set
+    var showRetryCombatConfirmDialog by mutableStateOf(false)
+
+    fun saveCombatAndTurnState(campaignId: String) {
+        val curCombat = combatState
+        val curTurn = turnState
+        scope.launch {
+            val currentState = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
+            val flagsObj = runCatching { JSONObject(currentState.flags) }.getOrDefault(JSONObject())
+
+            if (curCombat.active) {
+                flagsObj.put("combatState", curCombat.toJson())
+                flagsObj.put("turnState", curTurn.toJson())
+            } else {
+                flagsObj.remove("combatState")
+                flagsObj.remove("turnState")
+            }
+
+            storyDao.saveState(currentState.copy(flags = flagsObj.toString()))
+        }
+    }
 
     fun takeCombatSnapshot() {
         val s = sheet ?: return
         val lastText = messages.lastOrNull()?.text.orEmpty()
         combatSnapshot = CombatSnapshot(s.toJson().toString(), lastText)
+    }
+
+    fun requestRetryCombatSnapshot() {
+        showRetryCombatConfirmDialog = true
+    }
+
+    fun confirmRetryCombatSnapshot() {
+        showRetryCombatConfirmDialog = false
+        retryCombatSnapshot()
     }
 
     fun retryCombatSnapshot() {
@@ -761,15 +823,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 scope.launch {
                     characterDao.save(CharacterEntity(cid, restoredSheet.toJson().toString(), System.currentTimeMillis()))
                 }
+                saveCombatAndTurnState(cid)
             }
 
-            if (snap.lastMessageText.isNotBlank()) {
-                val idx = messages.indexOfFirst { it.text == snap.lastMessageText }
-                if (idx >= 0 && idx < messages.size - 1) {
-                    val toRemove = messages.subList(idx + 1, messages.size).toList()
-                    messages.removeAll(toRemove)
-                }
-            }
             status = "Restored fight snapshot"
         } catch (t: Throwable) {
             status = "Could not restore snapshot: ${t.message}"
@@ -783,27 +839,77 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     ) {
         if (busy) return
         val currentSheet = sheet ?: return
+        val attackToUse = playerAttack ?: currentSheet.attacks.firstOrNull() ?: Attack("Unarmed Strike", 3, "1 bludgeoning")
         busy = true
 
         scope.launch {
             try {
-                val roundRes = CombatEngine.processCombatRound(
-                    currentState = combatState,
-                    playerSheet = currentSheet,
-                    playerAttack = playerAttack,
-                    targetEnemyId = targetEnemyId,
+                if (!combatState.active) {
+                    val opened = CombatTurns.openCombat(combatState, turnState, currentSheet)
+                    combatState = opened.combat
+                    turnState = opened.turn
+                    sheet = opened.sheet
+                }
+
+                val curCombat = combatState
+                val curTurn = turnState
+                val curSheet = sheet ?: currentSheet
+
+                val attackOutcome = CombatTurns.playerAttack(
+                    combat = curCombat,
+                    turn = curTurn,
+                    sheet = curSheet,
+                    attack = attackToUse,
+                    targetId = targetEnemyId,
                     mode = mode
                 )
 
-                combatState = roundRes.updatedCombatState
-                sheet = roundRes.updatedSheet
+                if (!attackOutcome.ok) {
+                    messages.add(ChatMessage(false, "⚠️ ${attackOutcome.message}"))
+                    return@launch
+                }
+
+                var updatedCombat = attackOutcome.combat
+                var updatedTurn = attackOutcome.turn
+                var updatedSheet = attackOutcome.sheet
+
+                if (updatedTurn.economy.actionUsed && updatedTurn.economy.attacksLeft <= 0) {
+                    val endRes = CombatTurns.endTurn(
+                        combat = updatedCombat,
+                        turn = updatedTurn,
+                        sheet = updatedSheet
+                    )
+                    updatedCombat = endRes.outcome.combat
+                    updatedTurn = endRes.outcome.turn
+                    updatedSheet = endRes.outcome.sheet
+                }
+
+                combatState = updatedCombat
+                turnState = updatedTurn
+                sheet = updatedSheet
 
                 val cid = currentCampaignId
                 if (cid != null) {
-                    characterDao.save(CharacterEntity(cid, roundRes.updatedSheet.toJson().toString(), System.currentTimeMillis()))
+                    characterDao.save(CharacterEntity(cid, updatedSheet.toJson().toString(), System.currentTimeMillis()))
                 }
 
-                sendCombatTurn(roundRes)
+                val userMessageId = java.util.UUID.randomUUID().toString()
+                val assistantMessageId = java.util.UUID.randomUUID().toString()
+                val chatId = currentChatId
+                val now = System.currentTimeMillis()
+
+                val dmText = updatedTurn.dmPieces.joinToString(" ")
+                val logStats = updatedTurn.log.joinToString("\n")
+
+                messages.add(ChatMessage(true, "Attacked with ${attackToUse.name}", stats = attackOutcome.message))
+                messages.add(ChatMessage(false, if (dmText.isNotBlank()) dmText else "Combat round resolved.", stats = logStats))
+
+                messageDao.save(
+                    MessageEntity(id = userMessageId, chatId = chatId, fromUser = true, text = "Attacked with ${attackToUse.name}", stats = attackOutcome.message, createdAt = now)
+                )
+                messageDao.save(
+                    MessageEntity(id = assistantMessageId, chatId = chatId, fromUser = false, text = if (dmText.isNotBlank()) dmText else "Combat round resolved.", stats = logStats, createdAt = now + 1)
+                )
             } catch (t: Throwable) {
                 android.util.Log.e("Combat", "Error during combat turn: ${t.message}")
             } finally {
@@ -836,6 +942,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 createdAt = now
             )
         )
+
+        val campId = currentCampaignId
+        if (campId != null) {
+            val currentState = storyDao.getState(campId)
+            if (currentState != null) {
+                val flagsObj = runCatching { JSONObject(currentState.flags) }.getOrNull() ?: JSONObject()
+                flagsObj.put("combatState", combatState.toJson())
+                storyDao.saveState(currentState.copy(flags = flagsObj.toString()))
+            }
+        }
 
         messageDao.save(
             MessageEntity(
@@ -1040,38 +1156,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun applyPlayerBlocks(campaignId: String, blocks: List<ScribeBlock>): List<String> {
-        val pb = blocks.filter { it.kind == "PLAYER" }
-        if (pb.isEmpty()) return emptyList()
-        val row = characterDao.getForCampaign(campaignId) ?: return emptyList()
-        val start = CharacterSheet.fromJson(JSONObject(row.json))
-        var s = start
-        val changes = ArrayList<String>()
-        for (b in pb) {
-            for ((label, raw) in b.fields) {
-                val v = NoteFormat.cleanValue(raw, 80) ?: continue
-                val n = Regex("[+-]?\\d+").find(v)?.value?.toIntOrNull()
-                when (label.lowercase()) {
-                    "hp change" -> if (n != null && n != 0) {
-                        val hurt = n > 0 && Regex("damage|hurt|lost|loses|took|takes", RegexOption.IGNORE_CASE).containsMatchIn(v)
-                        val old = s.hp
-                        s = s.withHpChange((if (hurt) -n else n).coerceIn(-60, 60))
-                        if (s.hp != old) changes.add("HP $old → ${s.hp}")
-                    }
-                    "gold change" -> if (n != null && n != 0) {
-                        val old = s.gold
-                        s = s.copy(gold = (s.gold + n.coerceIn(-1000, 1000)).coerceAtLeast(0))
-                        changes.add("Gold $old → ${s.gold}")
-                    }
-                    "gained item", "gained" -> CharacterSheet.parseItem(v)?.let { s = s.withItem(it); changes.add("+ ${it.name}") }
-                    "lost item", "lost" -> CharacterSheet.parseItem(v)?.let { s = s.withoutItem(it); changes.add("− ${it.name}") }
-                    "condition added", "condition" -> { s = s.withCondition(v); changes.add("Condition: ${v.lowercase()}") }
-                    "condition removed" -> { s = s.withoutCondition(v); changes.add("Cured: ${v.lowercase()}") }
-                    "spell slot used" -> if (n != null && n in 1..9) { s = s.useSlot(n); changes.add("Spell slot L$n used") }
-                }
-            }
-        }
-        if (s != start) characterDao.save(CharacterEntity(campaignId, s.toJson().toString(), System.currentTimeMillis()))
-        return changes.map { "Character: $it" }
+        // Mechanical stats (HP, Gold, Items, Spell Slots) are owned exclusively by Room entities and deterministic rules engines.
+        // Scribe is prohibited from directly mutating character sheet state from unstructured narrative text.
+        return emptyList()
     }
 
     private suspend fun builderCall(e: Engine, system: String, input: String, s: GenSettings): String {
@@ -2267,16 +2354,19 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     prompt += "\n\n=== STORY STATE (current and authoritative) ===\n$storyBlock"
                 }
 
-                val allKbNotes = kbEntryDao.getAllForKb(toolKbId)
-                val storyArcNote = allKbNotes.firstOrNull { it.title.equals("Story Arc", ignoreCase = true) || it.topic.equals("DM Only: Story", ignoreCase = true) }
-                val worldNote = allKbNotes.firstOrNull { it.title.contains("World", ignoreCase = true) || it.topic.contains("World", ignoreCase = true) }
+                val isDmHelperMode = (currentProfileId == DM_PROFILE_ID)
+                if (isDmHelperMode) {
+                    val allKbNotes = kbEntryDao.getAllForKb(toolKbId)
+                    val storyArcNote = allKbNotes.firstOrNull { it.title.equals("Story Arc", ignoreCase = true) || it.topic.equals("DM Only: Story", ignoreCase = true) }
+                    val worldNote = allKbNotes.firstOrNull { it.title.contains("World", ignoreCase = true) || it.topic.contains("World", ignoreCase = true) }
 
-                val storyArcText = listOfNotNull(storyArcNote, worldNote)
-                    .distinctBy { it.id }
-                    .joinToString("\n\n") { "## ${it.title} [DM ONLY SECRET]\n${it.content}" }
+                    val storyArcText = listOfNotNull(storyArcNote, worldNote)
+                        .distinctBy { it.id }
+                        .joinToString("\n\n") { "## ${it.title} [DM ONLY SECRET]\n${it.content}" }
 
-                if (storyArcText.isNotBlank()) {
-                    prompt += "\n\n=== STORY ARC & WORLD BACKGROUND (DM ONLY SECRETS) ===\n$storyArcText"
+                    if (storyArcText.isNotBlank()) {
+                        prompt += "\n\n=== STORY ARC & WORLD BACKGROUND (DM ONLY SECRETS) ===\n$storyArcText"
+                    }
                 }
 
                 // The notes of NPCs present right now (capped at 2)
@@ -2860,22 +2950,42 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
             synchronized(kiwixSources) { kiwixSources.clear() }
             if (campaignIdNow != null) {
-                val isOocTurn = DmReplyParser.isOoc(promptText)
-                val isSearch = promptText.contains("search", ignoreCase = true) || promptText.contains("examine", ignoreCase = true) || promptText.contains("investigate", ignoreCase = true)
-                val isTravel = promptText.contains("travel", ignoreCase = true) || promptText.contains("head to", ignoreCase = true) || promptText.contains("go to", ignoreCase = true)
-                val advanceReason = when {
-                    isOocTurn -> "ooc"
-                    isSearch -> "search"
-                    isTravel -> "travel"
-                    else -> "exploration"
-                }
-                val timeRes = if (!promptText.startsWith("[ROLL]")) {
+                val currentState = storyDao.getState(campaignIdNow)
+                val currentFlags = runCatching { JSONObject(currentState?.flags.orEmpty()) }.getOrNull()
+                val pendingTurn = currentFlags?.optJSONObject("pendingTurn")
+                val isPendingRecovery = pendingTurn != null &&
+                        pendingTurn.optBoolean("mechanicsCommitted", false) &&
+                        !pendingTurn.optBoolean("narrationCompleted", false)
+
+                val timeRes = if (!promptText.startsWith("[ROLL]") && !isPendingRecovery) {
+                    val isOocTurn = DmReplyParser.isOoc(promptText)
+                    val isSearch = promptText.contains("search", ignoreCase = true) || promptText.contains("examine", ignoreCase = true) || promptText.contains("investigate", ignoreCase = true)
+                    val isTravel = promptText.contains("travel", ignoreCase = true) || promptText.contains("head to", ignoreCase = true) || promptText.contains("go to", ignoreCase = true)
+                    val advanceReason = when {
+                        isOocTurn -> "ooc"
+                        isSearch -> "search"
+                        isTravel -> "travel"
+                        else -> "exploration"
+                    }
                     storyRepository.advanceTime(campaignIdNow, advanceReason)
                 } else null
+
+                if (!isPendingRecovery && currentState != null) {
+                    val newFlags = currentFlags ?: JSONObject()
+                    newFlags.put("pendingTurn", JSONObject().apply {
+                        put("turnId", "${userMessageId}_${assistantMessageId}")
+                        put("userMessageId", userMessageId)
+                        put("assistantMessageId", assistantMessageId)
+                        put("mechanicsCommitted", true)
+                        put("narrationCompleted", false)
+                    })
+                    storyDao.saveState(currentState.copy(flags = newFlags.toString()))
+                }
+
                 val waveNoteOnTurn = if (timeRes?.clockStageAdvanced == true) {
                     val waveEnemy = timeRes.waveEnemies ?: CampaignAliasResolver.defaultMinionName()
                     "[ESCAPE CLOCK STAGE ADVANCED — Wave triggered ($waveEnemy). Narrate incoming wave breach and include [ENCOUNTER: $waveEnemy]!]"
-                } else if (!promptText.startsWith("[ROLL]") && !isOocTurn) {
+                } else if (!promptText.startsWith("[ROLL]") && !DmReplyParser.isOoc(promptText) && !isPendingRecovery) {
                     val kbIdNow = campaignKbId(campaignIdNow)
                     val notesNow = kbEntryDao.getAllForKb(kbIdNow)
                     tickEscapeClock(campaignIdNow, kbIdNow, notesNow, ticks = 1)
@@ -2906,6 +3016,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             var finalCleanReply = ""
             var finalThought = ""
             var finalStats = ""
+            var isNewChat = false
 
             val isDndTurn = (campaignIdNow != null || currentProfileId == DM_PROFILE_ID)
 
@@ -2946,11 +3057,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     }
 
                     val existing = chatDao.getById(chatId)
-                    val needsTitle = existing == null || existing.title == "New chat"
+                    isNewChat = existing == null || existing.title == "New chat" || existing.title.isBlank()
                     chatDao.save(
                         ChatEntity(
                             id = chatId,
-                            title = if (needsTitle) promptText.take(50) else existing?.title ?: promptText.take(50),
+                            title = if (isNewChat) promptText.take(50) else existing?.title ?: promptText.take(50),
                             profileId = currentProfileId,
                             createdAt = existing?.createdAt ?: now,
                             updatedAt = System.currentTimeMillis(),
@@ -3268,6 +3379,15 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         )
                     )
 
+                    if (campaignIdNow != null) {
+                        val finishedState = storyDao.getState(campaignIdNow)
+                        if (finishedState != null) {
+                            val finishedFlags = runCatching { JSONObject(finishedState.flags) }.getOrNull() ?: JSONObject()
+                            finishedFlags.remove("pendingTurn")
+                            storyDao.saveState(finishedState.copy(flags = finishedFlags.toString()))
+                        }
+                    }
+
                     val parsedDM = DmReplyParser.parse(finalCleanReply)
                     val capturePromptText = promptText
                     val captureCleanReply = finalCleanReply
@@ -3340,9 +3460,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 }
 
                 rebuildContext(chatId)
-                val existing = chatDao.getById(chatId)
-                val needsTitle = existing == null || existing.title == "New chat"
-                if (needsTitle) {
+                if (isNewChat) {
                     val title = generateTitle(text, finalCleanReply)
                     if (title.isNotBlank()) {
                         chatDao.getById(chatId)?.let { chatDao.save(it.copy(title = title)) }
@@ -3381,7 +3499,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             e.createConversation(
                 ConversationConfig(
                     systemInstruction = Contents.of(
-                        "You write short chat titles. Reply with ONLY a title of 3 to 6 words. " +
+                        "You write short chat titles. Reply with ONLY a concise title of 2 to 4 words. " +
                                 "No quotes and no ending punctuation."
                     ),
                     thinkingConfig = ThinkingConfig(enableThinking = false)
@@ -3391,7 +3509,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 c.sendMessageAsync(
                     "User: ${userText.take(300)}\nAssistant: ${reply.take(300)}\n\nTitle:"
                 ).collect { out += it.toString() }
-                out.trim().trim('"', '\'', '.', '*').lines().first().take(60)
+                val line = out.trim().trim('"', '\'', '.', '*', '#').lines().firstOrNull()?.trim() ?: ""
+                val words = line.split(Regex("\\s+")).filter { it.isNotBlank() }
+                if (words.isNotEmpty()) words.take(4).joinToString(" ") else ""
             }
         } catch (t: Throwable) {
             ""
@@ -4012,9 +4132,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
     suspend fun composeMusicFromPrompt(
         userPrompt: String,
+        targetBpm: Int? = null,
         onChunk: (String) -> Unit = {}
-    ): String = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        // 1) Ask the LLM ONLY for the 4-line settings spec. If anything fails,
+    ): com.dmgallery.campfire.music.SongComposition = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        // 1) Ask the LLM ONLY for the settings spec. If anything fails,
         //    the composer still works from keywords in the user's prompt.
         var spec = ""
         var tempConv: com.google.ai.edge.litertlm.Conversation? = null
@@ -4029,7 +4150,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     samplerConfig = com.google.ai.edge.litertlm.SamplerConfig(
                         topK = 40, topP = 0.95, temperature = 0.3
                     ),
-                    maxOutputToken = 64
+                    maxOutputToken = 96
                 )
             )
             tempConv.sendMessageAsync("Request: $userPrompt").collect { chunk ->
@@ -4044,8 +4165,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             try { tempConv?.close() } catch (_: Exception) {}
         }
 
-        // 2) The composer builds the actual 45-60s, 4-channel song.
-        com.dmgallery.campfire.music.MusicTools.composeFromPrompt(userPrompt, spec)
+        // 2) The composer builds the actual 45-60s, 4-channel song and title brief.
+        com.dmgallery.campfire.music.MusicTools.composeFromPromptWithTitle(userPrompt, spec, targetBpm)
     }
 
     fun createEngineWithVisionFallback(modelPath: String, ctxSize: Int): Engine {
@@ -4379,7 +4500,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
     ): Pair<String, List<String>> {
         val toolKbId = campaignKbId(campaignId)
         val allEntries = kbEntryDao.getAllForKb(toolKbId)
-        val entries = allEntries.filter { it.topic != "Player" }
+        val isDmHelperMode = (currentProfileId == DM_PROFILE_ID)
+        val entries = allEntries.filter { it.topic != "Player" && (isDmHelperMode || !it.topic.startsWith("DM Only", ignoreCase = true)) }
         if (allEntries.isEmpty()) return "" to emptyList()
 
         val (currentLocation, presentNpcs, connectedLocations) = extractSceneContext(allEntries)
@@ -6342,7 +6464,7 @@ fun ViewImagesScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                items(images) { file ->
+                gridItems(images) { file ->
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -8436,9 +8558,7 @@ fun ActiveChatScreen(
                 }
             )
         }
-    )
-
-    { innerPadding ->
+    ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -8472,23 +8592,27 @@ fun ActiveChatScreen(
                 TextButton(onClick = { vm.createBlankSheet(); showSheet = true }) { Text("+ Add a character sheet") }
             }
 
+            val groupedChatItems = remember(vm.messages.size, isDndMode) {
+                groupDndMessages(vm.messages, isDndMode)
+            }
+
             // Message List
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 state = listState,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                item(key = "combat-card") {
-                    if (isDndMode && vm.combatState.active) {
-                        CombatTurnPanel(vm = vm)
-                    }
-                }
-
-                items(vm.messages) { m ->
-                    val isDndDm = (!m.fromUser && isDndMode)
-                    val parsedReply = remember(m.text) { DmReplyParser.parse(m.text) }
-                    val isRollResult = remember(m.text) { m.text.contains("[ROLL]") && m.fromUser }
-                    val displayText = if (isDndDm) parsedReply.narration else (if (m.text.isEmpty() && !m.fromUser) "..." else m.text)
+                items(
+                    items = groupedChatItems
+                ) { chatItem ->
+                    if (chatItem is DndChatItem.CombatGroup) {
+                        CollapsibleCombatLogCard(sessionGroup = chatItem.sessionGroup)
+                    } else if (chatItem is DndChatItem.SingleMessage) {
+                        val m = chatItem.message
+                            val isDndDm = (!m.fromUser && isDndMode)
+                            val parsedReply = remember(m.text) { DmReplyParser.parse(m.text) }
+                            val isRollResult = remember(m.text) { m.text.contains("[ROLL]") && m.fromUser }
+                            val displayText = if (isDndDm) parsedReply.narration else (if (m.text.isEmpty() && !m.fromUser) "..." else m.text)
 
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -8673,9 +8797,7 @@ fun ActiveChatScreen(
                         }
                     }
 
-                }
-
-                item(key = "campaign-loading-indicator") {
+                this@LazyColumn.item(key = "campaign-loading-indicator") {
                     if (isCampaignChat && vm.busy) {
                         Surface(
                             modifier = Modifier
@@ -8988,6 +9110,7 @@ fun ActiveChatScreen(
             }
         }
     }
+
     val panelSheet = vm.sheet
     if (showSheet && panelSheet != null) {
         CharacterSheetPanel(
@@ -9037,1222 +9160,6 @@ fun ActiveChatScreen(
         )
     }
 }
-
-
-
-
-fun formatTimestamp(timestamp: Long): String {
-    val diff = System.currentTimeMillis() - timestamp
-    val seconds = diff / 1000
-    val minutes = seconds / 60
-    val hours = minutes / 60
-    val days = hours / 24
-
-    return when {
-        seconds < 60 -> "Just now"
-        minutes < 60 -> "${minutes}m ago"
-        hours < 24 -> "${hours}h ago"
-        days < 7 -> "${days}d ago"
-        else -> SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(timestamp))
-    }
 }
-
-@Composable
-fun ThinkingBlock(thinking: String, streaming: Boolean) {
-    var expanded by remember { mutableStateOf(false) }
-    Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { expanded = !expanded }
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    if (streaming) "Thinking..." else "Thought process",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.weight(1f)
-                )
-                Icon(
-                    if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = if (expanded) "Hide thinking" else "Show thinking",
-                    tint = MaterialTheme.colorScheme.outline,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-            AnimatedVisibility(visible = expanded) {
-                SelectionContainer {
-                    Text(
-                        thinking.trim(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 10.dp, end = 10.dp, bottom = 8.dp)
-                    )
-                }
-            }
-        }
-    }
-}
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun KbScreen(
-    vm: ChatViewModel,
-    title: String,
-    onNavigateHome: () -> Unit
-) {
-    var editing by remember { mutableStateOf<KbEntryEntity?>(null) }
-    var creating by remember { mutableStateOf(false) }
-    var deleting by remember { mutableStateOf<KbEntryEntity?>(null) }
-    var showSpoilers by remember { mutableStateOf(false) }
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(title, fontWeight = FontWeight.Bold) },
-                navigationIcon = {
-                    IconButton(onClick = onNavigateHome) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { showSpoilers = !showSpoilers }) {
-                        Icon(
-                            if (showSpoilers) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                            contentDescription = "Show or hide DM-only lines"
-                        )
-                    }
-                }
-            )
-        },
-        floatingActionButton = {
-            FloatingActionButton(onClick = { creating = true }) {
-                Icon(Icons.Default.Add, contentDescription = "Add note")
-            }
-        }
-    ) { innerPadding ->
-        if (vm.kbEntries.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        Icons.Default.Psychology,
-                        contentDescription = null,
-                        modifier = Modifier.size(48.dp),
-                        tint = MaterialTheme.colorScheme.outline
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        "No notes yet",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.outline
-                    )
-                    Text(
-                        "Tap + to add one.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.outline
-                    )
-                }
-            }
-        } else {
-            val grouped = vm.kbEntries.groupBy { it.topic }.toSortedMap()
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(top = 12.dp, bottom = 88.dp)
-            ) {
-                grouped.forEach { (topic, entries) ->
-                    item(key = "topic-$topic") {
-                        Text(
-                            topic,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(top = 6.dp)
-                        )
-                    }
-                    items(entries, key = { it.id }) { entry ->
-                        Card(
-                            onClick = { editing = entry },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 16.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            entry.title,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false)
-                                        )
-                                        if (entry.pinned) {
-                                            Spacer(Modifier.width(8.dp))
-                                            Surface(
-                                                shape = RoundedCornerShape(6.dp),
-                                                color = MaterialTheme.colorScheme.primaryContainer
-                                            ) {
-                                                Text(
-                                                    "Pinned",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                    Text(
-                                        NoteFormat.preview(entry.content, showSpoilers),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 4,
-                                        overflow = TextOverflow.Ellipsis,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Text(
-                                        "Updated ${formatTimestamp(entry.updatedAt)}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.outline
-                                    )
-                                }
-                                IconButton(onClick = { deleting = entry }) {
-                                    Icon(
-                                        Icons.Default.Delete,
-                                        contentDescription = "Delete note",
-                                        tint = MaterialTheme.colorScheme.outline,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                }
-            }
-        }
-    }
-
-    if (creating || editing != null) {
-        val entry = editing
-        key(entry?.id ?: "new") {
-            KbEntryDialog(
-                entry = entry,
-                relations = vm.activeRelations,
-                onDeleteRelation = { vm.deleteRelation(it) },
-                onDismiss = {
-                    creating = false
-                    editing = null
-                },
-                onSave = { topic, title, content, pinned ->
-                    vm.saveKbEntry(entry?.id, topic, title, content, pinned)
-                    creating = false
-                    editing = null
-                }
-            )
-        }
-    }
-
-    deleting?.let { entry ->
-        AlertDialog(
-            onDismissRequest = { deleting = null },
-            title = { Text("Delete this note?") },
-            text = { Text("\"${entry.title}\" will be removed from the knowledge base.") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        vm.deleteKbEntry(entry.id)
-                        deleting = null
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error
-                    )
-                ) { Text("Delete") }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleting = null }) { Text("Cancel") }
-            }
-        )
-    }
-}
-
-@Composable
-fun KbEntryDialog(
-    entry: KbEntryEntity?,
-    relations: List<RelationEntity> = emptyList(),
-    onDeleteRelation: (String) -> Unit = {},
-    onDismiss: () -> Unit,
-    onSave: (topic: String, title: String, content: String, pinned: Boolean) -> Unit
-) {
-    var topic by rememberSaveable { mutableStateOf(entry?.topic ?: "") }
-    var title by rememberSaveable { mutableStateOf(entry?.title ?: "") }
-    var content by rememberSaveable { mutableStateOf(entry?.content ?: "") }
-    var pinned by remember { mutableStateOf(entry?.pinned ?: false) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (entry == null) "New note" else "Edit note") },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedTextField(
-                    value = topic,
-                    onValueChange = { topic = it },
-                    label = { Text("Topic (e.g. Preferences, Project: Woodshed)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("Title") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = content,
-                    onValueChange = { content = it },
-                    label = { Text("Note") },
-                    minLines = 4,
-                    maxLines = 10,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Pin to every chat")
-                        Text(
-                            "Pinned notes will be loaded automatically. Keep them short.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.outline
-                        )
-                    }
-                    Switch(checked = pinned, onCheckedChange = { pinned = it })
-                }
-
-                if (entry != null) {
-                    val touching = relations.filter { r ->
-                        r.fromName.equals(entry.title, ignoreCase = true) || r.toName.equals(entry.title, ignoreCase = true)
-                    }
-                    if (touching.isNotEmpty()) {
-                        HorizontalDivider()
-                        Text(
-                            "Connections",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        touching.forEach { r ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                val relDisplay = r.rel.replace('_', ' ')
-                                val secretTag = if (r.secret) " (secret)" else ""
-                                Text(
-                                    "${r.fromName} — $relDisplay → ${r.toName}$secretTag",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                IconButton(
-                                    onClick = { onDeleteRelation(r.id) },
-                                    modifier = Modifier.size(24.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Default.Delete,
-                                        contentDescription = "Delete relation",
-                                        tint = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onSave(topic, title, content, pinned) },
-                enabled = title.isNotBlank() && content.isNotBlank()
-            ) { Text("Save") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
-@Composable
-fun KbProposalDialog(vm: ChatViewModel) {
-    vm.pendingKbProposal?.let { proposal ->
-        var topic by remember(proposal) { mutableStateOf(proposal.topic) }
-        var title by remember(proposal) { mutableStateOf(proposal.title) }
-        var content by remember(proposal) { mutableStateOf(proposal.content) }
-
-        AlertDialog(
-            onDismissRequest = { },
-            title = {
-                Text(if (proposal.isEdit) "Update this note?" else "Save to knowledge base?")
-            },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (proposal.isEdit && proposal.oldContent != null) {
-                        Text(
-                            "Current note:",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            proposal.oldContent,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.outline
-                        )
-                        Text(
-                            "Proposed change:",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    OutlinedTextField(
-                        value = topic,
-                        onValueChange = { topic = it },
-                        label = { Text("Topic") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = title,
-                        onValueChange = { title = it },
-                        label = { Text("Title") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = content,
-                        onValueChange = { content = it },
-                        label = { Text("Note") },
-                        minLines = 3,
-                        maxLines = 8,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        vm.resolveKbProposal(KbDecision(true, topic, title, content))
-                    },
-                    enabled = title.isNotBlank() && content.isNotBlank()
-                ) { Text("Save") }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        vm.resolveKbProposal(KbDecision(false, "", "", ""))
-                    }
-                ) { Text("Don't save") }
-            }
-        )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun DndListScreen(
-    vm: ChatViewModel,
-    onNavigateHome: () -> Unit,
-    onOpenCampaign: (String) -> Unit,
-    onBuild: () -> Unit, onOpenBuild: (String) -> Unit
-) {
-    var creating by remember { mutableStateOf(false) }
-    var deleting by remember { mutableStateOf<CampaignEntity?>(null) }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("D&D", fontWeight = FontWeight.Bold) },
-                navigationIcon = {
-                    IconButton(onClick = onNavigateHome) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { creating = true }) {
-                        Icon(Icons.Default.Add, contentDescription = "Blank campaign")
-                    }
-                }
-            )
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            HomeBigButton(
-                text = "CREATE A CAMPAIGN",
-                onClick = onBuild
-            )
-
-            Text(
-                "Campaigns",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.padding(top = 8.dp)
-            )
-
-            if (vm.campaigns.isEmpty()) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(0.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            "No campaigns yet. Tap 'Create a campaign' above to start one.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.outline
-                        )
-                    }
-                }
-            } else {
-                vm.campaigns.forEach { campaign ->
-                    Card(
-                        onClick = {
-                            if (campaign.buildIncomplete()) onOpenBuild(campaign.id) else onOpenCampaign(campaign.id)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(0.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    campaign.name,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (campaign.buildIncomplete()) {
-                                    Text(
-                                        "Build unfinished. Tap to resume.",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.error
-                                    )
-                                }
-                                if (campaign.premise.isNotBlank()) {
-                                    Text(
-                                        campaign.premise,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Text(
-                                    "Updated ${formatTimestamp(campaign.updatedAt)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.outline
-                                )
-                            }
-                            IconButton(onClick = { deleting = campaign }) {
-                                Icon(
-                                    Icons.Default.Delete,
-                                    contentDescription = "Delete campaign",
-                                    tint = MaterialTheme.colorScheme.outline,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    }
-
-                }
-            }
-        }
-    }
-
-    if (creating) {
-        CampaignDialog(
-            campaign = null,
-            onDismiss = { creating = false },
-            onSave = { name, premise ->
-                vm.saveCampaign(null, name, premise)
-                creating = false
-            }
-        )
-    }
-
-    deleting?.let { campaign ->
-        AlertDialog(
-            onDismissRequest = { deleting = null },
-            title = { Text("Delete this campaign?") },
-            text = {
-                Text("\"${campaign.name}\" and all of its notes, sessions and messages will be permanently deleted.")
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        vm.deleteCampaign(campaign.id)
-                        deleting = null
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error
-                    ),
-                    shape = RoundedCornerShape(0.dp)
-                ) { Text("Delete") }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleting = null }) { Text("Cancel") }
-            }
-        )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun DndCampaignScreen(
-    vm: ChatViewModel,
-    onBack: () -> Unit,
-    onOpenNotes: (String) -> Unit,
-    onStartSession: () -> Unit,
-    onOpenSession: (String) -> Unit
-) {
-    val campaign = vm.campaigns.firstOrNull { it.id == vm.selectedCampaignId }
-    var editing by remember { mutableStateOf(false) }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        campaign?.name ?: "Campaign",
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    if (campaign != null) {
-                        IconButton(onClick = { editing = true }) {
-                            Icon(Icons.Default.Edit, contentDescription = "Edit campaign")
-                        }
-                    }
-
-                }
-            )
-        }
-    ) { innerPadding ->
-        if (campaign == null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("Campaign not found.", color = MaterialTheme.colorScheme.outline)
-            }
-        } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                if (campaign.premise.isNotBlank()) {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant
-                        )
-                    ) {
-                        Text(
-                            campaign.premise,
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.padding(16.dp)
-                        )
-                    }
-                }
-
-                ActionCard(
-                    title = "Play",
-                    subtitle = if (vm.campaignChats.any { it.profileId == DM_PROFILE_ID }) "Resume your adventure" else "Start the adventure",
-                    icon = Icons.Default.PlayArrow,
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    onClick = {
-                        if (vm.ready && !vm.busy) {
-                            val existingPlaySession = vm.campaignChats.firstOrNull { it.profileId == DM_PROFILE_ID }
-                            if (existingPlaySession != null) {
-                                vm.openChat(existingPlaySession.id)
-                                onOpenSession(existingPlaySession.id)
-                            } else {
-                                vm.startCampaignSession(campaign.id, DM_PROFILE_ID)
-                                onStartSession()
-                            }
-                        }
-                    }
-                )
-
-                ActionCard(
-                    title = "DM Helper",
-                    subtitle = "You run the game and Gemma assists",
-                    icon = Icons.Default.Chat,
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                    onClick = {
-                        if (vm.ready && !vm.busy) {
-                            vm.startCampaignSession(campaign.id, HELPER_PROFILE_ID)
-                            onStartSession()
-                        }
-                    }
-                )
-
-                ActionCard(
-                    title = "Campaign Notes",
-                    subtitle = "World, NPCs, locations, and the story so far",
-                    icon = Icons.Default.Book,
-                    containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                    onClick = { onOpenNotes(campaign.id) }
-                )
-
-                val helperChats = vm.campaignChats.filter { it.profileId == HELPER_PROFILE_ID }
-                if (helperChats.isNotEmpty()) {
-                    Text(
-                        "DM Helper Sessions",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    helperChats.forEach { chat ->
-                        RecentChatRowItem(
-                            chat = chat,
-                            onClick = { onOpenSession(chat.id) },
-                            onDelete = { vm.deleteChat(chat.id) }
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    if (editing && campaign != null) {
-        CampaignDialog(
-            campaign = campaign,
-            onDismiss = { editing = false },
-            onSave = { name, premise ->
-                vm.saveCampaign(campaign.id, name, premise)
-                editing = false
-            }
-        )
-    }
-}
-
-@Composable
-fun CampaignDialog(
-    campaign: CampaignEntity?,
-    onDismiss: () -> Unit,
-    onSave: (name: String, premise: String) -> Unit
-) {
-    var name by rememberSaveable { mutableStateOf(campaign?.name ?: "") }
-    var premise by rememberSaveable { mutableStateOf(campaign?.premise ?: "") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (campaign == null) "New campaign" else "Edit campaign") },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Campaign name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = premise,
-                    onValueChange = { premise = it },
-                    label = { Text("Premise (genre, tone, the basic idea)") },
-                    minLines = 3,
-                    maxLines = 8,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onSave(name, premise) },
-                enabled = name.isNotBlank()
-            ) { Text("Save") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
-@Composable
-fun DndBuilderScreen(
-    vm: ChatViewModel,
-    onBack: () -> Unit,
-    onStarted: () -> Unit
-) {
-    var name by rememberSaveable { mutableStateOf("") }
-    var idea by rememberSaveable { mutableStateOf("") }
-    var genres by remember { mutableStateOf(setOf<String>()) }
-    var length by remember { mutableStateOf("Short arc") }
-    var ownCharacter by remember { mutableStateOf(false) }
-    var charName by rememberSaveable { mutableStateOf("") }
-    var charRace by rememberSaveable { mutableStateOf("") }
-    var charClass by rememberSaveable { mutableStateOf("") }
-    var charHp by rememberSaveable { mutableStateOf("") }
-    var charNotes by rememberSaveable { mutableStateOf("") }
-
-    val allGenres = listOf(
-        "High fantasy", "Dark fantasy", "Murder mystery", "Cyberpunk", "Space opera",
-        "Western", "Horror", "Political intrigue", "Post-apocalyptic", "Pirates"
-    )
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Build a Campaign", fontWeight = FontWeight.Bold) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                }
-            )
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Text(
-                "Describe the game you want, as little or as much as you like. Gemma will build the world, factions, places, NPCs, " +
-                        "a story with secrets and clues, and your character. It takes a while, so plan on 10 to 20 minutes.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text("Campaign name (optional)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            OutlinedTextField(
-                value = idea,
-                onValueChange = { idea = it },
-                label = { Text("Your idea (leave empty to be surprised)") },
-                minLines = 5,
-                maxLines = 12,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Text("Genre hints (optional)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                allGenres.forEach { g ->
-                    FilterChip(
-                        selected = g in genres,
-                        onClick = { genres = if (g in genres) genres - g else genres + g },
-                        label = { Text(g) }
-                    )
-                }
-            }
-
-            Text("Length", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("One-shot", "Short arc", "Long campaign").forEach { l ->
-                    FilterChip(
-                        selected = length == l,
-                        onClick = { length = l },
-                        label = { Text(l) }
-                    )
-                }
-            }
-
-            HorizontalDivider()
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("I'll create my character", fontWeight = FontWeight.Bold)
-                    Text(
-                        if (ownCharacter) "Fill in what you want. Anything you leave blank, Gemma chooses."
-                        else "Off: Gemma creates a character that fits the story.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(checked = ownCharacter, onCheckedChange = { ownCharacter = it })
-            }
-
-            if (ownCharacter) {
-                OutlinedTextField(
-                    value = charName,
-                    onValueChange = { charName = it },
-                    label = { Text("Character name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = charRace,
-                        onValueChange = { charRace = it },
-                        label = { Text("Race") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = charClass,
-                        onValueChange = { charClass = it },
-                        label = { Text("Class") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                OutlinedTextField(
-                    value = charHp,
-                    onValueChange = { charHp = it },
-                    label = { Text("HP") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = charNotes,
-                    onValueChange = { charNotes = it },
-                    label = { Text("Anything else about them (optional)") },
-                    minLines = 2,
-                    maxLines = 5,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-
-            Button(
-                onClick = {
-                    vm.startCampaignBuild(
-                        BuildInput(
-                            name = name.trim(),
-                            idea = idea.trim(),
-                            genres = genres.toList(),
-                            length = length,
-                            ownCharacter = ownCharacter,
-                            charName = charName.trim(),
-                            charRace = charRace.trim(),
-                            charClass = charClass.trim(),
-                            charHp = charHp.trim(),
-                            charNotes = charNotes.trim()
-                        )
-                    )
-                    onStarted()
-                },
-                enabled = vm.ready && !vm.busy && !vm.buildRunning,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Build campaign")
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun DndBuildProgressScreen(
-    vm: ChatViewModel,
-    onBack: () -> Unit,
-    onStartPlaying: () -> Unit,
-    onOpenNotes: (String) -> Unit
-) {
-    val view = LocalView.current
-    DisposableEffect(vm.buildRunning) {
-        view.keepScreenOn = vm.buildRunning
-        onDispose { view.keepScreenOn = false }
-    }
-    val id = vm.buildCampaignId
-    val campaign = vm.campaigns.firstOrNull { it.id == id }
-
-    val funnyMessages = remember {
-        listOf(
-            "hiding bad guys in the bushes...",
-            "planting magical trees...",
-            "calculating fall damage...",
-            "brewing dubious healing potions...",
-            "summoning mimic chests...",
-            "generating sarcastic bards...",
-            "arguing over rules with gemma...",
-            "dusting off ancient dungeon scrolls...",
-            "rolling initiative for random tavern patrons...",
-            "checking trap tripwires...",
-            "honing dragon scales..."
-        )
-    }
-    var funnyIndex by remember { mutableStateOf(0) }
-    LaunchedEffect(vm.buildRunning) {
-        while (vm.buildRunning) {
-            kotlinx.coroutines.delay(2400)
-            funnyIndex = (funnyIndex + 1) % funnyMessages.size
-        }
-    }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        campaign?.name ?: "Building campaign",
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                }
-            )
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                when {
-                    vm.buildRunning -> "Building. Keep the app open and the screen on; progress is saved after every step."
-                    vm.buildFinished -> "Your campaign is ready."
-                    else -> "The build is not finished."
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            if (vm.buildRunning) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(0.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            text = funnyMessages[funnyIndex],
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-            }
-
-            vm.buildSteps.forEach { step ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(modifier = Modifier.width(28.dp), contentAlignment = Alignment.Center) {
-                        when (step.state) {
-                            1 -> CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            2 -> Text("✓", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                            3 -> Text("✗", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
-                            else -> Text("○", color = MaterialTheme.colorScheme.outline)
-                        }
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        step.label,
-                        fontWeight = if (step.state == 1) FontWeight.Bold else FontWeight.Normal,
-                        color = if (step.state == 0) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface
-                    )
-                }
-            }
-
-            if (vm.buildRunning && vm.buildLive.isNotBlank()) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text("Gemma is writing...", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                        Text(
-                            vm.buildLive,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            vm.buildError?.let { err ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
-                ) {
-                    Text(
-                        err,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(12.dp)
-                    )
-                }
-            }
-
-            when {
-                vm.buildRunning -> OutlinedButton(
-                    onClick = { vm.cancelBuild() },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Stop (progress is kept)") }
-
-                vm.buildFinished && id != null -> {
-                    var editingSkin by remember { mutableStateOf(false) }
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text("Campaign Review", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            val k = vm.buildReviewKnobs
-                            Text(
-                                "Knobs: Scale=${k.scale} • Shape=${k.shape} • Drive=${k.drive} • Clock=${k.clockUnit} • Tone=${k.tone} • Naming=${k.naming}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            HorizontalDivider()
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("Setting Skin", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                                TextButton(onClick = {
-                                    if (editingSkin) {
-                                        vm.saveEditedSkin(id, vm.buildReviewSkinText)
-                                    }
-                                    editingSkin = !editingSkin
-                                }) {
-                                    Text(if (editingSkin) "Save Skin" else "Edit Skin")
-                                }
-                            }
-                            if (editingSkin) {
-                                OutlinedTextField(
-                                    value = vm.buildReviewSkinText,
-                                    onValueChange = { vm.buildReviewSkinText = it },
-                                    minLines = 6,
-                                    maxLines = 14,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            } else {
-                                Text(
-                                    vm.buildReviewSkinText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Button(
-                            onClick = {
-                                vm.saveEditedSkin(id, vm.buildReviewSkinText)
-                                vm.startBuiltCampaign(id)
-                                onStartPlaying()
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Start") }
-                        OutlinedButton(
-                            onClick = { vm.rebuildCampaign(id) },
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Rebuild") }
-                    }
-                    OutlinedButton(
-                        onClick = { onOpenNotes(id) },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("View campaign notes") }
-                }
-
-                id != null -> Button(
-                    onClick = { vm.resumeCampaignBuild(id) },
-                    enabled = vm.ready && !vm.busy,
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Resume build") }
-            }
-        }
-    }
 }
 

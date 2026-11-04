@@ -199,8 +199,21 @@ object TradeFormulas {
      * Checks if a line description describes a bulk dimensional task that matches
      * a exact calculator.
      */
-    fun matchAndCompute(description: String, phase: String): List<CalcLine>? {
+    fun matchAndCompute(
+        description: String,
+        phase: String,
+        answerEffects: AnswerEffects = AnswerEffects()
+    ): List<CalcLine>? {
         val d = description.lowercase()
+
+        // 0. Demo / removal guard: never bill new bulk installation materials during demo/prep
+        if (phase.equals(Phases.DEMO, ignoreCase = true) ||
+            phase.equals(Phases.SITEPREP, ignoreCase = true) ||
+            d.contains("tear out") || d.contains("remove") || d.contains("demo") ||
+            d.contains("rip out") || d.contains("strip") || d.contains("scrape") || d.contains("vacuum")
+        ) {
+            return null
+        }
 
         // 1. Framing match (only wall framing / partition walls, not beams or ledgers)
         val lnftMatch = Regex("""(\d+(?:\.\d+)?)\s*(?:linear\s*ft|lin\s*ft|lnft|lf)""").find(d)
