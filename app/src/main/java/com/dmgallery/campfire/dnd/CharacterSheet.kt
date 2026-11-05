@@ -170,8 +170,7 @@ data class CharacterSheet(
 
     fun shortRest(hitDiceToSpend: Int): CharacterSheet {
         val available = (hitDiceMax - hitDiceUsed).coerceAtLeast(0)
-        if (available <= 0 || hitDiceToSpend <= 0) return this
-        val count = hitDiceToSpend.coerceAtMost(available)
+        val count = if (available > 0 && hitDiceToSpend > 0) hitDiceToSpend.coerceAtMost(available) else 0
         val hitDie = DndRules.classHitDieInfo(cls)
         val conMod = mod(2)
         var healed = 0
@@ -180,9 +179,22 @@ data class CharacterSheet(
             healed += (roll + conMod).coerceAtLeast(1)
         }
         val newHp = (hp + healed).coerceAtMost(hpMax)
+
+        val rules = DndRules.featuresForClassAndLevel(cls, level)
+        val shortResetNames = rules
+            .filter { rule -> rule.resetOn.contains("short", ignoreCase = true) }
+            .map { rule -> rule.name }
+            .toSet()
+
+        val updatedFeatureUses = featureUses.toMutableMap()
+        shortResetNames.forEach { fName ->
+            updatedFeatureUses.remove(fName)
+        }
+
         return copy(
             hp = newHp,
-            hitDiceUsed = (hitDiceUsed + count).coerceAtMost(hitDiceMax)
+            hitDiceUsed = (hitDiceUsed + count).coerceAtMost(hitDiceMax),
+            featureUses = updatedFeatureUses
         )
     }
 
@@ -199,6 +211,9 @@ data class CharacterSheet(
             hp = hpMax,
             hitDiceUsed = newHitDiceUsed,
             slotsUsed = List(9) { 0 },
+            featureUses = emptyMap(),
+            isRaging = false,
+            rageRoundsLeft = 0,
             conditions = newConditions,
             deathSaveSuccesses = 0,
             deathSaveFailures = 0,

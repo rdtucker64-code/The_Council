@@ -128,6 +128,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.text.font.FontFamily
 import com.google.ai.edge.litertlm.tool
@@ -502,59 +504,35 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         return Triple(currentLocation, presentNpcs, connectedLocations)
     }
 
-    private suspend fun tickEscapeClock(
-        campaignId: String,
-        kbId: String,
-        allNotes: List<KbEntryEntity>,
-        ticks: Int = 1
-    ): String? {
-        if (ticks <= 0) return null
-        val escapeNote = allNotes.firstOrNull {
-            it.title.equals("Escape State", ignoreCase = true) ||
-            (it.title.equals("World State", ignoreCase = true) && it.content.contains("Turn counter", ignoreCase = true))
-        } ?: return null
-
-        val parsedFields = NoteFormat.parseContent(escapeNote.content)
-        val clockUpdate = EscapeClockManager.advanceTurns(parsedFields, ticks) ?: return null
-
-        val dataFields = LinkedHashMap<String, Any>()
-        clockUpdate.updatedFields.forEach { (k, v) -> dataFields[k] = v }
-        KbNotes.saveFromData(
-            dao = kbEntryDao,
-            kbId = kbId,
-            id = escapeNote.id,
-            noteData = NoteData("LORE", escapeNote.title, dataFields),
-            pinned = true,
-            topic = escapeNote.topic
-        )
-
-        if (clockUpdate.stageAdvanced) {
-            val waveEnemy = clockUpdate.waveEnemy
-            if (!combatState.active) {
-                val pairs = CombatEngine.parseEncounterTag("[ENCOUNTER: $waveEnemy]").ifEmpty {
-                    listOf(CampaignAliasResolver.defaultMinionName() to 2)
-                }
-                val namedNpcList = allNotes.map { it.title }
-                val (sceneLoc, sceneDesc, npcStats) = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1)
-                takeCombatSnapshot()
-                combatState = CombatEngine.startOrUpdateCombat(
-                    currentState = combatState,
-                    encounterPairs = pairs,
-                    npcStatsMap = npcStats,
-                    namedNpcList = namedNpcList,
-                    sceneLocation = sceneLoc,
-                    sceneDescription = sceneDesc
-                )
-                if (combatState.active && sheet != null) {
-                    val opened = CombatTurns.openCombat(combatState, turnState, sheet!!)
-                    combatState = opened.combat
-                    turnState = opened.turn
-                    sheet = opened.sheet
-                }
-            }
-            return "[ESCAPE CLOCK STAGE ADVANCED — Turn ${clockUpdate.turnCounter}: ${clockUpdate.currentStageText}. WAVE TRIGGERED! Narrate the incoming wave ($waveEnemy) breaching the area and include [ENCOUNTER: $waveEnemy]!]"
+    /**
+     * Opens the encounter for a stage the world clock has just advanced into.
+     *
+     * The clock itself is owned solely by StoryRepository (advanceTime -> tickWorldClock), which
+     * also mirrors it into the Escape/World State notes. This method must never advance a clock,
+     * otherwise a single turn would tick twice.
+     */
+    private suspend fun triggerWaveEncounter(allNotes: List<KbEntryEntity>, waveEnemy: String) {
+        if (combatState.active) return
+        val pairs = CombatEngine.parseEncounterTag("[ENCOUNTER: $waveEnemy]").ifEmpty {
+            listOf(CampaignAliasResolver.defaultMinionName() to 2)
         }
-        return null
+        val namedNpcList = allNotes.map { it.title }
+        val (sceneLoc, sceneDesc, npcStats) = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1)
+        takeCombatSnapshot()
+        combatState = CombatEngine.startOrUpdateCombat(
+            currentState = combatState,
+            encounterPairs = pairs,
+            npcStatsMap = npcStats,
+            namedNpcList = namedNpcList,
+            sceneLocation = sceneLoc,
+            sceneDescription = sceneDesc
+        )
+        if (combatState.active && sheet != null) {
+            val opened = CombatTurns.openCombat(combatState, turnState, sheet!!)
+            combatState = opened.combat
+            turnState = opened.turn
+            sheet = opened.sheet
+        }
     }
 
     private suspend fun applyRollMechanics(
@@ -640,7 +618,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         if (consequence.clockTicks > 0) {
-            waveNote = tickEscapeClock(campaignId, kbId, allNotes, consequence.clockTicks)
+            // Clock progress has one authority (StoryRepository.tickWorldClock), which also
+            // mirrors the Escape/World State notes. Never tick the note text separately.
+            val (stageAdvanced, _, waveEnemies) = storyRepository.tickWorldClock(campaignId, consequence.clockTicks)
+            if (stageAdvanced) {
+                val wave = waveEnemies ?: CampaignAliasResolver.defaultMinionName()
+                triggerWaveEncounter(allNotes, wave)
+                waveNote = "[ESCAPE CLOCK STAGE ADVANCED — Wave triggered ($wave). Narrate incoming wave breach and include [ENCOUNTER: $wave]!]"
+            }
             summary.add("Clock +${consequence.clockTicks} turn(s)")
         }
 
@@ -1100,6 +1085,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val resetState = JSONObject().put("input", inputObj).put("done", JSONArray()).toString()
             campaignDao.save(c.copy(buildState = resetState, updatedAt = System.currentTimeMillis()))
             kbEntryDao.deleteAllForKb(campaignKbId(campaignId))
+            // A rebuilt campaign must not inherit stale story rows or import caches.
+            storyRepository.clearStoryData(campaignId)
             characterDao.deleteForCampaign(campaignId)
             resumeCampaignBuild(campaignId)
         }
@@ -2354,8 +2341,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     prompt += "\n\n=== STORY STATE (current and authoritative) ===\n$storyBlock"
                 }
 
-                val isDmHelperMode = (currentProfileId == DM_PROFILE_ID)
-                if (isDmHelperMode) {
+                val isStoryDmView = (currentProfileId == DM_PROFILE_ID || currentProfileId == HELPER_PROFILE_ID)
+                if (isStoryDmView) {
                     val allKbNotes = kbEntryDao.getAllForKb(toolKbId)
                     val storyArcNote = allKbNotes.firstOrNull { it.title.equals("Story Arc", ignoreCase = true) || it.topic.equals("DM Only: Story", ignoreCase = true) }
                     val worldNote = allKbNotes.firstOrNull { it.title.contains("World", ignoreCase = true) || it.topic.contains("World", ignoreCase = true) }
@@ -2836,6 +2823,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
     private var sendJob: Job? = null
 
+    // Serializes every engine/conversation use (turn, rebuild, title, follow-up options).
+    private val engineMutex = Mutex()
+
     fun stopGeneration() {
         sendJob?.cancel()
         sendJob = null
@@ -2971,24 +2961,27 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 } else null
 
                 if (!isPendingRecovery && currentState != null) {
-                    val newFlags = currentFlags ?: JSONObject()
-                    newFlags.put("pendingTurn", JSONObject().apply {
+                    val pendingTurnJson = JSONObject().apply {
                         put("turnId", "${userMessageId}_${assistantMessageId}")
                         put("userMessageId", userMessageId)
                         put("assistantMessageId", assistantMessageId)
                         put("mechanicsCommitted", true)
                         put("narrationCompleted", false)
-                    })
-                    storyDao.saveState(currentState.copy(flags = newFlags.toString()))
+                    }
+                    // advanceTime() has already persisted a newer StoryState (day, minute, clock).
+                    // Re-read it so this flag write can never restore the pre-advance copy.
+                    val latestState = storyDao.getState(campaignIdNow) ?: currentState
+                    val latestFlags = runCatching { JSONObject(latestState.flags) }.getOrNull() ?: JSONObject()
+                    latestFlags.put("pendingTurn", pendingTurnJson)
+                    storyDao.saveState(latestState.copy(flags = latestFlags.toString()))
                 }
 
                 val waveNoteOnTurn = if (timeRes?.clockStageAdvanced == true) {
                     val waveEnemy = timeRes.waveEnemies ?: CampaignAliasResolver.defaultMinionName()
+                    // The clock already advanced once inside advanceTime() -> tickWorldClock().
+                    // Only open the wave encounter here so a turn can never tick it twice.
+                    triggerWaveEncounter(kbEntryDao.getAllForKb(campaignKbId(campaignIdNow)), waveEnemy)
                     "[ESCAPE CLOCK STAGE ADVANCED — Wave triggered ($waveEnemy). Narrate incoming wave breach and include [ENCOUNTER: $waveEnemy]!]"
-                } else if (!promptText.startsWith("[ROLL]") && !DmReplyParser.isOoc(promptText) && !isPendingRecovery) {
-                    val kbIdNow = campaignKbId(campaignIdNow)
-                    val notesNow = kbEntryDao.getAllForKb(kbIdNow)
-                    tickEscapeClock(campaignIdNow, kbIdNow, notesNow, ticks = 1)
                 } else null
                 val (refText, refLabels) = campaignContextFor(campaignIdNow, promptText)
                 val statusLine = characterDao.getForCampaign(campaignIdNow)
@@ -3020,6 +3013,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
             val isDndTurn = (campaignIdNow != null || currentProfileId == DM_PROFILE_ID)
 
+            // One engine at a time: turns, retries and follow-up option calls are serialized.
+            engineMutex.withLock {
             do {
                 needsRetry = false
                 var reply = ""
@@ -3364,6 +3359,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     needsRetry = false
                 }
             } while (needsRetry && retryCount <= 1)
+            }
 
             try {
                 if (finalCleanReply.isNotBlank()) {
@@ -3459,9 +3455,13 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     }
                 }
 
-                rebuildContext(chatId)
+                // The player's turn is over once the reply is saved and scribe runs in the
+                // background, so the player is not blocked by maintenance work. The engine
+                // mutex still serializes engine access.
+                busy = false
+                engineMutex.withLock { rebuildContext(chatId) }
                 if (isNewChat) {
-                    val title = generateTitle(text, finalCleanReply)
+                    val title = engineMutex.withLock { generateTitle(text, finalCleanReply) }
                     if (title.isNotBlank()) {
                         chatDao.getById(chatId)?.let { chatDao.save(it.copy(title = title)) }
                     }
@@ -3740,6 +3740,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
     }
 
     fun editProfile(profile: ProfileEntity) {
+        // DM personas are managed by the campaign flow and are not user-editable.
+        if (profile.id == DM_PROFILE_ID || profile.id == HELPER_PROFILE_ID) return
         editingProfileId = profile.id
         profileNameDraft = profile.name
         profileDescriptionDraft = ""
@@ -3890,7 +3892,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         val kbId = activeKbId
         scope.launch {
             try {
-                KbNotes.saveFromText(
+                val saved = KbNotes.saveFromText(
                     dao = kbEntryDao,
                     kbId = kbId,
                     id = existingId,
@@ -3899,6 +3901,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     content = content.trim(),
                     pinned = pinned
                 )
+                // Manual KB edits of table-owned fields sync to the tables at save time.
+                val cid = currentCampaignId
+                if (cid != null && kbId == campaignKbId(cid)) {
+                    storyRepository.syncManualNoteToTables(cid, saved.id)
+                }
             } catch (t: Throwable) {
                 status = "Could not save note: ${t.message}"
             }
@@ -3961,6 +3968,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 chatDao.deleteForCampaign(id)
                 kbEntryDao.deleteAllForKb(campaignKbId(id))
                 relationDao.deleteAllForKb(campaignKbId(id))
+                storyRepository.clearStoryData(id)
                 if (currentCampaignId == id) {
                     currentCampaignId = null
                     currentProfileId = "general"
@@ -4500,8 +4508,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
     ): Pair<String, List<String>> {
         val toolKbId = campaignKbId(campaignId)
         val allEntries = kbEntryDao.getAllForKb(toolKbId)
-        val isDmHelperMode = (currentProfileId == DM_PROFILE_ID)
-        val entries = allEntries.filter { it.topic != "Player" && (isDmHelperMode || !it.topic.startsWith("DM Only", ignoreCase = true)) }
+        val isStoryDmView = (currentProfileId == DM_PROFILE_ID || currentProfileId == HELPER_PROFILE_ID)
+        val entries = allEntries.filter { it.topic != "Player" && (isStoryDmView || !it.topic.startsWith("DM Only", ignoreCase = true)) }
         if (allEntries.isEmpty()) return "" to emptyList()
 
         val (currentLocation, presentNpcs, connectedLocations) = extractSceneContext(allEntries)
@@ -4656,9 +4664,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
     fun openChat(chatId: String) {
         if (busy) return
+        busy = true
 
         scope.launch {
-            busy = true
             try {
                 val chat = chatDao.getById(chatId) ?: return@launch
                 if (chat.campaignId != null) {
@@ -4666,30 +4674,39 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 }
                 val savedMessages = messageDao.observeForChat(chatId).first()
 
-                currentChatId = chat.id
-                currentProfileId = chat.profileId ?: "general"
-                currentCampaignId = chat.campaignId
-                messages.clear()
+                // Switch the active chat on the main thread before the conversation is
+                // rebuilt (newConversation reads currentChatId/currentCampaignId), so the
+                // chat screen never has its message list rewritten from a worker thread.
+                withContext(Dispatchers.Main.immediate) {
+                    currentChatId = chat.id
+                    currentProfileId = chat.profileId ?: "general"
+                    currentCampaignId = chat.campaignId
+                    conversation?.close()
+                    conversation = null
+                    messages.clear()
+                }
 
                 val e: Engine = if (chat.campaignId != null) {
                     reloadEngine(DndConfig.CONTEXT_WINDOW)
                 } else {
-                    conversation?.close()
                     ensureEngine()
                 }
-                conversation = newConversation(e, savedMessages)
+                val reopened = newConversation(e, savedMessages)
+                val openedMessages = savedMessages.map { saved ->
+                    ChatMessage(
+                        fromUser = saved.fromUser,
+                        text = saved.text,
+                        stats = saved.stats,
+                        thinking = saved.thinking,
+                        imagePath = saved.imagePath
+                    )
+                }
 
-                messages.addAll(
-                    savedMessages.map { saved ->
-                        ChatMessage(
-                            fromUser = saved.fromUser,
-                            text = saved.text,
-                            stats = saved.stats,
-                            thinking = saved.thinking,
-                            imagePath = saved.imagePath
-                        )
-                    }
-                )
+                withContext(Dispatchers.Main.immediate) {
+                    conversation?.close()
+                    conversation = reopened
+                    messages.addAll(openedMessages)
+                }
             } catch (t: Throwable) {
                 status = "Could not open chat: ${t.message}"
             } finally {
@@ -4905,8 +4922,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
                 if (recentChat != null) {
                     currentChatId = recentChat.id
-                    val targetProfileId = savedProfileId?.ifBlank { null }
-                        ?: recentChat.profileId
+                    // The chat's own profile is authoritative. Falling back to the globally
+                    // remembered profile would reopen a plain assistant chat with the DM
+                    // profile, which shows the D&D action dock and hides the composer.
+                    val targetProfileId = recentChat.profileId?.ifBlank { null }
+                        ?: savedProfileId?.ifBlank { null }
                         ?: "general"
                     currentProfileId = targetProfileId
                 } else {
@@ -7958,7 +7978,10 @@ fun CreateProfileScreen(
                 fontWeight = FontWeight.Bold
             )
 
-            vm.profiles.forEach { profile ->
+            // DM personas belong to the D&D campaign flow, not the persona list.
+            vm.profiles
+                .filterNot { it.id == DM_PROFILE_ID || it.id == HELPER_PROFILE_ID }
+                .forEach { profile ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
@@ -8382,7 +8405,9 @@ fun ActiveChatScreen(
                         }
                     }
 
-                    if (vm.currentProfileId == DM_PROFILE_ID || vm.currentCampaignId != null) {
+                    // DM options are campaign-only. An assistant chat keeps its normal
+                    // composer and shows nothing D&D-specific, whatever persona it uses.
+                    if (vm.currentCampaignId != null) {
                         HorizontalDivider()
                         Row(
                             Modifier.fillMaxWidth(),
@@ -8458,7 +8483,9 @@ fun ActiveChatScreen(
     }
 
     val isCampaignChat = (vm.currentCampaignId != null)
-    val isDndMode = (vm.currentCampaignId != null || vm.currentProfileId == DM_PROFILE_ID)
+    // Only a campaign chat is a D&D chat. A plain assistant chat that happens to use the
+    // DM profile must keep its normal composer and message layout.
+    val isDndMode = (vm.currentCampaignId != null)
     val liveSheet = vm.sheet
 
     val isAtBottom by remember {
@@ -8503,7 +8530,10 @@ fun ActiveChatScreen(
                                 expanded = profileMenuExpanded,
                                 onDismissRequest = { profileMenuExpanded = false }
                             ) {
-                                vm.profiles.forEach { profile ->
+                                // DM personas are not user-selectable; they only drive campaigns.
+                                vm.profiles
+                                    .filterNot { it.id == DM_PROFILE_ID || it.id == HELPER_PROFILE_ID }
+                                    .forEach { profile ->
                                     DropdownMenuItem(
                                         text = {
                                             Text(

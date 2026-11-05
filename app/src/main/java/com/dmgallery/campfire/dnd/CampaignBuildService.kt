@@ -33,7 +33,15 @@ class CampaignBuildService : Service() {
             .build()
 
         try {
-            startForeground(NOTIF_ID, notification)
+            if (android.os.Build.VERSION.SDK_INT >= 34) {
+                startForeground(
+                    NOTIF_ID,
+                    notification,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
         } catch (_: Exception) {}
 
         return START_NOT_STICKY

@@ -1075,6 +1075,13 @@ object AttackDetector {
     private val ATTACK_VERBS = Regex("\\b(attack|shoot|stab|strike|hit|fire at|slash|punch|bash)\\b", RegexOption.IGNORE_CASE)
     private val NEGATIVE_VERBS = Regex("\\b(threaten|draw on|draws on|threatens)\\b", RegexOption.IGNORE_CASE)
     private val ENVIRONMENTAL_TARGETS = Regex("\\b(door|lock|chest|gate|rope|wall|crate|barrel|box|window|barricade|chain|fence|rock|boulder)\\b", RegexOption.IGNORE_CASE)
+    private val NON_COMBAT_IDIOMS = Regex(
+        "\\b(strike a deal|strike a bargain|strike up|strike a pose|hit the road|hit the trail|hit the sack|hit the books|" +
+            "hit the deck|hit the lights|hit the hay|hit it off|shoot the breeze|shoot hoops|fire at will|attack the problem|" +
+            "attack the issue|attack this task|attack the question)\\b",
+        RegexOption.IGNORE_CASE
+    )
+    private val STOP_WORDS = setOf("the", "and", "a", "an", "of", "in", "to", "for", "with", "on", "at", "by", "from")
 
     val GENERIC_CREATURE_TYPES = setOf(
         "guard", "goblin", "wolf", "bear", "thug", "bandit", "beast", "cultist", "orc", "skeleton", "commoner"
@@ -1082,6 +1089,7 @@ object AttackDetector {
 
     fun isAttackIntent(actionText: String): Boolean {
         if (actionText.isBlank()) return false
+        if (NON_COMBAT_IDIOMS.containsMatchIn(actionText)) return false
         val hasAttack = ATTACK_VERBS.containsMatchIn(actionText)
         val hasNegative = NEGATIVE_VERBS.containsMatchIn(actionText)
         val isEnvironment = ENVIRONMENTAL_TARGETS.containsMatchIn(actionText)
@@ -1096,16 +1104,35 @@ object AttackDetector {
 
     fun findTargetNpcName(playerText: String, presentListText: String, noteTitles: List<String>): String? {
         val candidates = mutableListOf<String>()
-        presentListText.split(",", ";", " and ", "&").map { it.trim() }.filter { it.isNotBlank() && !it.equals("Player", ignoreCase = true) }.forEach { candidates.add(it) }
-        noteTitles.filter { it.isNotBlank() && !it.equals("Player", ignoreCase = true) }.forEach { candidates.add(it) }
-        CampaignAliasResolver.getActiveSkin()?.allEnemyDisplayNames()?.forEach { candidates.add(it) }
-        val distinctCandidates = candidates.distinct()
+        // 1. Present NPCs in active scene
+        presentListText.split(",", ";", " and ", "&")
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.equals("Player", ignoreCase = true) }
+            .forEach { candidates.add(it) }
 
-        val textLower = playerText.lowercase()
+        // 2. Active skin enemy display names
+        CampaignAliasResolver.getActiveSkin()?.allEnemyDisplayNames()?.forEach { candidates.add(it) }
+
+        // Only NPCs in the active scene or the active skin's enemy names can be a target;
+        // a creature type merely named by the player is never a target by itself.
+
+        val distinctCandidates = candidates.distinct().filter { it.isNotBlank() }
+
         return distinctCandidates.filter { candidate ->
-            val candLower = candidate.lowercase()
-            val words = candLower.split(" ").filter { it.length >= 3 }
-            candLower in textLower || words.any { word -> textLower.contains(word) }
+            val candLower = candidate.lowercase().trim()
+            if (candLower.isBlank()) return@filter false
+
+            // Full candidate exact word-boundary match
+            val fullMatch = Regex("\\b${Regex.escape(candLower)}\\b", RegexOption.IGNORE_CASE).containsMatchIn(playerText)
+            if (fullMatch) return@filter true
+
+            // Sub-word matching excluding stop words with word boundaries
+            val words = candLower.split(" ")
+                .map { it.trim() }
+                .filter { it.length >= 3 && it !in STOP_WORDS }
+            words.any { word ->
+                Regex("\\b${Regex.escape(word)}\\b", RegexOption.IGNORE_CASE).containsMatchIn(playerText)
+            }
         }.maxByOrNull { it.length }
     }
 

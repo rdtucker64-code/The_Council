@@ -139,13 +139,26 @@ class CampaignBuilderTest {
         )
 
         val postValidation = CampaignBuilder.validateStoryStructure(repaired, escapePlan)
-        assertTrue("Repaired blocks should pass validation, but had: ${postValidation.violations}", postValidation.isValid)
+        // Repair removes gates and caps secrets, but it never invents clues: when the model
+        // returns too few legitimate clues that violation remains for the single retry pass.
+        assertFalse(
+            "gate violations must be gone after repair",
+            postValidation.violations.any { it.contains("Forbidden gate pattern") }
+        )
+        assertFalse(
+            "secret count must be capped after repair",
+            postValidation.violations.any { it.contains("Too many secrets") }
+        )
 
         val keptSecrets = repaired.filter { it.kind == "SECRET" }
         assertEquals(3, keptSecrets.size)
 
         val keptClues = repaired.filter { it.kind == "CLUE" }
-        assertTrue("3 secrets with >=2 clues each should yield at least 6 clues", keptClues.size >= 6)
+        assertTrue("the legitimate clue must survive repair", keptClues.any { it.name == "Clipped Wire" })
+        assertTrue(
+            "repair must never synthesize hollow filler clues",
+            keptClues.none { c -> c.body.any { line -> line.contains("Observable trace", ignoreCase = true) } }
+        )
     }
 
     @Test

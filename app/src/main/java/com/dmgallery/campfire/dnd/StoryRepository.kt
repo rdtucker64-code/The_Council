@@ -80,13 +80,31 @@ class StoryRepository(
     }
 
     private val importedCampaignIds = java.util.concurrent.ConcurrentHashMap<String, StoryImportSummary>()
+    private val importFailureCooldowns = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val IMPORT_COOLDOWN_MS = 3 * 60 * 1000L
 
     fun clearCache(campaignId: String? = null) {
         if (campaignId != null) {
             importedCampaignIds.remove(campaignId)
+            importFailureCooldowns.remove(campaignId)
         } else {
             importedCampaignIds.clear()
+            importFailureCooldowns.clear()
         }
+    }
+
+    suspend fun clearStoryData(campaignId: String) {
+        clearCache(campaignId)
+        storyDao.deleteStateForCampaign(campaignId)
+        storyDao.deleteLocationsForCampaign(campaignId)
+        storyDao.deleteEdgesForCampaign(campaignId)
+        storyDao.deleteNpcsForCampaign(campaignId)
+        storyDao.deleteFactionsForCampaign(campaignId)
+        storyDao.deleteQuestsForCampaign(campaignId)
+        storyDao.deleteQuestStepsForCampaign(campaignId)
+        storyDao.deleteCluesForCampaign(campaignId)
+        storyDao.deleteEventsForCampaign(campaignId)
+        storyDao.deleteProposalsForCampaign(campaignId)
     }
 
     // =========================================================================
@@ -101,6 +119,14 @@ class StoryRepository(
             val cached = importedCampaignIds[campaignId]
             if (cached != null && storyDao.getState(campaignId) != null) {
                 return cached
+            }
+            val lastFail = importFailureCooldowns[campaignId]
+            if (lastFail != null && System.currentTimeMillis() - lastFail < IMPORT_COOLDOWN_MS) {
+                return StoryImportSummary(
+                    campaignId = campaignId,
+                    legacyMode = false,
+                    errorReason = "Import cooldown active"
+                )
             }
         }
 
@@ -644,19 +670,14 @@ class StoryRepository(
             )
             summary
         } catch (t: Throwable) {
-            val fallbackState = StoryStateEntity(
-                campaignId = campaignId,
-                schemaVersion = 1,
-                legacyMode = true
-            )
-            runCatching { storyDao.saveState(fallbackState) }
+            importFailureCooldowns[campaignId] = System.currentTimeMillis()
             DndLogger.logTag(
                 "STORY_IMPORT",
-                "ERROR: campaign='$campaignId' import failed (${t.message}); falling back to legacyMode=true"
+                "ERROR: campaign='$campaignId' import failed (${t.message}); cooldown cached"
             )
             StoryImportSummary(
                 campaignId = campaignId,
-                legacyMode = true,
+                legacyMode = false,
                 errorReason = t.message ?: "Import failed"
             )
         }
@@ -743,7 +764,7 @@ class StoryRepository(
                     changed = true
                 }
                 val lastSeenName = locNameById[npc.lastSeenLocationId]
-                if (!lastSeenName.isNullOrBlank() && d.fields["Found at"]?.toString() != lastSeenName) {
+                if (!lastSeenName.isNullOrBlank() && d.fields["Found at"] == null) {
                     d.fields["Found at"] = lastSeenName
                     changed = true
                 }
@@ -1238,6 +1259,12 @@ class StoryRepository(
             triggeredStage = clockRes.second
             waveEnemies = clockRes.third
             updatedState = storyDao.getState(campaignId) ?: updatedState
+        } else if (updatedState.clockUnit == "turns" && deltaMinutes > 0 && normReason != "ooc") {
+            val clockRes = tickWorldClock(campaignId, ticks = 1)
+            stageAdvanced = clockRes.first
+            triggeredStage = clockRes.second
+            waveEnemies = clockRes.third
+            updatedState = storyDao.getState(campaignId) ?: updatedState
         }
 
         // Check quest deadlines after time advance
@@ -1574,8 +1601,7 @@ class StoryRepository(
                         it.id == ref || it.rosterId.equals(ref, ignoreCase = true) || it.name.equals(ref, ignoreCase = true)
                     }
                     val targetIds = listOfNotNull(targetLoc?.id, targetLoc?.name, ref).filter { it.isNotBlank() }
-                    val reachedLoc = targetIds.any { it == locIdToCheck || it.equals(locNameToCheck, ignoreCase = true) } ||
-                        (locNameToCheck.isNotBlank() && step.text.contains(locNameToCheck, ignoreCase = true))
+                    val reachedLoc = targetIds.any { it == locIdToCheck || it.equals(locNameToCheck, ignoreCase = true) }
                     if (!reachedLoc) {
                         false
                     } else if (!step.carryItem.isNullOrBlank() && lowestIdx > 0) {
@@ -1594,10 +1620,9 @@ class StoryRepository(
                     val targetNamesAndIds = listOfNotNull(targetNpc?.id, targetNpc?.name, ref).filter { it.isNotBlank() }
                     val npcMatched = if (!metNpcId.isNullOrBlank()) {
                         val justMetNpc = npcs.firstOrNull { it.id == metNpcId }
-                        targetNamesAndIds.any { it == metNpcId } || (justMetNpc != null && step.text.contains(justMetNpc.name, ignoreCase = true))
+                        targetNamesAndIds.any { it == metNpcId || (justMetNpc != null && (it.equals(justMetNpc.name, ignoreCase = true) || it.equals(justMetNpc.id, ignoreCase = true))) }
                     } else {
-                        targetNamesAndIds.any { it in metNpcsSet || it.lowercase() in metNpcNamesLower } ||
-                            metNpcNamesLower.any { step.text.lowercase().contains(it) }
+                        targetNamesAndIds.any { it in metNpcsSet || it.lowercase() in metNpcNamesLower }
                     }
                     npcMatched
                 }
@@ -1621,7 +1646,15 @@ class StoryRepository(
                     flagMatched || flagInState
                 }
                 "MANUAL" -> {
-                    !manualStepRosterId.isNullOrBlank() && step.rosterId.equals(manualStepRosterId, ignoreCase = true)
+                    val explicitManual = !manualStepRosterId.isNullOrBlank() &&
+                        step.rosterId.equals(manualStepRosterId, ignoreCase = true)
+                    // A manual step also completes when a clue the player just found is the
+                    // thing the step asked them to investigate.
+                    val clueCompleted = step.text.isNotBlank() && clues.any { c ->
+                        c.found && (foundClueId == null || c.id == foundClueId) &&
+                            c.title.isNotBlank() && hasWordMatch(step.text.lowercase(), c.title)
+                    }
+                    explicitManual || clueCompleted
                 }
                 else -> false
             } || (!manualStepRosterId.isNullOrBlank() && step.rosterId.equals(manualStepRosterId, ignoreCase = true))
@@ -2507,6 +2540,82 @@ class StoryRepository(
         return newNpc
     }
 
+    suspend fun updateNpcAttitude(campaignId: String, npcName: String, attitudeDelta: Int): Pair<Int, Int>? {
+        ensureImported(campaignId)
+        val npcs = storyDao.getNpcs(campaignId)
+        val npc = npcs.firstOrNull { it.name.equals(npcName, ignoreCase = true) } ?: return null
+        val oldAtt = npc.attitude
+        val newAtt = (oldAtt + attitudeDelta).coerceIn(-10, 10)
+        storyDao.saveNpc(npc.copy(attitude = newAtt))
+        syncMirror(campaignId)
+        return oldAtt to newAtt
+    }
+
+    /**
+     * Applies table-owned fields that were edited by hand in the KB editor (Attitude, Status,
+     * Met, Visited) directly to the tables, then mirrors tables -> notes as usual. The mirror stays
+     * strictly one-way, so a stale note can never revert the database.
+     */
+    suspend fun syncManualNoteToTables(campaignId: String, noteId: String) {
+        val state = storyDao.getState(campaignId) ?: return
+        if (state.legacyMode) return
+        val (kbId, _) = resolveKbIdAndEntries(campaignId)
+        val note = kbDao.getById(noteId, kbId) ?: return
+        val data = KbNotes.getOrUpgradeData(note)
+
+        val npcs = storyDao.getNpcs(campaignId)
+        val npc = npcs.firstOrNull { it.kbEntryId == note.id }
+            ?: npcs.firstOrNull { it.name.equals(note.title.trim(), ignoreCase = true) }
+        if (npc != null) {
+            var updated = npc
+            val attRaw = data.fields["Attitude"]
+            val att = when (attRaw) {
+                is Int -> attRaw
+                is String -> NoteFormat.attitudeScore(attRaw)
+                else -> npc.attitude
+            }.coerceIn(-10, 10)
+            if (att != npc.attitude) updated = updated.copy(attitude = att)
+            val statusRaw = data.fields["Status"]?.toString()?.trim()?.lowercase().orEmpty()
+            val status = when {
+                statusRaw.contains("dead") || statusRaw.contains("killed") || statusRaw.contains("deceased") -> "DEAD"
+                statusRaw.contains("missing") || statusRaw.contains("gone") -> "MISSING"
+                statusRaw.isBlank() -> npc.status
+                else -> "ALIVE"
+            }
+            if (status != npc.status) updated = updated.copy(status = status)
+            if (data.fields["Met"]?.toString()?.trim()?.lowercase() == "yes" && npc.metState != "MET") {
+                updated = updated.copy(metState = "MET")
+            }
+            if (updated != npc) {
+                storyDao.saveNpc(updated)
+                DndLogger.logTag("STORY_SYNC", "campaign='$campaignId' manual note edit applied to npc='${npc.name}'")
+            }
+        }
+
+        val locations = storyDao.getLocations(campaignId)
+        val loc = locations.firstOrNull { it.kbEntryId == note.id }
+            ?: locations.firstOrNull { WorldMap.normalize(it.name) == WorldMap.normalize(note.title) }
+        if (loc != null) {
+            val visitedRaw = data.fields[WorldMap.VISITED]?.toString()?.trim()?.lowercase().orEmpty()
+            val visited = when {
+                visitedRaw.startsWith("yes") -> true
+                visitedRaw.startsWith("no") -> false
+                else -> loc.visited
+            }
+            if (visited != loc.visited) {
+                storyDao.saveLocation(
+                    loc.copy(
+                        visited = visited,
+                        firstVisitedDay = if (visited && loc.firstVisitedDay == 0) state.day else loc.firstVisitedDay
+                    )
+                )
+                DndLogger.logTag("STORY_SYNC", "campaign='$campaignId' manual note edit applied to location='${loc.name}' visited=$visited")
+            }
+        }
+
+        syncMirror(campaignId)
+    }
+
     suspend fun addClue(campaignId: String, title: String, text: String, locationId: String, pointsTo: String): ClueEntity? {
         val existing = storyDao.getClues(campaignId)
         val newRosterId = "C${existing.size + 1}"
@@ -2722,6 +2831,12 @@ class StoryRepository(
         return null
     }
 
+    private fun hasWordMatch(haystackLower: String, phrase: String): Boolean {
+        val clean = phrase.trim().lowercase()
+        if (clean.isBlank()) return false
+        return Regex("\\b" + Regex.escape(clean) + "\\b").containsMatchIn(haystackLower)
+    }
+
     private fun inferStepTrigger(
         stepText: String,
         locations: List<LocationEntity>,
@@ -2730,21 +2845,27 @@ class StoryRepository(
     ): Pair<String, String> {
         val lower = stepText.lowercase()
         if (TALK_MEET_REGEX.containsMatchIn(lower)) {
-            val matchedNpc = npcs.firstOrNull { lower.contains(it.name.lowercase()) || (it.name.split(" ").first().length >= 4 && lower.contains(it.name.split(" ").first().lowercase())) }
+            val mentioned = npcs.filter {
+                hasWordMatch(lower, it.name) ||
+                    (it.name.split(" ").first().length >= 4 && hasWordMatch(lower, it.name.split(" ").first()))
+            }
+            // Prefer the NPC named right after the talk verb, not just any name in the step.
+            val verb = TALK_MEET_REGEX.find(lower)
+            val tail = if (verb != null) lower.substring(verb.range.last + 1) else lower
+            val matchedNpc = mentioned.firstOrNull { hasWordMatch(tail, it.name) } ?: mentioned.firstOrNull()
             if (matchedNpc != null) return "MEET_NPC" to matchedNpc.id
         }
-        val matchedClue = clues.firstOrNull { lower.contains(it.title.lowercase()) }
+        val matchedClue = clues.firstOrNull { it.title.isNotBlank() && hasWordMatch(lower, it.title) }
         if (matchedClue != null) return "CLUE_FOUND" to matchedClue.id
 
+        // Only pure travel wording ("Travel to...", "Arrive at...") may complete a
+        // VISIT_LOCATION step; anything with an investigation/action verb stays MANUAL.
         val isPureMovement = PURE_MOVEMENT_REGEX.containsMatchIn(lower)
         val isInvestigation = INVESTIGATION_ACTION_REGEX.containsMatchIn(lower)
-        val matchedLoc = locations.firstOrNull { lower.contains(WorldMap.normalize(it.name)) || lower.contains(it.name.lowercase()) }
+        val matchedLoc = locations.firstOrNull { hasWordMatch(lower, it.name) || hasWordMatch(lower, it.rosterId) }
         if (matchedLoc != null && isPureMovement && !isInvestigation) {
             return "VISIT_LOCATION" to matchedLoc.id
         }
-
-        val anyNpc = npcs.firstOrNull { lower.contains(it.name.lowercase()) }
-        if (anyNpc != null) return "MEET_NPC" to anyNpc.id
 
         if (ACQUIRE_ITEM_REGEX.containsMatchIn(lower)) {
             val itemGuess = stepText.substringAfterLast("the ", "").trim().trimEnd('.')
@@ -2801,7 +2922,10 @@ class StoryRepository(
 
     companion object {
         private val TALK_MEET_REGEX = Regex("\\b(talk|speak|meet|ask|question|report to|interview|confront)\\b", RegexOption.IGNORE_CASE)
-        private val PURE_MOVEMENT_REGEX = Regex("^\\s*(go to|travel to|enter|reach|head to|return to|visit)\\b|\\b(go to|travel to|enter|reach|head to|return to)\\b", RegexOption.IGNORE_CASE)
+        private val PURE_MOVEMENT_REGEX = Regex(
+            "^\\s*(go|travel|walk|head|move|return|enter|visit|ride|sail|climb|descend|journey|proceed|arrive)\\b",
+            RegexOption.IGNORE_CASE
+        )
         private val INVESTIGATION_ACTION_REGEX = Regex("\\b(search|find|inspect|unlock|disable|defeat|kill|clear|investigate|explore|solve)\\b", RegexOption.IGNORE_CASE)
         private val ACQUIRE_ITEM_REGEX = Regex("\\b(acquire|obtain|collect|retrieve|find the|pick up)\\b", RegexOption.IGNORE_CASE)
         private val CARRY_ITEM_REGEX = Regex("(?:pick up|deliver|transport|carry|collect)\\s+(?:the\\s+)?([A-Za-z0-9][A-Za-z0-9\\s-]{2,24}?)(?:\\s+from|\\s+to|\\s+at|;|\\.|$)", RegexOption.IGNORE_CASE)

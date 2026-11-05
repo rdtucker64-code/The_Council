@@ -323,7 +323,7 @@ class Part2StoryRepositoryTest {
     }
 
     @Test
-    fun testCorruptImportFallsBackToLegacyModeWithoutCrash() = runBlocking {
+    fun testCorruptImportFailsWithCooldownAndNeverLegacyMode() = runBlocking {
         val kbDao = InMemoryKbEntryDao()
         val storyDao = InMemoryStoryDao()
         val campDao = InMemoryCampaignDao()
@@ -343,8 +343,16 @@ class Part2StoryRepositoryTest {
         )
 
         val summary = repo.ensureImported("broken_camp")
-        assertTrue("Broken campaign must fall back to legacyMode=true", summary.legacyMode)
+        assertFalse("A failed import must never persist legacyMode", summary.legacyMode)
         assertNotNull(summary.errorReason)
+
+        // A failed import is cached with a cooldown instead of being retried every turn.
+        val secondAttempt = repo.ensureImported("broken_camp")
+        assertFalse(secondAttempt.legacyMode)
+        assertTrue(
+            "repeat import inside the cooldown is short-circuited",
+            secondAttempt.errorReason?.contains("cooldown", ignoreCase = true) == true
+        )
 
         // Verify readers still work without crash via note fallback in legacy mode
         val mapLayout = repo.buildWorldMapLayout("broken_camp")

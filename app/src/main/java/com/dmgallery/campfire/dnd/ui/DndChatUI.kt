@@ -521,7 +521,11 @@ fun RollCardView(
     showDc: Boolean = DndConfig.SHOW_DC
 ) {
     val cleanCardText = remember(cardText) {
-        if (cardText.contains("[ROLL]")) "[ROLL]" + cardText.substringAfter("[ROLL]") else cardText
+        // Never surface the DM-only directive (or the clue it reveals) on a roll card.
+        val withoutDirective = cardText
+            .replace(Regex("\\[ROLL DIRECTIVE[\\s\\S]*?(\\]|$)"), "")
+            .trim()
+        if (withoutDirective.contains("[ROLL]")) "[ROLL]" + withoutDirective.substringAfter("[ROLL]") else withoutDirective
     }
 
     val parsedCard = remember(cleanCardText) {

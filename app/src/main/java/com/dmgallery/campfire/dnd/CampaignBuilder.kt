@@ -672,19 +672,23 @@ class CampaignBuilder(
             placeNames: List<String> = emptyList(),
             npcNames: List<String> = emptyList()
         ): List<RawBlock> {
+            val progressionKeys = setOf("revealed by", "routes", "next")
             val sanitizedBlocks = blocks.map { b ->
                 val cleanedBody = b.body.mapNotNull { line ->
-                    if (!FORBIDDEN_GATE_REGEX.containsMatchIn(line)) {
+                    val key = line.substringBefore(':', "").trim().lowercase()
+                    if (key !in progressionKeys) {
+                        // Preserve ordinary lore fields (Truth, Goal, DM only text, Description, etc.)
+                        line
+                    } else if (!FORBIDDEN_GATE_REGEX.containsMatchIn(line)) {
                         line
                     } else {
-                        val key = line.substringBefore(':', "").trim()
+                        val origKey = line.substringBefore(':', "").trim()
                         val value = line.substringAfter(':', "").trim()
-                        if (key.equals("Revealed by", ignoreCase = true) || key.equals("Routes", ignoreCase = true)) {
-                            "$key: Multiple routes available (search, talk, skill, or item)"
-                        } else if (key.equals("Next", ignoreCase = true)) {
-                            "$key: Search the area, talk with allies, or use a tool/skill to advance"
-                        } else if (key.isNotBlank() && value.isNotBlank()) {
-                            // Strip the offending gate clause while keeping the field key valid
+                        if (origKey.equals("Revealed by", ignoreCase = true) || origKey.equals("Routes", ignoreCase = true)) {
+                            "$origKey: Multiple routes available (search, talk, skill, or item)"
+                        } else if (origKey.equals("Next", ignoreCase = true)) {
+                            "$origKey: Search the area, talk with allies, or use a tool/skill to advance"
+                        } else if (origKey.isNotBlank() && value.isNotBlank()) {
                             val cleanedVal = value
                                 .replace(Regex("\\bdemands\\b[^.;]*", RegexOption.IGNORE_CASE), "insists on a trade or favor for")
                                 .replace(Regex("\\bonly if\\b[^.;]*", RegexOption.IGNORE_CASE), "through investigation or dialogue")
@@ -694,7 +698,7 @@ class CampaignBuilder(
                                 .replace(Regex("\\bonly way to\\b[^.;]*", RegexOption.IGNORE_CASE), "one way to")
                                 .replace(Regex("\\bcannot proceed unless\\b[^.;]*", RegexOption.IGNORE_CASE), "can proceed by multiple routes")
                                 .trim()
-                            if (cleanedVal.isBlank()) null else "$key: $cleanedVal"
+                            if (cleanedVal.isBlank()) null else "$origKey: $cleanedVal"
                         } else {
                             null
                         }
@@ -707,48 +711,7 @@ class CampaignBuilder(
             val keptSecrets = sanitizedBlocks.filter { it.kind == "SECRET" && it.name.isNotBlank() }.take(3)
             val existingClues = sanitizedBlocks.filter { it.kind == "CLUE" && it.name.isNotBlank() }.toMutableList()
 
-            val allLocations = (placeNames + npcNames).ifEmpty { listOf("Main Area", "Side Room") }
-            val routeCycle = listOf("search", "talk", "skill", "item")
-            var synthCounter = 1
-
-            for ((sIdx, sec) in keptSecrets.withIndex()) {
-                val secTitle = sec.name.trim()
-                val secLower = secTitle.lowercase()
-                val secTruth = sec.body.firstOrNull { it.startsWith("Truth:", ignoreCase = true) }
-                    ?.substringAfter(':')?.trim() ?: "something hidden is going on"
-
-                val matching = existingClues.filter { c ->
-                    val pts = c.body.firstOrNull { it.startsWith("Points to:", ignoreCase = true) }
-                        ?.substringAfter(':')?.trim()?.lowercase().orEmpty()
-                    pts.isNotBlank() && (pts.contains(secLower) || secLower.contains(pts))
-                }.toMutableList()
-
-                while (matching.size < 2) {
-                    val usedRoutes = matching.mapNotNull { c ->
-                        c.body.firstOrNull { it.startsWith("Route:", ignoreCase = true) }?.substringAfter(':')?.trim()?.lowercase()
-                    }.toSet()
-                    val pickedRoute = routeCycle.firstOrNull { it !in usedRoutes } ?: routeCycle[(sIdx + matching.size) % routeCycle.size]
-                    val pickedLoc = when (pickedRoute) {
-                        "talk" -> npcNames.getOrElse((sIdx + matching.size) % maxOf(1, npcNames.size)) { allLocations.first() }
-                        else -> placeNames.getOrElse((sIdx + matching.size) % maxOf(1, placeNames.size)) { allLocations.first() }
-                    }
-                    val newClue = RawBlock(
-                        kind = "CLUE",
-                        name = "${secTitle} Lead ${matching.size + 1}",
-                        body = listOf(
-                            "Clue: Observable trace pointing toward $secTitle",
-                            "Found at: $pickedLoc",
-                            "Route: $pickedRoute",
-                            "Points to: $secTitle"
-                        )
-                    )
-                    existingClues.add(newClue)
-                    matching.add(newClue)
-                    synthCounter++
-                }
-            }
-
-            // Ensure every clue has a normalized Route line and uses at least 2 distinct routes overall
+            // Ensure every clue has a normalized Route line
             val normalizedClues = existingClues.mapIndexed { idx, c ->
                 val hasRoute = c.body.any { it.startsWith("Route:", ignoreCase = true) }
                 val loc = c.body.firstOrNull { it.startsWith("Found at:", ignoreCase = true) }?.substringAfter(':')?.trim().orEmpty()
@@ -803,12 +766,29 @@ class CampaignBuilder(
             "Lindqvist", "Berg", "Nygard", "Hansen", "Lund", "Strom", "Holm", "Solberg", "Dahl", "Eriksen"
         )
 
+        private val MULTI_WORD_PREFIXES = setOf(
+            "de", "le", "la", "van", "von", "del", "della", "st.", "st", "dos", "das", "da", "di", "du", "bin", "ibn", "al", "san", "santa"
+        )
+
         fun extractSurname(fullName: String): String? {
             val clean = fullName.substringBefore('(').substringBefore(',').trim()
-            val words = clean.split(Regex("\\s+")).filter { it.isNotBlank() && it[0].isUpperCase() }
+            val words = clean.split(Regex("\\s+")).filter { it.isNotBlank() }
             if (words.size >= 2) {
                 val lastWord = words.last().trim()
                 if (lastWord.length > 1 && lastWord.all { it.isLetter() || it == '\'' || it == '-' }) {
+                    if (words.size >= 3) {
+                        val secondToLast = words[words.size - 2].trim().lowercase()
+                        val thirdToLast = words[words.size - 3].trim().lowercase()
+                        if (thirdToLast in MULTI_WORD_PREFIXES && secondToLast in MULTI_WORD_PREFIXES) {
+                            return "${words[words.size - 3]} ${words[words.size - 2]} $lastWord"
+                        }
+                    }
+                    if (words.size >= 2) {
+                        val secondToLast = words[words.size - 2].trim().lowercase()
+                        if (secondToLast in MULTI_WORD_PREFIXES) {
+                            return "${words[words.size - 2]} $lastWord"
+                        }
+                    }
                     return lastWord
                 }
             }
@@ -818,6 +798,12 @@ class CampaignBuilder(
         fun isExplicitlyRelated(b: RawBlock): Boolean {
             val text = (b.name + " " + b.body.joinToString(" ")).lowercase()
             return RELATION_KEYWORDS.any { text.contains(it) }
+        }
+
+        private fun replaceWord(text: String, targetWord: String, replacement: String): String {
+            if (targetWord.isBlank()) return text
+            val regex = Regex("\\b${Regex.escape(targetWord)}\\b", RegexOption.IGNORE_CASE)
+            return regex.replace(text, replacement)
         }
 
         fun deduplicateSurnames(blocks: List<RawBlock>, existingNames: List<String>): List<RawBlock> {
@@ -850,10 +836,10 @@ class CampaignBuilder(
                     usedSurnames.add(newSurname.lowercase())
 
                     val oldName = b.name
-                    val newName = oldName.replace(currentSurname, newSurname)
+                    val newName = replaceWord(oldName, currentSurname, newSurname)
 
                     val newBody = b.body.map { line ->
-                        line.replace(oldName, newName).replace(currentSurname, newSurname)
+                        replaceWord(replaceWord(line, oldName, newName), currentSurname, newSurname)
                     }
 
                     RawBlock(b.kind, newName, newBody)
