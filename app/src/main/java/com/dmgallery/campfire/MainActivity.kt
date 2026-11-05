@@ -3056,7 +3056,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     chatDao.save(
                         ChatEntity(
                             id = chatId,
-                            title = if (isNewChat) promptText.take(50) else existing?.title ?: promptText.take(50),
+                            title = if (isNewChat) provisionalTitle(promptText) else existing?.title ?: provisionalTitle(promptText),
                             profileId = currentProfileId,
                             createdAt = existing?.createdAt ?: now,
                             updatedAt = System.currentTimeMillis(),
@@ -3459,9 +3459,14 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 // background, so the player is not blocked by maintenance work. The engine
                 // mutex still serializes engine access.
                 busy = false
-                engineMutex.withLock { rebuildContext(chatId) }
+                // Already inside engineMutex here; taking it again would deadlock and skip
+                // context rebuild + title generation.
+                rebuildContext(chatId)
                 if (isNewChat) {
-                    val title = engineMutex.withLock { generateTitle(text, finalCleanReply) }
+                    // Titles are summarised from the first user entry, not the whole message.
+                    val firstUserText = messageDao.observeForChat(chatId).first()
+                        .firstOrNull { it.fromUser }?.text?.ifBlank { null } ?: text
+                    val title = generateTitle(firstUserText, finalCleanReply)
                     if (title.isNotBlank()) {
                         chatDao.getById(chatId)?.let { chatDao.save(it.copy(title = title)) }
                     }
@@ -3493,6 +3498,23 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         }
     }
 
+    /** Short interim title from the first entry: keywords only, never the whole message. */
+    private fun provisionalTitle(text: String): String {
+        val stop = setOf(
+            "a", "an", "the", "how", "do", "does", "i", "can", "you", "to", "my", "me", "is", "are",
+            "was", "what", "why", "when", "where", "of", "for", "on", "in", "it", "this", "that",
+            "with", "about", "please", "help", "should", "would", "could", "if", "and", "or", "but",
+            "be", "have", "has", "not", "from", "at", "as", "by", "we", "they", "he", "she"
+        )
+        val words = text.replace(Regex("\\s+"), " ").trim().split(' ').filter { it.isNotBlank() }
+        val cleaned = words.map { w -> w.filter { ch -> ch.isLetterOrDigit() } }.filter { it.isNotEmpty() }
+        val keywords = cleaned.filter { it.lowercase() !in stop }
+        val picked = (if (keywords.isEmpty()) cleaned else keywords).take(4)
+        if (picked.isEmpty()) return "New chat"
+        val title = picked.joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+        return if (title.length > 48) title.take(48).trimEnd() else title
+    }
+
     private suspend fun generateTitle(userText: String, reply: String): String {
         val e = engine ?: return ""
         return try {
@@ -3514,17 +3536,17 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 if (words.isNotEmpty()) words.take(4).joinToString(" ") else ""
             }
         } catch (t: Throwable) {
+            android.util.Log.w("ChatTitle", "Title generation failed: ${t.message}")
             ""
         }
     }
 
     fun newChat(inCampaign: Boolean = false) {
-        val e = engine ?: return
         if (busy) return
+        busy = true
 
         scope.launch {
             val newId = java.util.UUID.randomUUID().toString()
-
             try {
                 val stayInCampaign = inCampaign && currentCampaignId != null
                 if (!stayInCampaign && currentCampaignId != null) {
@@ -3532,12 +3554,25 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     currentProfileId = "general"
                 }
 
-                currentChatId = newId
-                conversation?.close()
-                conversation = newConversation(e)
-                messages.clear()
+                // Clear on the main thread so the screen switches at once. No chat row is
+                // written here: the row is created by send() together with the first message,
+                // so tapping New Chat can never leave an empty chat in recents.
+                withContext(Dispatchers.Main.immediate) {
+                    currentChatId = newId
+                    messages.clear()
+                    status = ""
+                }
+
+                val e = engine ?: ensureEngine()
+                val fresh = newConversation(e)
+                withContext(Dispatchers.Main.immediate) {
+                    conversation?.close()
+                    conversation = fresh
+                }
             } catch (t: Throwable) {
-                status = "Database error: ${t.message}"
+                status = "Could not start a new chat: ${t.message}"
+            } finally {
+                busy = false
             }
         }
     }
@@ -4177,47 +4212,84 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         com.dmgallery.campfire.music.MusicTools.composeFromPromptWithTitle(userPrompt, spec, targetBpm)
     }
 
+    private fun isLikelyVisionModel(modelPath: String): Boolean {
+        val fileName = File(modelPath).name.lowercase()
+        // Models known to have vision encoders (e.g. Gemma 4, PaliGemma, VL models)
+        if (fileName.contains("gemma-4") || fileName.contains("gemma_4") ||
+            fileName.contains("paligemma") || fileName.contains("vision") ||
+            fileName.contains("-vl-") || fileName.endsWith("_vl.litertlm")) {
+            if (!fileName.contains("bonsai") && !fileName.contains("qwen") && !fileName.contains("llama")) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun createEngineWithVisionFallback(modelPath: String, ctxSize: Int): Engine {
         val context = getApplication<Application>()
-        // 1. Try Vision + GPU
-        try {
-            return Engine(
-                EngineConfig(
-                    modelPath = modelPath,
-                    backend = Backend.GPU(),
-                    maxNumTokens = ctxSize,
-                    cacheDir = context.cacheDir.path,
-                    visionBackend = Backend.GPU(),
-                    maxNumImages = 1
+        val cachePath = context.cacheDir.path
+        val preferVision = isLikelyVisionModel(modelPath)
+
+        fun tryInitEngine(
+            backend: Backend,
+            visionBackend: Backend? = null,
+            maxImages: Int = 0
+        ): Engine? {
+            var eng: Engine? = null
+            return try {
+                val config = if (visionBackend != null && maxImages > 0) {
+                    EngineConfig(
+                        modelPath = modelPath,
+                        backend = backend,
+                        maxNumTokens = ctxSize,
+                        cacheDir = cachePath,
+                        visionBackend = visionBackend,
+                        maxNumImages = maxImages
+                    )
+                } else {
+                    EngineConfig(
+                        modelPath = modelPath,
+                        backend = backend,
+                        maxNumTokens = ctxSize,
+                        cacheDir = cachePath
+                    )
+                }
+                eng = Engine(config)
+                eng.initialize()
+                eng
+            } catch (e: Throwable) {
+                try { eng?.close() } catch (_: Throwable) {}
+                android.util.Log.w(
+                    "ChatViewModel",
+                    "Engine init step failed (backend=$backend, visionBackend=$visionBackend): ${e.message}"
                 )
-            ).apply { initialize() }
-        } catch (e: Throwable) {
-            android.util.Log.w("ChatViewModel", "Vision GPU engine initialization failed (${e.message}), trying text-only GPU engine", e)
+                null
+            }
         }
 
-        // 2. Try Text-only GPU
-        try {
-            return Engine(
-                EngineConfig(
-                    modelPath = modelPath,
-                    backend = Backend.GPU(),
-                    maxNumTokens = ctxSize,
-                    cacheDir = context.cacheDir.path
-                )
-            ).apply { initialize() }
-        } catch (e: Throwable) {
-            android.util.Log.w("ChatViewModel", "Text GPU engine initialization failed (${e.message}), falling back to CPU engine", e)
-        }
-
-        // 3. Fallback to CPU
-        return Engine(
-            EngineConfig(
-                modelPath = modelPath,
-                backend = Backend.CPU(),
-                maxNumTokens = ctxSize,
-                cacheDir = context.cacheDir.path
+        val attempts: List<() -> Engine?> = if (preferVision) {
+            listOf(
+                { tryInitEngine(Backend.GPU(), Backend.GPU(), 1) },
+                { tryInitEngine(Backend.CPU(), Backend.CPU(), 1) },
+                { tryInitEngine(Backend.GPU()) },
+                { tryInitEngine(Backend.CPU()) }
             )
-        ).apply { initialize() }
+        } else {
+            // For text-only models (like Bonsai 8B, Qwen3, Llama, etc.), try text-only first to avoid tf_lite_vision_encoder missing error
+            listOf(
+                { tryInitEngine(Backend.GPU()) },
+                { tryInitEngine(Backend.CPU()) },
+                { tryInitEngine(Backend.GPU(), Backend.GPU(), 1) },
+                { tryInitEngine(Backend.CPU(), Backend.CPU(), 1) }
+            )
+        }
+
+        for (attempt in attempts) {
+            val result = attempt()
+            if (result != null) return result
+        }
+
+        throw IllegalStateException("Failed to initialize LiteRT-LM model with GPU or CPU (both text-only and vision modes failed). Ensure the model file is valid and compatible.")
     }
 
     suspend fun reloadEngine(ctxSize: Int = engineCtx): Engine {
@@ -4930,19 +5002,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         ?: "general"
                     currentProfileId = targetProfileId
                 } else {
-                    val targetProfileId = savedProfileId?.ifBlank { null } ?: "general"
-                    currentProfileId = targetProfileId
-
-                    val now = System.currentTimeMillis()
-                    chatDao.save(
-                        ChatEntity(
-                            id = currentChatId,
-                            title = "New chat",
-                            profileId = currentProfileId,
-                            createdAt = now,
-                            updatedAt = now
-                        )
-                    )
+                    // No empty chat rows: a chat is persisted only once it has a message.
+                    currentProfileId = savedProfileId?.ifBlank { null } ?: "general"
                 }
 
                 val targetFile = resolveModelFile()
@@ -5093,6 +5154,13 @@ fun CampfireApp(
                             vm.chats.take(8).forEach { chat ->
                                 val isSelected = (chat.id == vm.currentChatId && currentScreen == AppScreen.CHAT)
                                 NavigationDrawerItem(
+                                    icon = {
+                                        Icon(
+                                            Icons.Default.Chat,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
                                     label = {
                                         Text(
                                             chat.title,
@@ -5106,6 +5174,19 @@ fun CampfireApp(
                                         vm.openChat(chat.id)
                                         currentScreen = AppScreen.CHAT
                                         scope.launch { drawerState.close() }
+                                    },
+                                    badge = {
+                                        IconButton(
+                                            onClick = { vm.deleteChat(chat.id) },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Delete,
+                                                contentDescription = "Delete chat",
+                                                tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
                                     },
                                     shape = RoundedCornerShape(0.dp)
                                 )
@@ -5997,6 +6078,73 @@ fun HomeScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+
+                    // Section 1: Recent Chats
+                    if (vm.chats.isNotEmpty()) {
+                        Text(
+                            "RECENT CHATS",
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            vm.chats.take(8).forEach { chat ->
+                                val isSelected = (chat.id == vm.currentChatId)
+                                NavigationDrawerItem(
+                                    icon = {
+                                        Icon(
+                                            Icons.Default.Chat,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            chat.title,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    selected = isSelected,
+                                    onClick = {
+                                        vm.openChat(chat.id)
+                                        onNavigateToScreen(AppScreen.CHAT)
+                                        scope.launch { drawerState.close() }
+                                    },
+                                    badge = {
+                                        IconButton(
+                                            onClick = { vm.deleteChat(chat.id) },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Delete,
+                                                contentDescription = "Delete chat",
+                                                tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(0.dp)
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+                    }
+
+                    Text(
+                        "MODES & TOOLS",
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                     NavigationDrawerItem(
                         label = { Text("💬 New Chat") },
                         selected = false,
@@ -8622,11 +8770,17 @@ fun ActiveChatScreen(
                 TextButton(onClick = { vm.createBlankSheet(); showSheet = true }) { Text("+ Add a character sheet") }
             }
 
-            val groupedChatItems = remember(vm.messages.size, isDndMode) {
+            val groupedChatItems = remember(
+                vm.messages.size,
+                vm.messages.lastOrNull()?.text,
+                vm.messages.lastOrNull()?.thinking,
+                isDndMode
+            ) {
                 groupDndMessages(vm.messages, isDndMode)
             }
 
             // Message List
+
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 state = listState,
@@ -8639,10 +8793,14 @@ fun ActiveChatScreen(
                         CollapsibleCombatLogCard(sessionGroup = chatItem.sessionGroup)
                     } else if (chatItem is DndChatItem.SingleMessage) {
                         val m = chatItem.message
-                            val isDndDm = (!m.fromUser && isDndMode)
-                            val parsedReply = remember(m.text) { DmReplyParser.parse(m.text) }
-                            val isRollResult = remember(m.text) { m.text.contains("[ROLL]") && m.fromUser }
-                            val displayText = if (isDndDm) parsedReply.narration else (if (m.text.isEmpty() && !m.fromUser) "..." else m.text)
+                        val isDndDm = (!m.fromUser && isDndMode)
+                        val parsedReply = remember(m.text) { DmReplyParser.parse(m.text) }
+                        val isRollResult = remember(m.text) { m.text.contains("[ROLL]") && m.fromUser }
+                        val displayText = if (isDndDm) {
+                            parsedReply.narration.ifEmpty { if (m.text.isEmpty() && !m.fromUser) "..." else m.text }
+                        } else {
+                            if (m.text.isEmpty() && !m.fromUser) "..." else m.text
+                        }
 
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -8827,34 +8985,37 @@ fun ActiveChatScreen(
                         }
                     }
 
-                this@LazyColumn.item(key = "campaign-loading-indicator") {
-                    if (isCampaignChat && vm.busy) {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 8.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                Text(
-                                    text = "The DM is weaving the story...",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
+            }
+            }
+            }
+
+            // Campaign build banner lives outside the LazyColumn: as a lazy item it was
+            // declared once per message, which duplicated its key and crashed chat opening.
+            if (isCampaignChat && vm.busy) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 8.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "The DM is weaving the story...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -8968,12 +9129,9 @@ fun ActiveChatScreen(
                 )
             }
 
-            // Input Bar
-            val shouldShowInputBar = !isDndMode ||
-                    !vm.showDndOptions ||
-                    input.isNotBlank() ||
-                    !vm.pendingAttachmentPath.isNullOrBlank() ||
-                    vm.busy
+            // Input Bar — always shown. The D&D action dock supplements the composer, it must
+            // never replace it, or a campaign/assistant chat ends up with no way to type.
+            val shouldShowInputBar = true
 
             if (shouldShowInputBar) {
                 Column(
@@ -9138,8 +9296,7 @@ fun ActiveChatScreen(
                     }
                 }
             }
-        }
-    }
+
 
     val panelSheet = vm.sheet
     if (showSheet && panelSheet != null) {

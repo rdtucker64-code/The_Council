@@ -225,11 +225,25 @@ object PhaseBreakdownEngine {
 
                     val total = Money.round(calcLine.qty * unitCost * (1.0 + calcLine.wastePct))
 
+                    // Strict protection: brad nails never belong in Paint
+                    if ((phase.id == Phases.PAINT || phase.id.contains("paint")) &&
+                        calcLine.description.contains("brad nail", ignoreCase = true)
+                    ) {
+                        continue
+                    }
+
+                    // Whole-project deduplication: contractor trash bags appear at most once across the job
+                    if (displayDesc.contains("trash bag", ignoreCase = true) &&
+                        lines.any { it.description.contains("trash bag", ignoreCase = true) }
+                    ) {
+                        continue
+                    }
+
                     lines.add(
                         EstimateLineEntity(
                             id = UUID.randomUUID().toString(),
                             estimateId = estimateId,
-                            phase = phase.id,
+                            phase = if (calcLine.phase.isNotBlank() && calcLine.phase == Phases.FINISH_CARPENTRY && phase.id.startsWith("demo")) Phases.FINISH_CARPENTRY else phase.id,
                             trade = calcLine.trade.ifBlank { trade },
                             description = displayDesc,
                             qty = calcLine.qty,
@@ -249,7 +263,8 @@ object PhaseBreakdownEngine {
         }
 
         // 3. Fees: Permit flat fee + Markup + Tax
-        val permitFlat = if (answerEffects.flags["permit"] == true || answerEffects.flags["permit_off"] != true) 425.0 else 0.0
+        // Only charge permit fee if explicitly confirmed required. Default is $0.
+        val permitFlat = if (answerEffects.flags["permit"] == true) 425.0 else 0.0
         val fees = listOf(
             EstimateFeeEntity(
                 id = UUID.randomUUID().toString(),

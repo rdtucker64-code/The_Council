@@ -460,10 +460,52 @@ object TradeRelations {
                     source = LineSource.CALCULATOR
                 )
             }
+
+            // Touch-up patch & paint along trim line after trim removal
+            if (answerEffects.flags["trim_wall_touchup"] == true || descLower.contains("wall patch along trim") || descLower.contains("trim line touchup")) {
+                out += CalcLine(
+                    phase = Phases.PAINT,
+                    trade = "painter",
+                    description = "Drywall Spackle & Hole Patch Compound (32 oz tub)",
+                    qty = 1.0,
+                    unit = "ea",
+                    materialUnitCost = 7.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.PAINT,
+                    trade = "painter",
+                    description = "1 Qt. Interior Wall Touch-Up Paint to Match",
+                    qty = 1.0,
+                    unit = "can",
+                    materialUnitCost = 18.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
         }
 
         // ── 5B. FINISH CARPENTRY & TRIM RELATIONS ─────────────────────────────
-        if (parentPhase.equals(Phases.FINISH_CARPENTRY, ignoreCase = true) || descLower.contains("baseboard") || descLower.contains("trim") || descLower.contains("molding") || descLower.contains("casing")) {
+        // Strictly protect against Paint leaking into finish fasteners: paint tasks or painting phase must never trigger brad nails
+        val isPaintPhaseOrAction = parentPhase.equals(Phases.PAINT, ignoreCase = true) ||
+            parentPhase.contains("paint") ||
+            descLower.startsWith("paint") ||
+            descLower.contains("paint roller") ||
+            descLower.contains("brush") ||
+            descLower.contains("masking tape") ||
+            (descLower.contains("paint") && !descLower.contains("nail") && !descLower.contains("install"))
+
+        val isTrimOrCarpentry = parentPhase.equals(Phases.FINISH_CARPENTRY, ignoreCase = true) ||
+            parentPhase.contains("trim") ||
+            parentPhase.contains("finish_carpentry") ||
+            (!isPaintPhaseOrAction && (descLower.contains("baseboard") || descLower.contains("trim") || descLower.contains("molding") || descLower.contains("casing")))
+
+        if (isTrimOrCarpentry && !isPaintPhaseOrAction) {
             val lf = if (parentUnit.equals("lf", ignoreCase = true)) parentQty else 80.0
 
             val nailBoxes = Math.max(1.0, Math.ceil(lf / 150.0))
@@ -585,6 +627,80 @@ object TradeRelations {
                     laborUnitCost = 0.0,
                     wastePct = 0.0,
                     confidence = 0.90,
+                    source = LineSource.CALCULATOR
+                )
+            }
+
+            // Subfloor 1/4" Underlayment Plywood Skin
+            if (answerEffects.flags["subfloor_underlayment_skin"] == true || descLower.contains("underlayment skin") || descLower.contains("1/4 underlayment") || descLower.contains("1/4\" underlayment")) {
+                val sheets = Math.max(1.0, Math.ceil(sqft / 32.0))
+                out += CalcLine(
+                    phase = Phases.FLOORING,
+                    trade = "carpenter",
+                    description = "1/4 in. x 4 ft. x 8 ft. Underlayment Plywood Sheets",
+                    qty = sheets,
+                    unit = "sheet",
+                    materialUnitCost = 19.98,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.05,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.FLOORING,
+                    trade = "carpenter",
+                    description = "1-1/4 in. underlayment ring-shank flooring nails / staples (1 lb box)",
+                    qty = Math.max(1.0, Math.ceil(sheets / 5.0)),
+                    unit = "box",
+                    materialUnitCost = 8.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
+
+            // Subfloor Self-Leveling Compound
+            if (answerEffects.flags["subfloor_leveler"] == true || descLower.contains("self-level") || descLower.contains("leveling compound")) {
+                val bags = Math.max(1.0, Math.ceil(sqft / 100.0))
+                out += CalcLine(
+                    phase = Phases.FLOORING,
+                    trade = "carpenter",
+                    description = "Self-Leveling Floor Underlayment Compound (50 lb bag)",
+                    qty = bags,
+                    unit = "bag",
+                    materialUnitCost = 28.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+                out += CalcLine(
+                    phase = Phases.FLOORING,
+                    trade = "carpenter",
+                    description = "Universal Floor Leveler Acrylic Primer (1 Qt)",
+                    qty = 1.0,
+                    unit = "ea",
+                    materialUnitCost = 14.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
+
+            // Concrete Slab Moisture Barrier
+            if (answerEffects.flags["concrete_moisture_barrier"] == true || descLower.contains("moisture barrier")) {
+                out += CalcLine(
+                    phase = Phases.FLOORING,
+                    trade = "carpenter",
+                    description = "6-Mil Concrete Vapor Barrier Film (500 sq ft roll)",
+                    qty = Math.max(1.0, Math.ceil(sqft / 500.0)),
+                    unit = "roll",
+                    materialUnitCost = 39.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
                     source = LineSource.CALCULATOR
                 )
             }

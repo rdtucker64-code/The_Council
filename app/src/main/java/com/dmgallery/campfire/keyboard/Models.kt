@@ -203,8 +203,9 @@ class CampfireLiteRtCleaner(private val context: Context) : LiteRtCleaner {
         if (engine != null) return engine
         val modelFile = resolveLlmFile() ?: return null
 
-        return try {
-            val eng = Engine(
+        var gpuEng: Engine? = null
+        try {
+            gpuEng = Engine(
                 EngineConfig(
                     modelPath = modelFile.absolutePath,
                     backend = Backend.GPU(),
@@ -212,13 +213,15 @@ class CampfireLiteRtCleaner(private val context: Context) : LiteRtCleaner {
                     cacheDir = context.cacheDir.path
                 )
             )
-            eng.initialize()
-            engine = eng
-            eng
+            gpuEng.initialize()
+            engine = gpuEng
+            return gpuEng
         } catch (t: Throwable) {
+            try { gpuEng?.close() } catch (_: Throwable) {}
             Log.w(TAG, "GPU Engine init failed, attempting CPU fallback: ${t.message}")
+            var cpuEng: Engine? = null
             try {
-                val eng = Engine(
+                cpuEng = Engine(
                     EngineConfig(
                         modelPath = modelFile.absolutePath,
                         backend = Backend.CPU(),
@@ -226,12 +229,13 @@ class CampfireLiteRtCleaner(private val context: Context) : LiteRtCleaner {
                         cacheDir = context.cacheDir.path
                     )
                 )
-                eng.initialize()
-                engine = eng
-                eng
+                cpuEng.initialize()
+                engine = cpuEng
+                return cpuEng
             } catch (cpuEx: Throwable) {
+                try { cpuEng?.close() } catch (_: Throwable) {}
                 Log.e(TAG, "Could not initialize LiteRT Engine for cleaner: ${cpuEx.message}")
-                null
+                return null
             }
         }
     }

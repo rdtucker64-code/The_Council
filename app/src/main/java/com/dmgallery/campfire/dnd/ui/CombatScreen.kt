@@ -33,7 +33,7 @@ fun CombatScreen(
     if (!combatState.active || sheet == null) return
 
     // Find the latest DM combat message in chat messages
-    val lastDmMessage = remember(vm.messages.size, vm.busy) {
+    val lastDmMessage = remember(vm.messages.size, vm.messages.lastOrNull()?.text, vm.busy) {
         vm.messages.lastOrNull { !it.fromUser && it.text.isNotBlank() }
     }
 
