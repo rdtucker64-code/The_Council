@@ -41,7 +41,8 @@ class EstimatePdfGenerator(private val context: Context) {
         lines: List<EstimateLineEntity>,
         fees: List<EstimateFeeEntity>,
         scopeItems: List<ScopeItemEntity> = emptyList(),
-        profile: ContractorProfile = ContractorProfile.load(context)
+        profile: ContractorProfile = ContractorProfile.load(context),
+        clientPhone: String = ""
     ): File {
         val outputDir = File(context.filesDir, "estimates").apply { mkdirs() }
         val dateStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -143,12 +144,20 @@ class EstimatePdfGenerator(private val context: Context) {
         drawSectionHeader(canvas, "PREPARED FOR", y, paint, textPaint)
         y += 18f
 
-        val clientDisplayName = project.clientName.ifBlank { project.name }
+        val clientDisplayName = project.clientName.ifBlank { "Client" }
         textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textPaint.textSize = 13f
         textPaint.color = COLOR_PRIMARY
         canvas.drawText(clientDisplayName, MARGIN_LEFT, y, textPaint)
         y += 14f
+
+        if (clientPhone.isNotBlank()) {
+            textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+            textPaint.textSize = 9.5f
+            textPaint.color = COLOR_MUTED
+            canvas.drawText(clientPhone, MARGIN_LEFT, y, textPaint)
+            y += 14f
+        }
 
         if (project.address.isNotBlank()) {
             textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
@@ -169,6 +178,14 @@ class EstimatePdfGenerator(private val context: Context) {
 
         drawDivider(canvas, y, paint)
         y += 16f
+
+        if (project.name.isNotBlank()) {
+            textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textPaint.textSize = 11.5f
+            textPaint.color = COLOR_PRIMARY
+            canvas.drawText("Project: ${project.name}", MARGIN_LEFT, y, textPaint)
+            y += 16f
+        }
 
         // Draw Narrative Sections
         narratives.forEach { narrative ->

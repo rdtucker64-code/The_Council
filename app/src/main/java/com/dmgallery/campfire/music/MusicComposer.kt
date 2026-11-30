@@ -13,22 +13,28 @@ enum class ScaleType(val intervals: IntArray) {
     PHRYGIAN(intArrayOf(0, 1, 3, 5, 7, 8, 10)),
     HARMONIC_MINOR(intArrayOf(0, 2, 3, 5, 7, 8, 11)),
     MIXOLYDIAN(intArrayOf(0, 2, 4, 5, 7, 9, 10)),
-    LYDIAN(intArrayOf(0, 2, 4, 6, 7, 9, 11))
+    LYDIAN(intArrayOf(0, 2, 4, 6, 7, 9, 11)),
+    PHRYGIAN_DOMINANT(intArrayOf(0, 1, 4, 5, 7, 8, 10)),  // Maqam Hijaz (Egyptian / Middle Eastern)
+    DOUBLE_HARMONIC(intArrayOf(0, 1, 4, 5, 7, 8, 11))     // Byzantine / Arabic
 }
 
 enum class DrumKit {
     ROCK, DRIVE, FOUR_FLOOR, HALF_TIME, POLKA, SPARSE, FANFARE,
-    BOOM_BAP, TRAP, DUBSTEP, DNB, METAL, FUNK, SOUL, JAZZ, ONE_DROP, MARCH, ORCHESTRA, FOLK_STOMP, NONE
+    BOOM_BAP, TRAP, DUBSTEP, DNB, METAL, FUNK, SOUL, JAZZ, ONE_DROP, MARCH, ORCHESTRA, FOLK_STOMP, DARBUKA, NONE
 }
+
 enum class BassStyle {
     DRIVING, OCTAVE_PUMP, GALLOP, WALKING, SPARSE, SYNCOPATED,
     ROOT_FIFTH, SUB, WOBBLE, FUNK, HALVES, ROOTS, OFFBEAT_PUMP,
-    POWER_BASS, COUNTRY_WALK, ROOTS_REGGAE, G_FUNK_SUB, WESTERN_BASS
+    POWER_BASS, COUNTRY_WALK, ROOTS_REGGAE, G_FUNK_SUB, WESTERN_BASS,
+    ROLLING_16TH, MIDDLE_EAST_DRONE
 }
+
 enum class HarmonyMode {
     ARP, OFFBEAT, THIRDS, SUSTAIN, ALBERTI, STRUM, STAB, COMP,
     POWER_RIFF, SKANK, WESTERN_STRUM, TWANG_COMP, G_FUNK_STAB, FOLK_STOMP_COMP,
-    JAZZ_COMP, SOUL_COMP, LOFI_CHORDS, DUBSTEP_GROWLS, CLASSICAL_COUNTERPOINT
+    JAZZ_COMP, SOUL_COMP, LOFI_CHORDS, DUBSTEP_GROWLS, CLASSICAL_COUNTERPOINT,
+    MIDDLE_EAST_DRONE
 }
 
 data class ComposeParams(
@@ -44,40 +50,64 @@ data class ComposeParams(
     val progB: List<Int>,
     val leadCenter: Int,             // MIDI note the melody centres on
     val seed: Long,
-    val scene: String = ""           // set when a scene was blended onto a genre
+    val scene: String = "",          // set when a scene was blended onto a genre
+    val scenes: List<String> = emptyList(),
+    val genres: List<String> = emptyList(),
+    val mixDirective: String = "",
+    val horrorMode: Boolean = false,
+    val leadInst: Int = 1,
+    val harmInst: Int = 0,
+    val bassInst: Int = 5,
+    val leadGate: Int = 7,
+    val harmGate: Int = 6,
+    val bassGate: Int = 6,
+    val leadCeiling: Int = 96
 )
 
 private const val REST = -1
 private const val HOLD = -2
 
 internal enum class Sec { INTRO, A, B }
-internal class Ev(val step: Int, val len: Int, val idx: Int, val vel: Int)
+internal class Ev(val step: Int, val len: Int, val idx: Int, val vel: Int, val detuneCents: Int = 0)
 internal class Lane(size: Int) {
     val note = IntArray(size) { REST }
     val chord = Array<IntArray?>(size) { null }
     val vel = IntArray(size)
+    val detune = IntArray(size)
 }
 internal class BNote(val step: Int, val len: Int, val tone: Int, val vel: Int)
 internal class Theme(val ante: List<List<Ev>>, val cons: List<List<Ev>>)
 internal class KitPattern(val k: String, val s: String, val h: String)
-internal class StyleDef(
-    val bpm: IntRange,
+
+internal class SceneProfile(
+    val bpmRange: IntRange,
+    val preferredKeys: List<Int>,
     val scales: List<ScaleType>,
-    val energy: Float,
-    val kits: List<DrumKit>,
-    val bass: List<BassStyle>,
-    val harmony: List<HarmonyMode>,
     val progA: List<List<Int>>,
     val progB: List<List<Int>>,
-    val center: Int,
-    val genre: Boolean = false,       // true = a "sound" (genre), false = a "situation" (scene)
-    val leadInst: Int = 1,            // @N instrument per channel (see MusicNotationParser)
+    val energy: Float,
+    val density: Float,
+    val restChance: Float,
+    val centerOffset: Int = 0,
+    val riffTags: List<String> = emptyList(),
+    val horrorMode: Boolean = false
+)
+
+internal class GenreDef(
+    val kits: List<DrumKit>,
+    val bassStyles: List<BassStyle>,
+    val harmonyModes: List<HarmonyMode>,
+    val leadInst: Int = 1,
     val harmInst: Int = 0,
     val bassInst: Int = 5,
-    val leadGate: Int = 7,            // qN articulation per channel (8 = full length)
+    val leadGate: Int = 7,
     val harmGate: Int = 6,
     val bassGate: Int = 6,
-    val sevenths: Boolean = false
+    val sevenths: Boolean = false,
+    val primaryRole: ChannelRole = ChannelRole.LEAD,
+    val mixDirective: String = "",
+    val riffTags: List<String> = emptyList(),
+    val leadCeiling: Int = 96
 )
 
 data class SongComposition(
@@ -85,19 +115,14 @@ data class SongComposition(
     val title: String
 )
 
-/**
- * Builds a 4-channel MML song (A lead, B harmony, C bass, D drums) with real structure:
- * intro -> A theme (question / answer phrases) -> B contrast section -> A return,
- * with rests, fills, accents, crashes and per-section dynamics.
- */
 object MusicComposer {
 
-    const val SPEC_PROMPT = """You pick settings for a chiptune music generator. Reply with exactly these 6 lines and nothing else:
+    const val SPEC_PROMPT = """You pick settings for a 16-bit chiptune music generator. Reply with exactly these 6 lines and nothing else:
 TITLE: a creative 2 to 4 word title for this track without quotes
-STYLE: the scene, one of combat, boss, chase, stealth, dungeon, horror, mystery, sad, calm, cozy, tavern, town, adventure, victory, romance, whimsical
-GENRE: the sound, one of lofi, trap, dubstep, dnb, hiphop, synthwave, edm, metal, rock, funk, soul, jazz, reggae, western, pirate, ambient, classical, orchestral, bluegrass, country, folk, or none
+SCENES: 1 or 2 comma-separated scenes from: combat, boss, chase, stealth, dungeon, horror, mystery, sad, calm, cozy, tavern, town, adventure, victory, romance, whimsical
+GENRES: 1 or 2 comma-separated genres from: lofi, dubstep, rap, synthwave, edm, metal, rock, funk, jazz, reggae, country, folk, pirate, ambient, classical, middle_eastern
 MOOD: dark or bright
-TEMPO: a number from 60 to 175
+TEMPO: a number from 50 to 180
 ENERGY: low, medium or high"""
 
     private val NOTE_NAMES = arrayOf("c", "c#", "d", "d#", "e", "f", "f#", "g", "g#", "a", "a#", "b")
@@ -109,7 +134,7 @@ ENERGY: low, medium or high"""
     private const val B_TOM_HI = 16
     private const val B_TOM_LO = 32
 
-    // Each bar = 16 sixteenth-note steps. Positive = note length, negative = rest length.
+    // 16-step bar rhythms
     private val RHYTHMS = listOf(
         intArrayOf(3, 3, 2, 3, 3, 2),
         intArrayOf(4, 2, 2, 4, 4),
@@ -140,28 +165,23 @@ ENERGY: low, medium or high"""
         intArrayOf(6, 2, -4, 4),
         intArrayOf(4, 4, -4, 4)
     )
-    private val WESTERN_RHYTHMS = listOf(
-        intArrayOf(6, 2, 4, 4),
-        intArrayOf(3, 3, 2, 4, 4),
-        intArrayOf(8, 4, 4),
-        intArrayOf(4, 4, 4, 4),
-        intArrayOf(12, -4),
-        intArrayOf(2, 2, 4, 2, 2, 4),
-        intArrayOf(3, 1, 2, 2, 4, 4)
-    )
     private val COUNTRY_RHYTHMS = listOf(
         intArrayOf(4, 2, 2, 4, 4),
         intArrayOf(3, 1, 4, 2, 2, 4),
         intArrayOf(2, 2, 4, 4, 4),
         intArrayOf(4, 4, 2, 2, 4),
-        intArrayOf(2, 1, 1, 4, 4, 4)
-    )
-    private val HIPHOP_RHYTHMS = listOf(
-        intArrayOf(3, 1, 4, 3, 1, 4),
-        intArrayOf(4, 2, 2, 4, -4),
+        intArrayOf(2, 1, 1, 4, 4, 4),
         intArrayOf(6, 2, 4, 4),
-        intArrayOf(2, 2, 4, 3, 1, 4),
-        intArrayOf(4, -2, 2, 4, 4)
+        intArrayOf(8, 4, 4)
+    )
+    private val RAP_RHYTHMS = listOf(
+        intArrayOf(8, 8),
+        intArrayOf(4, 4, 8),
+        intArrayOf(4, -4, 4, 4),
+        intArrayOf(16),
+        intArrayOf(6, 2, 8),
+        intArrayOf(4, 12),
+        intArrayOf(-4, 4, 8)
     )
     private val REGGAE_RHYTHMS = listOf(
         intArrayOf(-2, 2, 4, -2, 2, 4),
@@ -176,13 +196,7 @@ ENERGY: low, medium or high"""
         intArrayOf(8, 4, 4),
         intArrayOf(4, 2, 2, 2, 2, 4)
     )
-    private val COUNTRY_BALLAD_RHYTHMS = listOf(
-        intArrayOf(4, 2, 2, 6, -2),
-        intArrayOf(-2, 2, 4, 6, -2),
-        intArrayOf(2, 2, 3, 1, 6, -2),
-        intArrayOf(4, 4, 6, -2)
-    )
-    private val JAZZ_SOUL_RHYTHMS = listOf(
+    private val JAZZ_RHYTHMS = listOf(
         intArrayOf(-2, 3, 3, 2, 4, -2),
         intArrayOf(4, -2, 2, 2, 4, 2),
         intArrayOf(-4, 2, 2, 4, 4),
@@ -206,6 +220,13 @@ ENERGY: low, medium or high"""
         intArrayOf(8, 4, 4),
         intArrayOf(2, 2, 4, 8)
     )
+    private val MIDDLE_EASTERN_RHYTHMS = listOf(
+        intArrayOf(3, 1, 4, 4, 4),
+        intArrayOf(2, 1, 1, 4, 4, 4),
+        intArrayOf(4, 2, 2, 4, 4),
+        intArrayOf(6, 2, 4, 4),
+        intArrayOf(2, 2, 4, 2, 2, 4)
+    )
 
     private val CADENCES = listOf(
         intArrayOf(4, 4, 6, -2),
@@ -214,477 +235,305 @@ ENERGY: low, medium or high"""
         intArrayOf(4, 2, 2, 8)
     )
 
-    private val STYLES: Map<String, StyleDef> = linkedMapOf(
-        "combat" to StyleDef(
-            bpm = 138..160,
-            scales = listOf(ScaleType.MINOR, ScaleType.HARMONIC_MINOR, ScaleType.DORIAN),
-            energy = 0.85f,
-            kits = listOf(DrumKit.DRIVE, DrumKit.ROCK),
-            bass = listOf(BassStyle.GALLOP, BassStyle.DRIVING, BassStyle.OCTAVE_PUMP),
-            harmony = listOf(HarmonyMode.ARP, HarmonyMode.OFFBEAT, HarmonyMode.THIRDS, HarmonyMode.COMP),
+    // ================================================================== SCENE PROFILES
+    private val SCENE_PROFILES: Map<String, SceneProfile> = linkedMapOf(
+        "combat" to SceneProfile(
+            bpmRange = 140..164,
+            preferredKeys = listOf(4, 2, 9), // E, D, A
+            scales = listOf(ScaleType.MINOR, ScaleType.DORIAN, ScaleType.HARMONIC_MINOR),
             progA = listOf(listOf(0, 5, 2, 6), listOf(0, 6, 5, 6), listOf(0, 3, 5, 4), listOf(0, 0, 5, 6)),
             progB = listOf(listOf(5, 6, 0, 4), listOf(3, 6, 2, 5), listOf(3, 4, 5, 4)),
-            center = 72,
-            leadInst = 8, harmInst = 12, bassInst = 4
+            energy = 0.85f, density = 0.85f, restChance = 0.15f,
+            riffTags = listOf("combat", "rock", "metal")
         ),
-        "boss" to StyleDef(
-            bpm = 150..172,
-            scales = listOf(ScaleType.PHRYGIAN, ScaleType.HARMONIC_MINOR),
-            energy = 0.95f,
-            kits = listOf(DrumKit.DRIVE, DrumKit.FOUR_FLOOR),
-            bass = listOf(BassStyle.OCTAVE_PUMP, BassStyle.GALLOP),
-            harmony = listOf(HarmonyMode.ARP, HarmonyMode.THIRDS, HarmonyMode.OFFBEAT, HarmonyMode.COMP),
+        "boss" to SceneProfile(
+            bpmRange = 152..174,
+            preferredKeys = listOf(2, 0, 4), // D, C, E
+            scales = listOf(ScaleType.PHRYGIAN, ScaleType.HARMONIC_MINOR, ScaleType.DOUBLE_HARMONIC),
             progA = listOf(listOf(0, 1, 0, 6), listOf(0, 5, 6, 1), listOf(0, 0, 1, 6)),
             progB = listOf(listOf(5, 6, 1, 0), listOf(3, 1, 5, 6)),
-            center = 72,
-            leadInst = 8, harmInst = 12, bassInst = 4
+            energy = 0.95f, density = 0.90f, restChance = 0.10f,
+            riffTags = listOf("boss", "metal", "dramatic")
         ),
-        "dungeon" to StyleDef(
-            bpm = 62..82,
-            scales = listOf(ScaleType.PHRYGIAN, ScaleType.MINOR, ScaleType.DORIAN),
-            energy = 0.3f,
-            kits = listOf(DrumKit.SPARSE, DrumKit.HALF_TIME),
-            bass = listOf(BassStyle.SPARSE, BassStyle.SYNCOPATED),
-            harmony = listOf(HarmonyMode.SUSTAIN, HarmonyMode.ARP, HarmonyMode.COMP),
-            progA = listOf(listOf(0, 3, 0, 5), listOf(0, 5, 3, 6), listOf(0, 0, 5, 4)),
-            progB = listOf(listOf(3, 0, 5, 4), listOf(5, 6, 3, 0)),
-            center = 67,
-            leadInst = 10, harmInst = 12, bassInst = 5
-        ),
-        "tavern" to StyleDef(
-            bpm = 108..128,
-            scales = listOf(ScaleType.MAJOR, ScaleType.MIXOLYDIAN),
-            energy = 0.6f,
-            kits = listOf(DrumKit.POLKA, DrumKit.ROCK),
-            bass = listOf(BassStyle.WALKING, BassStyle.DRIVING),
-            harmony = listOf(HarmonyMode.OFFBEAT, HarmonyMode.THIRDS, HarmonyMode.ARP, HarmonyMode.COMP),
-            progA = listOf(listOf(0, 3, 4, 0), listOf(0, 4, 5, 3), listOf(0, 0, 3, 4), listOf(0, 5, 3, 4)),
-            progB = listOf(listOf(5, 3, 0, 4), listOf(3, 3, 0, 4)),
-            center = 72,
-            leadInst = 10, harmInst = 11, bassInst = 5
-        ),
-        "victory" to StyleDef(
-            bpm = 120..140,
-            scales = listOf(ScaleType.MAJOR, ScaleType.LYDIAN),
-            energy = 0.8f,
-            kits = listOf(DrumKit.FANFARE, DrumKit.FOUR_FLOOR),
-            bass = listOf(BassStyle.DRIVING, BassStyle.OCTAVE_PUMP, BassStyle.WALKING),
-            harmony = listOf(HarmonyMode.ARP, HarmonyMode.THIRDS, HarmonyMode.COMP),
-            progA = listOf(listOf(0, 4, 5, 3), listOf(0, 3, 4, 0), listOf(0, 5, 3, 4)),
-            progB = listOf(listOf(3, 4, 0, 0), listOf(5, 3, 4, 0)),
-            center = 74,
-            leadInst = 12, harmInst = 9, bassInst = 5
-        ),
-        "calm" to StyleDef(
-            bpm = 70..90,
-            scales = listOf(ScaleType.MAJOR, ScaleType.LYDIAN, ScaleType.DORIAN),
-            energy = 0.25f,
-            kits = listOf(DrumKit.SPARSE),
-            bass = listOf(BassStyle.SPARSE, BassStyle.WALKING),
-            harmony = listOf(HarmonyMode.ARP, HarmonyMode.SUSTAIN, HarmonyMode.COMP),
-            progA = listOf(listOf(0, 3, 4, 3), listOf(0, 5, 3, 4)),
-            progB = listOf(listOf(5, 3, 0, 4), listOf(3, 4, 0, 0)),
-            center = 72,
-            leadInst = 10, harmInst = 11, bassInst = 5
-        ),
-        "mystery" to StyleDef(
-            bpm = 80..100,
-            scales = listOf(ScaleType.DORIAN, ScaleType.PHRYGIAN, ScaleType.HARMONIC_MINOR),
-            energy = 0.4f,
-            kits = listOf(DrumKit.HALF_TIME, DrumKit.SPARSE),
-            bass = listOf(BassStyle.SPARSE, BassStyle.SYNCOPATED),
-            harmony = listOf(HarmonyMode.ARP, HarmonyMode.SUSTAIN, HarmonyMode.COMP),
-            progA = listOf(listOf(0, 3, 0, 6), listOf(0, 5, 0, 1)),
-            progB = listOf(listOf(3, 6, 0, 0), listOf(5, 3, 6, 0)),
-            center = 70,
-            leadInst = 11, harmInst = 12, bassInst = 5
-        ),
-        "sad" to StyleDef(
-            bpm = 60..78,
-            scales = listOf(ScaleType.MINOR),
-            energy = 0.2f,
-            kits = listOf(DrumKit.SPARSE),
-            bass = listOf(BassStyle.SPARSE),
-            harmony = listOf(HarmonyMode.SUSTAIN, HarmonyMode.ARP, HarmonyMode.COMP),
-            progA = listOf(listOf(0, 5, 2, 6), listOf(0, 3, 5, 4)),
-            progB = listOf(listOf(5, 3, 0, 4), listOf(3, 5, 6, 0)),
-            center = 69,
-            leadInst = 9, harmInst = 11, bassInst = 5,
-            leadGate = 7, harmGate = 6, bassGate = 5
-        ),
-
-        // ================================================================== MORE SCENES
-
-        "chase" to StyleDef(
-            bpm = 150..175,
-            scales = listOf(ScaleType.MINOR, ScaleType.DORIAN, ScaleType.HARMONIC_MINOR),
-            energy = 0.9f,
-            kits = listOf(DrumKit.DRIVE, DrumKit.FOUR_FLOOR),
-            bass = listOf(BassStyle.GALLOP, BassStyle.DRIVING),
-            harmony = listOf(HarmonyMode.ARP, HarmonyMode.OFFBEAT, HarmonyMode.COMP),
+        "chase" to SceneProfile(
+            bpmRange = 152..176,
+            preferredKeys = listOf(9, 4, 11), // A, E, B
+            scales = listOf(ScaleType.MINOR, ScaleType.DORIAN),
             progA = listOf(listOf(0, 5, 3, 4), listOf(0, 6, 5, 6), listOf(0, 3, 6, 5)),
             progB = listOf(listOf(5, 6, 0, 0), listOf(3, 4, 0, 6)),
-            center = 74,
-            leadInst = 8, harmInst = 12, bassInst = 4
+            energy = 0.90f, density = 0.88f, restChance = 0.12f,
+            riffTags = listOf("chase", "combat", "fast")
         ),
-        "stealth" to StyleDef(
-            bpm = 78..96,
-            scales = listOf(ScaleType.PHRYGIAN, ScaleType.HARMONIC_MINOR, ScaleType.DORIAN),
-            energy = 0.3f,
-            kits = listOf(DrumKit.SPARSE, DrumKit.HALF_TIME),
-            bass = listOf(BassStyle.SYNCOPATED, BassStyle.SPARSE),
-            harmony = listOf(HarmonyMode.ARP, HarmonyMode.SUSTAIN, HarmonyMode.COMP),
+        "stealth" to SceneProfile(
+            bpmRange = 74..90,
+            preferredKeys = listOf(0, 6, 11), // C, F#, B
+            scales = listOf(ScaleType.PHRYGIAN, ScaleType.DORIAN, ScaleType.HARMONIC_MINOR),
             progA = listOf(listOf(0, 1, 0, 6), listOf(0, 3, 0, 1)),
             progB = listOf(listOf(5, 6, 0, 0), listOf(3, 6, 0, 1)),
-            center = 66,
-            leadInst = 0, harmInst = 11, leadGate = 5
+            energy = 0.30f, density = 0.40f, restChance = 0.45f, centerOffset = -4,
+            riffTags = listOf("stealth", "spy")
         ),
-        "horror" to StyleDef(
-            bpm = 55..75,
+        "dungeon" to SceneProfile(
+            bpmRange = 62..78,
+            preferredKeys = listOf(2, 0, 10), // D, C, Bb
+            scales = listOf(ScaleType.PHRYGIAN, ScaleType.HARMONIC_MINOR, ScaleType.MINOR),
+            progA = listOf(listOf(0, 3, 0, 5), listOf(0, 5, 3, 6), listOf(0, 0, 5, 4)),
+            progB = listOf(listOf(3, 0, 5, 4), listOf(5, 6, 3, 0)),
+            energy = 0.30f, density = 0.35f, restChance = 0.50f, centerOffset = -8,
+            riffTags = listOf("dungeon", "dark")
+        ),
+        "horror" to SceneProfile(
+            bpmRange = 42..56,
+            preferredKeys = listOf(0, 6, 3), // C, F#, Eb
             scales = listOf(ScaleType.PHRYGIAN, ScaleType.HARMONIC_MINOR),
-            energy = 0.25f,
-            kits = listOf(DrumKit.SPARSE, DrumKit.NONE),
-            bass = listOf(BassStyle.SPARSE),
-            harmony = listOf(HarmonyMode.SUSTAIN, HarmonyMode.ARP, HarmonyMode.COMP),
-            progA = listOf(listOf(0, 1, 0, 1), listOf(0, 1, 5, 1), listOf(0, 6, 1, 0)),
+            progA = listOf(listOf(0, 1, 0, 1), listOf(0, 6, 1, 0)),
             progB = listOf(listOf(1, 0, 6, 0), listOf(3, 1, 0, 1)),
-            center = 68,
-            leadInst = 6, harmInst = 3
+            energy = 0.20f, density = 0.15f, restChance = 0.70f, centerOffset = -2,
+            riffTags = listOf("horror", "creepy"),
+            horrorMode = true
         ),
-        "cozy" to StyleDef(
-            bpm = 68..88,
-            scales = listOf(ScaleType.MAJOR, ScaleType.LYDIAN, ScaleType.MIXOLYDIAN),
-            energy = 0.3f,
-            kits = listOf(DrumKit.SPARSE),
-            bass = listOf(BassStyle.WALKING, BassStyle.HALVES, BassStyle.SPARSE),
-            harmony = listOf(HarmonyMode.ARP, HarmonyMode.SUSTAIN, HarmonyMode.ALBERTI, HarmonyMode.COMP),
+        "mystery" to SceneProfile(
+            bpmRange = 80..98,
+            preferredKeys = listOf(9, 2, 7), // A, D, G
+            scales = listOf(ScaleType.DORIAN, ScaleType.PHRYGIAN, ScaleType.HARMONIC_MINOR),
+            progA = listOf(listOf(0, 3, 0, 6), listOf(0, 5, 0, 1)),
+            progB = listOf(listOf(3, 6, 0, 0), listOf(5, 3, 6, 0)),
+            energy = 0.40f, density = 0.50f, restChance = 0.35f,
+            riffTags = listOf("mystery", "ethereal")
+        ),
+        "sad" to SceneProfile(
+            bpmRange = 58..72,
+            preferredKeys = listOf(2, 9, 4), // D, A, E
+            scales = listOf(ScaleType.MINOR),
+            progA = listOf(listOf(0, 5, 2, 6), listOf(0, 3, 5, 4)),
+            progB = listOf(listOf(5, 3, 0, 4), listOf(3, 5, 6, 0)),
+            energy = 0.22f, density = 0.40f, restChance = 0.40f, centerOffset = -3,
+            riffTags = listOf("sad", "melancholy")
+        ),
+        "calm" to SceneProfile(
+            bpmRange = 68..84,
+            preferredKeys = listOf(0, 5, 7), // C, F, G
+            scales = listOf(ScaleType.MAJOR, ScaleType.LYDIAN, ScaleType.DORIAN),
+            progA = listOf(listOf(0, 3, 4, 3), listOf(0, 5, 3, 4)),
+            progB = listOf(listOf(5, 3, 0, 4), listOf(3, 4, 0, 0)),
+            energy = 0.25f, density = 0.45f, restChance = 0.35f,
+            riffTags = listOf("calm", "gentle")
+        ),
+        "cozy" to SceneProfile(
+            bpmRange = 70..88,
+            preferredKeys = listOf(7, 0, 2), // G, C, D
+            scales = listOf(ScaleType.MAJOR, ScaleType.MIXOLYDIAN, ScaleType.LYDIAN),
             progA = listOf(listOf(0, 5, 3, 4), listOf(0, 3, 0, 4), listOf(0, 2, 3, 4)),
             progB = listOf(listOf(3, 0, 4, 5), listOf(5, 3, 0, 4)),
-            center = 72,
-            leadInst = 10, harmInst = 11, bassInst = 5
+            energy = 0.35f, density = 0.55f, restChance = 0.25f,
+            riffTags = listOf("cozy", "warm")
         ),
-        "town" to StyleDef(
-            bpm = 100..120,
+        "tavern" to SceneProfile(
+            bpmRange = 112..130,
+            preferredKeys = listOf(7, 2, 9), // G, D, A
+            scales = listOf(ScaleType.MIXOLYDIAN, ScaleType.MAJOR),
+            progA = listOf(listOf(0, 3, 4, 0), listOf(0, 4, 5, 3), listOf(0, 0, 3, 4), listOf(0, 5, 3, 4)),
+            progB = listOf(listOf(5, 3, 0, 4), listOf(3, 3, 0, 4)),
+            energy = 0.65f, density = 0.75f, restChance = 0.15f,
+            riffTags = listOf("tavern", "jig", "bounce")
+        ),
+        "town" to SceneProfile(
+            bpmRange = 100..118,
+            preferredKeys = listOf(0, 5, 7), // C, F, G
             scales = listOf(ScaleType.MAJOR, ScaleType.MIXOLYDIAN),
-            energy = 0.5f,
-            kits = listOf(DrumKit.POLKA, DrumKit.ROCK),
-            bass = listOf(BassStyle.WALKING, BassStyle.ROOT_FIFTH),
-            harmony = listOf(HarmonyMode.OFFBEAT, HarmonyMode.ARP, HarmonyMode.ALBERTI, HarmonyMode.COMP),
             progA = listOf(listOf(0, 3, 4, 0), listOf(0, 4, 3, 4), listOf(0, 5, 3, 4)),
             progB = listOf(listOf(3, 0, 4, 0), listOf(5, 3, 4, 0)),
-            center = 74,
-            leadInst = 9, harmInst = 11, bassInst = 5
+            energy = 0.50f, density = 0.65f, restChance = 0.20f,
+            riffTags = listOf("town", "market")
         ),
-        "adventure" to StyleDef(
-            bpm = 112..136,
+        "adventure" to SceneProfile(
+            bpmRange = 118..138,
+            preferredKeys = listOf(2, 7, 0), // D, G, C
             scales = listOf(ScaleType.MAJOR, ScaleType.LYDIAN, ScaleType.MIXOLYDIAN),
-            energy = 0.65f,
-            kits = listOf(DrumKit.DRIVE, DrumKit.FANFARE, DrumKit.ROCK),
-            bass = listOf(BassStyle.DRIVING, BassStyle.WALKING, BassStyle.OCTAVE_PUMP),
-            harmony = listOf(HarmonyMode.ARP, HarmonyMode.THIRDS, HarmonyMode.COMP),
             progA = listOf(listOf(0, 4, 5, 3), listOf(0, 3, 4, 0), listOf(0, 5, 3, 4)),
             progB = listOf(listOf(3, 4, 0, 5), listOf(5, 3, 4, 0)),
-            center = 74,
-            leadInst = 12, harmInst = 11, bassInst = 5
+            energy = 0.70f, density = 0.75f, restChance = 0.15f,
+            riffTags = listOf("adventure", "heroic")
         ),
-        "romance" to StyleDef(
-            bpm = 66..84,
+        "victory" to SceneProfile(
+            bpmRange = 124..144,
+            preferredKeys = listOf(0, 2, 5), // C, D, F
             scales = listOf(ScaleType.MAJOR, ScaleType.LYDIAN),
-            energy = 0.25f,
-            kits = listOf(DrumKit.SPARSE),
-            bass = listOf(BassStyle.HALVES, BassStyle.SPARSE),
-            harmony = listOf(HarmonyMode.ARP, HarmonyMode.ALBERTI, HarmonyMode.SUSTAIN, HarmonyMode.COMP),
+            progA = listOf(listOf(0, 4, 5, 3), listOf(0, 3, 4, 0), listOf(0, 5, 3, 4)),
+            progB = listOf(listOf(3, 4, 0, 0), listOf(5, 3, 4, 0)),
+            energy = 0.85f, density = 0.80f, restChance = 0.10f,
+            riffTags = listOf("victory", "fanfare")
+        ),
+        "romance" to SceneProfile(
+            bpmRange = 64..80,
+            preferredKeys = listOf(3, 8, 5), // Eb, Ab, F
+            scales = listOf(ScaleType.MAJOR, ScaleType.LYDIAN),
             progA = listOf(listOf(0, 5, 3, 4), listOf(0, 2, 3, 4), listOf(0, 3, 5, 4)),
             progB = listOf(listOf(3, 4, 2, 5), listOf(5, 3, 0, 4)),
-            center = 74,
-            leadInst = 10, harmInst = 11, bassInst = 6
+            energy = 0.25f, density = 0.45f, restChance = 0.30f,
+            riffTags = listOf("romance", "tender")
         ),
-        "whimsical" to StyleDef(
-            bpm = 118..142,
+        "whimsical" to SceneProfile(
+            bpmRange = 120..144,
+            preferredKeys = listOf(5, 10, 0), // F, Bb, C
             scales = listOf(ScaleType.MAJOR, ScaleType.LYDIAN),
-            energy = 0.55f,
-            kits = listOf(DrumKit.POLKA, DrumKit.MARCH),
-            bass = listOf(BassStyle.WALKING, BassStyle.ROOT_FIFTH),
-            harmony = listOf(HarmonyMode.OFFBEAT, HarmonyMode.ARP, HarmonyMode.STAB, HarmonyMode.COMP),
             progA = listOf(listOf(0, 3, 0, 4), listOf(0, 5, 1, 4), listOf(0, 2, 3, 4)),
             progB = listOf(listOf(3, 4, 0, 0), listOf(5, 1, 4, 0)),
-            center = 78,
-            leadInst = 10, harmInst = 9, bassInst = 5, leadGate = 6
-        ),
-
-        // ================================================================== GENRES (how it sounds)
-
-        "lofi" to StyleDef(
-            bpm = 70..82,
-            scales = listOf(ScaleType.DORIAN, ScaleType.MAJOR, ScaleType.MIXOLYDIAN),
-            energy = 0.25f,
-            kits = listOf(DrumKit.BOOM_BAP, DrumKit.HALF_TIME),
-            bass = listOf(BassStyle.SUB, BassStyle.SYNCOPATED),
-            harmony = listOf(HarmonyMode.LOFI_CHORDS),
-            progA = listOf(listOf(1, 4, 0, 5), listOf(0, 5, 1, 4), listOf(3, 2, 1, 0)),
-            progB = listOf(listOf(3, 4, 2, 5), listOf(0, 3, 1, 4)),
-            center = 70,
-            genre = true, leadInst = 13, harmInst = 9, bassInst = 6, leadGate = 7, harmGate = 8,
-            sevenths = true
-        ),
-        "trap" to StyleDef(
-            bpm = 130..150,
-            scales = listOf(ScaleType.MINOR, ScaleType.PHRYGIAN, ScaleType.HARMONIC_MINOR),
-            energy = 0.6f,
-            kits = listOf(DrumKit.TRAP),
-            bass = listOf(BassStyle.SUB),
-            harmony = listOf(HarmonyMode.STAB, HarmonyMode.SUSTAIN),
-            progA = listOf(listOf(0, 0, 5, 6), listOf(0, 5, 0, 6), listOf(0, 3, 5, 6)),
-            progB = listOf(listOf(5, 6, 0, 0), listOf(3, 5, 6, 0)),
-            center = 70,
-            genre = true, leadInst = 0, leadGate = 4
-        ),
-        "dubstep" to StyleDef(
-            bpm = 140..142,
-            scales = listOf(ScaleType.MINOR, ScaleType.PHRYGIAN, ScaleType.HARMONIC_MINOR),
-            energy = 0.9f,
-            kits = listOf(DrumKit.DUBSTEP),
-            bass = listOf(BassStyle.WOBBLE),
-            harmony = listOf(HarmonyMode.DUBSTEP_GROWLS),
-            progA = listOf(listOf(0, 0, 5, 6), listOf(0, 5, 0, 6), listOf(0, 6, 0, 5)),
-            progB = listOf(listOf(0, 1, 0, 6), listOf(5, 6, 0, 0)),
-            center = 72,
-            genre = true, leadInst = 14, harmInst = 14, bassInst = 14, leadGate = 6
-        ),
-        "dnb" to StyleDef(
-            bpm = 168..176,
-            scales = listOf(ScaleType.MINOR, ScaleType.DORIAN, ScaleType.PHRYGIAN),
-            energy = 0.85f,
-            kits = listOf(DrumKit.DNB),
-            bass = listOf(BassStyle.SYNCOPATED, BassStyle.SUB),
-            harmony = listOf(HarmonyMode.STAB, HarmonyMode.SUSTAIN),
-            progA = listOf(listOf(0, 5, 3, 4), listOf(0, 6, 5, 6)),
-            progB = listOf(listOf(5, 3, 4, 0), listOf(3, 6, 0, 0)),
-            center = 72,
-            genre = true, bassInst = 4
-        ),
-        "hiphop" to StyleDef(
-            bpm = 85..98,
-            scales = listOf(ScaleType.MINOR, ScaleType.DORIAN, ScaleType.PHRYGIAN),
-            energy = 0.6f,
-            kits = listOf(DrumKit.BOOM_BAP),
-            bass = listOf(BassStyle.G_FUNK_SUB, BassStyle.SUB, BassStyle.SYNCOPATED),
-            harmony = listOf(HarmonyMode.G_FUNK_STAB, HarmonyMode.STAB),
-            progA = listOf(listOf(0, 3, 0, 3), listOf(0, 4, 3, 4), listOf(1, 4, 0, 5), listOf(0, 6, 5, 6)),
-            progB = listOf(listOf(3, 4, 0, 0), listOf(5, 6, 0, 0)),
-            center = 79,
-            genre = true, leadInst = 0, harmInst = 9, bassInst = 6, leadGate = 7, harmGate = 5, bassGate = 6,
-            sevenths = true
-        ),
-        "synthwave" to StyleDef(
-            bpm = 100..124,
-            scales = listOf(ScaleType.MINOR, ScaleType.DORIAN),
-            energy = 0.65f,
-            kits = listOf(DrumKit.FOUR_FLOOR, DrumKit.DRIVE),
-            bass = listOf(BassStyle.DRIVING, BassStyle.OCTAVE_PUMP),
-            harmony = listOf(HarmonyMode.ARP, HarmonyMode.THIRDS),
-            progA = listOf(listOf(0, 5, 2, 6), listOf(0, 6, 5, 6), listOf(0, 3, 5, 4)),
-            progB = listOf(listOf(5, 3, 0, 4), listOf(3, 5, 2, 6)),
-            center = 74,
-            genre = true, leadInst = 4, harmInst = 1, bassInst = 4
-        ),
-        "edm" to StyleDef(
-            bpm = 124..132,
-            scales = listOf(ScaleType.MINOR, ScaleType.MAJOR, ScaleType.DORIAN),
-            energy = 0.8f,
-            kits = listOf(DrumKit.FOUR_FLOOR),
-            bass = listOf(BassStyle.OFFBEAT_PUMP, BassStyle.OCTAVE_PUMP),
-            harmony = listOf(HarmonyMode.STAB, HarmonyMode.ARP, HarmonyMode.SUSTAIN),
-            progA = listOf(listOf(0, 5, 3, 4), listOf(5, 3, 0, 4), listOf(0, 6, 5, 6)),
-            progB = listOf(listOf(3, 4, 5, 0), listOf(3, 0, 4, 5)),
-            center = 74,
-            genre = true, leadInst = 4, harmInst = 1, bassInst = 4
-        ),
-        "metal" to StyleDef(
-            bpm = 150..185,
-            scales = listOf(ScaleType.PHRYGIAN, ScaleType.HARMONIC_MINOR, ScaleType.MINOR),
-            energy = 0.95f,
-            kits = listOf(DrumKit.METAL),
-            bass = listOf(BassStyle.GALLOP, BassStyle.DRIVING),
-            harmony = listOf(HarmonyMode.POWER_RIFF, HarmonyMode.THIRDS),
-            progA = listOf(listOf(0, 1, 0, 6), listOf(0, 5, 6, 0), listOf(0, 0, 1, 6)),
-            progB = listOf(listOf(5, 6, 0, 0), listOf(3, 1, 0, 6)),
-            center = 69,
-            genre = true, leadInst = 8, harmInst = 8, bassInst = 4, leadGate = 7, harmGate = 6
-        ),
-        "rock" to StyleDef(
-            bpm = 115..140,
-            scales = listOf(ScaleType.MIXOLYDIAN, ScaleType.MINOR, ScaleType.DORIAN),
-            energy = 0.8f,
-            kits = listOf(DrumKit.ROCK),
-            bass = listOf(BassStyle.POWER_BASS, BassStyle.DRIVING, BassStyle.OCTAVE_PUMP),
-            harmony = listOf(HarmonyMode.POWER_RIFF, HarmonyMode.STRUM),
-            progA = listOf(listOf(0, 6, 3, 0), listOf(0, 3, 6, 3), listOf(0, 4, 3, 0)),
-            progB = listOf(listOf(3, 6, 0, 0), listOf(6, 3, 4, 0)),
-            center = 71,
-            genre = true, leadInst = 8, harmInst = 8, bassInst = 4, leadGate = 7, harmGate = 6, bassGate = 6
-        ),
-        "funk" to StyleDef(
-            bpm = 100..118,
-            scales = listOf(ScaleType.DORIAN, ScaleType.MIXOLYDIAN, ScaleType.MINOR),
-            energy = 0.7f,
-            kits = listOf(DrumKit.FUNK),
-            bass = listOf(BassStyle.FUNK),
-            harmony = listOf(HarmonyMode.STAB, HarmonyMode.OFFBEAT),
-            progA = listOf(listOf(0, 0, 3, 3), listOf(0, 3, 0, 3)),
-            progB = listOf(listOf(3, 3, 0, 0), listOf(4, 3, 0, 0)),
-            center = 70,
-            genre = true, leadInst = 12, harmInst = 8, bassInst = 2,
-            sevenths = true
-        ),
-        "soul" to StyleDef(
-            bpm = 72..92,
-            scales = listOf(ScaleType.MAJOR, ScaleType.DORIAN, ScaleType.MIXOLYDIAN),
-            energy = 0.45f,
-            kits = listOf(DrumKit.SOUL),
-            bass = listOf(BassStyle.WALKING, BassStyle.SYNCOPATED, BassStyle.ROOTS),
-            harmony = listOf(HarmonyMode.SOUL_COMP, HarmonyMode.STAB),
-            progA = listOf(listOf(0, 5, 1, 4), listOf(0, 2, 3, 4), listOf(0, 5, 3, 4)),
-            progB = listOf(listOf(3, 4, 2, 5), listOf(1, 4, 0, 5)),
-            center = 72,
-            genre = true, leadInst = 15, harmInst = 13, bassInst = 5,
-            sevenths = true
-        ),
-        "jazz" to StyleDef(
-            bpm = 98..126,
-            scales = listOf(ScaleType.DORIAN, ScaleType.MIXOLYDIAN, ScaleType.MAJOR, ScaleType.MINOR),
-            energy = 0.45f,
-            kits = listOf(DrumKit.JAZZ),
-            bass = listOf(BassStyle.WALKING),
-            harmony = listOf(HarmonyMode.JAZZ_COMP),
-            progA = listOf(listOf(1, 4, 0, 5), listOf(0, 5, 1, 4), listOf(1, 4, 0, 0)),
-            progB = listOf(listOf(3, 2, 1, 4), listOf(5, 1, 4, 0)),
-            center = 72,
-            genre = true, leadInst = 10, harmInst = 13, bassInst = 5,
-            sevenths = true
-        ),
-        "reggae" to StyleDef(
-            bpm = 72..84,
-            scales = listOf(ScaleType.MAJOR, ScaleType.MIXOLYDIAN, ScaleType.DORIAN),
-            energy = 0.45f,
-            kits = listOf(DrumKit.ONE_DROP),
-            bass = listOf(BassStyle.ROOTS_REGGAE, BassStyle.ROOTS),
-            harmony = listOf(HarmonyMode.SKANK),
-            progA = listOf(listOf(0, 3, 4, 3), listOf(0, 4, 0, 3), listOf(0, 6, 5, 6), listOf(0, 5, 3, 4)),
-            progB = listOf(listOf(3, 4, 0, 0), listOf(5, 3, 0, 4)),
-            center = 72,
-            genre = true, leadInst = 15, harmInst = 15, bassInst = 6, harmGate = 3
-        ),
-        "western" to StyleDef(
-            bpm = 78..100,
-            scales = listOf(ScaleType.MINOR, ScaleType.HARMONIC_MINOR, ScaleType.DORIAN),
-            energy = 0.45f,
-            kits = listOf(DrumKit.MARCH, DrumKit.SPARSE),
-            bass = listOf(BassStyle.WESTERN_BASS, BassStyle.ROOT_FIFTH),
-            harmony = listOf(HarmonyMode.WESTERN_STRUM, HarmonyMode.TWANG_COMP),
-            progA = listOf(listOf(0, 5, 6, 7), listOf(0, 6, 5, 6), listOf(0, 3, 5, 4)),
-            progB = listOf(listOf(5, 6, 0, 7), listOf(3, 5, 6, 0)),
-            center = 74,
-            genre = true, leadInst = 7, harmInst = 11, bassInst = 5, leadGate = 8, harmGate = 7, bassGate = 6
-        ),
-        "bluegrass" to StyleDef(
-            bpm = 136..160,
-            scales = listOf(ScaleType.MAJOR, ScaleType.MIXOLYDIAN, ScaleType.DORIAN),
-            energy = 0.85f,
-            kits = listOf(DrumKit.POLKA, DrumKit.SPARSE),
-            bass = listOf(BassStyle.ROOT_FIFTH, BassStyle.WALKING),
-            harmony = listOf(HarmonyMode.TWANG_COMP, HarmonyMode.STRUM),
-            progA = listOf(listOf(0, 3, 0, 4), listOf(0, 0, 3, 4), listOf(0, 4, 3, 0), listOf(0, 3, 4, 0)),
-            progB = listOf(listOf(3, 0, 4, 0), listOf(3, 3, 0, 4), listOf(4, 3, 0, 0)),
-            center = 74,
-            genre = true, leadInst = 11, harmInst = 11, bassInst = 5,
-            leadGate = 6, harmGate = 5, bassGate = 5
-        ),
-        "country" to StyleDef(
-            bpm = 96..118,
-            scales = listOf(ScaleType.MAJOR, ScaleType.MIXOLYDIAN),
-            energy = 0.65f,
-            kits = listOf(DrumKit.ROCK, DrumKit.DRIVE),
-            bass = listOf(BassStyle.COUNTRY_WALK, BassStyle.ROOT_FIFTH),
-            harmony = listOf(HarmonyMode.TWANG_COMP, HarmonyMode.STRUM),
-            progA = listOf(listOf(0, 4, 5, 3), listOf(0, 3, 4, 0), listOf(0, 4, 3, 4), listOf(0, 3, 5, 4)),
-            progB = listOf(listOf(5, 3, 0, 4), listOf(3, 4, 0, 4), listOf(5, 4, 3, 0)),
-            center = 72,
-            genre = true, leadInst = 7, harmInst = 11, bassInst = 5, leadGate = 7, harmGate = 6, bassGate = 6
-        ),
-        "folk" to StyleDef(
-            bpm = 104..126,
-            scales = listOf(ScaleType.MAJOR, ScaleType.LYDIAN),
-            energy = 0.70f,
-            kits = listOf(DrumKit.FOLK_STOMP),
-            bass = listOf(BassStyle.DRIVING, BassStyle.WALKING),
-            harmony = listOf(HarmonyMode.FOLK_STOMP_COMP, HarmonyMode.STRUM),
-            progA = listOf(listOf(0, 4, 5, 3), listOf(0, 3, 0, 4), listOf(0, 5, 3, 4)),
-            progB = listOf(listOf(3, 4, 0, 5), listOf(5, 3, 4, 0)),
-            center = 74,
-            genre = true, leadInst = 11, harmInst = 11, bassInst = 5, leadGate = 7, harmGate = 6, bassGate = 6
-        ),
-        "pirate" to StyleDef(
-            bpm = 110..140,
-            scales = listOf(ScaleType.DORIAN, ScaleType.MIXOLYDIAN, ScaleType.MINOR),
-            energy = 0.65f,
-            kits = listOf(DrumKit.POLKA, DrumKit.MARCH),
-            bass = listOf(BassStyle.ROOT_FIFTH, BassStyle.DRIVING),
-            harmony = listOf(HarmonyMode.OFFBEAT, HarmonyMode.STRUM),
-            progA = listOf(listOf(0, 6, 5, 6), listOf(0, 6, 0, 6), listOf(0, 3, 0, 4)),
-            progB = listOf(listOf(3, 0, 6, 0), listOf(5, 6, 0, 0)),
-            center = 72,
-            genre = true, leadInst = 7, harmInst = 10, bassInst = 5
-        ),
-        "ambient" to StyleDef(
-            bpm = 60..78,
-            scales = listOf(ScaleType.LYDIAN, ScaleType.MAJOR, ScaleType.DORIAN, ScaleType.MIXOLYDIAN),
-            energy = 0.12f,
-            kits = listOf(DrumKit.NONE),
-            bass = listOf(BassStyle.SPARSE),
-            harmony = listOf(HarmonyMode.SUSTAIN, HarmonyMode.ARP),
-            progA = listOf(listOf(0, 3, 0, 4), listOf(0, 5, 3, 0)),
-            progB = listOf(listOf(3, 0, 5, 4), listOf(5, 3, 4, 0)),
-            center = 76,
-            genre = true, leadInst = 6, harmInst = 6
-        ),
-        "classical" to StyleDef(
-            bpm = 92..118,
-            scales = listOf(ScaleType.MAJOR, ScaleType.HARMONIC_MINOR, ScaleType.MAJOR),
-            energy = 0.4f,
-            kits = listOf(DrumKit.ORCHESTRA, DrumKit.NONE),
-            bass = listOf(BassStyle.HALVES, BassStyle.WALKING),
-            harmony = listOf(HarmonyMode.ALBERTI, HarmonyMode.CLASSICAL_COUNTERPOINT),
-            progA = listOf(listOf(0, 3, 4, 0), listOf(0, 4, 5, 3), listOf(0, 5, 3, 4), listOf(0, 1, 4, 0)),
-            progB = listOf(listOf(5, 3, 4, 0), listOf(3, 0, 4, 0), listOf(1, 4, 0, 5)),
-            center = 76,
-            genre = true, leadInst = 10, harmInst = 9, bassInst = 5,
-            leadGate = 7, harmGate = 6, bassGate = 5
-        ),
-        "orchestral" to StyleDef(
-            bpm = 100..132,
-            scales = listOf(ScaleType.MINOR, ScaleType.HARMONIC_MINOR, ScaleType.DORIAN),
-            energy = 0.75f,
-            kits = listOf(DrumKit.ORCHESTRA, DrumKit.MARCH),
-            bass = listOf(BassStyle.OCTAVE_PUMP, BassStyle.HALVES, BassStyle.DRIVING),
-            harmony = listOf(HarmonyMode.SUSTAIN, HarmonyMode.THIRDS),
-            progA = listOf(listOf(0, 5, 2, 6), listOf(0, 6, 5, 6), listOf(0, 3, 6, 2)),
-            progB = listOf(listOf(5, 3, 0, 4), listOf(3, 6, 2, 5)),
-            center = 72,
-            genre = true, leadInst = 12, harmInst = 11, bassInst = 5
+            energy = 0.60f, density = 0.70f, restChance = 0.20f,
+            riffTags = listOf("whimsical", "playful")
         )
     )
 
-    private val MINORISH = setOf(ScaleType.MINOR, ScaleType.DORIAN, ScaleType.PHRYGIAN, ScaleType.HARMONIC_MINOR)
+    // ================================================================== GENRE DEFINITIONS
+    private val GENRE_DEFS: Map<String, GenreDef> = linkedMapOf(
+        "lofi" to GenreDef(
+            kits = listOf(DrumKit.BOOM_BAP, DrumKit.HALF_TIME),
+            bassStyles = listOf(BassStyle.SUB, BassStyle.SYNCOPATED),
+            harmonyModes = listOf(HarmonyMode.LOFI_CHORDS),
+            leadInst = 13, harmInst = 9, bassInst = 6, leadGate = 7, harmGate = 8,
+            sevenths = true, primaryRole = ChannelRole.HARMONY
+        ),
+        "dubstep" to GenreDef(
+            kits = listOf(DrumKit.DUBSTEP),
+            bassStyles = listOf(BassStyle.WOBBLE),
+            harmonyModes = listOf(HarmonyMode.DUBSTEP_GROWLS),
+            leadInst = 14, harmInst = 14, bassInst = 14, leadGate = 6,
+            primaryRole = ChannelRole.BASS,
+            mixDirective = "#mix bass=1.35 drums=1.2",
+            riffTags = listOf("dubstep", "edm")
+        ),
+        "rap" to GenreDef(
+            kits = listOf(DrumKit.BOOM_BAP),
+            bassStyles = listOf(BassStyle.G_FUNK_SUB, BassStyle.SUB, BassStyle.SYNCOPATED),
+            harmonyModes = listOf(HarmonyMode.G_FUNK_STAB, HarmonyMode.STAB),
+            leadInst = 9, harmInst = 13, bassInst = 6, leadGate = 6, harmGate = 5, bassGate = 6,
+            sevenths = true, primaryRole = ChannelRole.BASS,
+            mixDirective = "#mix drums=1.4 bass=1.5 lead=0.75 harm=0.8",
+            riffTags = listOf("rap"),
+            leadCeiling = 65
+        ),
+        "synthwave" to GenreDef(
+            kits = listOf(DrumKit.FOUR_FLOOR, DrumKit.DRIVE),
+            bassStyles = listOf(BassStyle.DRIVING, BassStyle.OCTAVE_PUMP),
+            harmonyModes = listOf(HarmonyMode.ARP, HarmonyMode.THIRDS),
+            leadInst = 4, harmInst = 1, bassInst = 4,
+            primaryRole = ChannelRole.HARMONY,
+            riffTags = listOf("synthwave", "edm")
+        ),
+        "edm" to GenreDef(
+            kits = listOf(DrumKit.FOUR_FLOOR),
+            bassStyles = listOf(BassStyle.ROLLING_16TH, BassStyle.OFFBEAT_PUMP, BassStyle.OCTAVE_PUMP),
+            harmonyModes = listOf(HarmonyMode.STAB, HarmonyMode.SUSTAIN),
+            leadInst = 4, harmInst = 1, bassInst = 4,
+            primaryRole = ChannelRole.BASS,
+            mixDirective = "#mix bass=1.4 drums=1.25",
+            riffTags = listOf("edm"),
+            leadCeiling = 70
+        ),
+        "metal" to GenreDef(
+            kits = listOf(DrumKit.METAL),
+            bassStyles = listOf(BassStyle.GALLOP, BassStyle.DRIVING),
+            harmonyModes = listOf(HarmonyMode.POWER_RIFF),
+            leadInst = 8, harmInst = 8, bassInst = 4, leadGate = 7, harmGate = 6,
+            primaryRole = ChannelRole.DRUMS,
+            mixDirective = "#mix drums=1.6 bass=1.1 lead=0.85 harm=0.9",
+            riffTags = listOf("metal", "rock"),
+            leadCeiling = 67 // Less high notes, strict cap at G4!
+        ),
+        "rock" to GenreDef(
+            kits = listOf(DrumKit.ROCK),
+            bassStyles = listOf(BassStyle.POWER_BASS, BassStyle.DRIVING, BassStyle.OCTAVE_PUMP),
+            harmonyModes = listOf(HarmonyMode.POWER_RIFF, HarmonyMode.STRUM),
+            leadInst = 8, harmInst = 8, bassInst = 4, leadGate = 7, harmGate = 6, bassGate = 6,
+            primaryRole = ChannelRole.LEAD,
+            mixDirective = "#mix drums=1.25 lead=1.0 harm=0.95",
+            riffTags = listOf("rock"),
+            leadCeiling = 72 // Less high notes, capped at C5!
+        ),
+        "funk" to GenreDef(
+            kits = listOf(DrumKit.FUNK),
+            bassStyles = listOf(BassStyle.FUNK),
+            harmonyModes = listOf(HarmonyMode.STAB, HarmonyMode.OFFBEAT),
+            leadInst = 12, harmInst = 8, bassInst = 2,
+            sevenths = true, primaryRole = ChannelRole.BASS,
+            riffTags = listOf("funk")
+        ),
+        "jazz" to GenreDef(
+            kits = listOf(DrumKit.JAZZ),
+            bassStyles = listOf(BassStyle.WALKING),
+            harmonyModes = listOf(HarmonyMode.JAZZ_COMP),
+            leadInst = 10, harmInst = 13, bassInst = 5,
+            sevenths = true, primaryRole = ChannelRole.HARMONY
+        ),
+        "reggae" to GenreDef(
+            kits = listOf(DrumKit.ONE_DROP),
+            bassStyles = listOf(BassStyle.ROOTS_REGGAE, BassStyle.ROOTS),
+            harmonyModes = listOf(HarmonyMode.SKANK),
+            leadInst = 15, harmInst = 15, bassInst = 6, harmGate = 3,
+            primaryRole = ChannelRole.HARMONY
+        ),
+        "country" to GenreDef(
+            kits = listOf(DrumKit.ROCK, DrumKit.DRIVE),
+            bassStyles = listOf(BassStyle.COUNTRY_WALK, BassStyle.ROOT_FIFTH),
+            harmonyModes = listOf(HarmonyMode.TWANG_COMP, HarmonyMode.STRUM),
+            leadInst = 7, harmInst = 11, bassInst = 5, leadGate = 7, harmGate = 6, bassGate = 6,
+            primaryRole = ChannelRole.LEAD,
+            mixDirective = "#mix lead=1.0 harm=0.95 bass=1.0 drums=1.1",
+            riffTags = listOf("country")
+        ),
+        "folk" to GenreDef(
+            kits = listOf(DrumKit.FOLK_STOMP),
+            bassStyles = listOf(BassStyle.DRIVING, BassStyle.WALKING),
+            harmonyModes = listOf(HarmonyMode.FOLK_STOMP_COMP, HarmonyMode.STRUM),
+            leadInst = 11, harmInst = 11, bassInst = 5, leadGate = 7, harmGate = 6, bassGate = 6,
+            primaryRole = ChannelRole.HARMONY
+        ),
+        "pirate" to GenreDef(
+            kits = listOf(DrumKit.POLKA, DrumKit.MARCH),
+            bassStyles = listOf(BassStyle.ROOT_FIFTH, BassStyle.DRIVING),
+            harmonyModes = listOf(HarmonyMode.OFFBEAT, HarmonyMode.STRUM),
+            leadInst = 7, harmInst = 10, bassInst = 5,
+            primaryRole = ChannelRole.LEAD
+        ),
+        "ambient" to GenreDef(
+            kits = listOf(DrumKit.NONE),
+            bassStyles = listOf(BassStyle.SPARSE),
+            harmonyModes = listOf(HarmonyMode.SUSTAIN, HarmonyMode.ARP),
+            leadInst = 6, harmInst = 6, bassInst = 5,
+            primaryRole = ChannelRole.LEAD
+        ),
+        "classical" to GenreDef(
+            kits = listOf(DrumKit.ORCHESTRA, DrumKit.NONE),
+            bassStyles = listOf(BassStyle.HALVES, BassStyle.WALKING),
+            harmonyModes = listOf(HarmonyMode.ALBERTI, HarmonyMode.CLASSICAL_COUNTERPOINT),
+            leadInst = 10, harmInst = 9, bassInst = 5,
+            leadGate = 7, harmGate = 6, bassGate = 5,
+            primaryRole = ChannelRole.HARMONY
+        ),
+        "middle_eastern" to GenreDef(
+            kits = listOf(DrumKit.DARBUKA),
+            bassStyles = listOf(BassStyle.MIDDLE_EAST_DRONE),
+            harmonyModes = listOf(HarmonyMode.MIDDLE_EAST_DRONE, HarmonyMode.SUSTAIN),
+            leadInst = 10, harmInst = 12, bassInst = 5, leadGate = 7, harmGate = 8,
+            primaryRole = ChannelRole.LEAD,
+            mixDirective = "#mix drums=1.25 bass=1.15 lead=1.05 harm=0.8",
+            riffTags = listOf("middle_eastern")
+        )
+    )
+
+    private val MINORISH = setOf(
+        ScaleType.MINOR, ScaleType.DORIAN, ScaleType.PHRYGIAN,
+        ScaleType.HARMONIC_MINOR, ScaleType.PHRYGIAN_DOMINANT, ScaleType.DOUBLE_HARMONIC
+    )
     private val QUIET_KITS = setOf(
         DrumKit.SPARSE, DrumKit.HALF_TIME, DrumKit.TRAP, DrumKit.DUBSTEP,
         DrumKit.ONE_DROP, DrumKit.ORCHESTRA, DrumKit.NONE
     )
-    private val NO_APPROACH = setOf(BassStyle.SPARSE, BassStyle.WOBBLE, BassStyle.SUB)
+    private val NO_APPROACH = setOf(
+        BassStyle.SPARSE, BassStyle.WOBBLE, BassStyle.SUB, BassStyle.MIDDLE_EAST_DRONE
+    )
 
     // ------------------------------------------------------------------ keywords
-    // Order matters: the first match in each list wins. A prompt can match one SCENE and one GENRE;
-    // when it matches both ("fight scene in nyc") the two are blended.
 
     private val SCENE_KEYWORDS = listOf(
         "boss" to listOf("boss", "dragon", "demon", "final", "villain", "lich", "overlord", "titan", "nemesis", "raid\\b"),
@@ -714,7 +563,7 @@ ENERGY: low, medium or high"""
             "victor", "triumph", "fanfare", "celebrat", "level up", "winning", "win\\b", "won\\b", "success",
             "reward", "quest complete", "mission complete"
         ),
-        "tavern" to listOf("tavern", "inn\\b", "pub\\b", "bar\\b", "drinking", "jig\\b", "folk", "festive", "dance\\b", "dancing", "ale\\b", "bard", "cantina", "feast", "hearty"),
+        "tavern" to listOf("tavern", "inn\\b", "pub\\b", "bar\\b", "drinking", "jig\\b", "festive", "dance\\b", "dancing", "ale\\b", "bard", "cantina", "feast", "hearty"),
         "town" to listOf("town", "village", "city", "market", "bazaar", "shop", "merchant", "peasant", "kingdom"),
         "adventure" to listOf("adventure", "journey", "quest", "travel", "overworld", "explor", "wander", "hero", "voyage", "expedition", "discover", "hopeful", "roaming", "trek"),
         "romance" to listOf("romance", "romantic", "love\\b", "lovers?\\b", "tender", "wedding", "longing", "serenade", "passion", "intimate", "date night"),
@@ -734,36 +583,39 @@ ENERGY: low, medium or high"""
 
     private val GENRE_KEYWORDS = listOf(
         "lofi" to listOf("lofi", "lo-fi", "lo fi", "chillhop", "study (beats|music)", "coffee shop", "cafe\\b"),
-        "trap" to listOf("trap (beat|music|rap)", "drill\\b", "808", "atlanta", "mumble rap"),
         "dubstep" to listOf("dubstep", "wobble", "brostep", "bass drop", "skrillex", "riddim", "wub"),
-        "dnb" to listOf("drum and bass", "drum n bass", "drum & bass", "dnb", "d&b", "breakbeat", "neurofunk"),
+        "rap" to listOf(
+            "rap\\b", "rapper", "hip hop", "hip-hop", "hiphop", "boom bap", "boombap", "eminem", "snoop",
+            "dr dre", "g-funk", "g funk", "west coast", "808", "urban", "street", "cypher", "mixtape", "bodega", "nwa", "trap", "drill"
+        ),
         "synthwave" to listOf(
             "synthwave", "retrowave", "outrun", "80s", "eighties", "cyberpunk", "cyber", "neon", "sci-fi", "scifi",
             "science fiction", "spaceship", "spacecraft", "outer space", "galaxy", "interstellar", "futur", "robot",
             "android", "hacker", "arcade", "vaporwave", "alien"
         ),
-        "hiphop" to listOf(
-            "hip hop", "hip-hop", "hiphop", "rap\\b", "rapper", "boom bap", "boombap", "nyc", "new york", "brooklyn",
-            "bronx", "harlem", "manhattan", "urban", "graffiti", "street", "cypher", "old school", "gangster", "mixtape", "bodega", "nwa", "snoop", "g-funk", "g funk", "west coast"
+        "edm" to listOf(
+            "edm", "electronic", "house music", "deep house", "tech house", "techno", "trance",
+            "dance music", "club", "rave", "dancefloor", "electro\\b", "dnb", "drum and bass", "drum n bass"
         ),
-        "edm" to listOf("edm", "electronic", "house music", "deep house", "tech house", "techno", "trance", "dance music", "club", "rave", "dancefloor", "electro\\b"),
         "metal" to listOf("metal\\b", "heavy metal", "thrash", "shred", "metalcore", "headbang", "hardcore", "death metal", "black metal", "djent"),
         "rock" to listOf("rock\\b", "punk", "grunge", "riff", "stadium", "rocker", "ac/dc", "acdc", "power chord", "hard rock"),
         "funk" to listOf("funk", "funky", "disco", "groove", "groovy", "boogie", "slap bass", "70s", "seventies"),
-        "soul" to listOf("soul\\b", "soulful", "motown", "r&b", "rnb", "r and b", "gospel", "blues", "neo soul", "smooth"),
-        "jazz" to listOf("jazz", "jazzy", "swing\\b", "bebop", "lounge", "noir", "detective", "speakeasy", "saxophone", "sax\\b", "bossa", "big band", "smoky", "cocktail"),
+        "jazz" to listOf("jazz", "jazzy", "swing\\b", "bebop", "lounge", "noir", "detective", "speakeasy", "saxophone", "sax\\b", "bossa", "big band", "smoky", "cocktail", "soul\\b", "soulful", "motown"),
         "reggae" to listOf("reggae", "ska\\b", "dub\\b", "caribbean", "tropical", "jamaica", "rasta", "calypso", "beach", "marley", "one drop", "one-drop"),
-        "western" to listOf(
-            "western", "wild west", "spaghetti", "saloon", "frontier", "outlaw", "gunslinger", "tumbleweed",
-            "sheriff", "high noon", "desperado", "morricone", "standoff", "old west", "showdown", "good bad ugly"
+        "country" to listOf(
+            "country\\b", "bluegrass", "western", "wild west", "saloon", "nashville", "honky", "honkytonk", "twang",
+            "cowboy", "banjo", "fiddle", "appalachian", "flatpick", "hoedown", "breakdown", "rodeo", "morricone",
+            "spaghetti", "outlaw", "gunslinger", "tumbleweed", "sheriff", "high noon", "desperado", "standoff", "old west"
         ),
-        "bluegrass" to listOf("bluegrass", "banjo", "fiddle", "picker", "mountain", "appalachian", "flatpick", "hoedown", "breakdown"),
-        "country" to listOf("country\\b", "nashville", "honky", "honkytonk", "rodeo", "twang", "cowboy song", "country rock", "country pop", "toby keith"),
         "folk" to listOf("folk\\b", "indie folk", "fun\\b", "lumineers", "mumford", "acoustic rock", "singalong", "stomp"),
         "pirate" to listOf("pirate", "sea shanty", "shanty", "sailing", "sail\\b", "ships?\\b", "nautical", "buccaneer", "ocean", "seafar", "maritime", "kraken", "high seas"),
         "ambient" to listOf("ambient", "drone", "soundscape", "atmospheric", "new age"),
         "classical" to listOf("classical", "baroque", "mozart", "bach\\b", "beethoven", "chopin", "symphon", "sonata", "minuet", "concerto", "harpsichord", "chamber", "string quartet", "vivaldi", "renaissance"),
-        "orchestral" to listOf("orchestra", "cinematic", "epic", "hollywood", "film score", "movie score", "trailer", "grand\\b", "majestic", "soundtrack")
+        "middle_eastern" to listOf(
+            "middle eastern", "middle-eastern", "middle_eastern", "egyptian", "egypt", "arabic", "arabian", "oriental",
+            "maqam", "hijaz", "oud", "darbuka", "doumbek", "desert", "caravan", "pharaoh", "pyramid", "cairo", "nile",
+            "orchestral", "orchestra", "cinematic", "film score", "movie score", "trailer", "grand\\b", "majestic", "soundtrack"
+        )
     )
 
     private val SCENE_RX = SCENE_KEYWORDS.map { (name, kws) -> name to Regex("\\b(" + kws.joinToString("|") + ")") }
@@ -771,74 +623,32 @@ ENERGY: low, medium or high"""
     private val SCENE_NAMES = SCENE_KEYWORDS.map { it.first }
     private val GENRE_NAMES = GENRE_KEYWORDS.map { it.first }
 
-    private val DARK = Regex("\\b(spooky|gothic|dark|creepy|evil|sinister|ominous|haunt)")
+    private val DARK = Regex("\\b(spooky|gothic|dark|creepy|evil|sinister|ominous|haunt|horror)")
     private val BRIGHT = Regex("\\b(happy|cheerful|bright|heroic|joyful|upbeat)")
     private val FAST = Regex("\\b(fast|frantic|intense|heavy|furious|urgent|relentless)")
     private val SLOW = Regex("\\b(slow|chill|relax|soft|quiet|gentle|calm|ambient)")
-    private val HEAVY_BASS = Regex("\\b(heavy bass|bassy|big bass|thumping)")
+    private val HEAVY_BASS = Regex("\\b(heavy bass|bassy|big bass|thumping|808)")
     private val BPM_RE = Regex("(\\d{2,3})\\s*bpm")
     private val KEY_RE = Regex("\\b([a-g])(#|b|sharp|flat)?\\s*(major|minor)")
 
-    // ------------------------------------------------------------------ parameter building
-
-    fun styleNames(): List<String> = STYLES.keys.toList()
+    fun styleNames(): List<String> = SCENE_NAMES + GENRE_NAMES
     fun sceneNames(): List<String> = SCENE_NAMES
     fun genreNames(): List<String> = GENRE_NAMES
 
-    private val NEXT_MINOR = mapOf(
-        0 to listOf(3, 5, 6, 4, 2, 1),
-        1 to listOf(4, 6, 0),
-        2 to listOf(5, 3, 6),
-        3 to listOf(0, 6, 4, 5),
-        4 to listOf(0, 5, 2),
-        5 to listOf(3, 6, 2, 4),
-        6 to listOf(0, 2, 5, 4)
-    )
-    private val NEXT_MAJOR = mapOf(
-        0 to listOf(3, 4, 5, 1, 2),
-        1 to listOf(4, 6, 3),
-        2 to listOf(5, 3, 1),
-        3 to listOf(4, 0, 1, 5),
-        4 to listOf(0, 5, 3),
-        5 to listOf(3, 1, 4, 2),
-        6 to listOf(0, 2, 5)
-    )
-
-    private fun genProg(r: Random, scale: ScaleType, start: Int): List<Int> {
-        val table = if (scale in MINORISH) NEXT_MINOR else NEXT_MAJOR
-        val out = mutableListOf(start)
-        while (out.size < 4) {
-            val opts = table.getValue(out.last()).filter { it != out.last() }
-            out.add(opts[(r.nextFloat() * r.nextFloat() * opts.size).toInt()])  // earlier options likelier
-        }
-        return out
-    }
-
-    fun paramsForStyle(style: String, seed: Long = System.nanoTime()): ComposeParams {
-        val key = style.lowercase().trim().let { if (STYLES.containsKey(it)) it else "combat" }
-        val def = STYLES.getValue(key)
-        val r = Random(seed xor 0x5DEECE66DL)
-        val scale = def.scales[r.nextInt(def.scales.size)]
-        val progA = if (r.nextFloat() < 0.6f) genProg(r, scale, 0) else def.progA[r.nextInt(def.progA.size)]
-        val progB = if (r.nextFloat() < 0.6f) genProg(r, scale, listOf(3, 5, 1, 4)[r.nextInt(4)]) else def.progB[r.nextInt(def.progB.size)]
-        return ComposeParams(
-            style = key,
-            bpm = r.nextInt(def.bpm.first, def.bpm.last + 1),
-            rootPc = r.nextInt(12),
-            scale = scale,
-            energy = def.energy,
-            kit = def.kits[r.nextInt(def.kits.size)],
-            bassStyles = def.bass.shuffled(r),
-            harmonyModes = def.harmony.shuffled(r),
-            progA = progA,
-            progB = progB,
-            leadCenter = def.center,
-            seed = seed
-        )
+    fun normalizeGenre(raw: String): String = when (raw.lowercase().trim()) {
+        "hiphop", "hip-hop", "hip hop", "trap", "boombap" -> "rap"
+        "western", "bluegrass" -> "country"
+        "orchestral", "orchestra", "egyptian", "arabic" -> "middle_eastern"
+        "soul" -> "jazz"
+        "dnb" -> "edm"
+        else -> raw.lowercase().trim()
     }
 
     private fun firstMatch(rx: List<Pair<String, Regex>>, text: String): String? =
         rx.firstOrNull { it.second.containsMatchIn(text) }?.first
+
+    private fun allMatches(rx: List<Pair<String, Regex>>, text: String): List<String> =
+        rx.filter { it.second.containsMatchIn(text) }.map { it.first }
 
     private fun parseSpec(spec: String): Map<String, String> =
         spec.lines().mapNotNull { l ->
@@ -846,32 +656,159 @@ ENERGY: low, medium or high"""
             if (i < 0) null else l.substring(0, i).trim().lowercase() to l.substring(i + 1).trim().lowercase()
         }.toMap()
 
-    /**
-     * Genre supplies the SOUND (drums, bass, harmony, instruments, tempo range).
-     * Scene supplies the SITUATION: pushes energy and tempo, can flip the key colour dark/bright,
-     * and lends its chord progression to the B section so the song has the scene's character.
-     */
-    private fun blend(p: ComposeParams, g: StyleDef, sName: String, s: StyleDef, r: Random): ComposeParams {
-        var scale = p.scale
-        val sDark = s.scales.all { it in MINORISH }
-        val sBright = s.scales.none { it in MINORISH }
-        if (sDark && scale !in MINORISH) {
-            scale = s.scales[r.nextInt(s.scales.size)]
-        } else if (sBright && scale in MINORISH) {
-            scale = s.scales[r.nextInt(s.scales.size)]
+    // ------------------------------------------------------------------ parameter building
+
+    fun paramsForScenesAndGenres(
+        scenes: List<String>,
+        genres: List<String>,
+        seed: Long = System.nanoTime(),
+        targetBpm: Int? = null
+    ): ComposeParams {
+        val r = Random(seed xor 0x5DEECE66DL)
+
+        val cleanScenes = scenes.map { it.lowercase().trim() }
+            .filter { it in SCENE_PROFILES }
+            .ifEmpty { listOf("combat") }
+        val cleanGenres = genres.map { normalizeGenre(it) }
+            .filter { it in GENRE_DEFS }
+            .ifEmpty { listOf("rock") }
+
+        val s1Name = cleanScenes[0]
+        val s1 = SCENE_PROFILES.getValue(s1Name)
+        val s2 = cleanScenes.getOrNull(1)?.let { SCENE_PROFILES[it] }
+
+        val g1Name = cleanGenres[0]
+        val g1 = GENRE_DEFS.getValue(g1Name)
+        val g2 = cleanGenres.getOrNull(1)?.let { GENRE_DEFS[it] }
+
+        // 1. Scene drives Tempo
+        val bpmMin = if (s2 != null) (s1.bpmRange.first + s2.bpmRange.first) / 2 else s1.bpmRange.first
+        val bpmMax = if (s2 != null) (s1.bpmRange.last + s2.bpmRange.last) / 2 else s1.bpmRange.last
+        val bpm = targetBpm?.coerceIn(40, 220) ?: r.nextInt(bpmMin, bpmMax + 1)
+
+        // 2. Scene drives Key, Scales, Progressions
+        val rootPc = s1.preferredKeys[r.nextInt(s1.preferredKeys.size)]
+        val scale = if (s2 != null && r.nextBoolean()) s2.scales[r.nextInt(s2.scales.size)] else s1.scales[r.nextInt(s1.scales.size)]
+        val progA = s1.progA[r.nextInt(s1.progA.size)]
+        val progB = (s2?.progB ?: s1.progB)[r.nextInt((s2?.progB ?: s1.progB).size)]
+        val energy = if (s2 != null) (s1.energy + s2.energy) / 2f else s1.energy
+
+        // 3. Genre mixing & primary roles
+        val bassGenre = listOfNotNull(g1, g2).firstOrNull { it.primaryRole == ChannelRole.BASS } ?: g1
+        val leadGenre = listOfNotNull(g1, g2).firstOrNull { it.primaryRole == ChannelRole.LEAD } ?: (if (g2 != null && g2 != bassGenre) g2 else g1)
+        val harmGenre = listOfNotNull(g1, g2).firstOrNull { it.primaryRole == ChannelRole.HARMONY } ?: leadGenre
+        val drumGenre = listOfNotNull(g1, g2).firstOrNull { it.primaryRole == ChannelRole.DRUMS } ?: (if (g2 != null && g2 != bassGenre) g2 else g1)
+
+        val kit = drumGenre.kits[r.nextInt(drumGenre.kits.size)]
+        val bassStyles = bassGenre.bassStyles.shuffled(r)
+        val harmonyModes = harmGenre.harmonyModes.shuffled(r)
+
+        val leadInst = leadGenre.leadInst
+        val harmInst = harmGenre.harmInst
+        val bassInst = bassGenre.bassInst
+
+        val leadGate = leadGenre.leadGate
+        val harmGate = harmGenre.harmGate
+        val bassGate = bassGenre.bassGate
+
+        val leadCeiling = minOf(g1.leadCeiling, g2?.leadCeiling ?: 96)
+
+        // Pitch center and lead ceiling
+        val isMetal = cleanGenres.contains("metal")
+        val isRock = cleanGenres.contains("rock")
+        val isRap = cleanGenres.contains("rap")
+        val isEdm = cleanGenres.contains("edm")
+        val leadCenter = when {
+            isMetal -> 55
+            isRock -> 60
+            isRap -> 62
+            isEdm -> 62
+            else -> (70 + s1.centerOffset).coerceIn(52, 78)
         }
-        val bpm = (p.bpm * (1.0 + (s.energy - g.energy) * 0.25)).roundToInt()
-        val energy = (g.energy + s.energy) / 2f + if (s.energy >= 0.7f) 0.1f else 0f
-        return p.copy(
-            scale = scale,
+
+        // Mix directive
+        val mix = when {
+            isMetal -> "#mix drums=1.6 bass=1.1 lead=0.85 harm=0.9"
+            isRap -> "#mix drums=1.4 bass=1.5 lead=0.75 harm=0.8"
+            isEdm -> "#mix bass=1.4 drums=1.25"
+            g1.mixDirective.isNotEmpty() -> g1.mixDirective
+            g2?.mixDirective?.isNotEmpty() == true -> g2.mixDirective
+            else -> ""
+        }
+
+        val styleLabel = if (cleanGenres.size > 1) "${cleanGenres[0]}_${cleanGenres[1]}" else cleanGenres[0]
+        val sceneLabel = if (cleanScenes.size > 1) "${cleanScenes[0]}+${cleanScenes[1]}" else cleanScenes[0]
+
+        return ComposeParams(
+            style = styleLabel,
             bpm = bpm,
+            rootPc = rootPc,
+            scale = scale,
             energy = energy.coerceIn(0.1f, 1f),
-            progB = s.progB[r.nextInt(s.progB.size)],
-            scene = sName
+            kit = kit,
+            bassStyles = bassStyles,
+            harmonyModes = harmonyModes,
+            progA = progA,
+            progB = progB,
+            leadCenter = leadCenter,
+            seed = seed,
+            scene = sceneLabel,
+            scenes = cleanScenes,
+            genres = cleanGenres,
+            mixDirective = mix,
+            horrorMode = s1.horrorMode || (s2?.horrorMode == true),
+            leadInst = leadInst,
+            harmInst = harmInst,
+            bassInst = bassInst,
+            leadGate = leadGate,
+            harmGate = harmGate,
+            bassGate = bassGate,
+            leadCeiling = leadCeiling
         )
     }
 
-    /** Extracts a concise 2 to 4 word title from the LLM spec, or derives one from prompt keywords. */
+    fun buildPromptForRequest(userPrompt: String): String = SPEC_PROMPT
+
+    fun getPresetMml(style: String, seed: Long = System.nanoTime(), targetBpm: Int? = null): String {
+        var params = paramsForStyle(style, seed)
+        if (targetBpm != null) params = params.copy(bpm = targetBpm.coerceIn(40, 220))
+        return compose(params)
+    }
+
+    fun getPresetMml(scenes: List<String>, genres: List<String>, seed: Long = System.nanoTime(), targetBpm: Int? = null): String {
+        val params = paramsForScenesAndGenres(scenes, genres, seed, targetBpm)
+        return compose(params)
+    }
+
+    fun composeFromPrompt(prompt: String, spec: String = "", targetBpm: Int? = null): String =
+        compose(paramsFromPrompt(prompt, spec, targetBpm = targetBpm))
+
+    fun composeFromPromptWithTitle(prompt: String, spec: String = "", targetBpm: Int? = null): SongComposition {
+        val params = paramsFromPrompt(prompt, spec, targetBpm = targetBpm)
+        val mml = compose(params)
+        val title = extractTitle(spec, prompt)
+        return SongComposition(mml = mml, title = title)
+    }
+
+    fun paramsForStyle(style: String, seed: Long = System.nanoTime()): ComposeParams {
+        val clean = style.lowercase().trim()
+        val parts = clean.split("+", " ", "_").filter { it.isNotBlank() }
+        val foundScenes = parts.filter { it in SCENE_PROFILES }
+        val foundGenres = parts.map { normalizeGenre(it) }.filter { it in GENRE_DEFS }
+
+        val scenes = if (foundScenes.isNotEmpty()) foundScenes else {
+            val sMatch = SCENE_NAMES.firstOrNull { clean.contains(it) } ?: firstMatch(SCENE_RX, clean)
+            if (sMatch != null) listOf(sMatch) else listOf("combat")
+        }
+
+        val genres = if (foundGenres.isNotEmpty()) foundGenres else {
+            val gMatch = GENRE_NAMES.firstOrNull { clean.contains(it) } ?: firstMatch(GENRE_RX, clean)
+            if (gMatch != null) listOf(gMatch) else listOf("rock")
+        }
+
+        return paramsForScenesAndGenres(scenes, genres, seed)
+    }
+
     fun extractTitle(spec: String, prompt: String): String {
         val specMap = parseSpec(spec)
         val candidate = specMap["title"]?.trim('"', '\'', '.', '*', '#', ' ')
@@ -902,7 +839,6 @@ ENERGY: low, medium or high"""
         }
     }
 
-    /** Free text (and optional LLM spec lines) -> parameters. When spec is present, LLM choices take precedence. */
     fun paramsFromPrompt(
         prompt: String,
         spec: String = "",
@@ -913,22 +849,85 @@ ENERGY: low, medium or high"""
         val specMap = parseSpec(spec)
         val r = Random(seed)
 
-        // LLM interpretation takes priority when spec is supplied
-        val llmStyle = specMap["style"]?.let { s -> SCENE_NAMES.firstOrNull { s.contains(it) } ?: firstMatch(SCENE_RX, s) }
-        val llmGenre = specMap["genre"]?.let { g ->
-            if (g.contains("none")) null else (GENRE_NAMES.firstOrNull { g.contains(it) } ?: firstMatch(GENRE_RX, g))
+        val scenes = mutableListOf<String>()
+        val genres = mutableListOf<String>()
+
+        // 1. LLM spec interpretation
+        specMap["scenes"]?.split(",")?.forEach { s ->
+            val clean = s.trim().lowercase()
+            val match = SCENE_NAMES.firstOrNull { clean.contains(it) } ?: firstMatch(SCENE_RX, clean)
+            if (match != null && match !in scenes) scenes.add(match)
+        }
+        if (scenes.isEmpty()) {
+            specMap["style"]?.let { s ->
+                val match = SCENE_NAMES.firstOrNull { s.contains(it) } ?: firstMatch(SCENE_RX, s)
+                if (match != null) scenes.add(match)
+            }
         }
 
-        val sceneName: String? = llmStyle ?: firstMatch(SCENE_RX, t)
-        val genreName: String? = llmGenre ?: firstMatch(GENRE_RX, t)
-        val baseName = genreName ?: sceneName ?: "combat"
-        val def = STYLES.getValue(baseName)
-        var p = paramsForStyle(baseName, seed)
-        if (genreName != null && sceneName != null && sceneName != genreName) {
-            p = blend(p, def, sceneName, STYLES.getValue(sceneName), r)
+        specMap["genres"]?.split(",")?.forEach { g ->
+            val clean = normalizeGenre(g.trim())
+            val match = GENRE_NAMES.firstOrNull { clean.contains(it) } ?: firstMatch(GENRE_RX, clean)
+            if (match != null && match !in genres) genres.add(match)
+        }
+        if (genres.isEmpty()) {
+            specMap["genre"]?.let { g ->
+                val match = GENRE_NAMES.firstOrNull { g.contains(it) } ?: firstMatch(GENRE_RX, normalizeGenre(g))
+                if (match != null) genres.add(match)
+            }
         }
 
-        // Mood
+        // 2. Keyword matching from prompt
+        if (scenes.isEmpty()) {
+            val allS = allMatches(SCENE_RX, t)
+            scenes.addAll(allS.take(2))
+        }
+        if (genres.isEmpty()) {
+            val allG = allMatches(GENRE_RX, t)
+            genres.addAll(allG.take(2))
+        }
+
+        // 3. Fallback: prompt MUST resolve to at least 1 scene and 1 genre
+        if (scenes.isEmpty() && genres.isEmpty()) {
+            scenes.add("combat")
+            genres.add("rock")
+        } else if (scenes.isEmpty()) {
+            val inferred = when {
+                DARK.containsMatchIn(t) -> "dungeon"
+                BRIGHT.containsMatchIn(t) -> "adventure"
+                genres.contains("metal") || genres.contains("rock") -> "combat"
+                genres.contains("rap") || genres.contains("lofi") -> "town"
+                genres.contains("middle_eastern") -> "mystery"
+                genres.contains("country") -> "cozy"
+                else -> "adventure"
+            }
+            scenes.add(inferred)
+        } else if (genres.isEmpty()) {
+            val inferred = when (scenes[0]) {
+                "combat", "boss", "chase" -> "metal"
+                "horror" -> "ambient"
+                "tavern", "whimsical" -> "folk"
+                "dungeon", "stealth" -> "ambient"
+                "town", "cozy" -> "country"
+                else -> "rock"
+            }
+            genres.add(inferred)
+        }
+
+        // Check explicit tempo overrides
+        var finalBpm = targetBpm
+        if (finalBpm == null) {
+            BPM_RE.find(t)?.groupValues?.get(1)?.toIntOrNull()?.let { finalBpm = it }
+            if (finalBpm == null) {
+                specMap["tempo"]?.let { Regex("\\d+").find(it)?.value?.toIntOrNull() }?.let {
+                    if (it in 40..220) finalBpm = it
+                }
+            }
+        }
+
+        var p = paramsForScenesAndGenres(scenes, genres, seed = seed, targetBpm = finalBpm)
+
+        // Mood adjustments
         val moodText = specMap["mood"].orEmpty()
         val wantDark = moodText.contains("dark") || (DARK.containsMatchIn(t) && !BRIGHT.containsMatchIn(t))
         val wantBright = moodText.contains("bright") || (BRIGHT.containsMatchIn(t) && !DARK.containsMatchIn(t))
@@ -938,31 +937,17 @@ ENERGY: low, medium or high"""
             p = p.copy(scale = if (r.nextBoolean()) ScaleType.MAJOR else ScaleType.LYDIAN)
         }
 
-        // Tempo & energy
-        var bpm = p.bpm
+        // Energy adjustments
         var energy = p.energy
-        if (targetBpm != null) {
-            bpm = targetBpm
-        } else {
-            var explicitBpm = false
-            BPM_RE.find(t)?.groupValues?.get(1)?.toIntOrNull()?.let { bpm = it; explicitBpm = true }
-            if (!explicitBpm) {
-                // If LLM specified a tempo, prioritize it
-                val llmTempo = specMap["tempo"]?.let { Regex("\\d+").find(it)?.value?.toIntOrNull() }
-                if (llmTempo != null && llmTempo in 50..220) {
-                    bpm = llmTempo
-                }
-            }
-            if (FAST.containsMatchIn(t)) { bpm += 14; energy += 0.1f }
-            if (SLOW.containsMatchIn(t)) { bpm -= 15; energy -= 0.2f }
-        }
+        if (FAST.containsMatchIn(t)) { energy += 0.1f }
+        if (SLOW.containsMatchIn(t)) { energy -= 0.15f }
         when {
             specMap["energy"]?.contains("high") == true -> energy = maxOf(energy + 0.2f, 0.75f).coerceAtMost(1f)
             specMap["energy"]?.contains("low") == true -> energy = minOf(energy - 0.2f, 0.40f).coerceAtLeast(0.1f)
             specMap["energy"]?.contains("medium") == true -> energy = 0.55f
         }
 
-        // Key
+        // Key override
         KEY_RE.find(t)?.let { m ->
             val letter = m.groupValues[1][0]
             var pc = when (letter) { 'c' -> 0; 'd' -> 2; 'e' -> 4; 'f' -> 5; 'g' -> 7; 'a' -> 9; else -> 11 }
@@ -973,17 +958,17 @@ ENERGY: low, medium or high"""
             )
         }
 
-        if (HEAVY_BASS.containsMatchIn(t) && p.style != "dubstep" && p.style != "trap") {
-            p = p.copy(bassStyles = listOf(BassStyle.OCTAVE_PUMP) + p.bassStyles.filter { it != BassStyle.OCTAVE_PUMP })
-        }
-
-        return p.copy(bpm = bpm.coerceIn(50, 220), energy = energy.coerceIn(0.1f, 1f))
+        return p.copy(energy = energy.coerceIn(0.1f, 1f))
     }
 
     // ------------------------------------------------------------------ composition
 
     fun compose(p: ComposeParams): String {
-        val def = STYLES[p.style] ?: STYLES.getValue("combat")
+        if (p.horrorMode) {
+            return composeHorror(p)
+        }
+
+        val gDef = GENRE_DEFS[p.genres.firstOrNull() ?: p.style] ?: GENRE_DEFS.getValue("rock")
         val r = Random(p.seed)
         val barSec = 240.0 / p.bpm
         val phrases = (45.0 / (barSec * 4.0)).roundToInt().coerceIn(4, 8)
@@ -998,7 +983,7 @@ ENERGY: low, medium or high"""
         val steps = bars * 16
 
         val intervals = p.scale.intervals
-        fun degPc(d: Int) = (p.rootPc + intervals[Math.floorMod(d, 7)]) % 12
+        fun degPc(d: Int) = (p.rootPc + intervals[Math.floorMod(d, intervals.size)]) % 12
         fun chordPcs(d: Int) = listOf(degPc(d), degPc(d + 2), degPc(d + 4))
         fun nextAbove(m: Int, pc: Int): Int {
             val d = Math.floorMod(pc - m, 12)
@@ -1006,7 +991,25 @@ ENERGY: low, medium or high"""
         }
 
         val scalePcs = intervals.map { (p.rootPc + it) % 12 }.toSet()
-        val ladder = ((p.leadCenter - 10)..(p.leadCenter + 14)).filter { it % 12 in scalePcs }.toIntArray()
+
+        val isMetal = p.genres.contains("metal") || p.style.contains("metal")
+        val isRock = p.genres.contains("rock") || p.style.contains("rock")
+        val isRap = p.genres.contains("rap") || p.style.contains("rap")
+        val isEdm = p.genres.contains("edm") || p.style.contains("edm")
+        val isCountry = p.genres.contains("country") || p.style.contains("country")
+        val isMiddleEastern = p.genres.contains("middle_eastern") || p.style.contains("middle_eastern")
+
+        val leadCeiling = when {
+            isMetal -> 67 // Less high notes, strict cap at G4!
+            isRock -> 72  // Less high notes, capped at C5!
+            isRap -> 65   // F4 cap, low piano backing
+            isEdm -> 70
+            else -> p.leadCeiling
+        }
+
+        val ladder = ((p.leadCenter - 10)..(p.leadCenter + 14))
+            .filter { it <= leadCeiling && it % 12 in scalePcs }
+            .let { if (it.isEmpty()) intArrayOf(p.leadCenter.coerceAtMost(leadCeiling)) else it.toIntArray() }
         val centerIdx = ladder.indices.minByOrNull { abs(ladder[it] - p.leadCenter) } ?: (ladder.size / 2)
 
         fun snap(idx0: Int, chord: List<Int>, dir: Int): Int {
@@ -1018,18 +1021,18 @@ ENERGY: low, medium or high"""
             return idx
         }
 
-        fun pickRhythm(energy: Float, avoid: IntArray?, style: String = p.style): IntArray {
-            val pool = when (style.lowercase()) {
-                "rock", "metal" -> ROCK_RHYTHMS
-                "western" -> WESTERN_RHYTHMS
-                "country", "bluegrass" -> COUNTRY_BALLAD_RHYTHMS
-                "jazz", "soul" -> JAZZ_SOUL_RHYTHMS
-                "lofi" -> LOFI_RHYTHMS
-                "classical", "orchestral" -> CLASSICAL_RHYTHMS
-                "dubstep" -> DUBSTEP_RHYTHMS
-                "hiphop", "trap" -> HIPHOP_RHYTHMS
-                "reggae" -> REGGAE_RHYTHMS
-                "folk" -> FOLK_RHYTHMS
+        fun pickRhythm(energy: Float, avoid: IntArray?): IntArray {
+            val pool = when {
+                isMetal || isRock -> ROCK_RHYTHMS
+                isRap -> RAP_RHYTHMS
+                isCountry -> COUNTRY_RHYTHMS
+                isMiddleEastern -> MIDDLE_EASTERN_RHYTHMS
+                p.genres.contains("jazz") -> JAZZ_RHYTHMS
+                p.genres.contains("lofi") -> LOFI_RHYTHMS
+                p.genres.contains("classical") -> CLASSICAL_RHYTHMS
+                p.genres.contains("dubstep") -> DUBSTEP_RHYTHMS
+                p.genres.contains("reggae") -> REGGAE_RHYTHMS
+                p.genres.contains("folk") -> FOLK_RHYTHMS
                 else -> RHYTHMS
             }
             val target = 2.5 + 5.5 * energy
@@ -1046,10 +1049,9 @@ ENERGY: low, medium or high"""
             return pool.last()
         }
 
-        val isPentatonicGenre = p.style in listOf("rock", "metal", "funk", "soul", "blues", "hiphop", "country", "western", "bluegrass", "folk")
+        val isPentatonicGenre = isRock || isMetal || isRap || isCountry || p.genres.contains("funk")
         val pentSet = if (p.scale in MINORISH) setOf(0, 2, 3, 4, 6) else setOf(0, 1, 2, 4, 5)
 
-        /** Walks the scale along a rhythm; strong/long notes snap to chord tones, last note of a cadence lands home. */
         fun genBar(
             rhythm: IntArray, chord: List<Int>, startIdx: Int, dir0: Int,
             cadence: Boolean, preferRoot: Boolean
@@ -1108,52 +1110,31 @@ ENERGY: low, medium or high"""
             return out to idx
         }
 
-        /** 8-bar theme: bars 1-2 are a motif + variation, bar 3 varies, bar 4 cadences (question, then answer). */
+        // Riff selection from RiffLibrary
+        val combinedTags = p.scenes + p.genres + listOf(p.style)
+        val selectedLeadRiff = RiffLibrary.findRiffsFor(combinedTags, ChannelRole.LEAD).let {
+            if (it.isNotEmpty() && r.nextFloat() < 0.75f) it[r.nextInt(it.size)] else null
+        }
+
         fun genTheme(prog: List<Int>, startIdx: Int, energy: Float): Theme {
             val c = prog.map { chordPcs(it) }
             val r1 = pickRhythm(energy, null)
             val r2 = pickRhythm(energy, r1)
             val r3 = pickRhythm(energy, r2)
-            val (b1, e1) = genBar(r1, c[0], startIdx, 1, false, false)
 
-            // Motif variation mode for bar 2
-            val motifMode = r.nextInt(4)
-            val shift = listOf(-2, -1, 1, 2)[r.nextInt(4)]
-            val pivot = b1.firstOrNull()?.idx ?: startIdx
-            val b2 = when (motifMode) {
-                1 -> {
-                    // Melodic Inversion: intervals mirrored around the pivot
-                    b1.map { ev ->
-                        val diff = ev.idx - pivot
-                        var ni = (pivot - diff + shift).coerceIn(0, ladder.lastIndex)
-                        if (ev.step % 4 == 0 && ev.len >= 2) ni = snap(ni, c[1], 1)
-                        Ev(ev.step, ev.len, ni, ev.vel)
-                    }
+            val b1 = if (selectedLeadRiff != null) {
+                val riffRoot = ladder[startIdx.coerceIn(0, ladder.lastIndex)]
+                selectedLeadRiff.notes.filter { it.step < 16 }.map { rn ->
+                    val targetMidi = (riffRoot + rn.semitoneOffset).coerceAtMost(leadCeiling)
+                    val nearestIdx = ladder.indices.minByOrNull { abs(ladder[it] - targetMidi) } ?: startIdx
+                    Ev(rn.step, rn.len, nearestIdx, rn.vel)
                 }
-                2 -> {
-                    // Octave displacement / leap
-                    val octShift = if (energy > 0.6f) 3 else -3
-                    b1.map { ev ->
-                        var ni = (ev.idx + octShift).coerceIn(0, ladder.lastIndex)
-                        if (ev.step % 4 == 0 && ev.len >= 2) ni = snap(ni, c[1], 1)
-                        Ev(ev.step, ev.len, ni, ev.vel)
-                    }
-                }
-                3 -> {
-                    // Rhythmic variation: answering contour
-                    val (gen, _) = genBar(r2, c[1], (e1 + shift).coerceIn(0, ladder.lastIndex), if (r.nextBoolean()) 1 else -1, false, false)
-                    gen
-                }
-                else -> {
-                    // Sequence (parallel transposition)
-                    b1.map { ev ->
-                        var ni = (ev.idx + shift).coerceIn(0, ladder.lastIndex)
-                        if (ev.step % 4 == 0 && ev.len >= 2) ni = snap(ni, c[1], 1)
-                        Ev(ev.step, ev.len, ni, ev.vel)
-                    }
-                }
+            } else {
+                genBar(r1, c[0], startIdx, 1, false, false).first
             }
-            val e2 = b2.lastOrNull()?.idx ?: e1
+
+            val e1 = b1.lastOrNull()?.idx ?: startIdx
+            val (b2, e2) = genBar(r2, c[1], (e1 + 1).coerceIn(0, ladder.lastIndex), -1, false, false)
             val (a3, e3) = genBar(r2, c[2], (e2 + 2).coerceIn(0, ladder.lastIndex), 1, false, false)
             val (a4, _) = genBar(CADENCES[r.nextInt(CADENCES.size)], c[3], e3, -1, true, false)
             val (k3, k3e) = genBar(r3, c[2], (e2 - 1).coerceIn(0, ladder.lastIndex), -1, false, false)
@@ -1168,11 +1149,12 @@ ENERGY: low, medium or high"""
         val dVel = IntArray(steps)
         val leadBars = arrayOfNulls<List<Ev>>(bars)
 
-        fun put(lane: Lane, step: Int, midi: Int, len: Int, vel: Int) {
+        fun put(lane: Lane, step: Int, midi: Int, len: Int, vel: Int, detuneCents: Int = 0) {
             if (step < 0 || step >= lane.note.size) return
             lane.note[step] = midi
             lane.chord[step] = null
             lane.vel[step] = vel
+            lane.detune[step] = detuneCents
             for (k in 1 until len) {
                 val s = step + k
                 if (s < lane.note.size) {
@@ -1182,11 +1164,12 @@ ENERGY: low, medium or high"""
             }
         }
 
-        fun putChord(lane: Lane, step: Int, midis: List<Int>, len: Int, vel: Int) {
+        fun putChord(lane: Lane, step: Int, midis: List<Int>, len: Int, vel: Int, detuneCents: Int = 0) {
             if (step < 0 || step >= lane.note.size || midis.isEmpty()) return
             lane.note[step] = midis[0]
             lane.chord[step] = midis.toIntArray()
             lane.vel[step] = vel
+            lane.detune[step] = detuneCents
             for (k in 1 until len) {
                 val s = step + k
                 if (s < lane.note.size) {
@@ -1209,31 +1192,12 @@ ENERGY: low, medium or high"""
         val themeA = genTheme(p.progA, centerIdx, p.energy)
         val themeB = genTheme(
             p.progB,
-            (centerIdx + 3).coerceAtMost(ladder.lastIndex - 3),
+            (centerIdx + 2).coerceAtMost(ladder.lastIndex),
             (p.energy + 0.1f).coerceAtMost(1f)
         )
 
         var aOcc = 0
         var bOcc = 0
-        val arpMasks = listOf(
-            "x.x.x.x.x.x.x.x.",
-            "xxxxxxxxxxxxxxxx",
-            "x.xx.xx.x.xx.xx.",
-            "xxx.xxx.xxx.xxx.",
-            "x..x..x.x..x..x.",
-            "xx.xx.xx.xx.xx.x",
-            "x.xxx.xxx.xxx.xx"
-        )
-        val arpPats = listOf(
-            listOf(0, 1, 2, 1),
-            listOf(0, 1, 2, 3),
-            listOf(0, 2, 1, 3),
-            listOf(3, 2, 1, 0),
-            listOf(0, 2, 1, 2),
-            listOf(0, 1, 0, 2),
-            listOf(2, 1, 0, 1),
-            listOf(0, 3, 2, 1)
-        )
 
         for ((pi, sec) in layout.withIndex()) {
             val isLast = pi == layout.lastIndex
@@ -1263,21 +1227,12 @@ ENERGY: low, medium or high"""
 
             val bStyle = if (sec == Sec.B) p.bassStyles[minOf(1, p.bassStyles.lastIndex)] else p.bassStyles[0]
             val hMode = when (sec) {
-                Sec.INTRO -> if (HarmonyMode.ARP in p.harmonyModes) HarmonyMode.ARP else p.harmonyModes[r.nextInt(p.harmonyModes.size)]
+                Sec.INTRO -> if (HarmonyMode.ARP in p.harmonyModes && !isMetal && !isRock) HarmonyMode.ARP else p.harmonyModes[r.nextInt(p.harmonyModes.size)]
                 else -> p.harmonyModes[r.nextInt(p.harmonyModes.size)]
             }
-            val sevenths = def.sevenths || r.nextFloat() < 0.25f
-            val e2 = p.energy + if (sec == Sec.B) 0.15f else 0f
-            val arpMask = when {
-                e2 < 0.4f -> listOf(arpMasks[0], arpMasks[4])[r.nextInt(2)]
-                e2 < 0.7f -> listOf(arpMasks[0], arpMasks[2], arpMasks[4], arpMasks[5])[r.nextInt(4)]
-                else -> listOf(arpMasks[1], arpMasks[3], arpMasks[5], arpMasks[6])[r.nextInt(4)]
-            }
-            val arpPat = arpPats[r.nextInt(arpPats.size)]
             val kit = kitFor(p.kit, alt = sec == Sec.B || (p.energy > 0.8f && occ >= 1))
 
             var compRh = pickRhythm(p.energy * 0.7f, null)
-            val compOrder = listOf(listOf(0, 2, 1, 2), listOf(1, 2, 1, 0), listOf(2, 1, 0, 1), listOf(0, 1, 2, 3))[r.nextInt(4)]
 
             for (j in 0 until 4) {
                 val bar = pi * 4 + j
@@ -1304,7 +1259,7 @@ ENERGY: low, medium or high"""
                     else -> rootMidi + 12
                 }
                 for (bn in bassPattern(bStyle, r)) {
-                    put(bass, base + bn.step, toneMidi(bn.tone), bn.len, (bn.vel * 0.70f * quiet).roundToInt().coerceIn(2, 11))
+                    put(bass, base + bn.step, toneMidi(bn.tone), bn.len, (bn.vel * 0.72f * quiet).roundToInt().coerceIn(2, 12))
                 }
                 if (j == 3 && bStyle !in NO_APPROACH) {
                     val nextRoot = 36 + degPc(nextDeg)
@@ -1313,99 +1268,29 @@ ENERGY: low, medium or high"""
                 }
 
                 // ---------- HARMONY
-                val hBase = if (def.harmInst == 8 || p.style in listOf("metal", "rock", "combat", "boss")) 48 else p.leadCenter - 12
+                val isPowerChord = isMetal || isRock || p.harmInst == 8 || p.style in listOf("combat", "boss")
+                val hBase = if (isPowerChord) 45 else (ladder[centerIdx] - 12).coerceIn(44, 60)
                 val h0 = hBase + Math.floorMod(chord[0] - hBase, 12)
                 val h3 = nextAbove(h0, chord[1])
                 val h5 = nextAbove(h3, chord[2])
-                val h7 = nextAbove(h5, degPc(prog[j] + 6))
-                val h9 = nextAbove(h5, degPc(prog[j] + 1))
-                val inversion = if (r.nextFloat() < 0.35f) r.nextInt(1, 3) else 0
-                val useNinth = r.nextFloat() < 0.20f && (def.sevenths || p.energy < 0.6f)
-                val tones = when (inversion) {
-                    1 -> listOf(h3, h5, h0 + 12, if (useNinth) h9 else if (sevenths) h7 else h3 + 12)
-                    2 -> listOf(h5, h0 + 12, h3 + 12, if (useNinth) h9 else if (sevenths) h7 else h5 + 12)
-                    else -> listOf(h0, h3, h5, if (useNinth) h9 else if (sevenths) h7 else h0 + 12)
+
+                val chordTones = if (isPowerChord) {
+                    listOf(h0, h0 + 7, h0 + 12) // Low heavy power chords!
+                } else {
+                    listOf(h0, h3, h5)
                 }
+
                 val hv = if (sec == Sec.INTRO) 0.7f else 1f
                 fun hvel(v: Int) = (v * hv).roundToInt().coerceIn(2, 15)
 
                 if (j % 2 == 0) compRh = pickRhythm(p.energy * 0.7f, compRh)
 
                 var mode = hMode
-                if (mode == HarmonyMode.THIRDS && scaled.isEmpty()) mode = HarmonyMode.SUSTAIN
-                val isPowerChord = def.harmInst == 8 || p.style in listOf("metal", "rock", "combat", "boss")
-                val chordTones = if (isPowerChord) {
-                    listOf(tones[0], tones[0] + 7, tones[0] + 12)
-                } else {
-                    listOf(tones[0], tones[1], tones[2])
+                if ((isMetal || isRock) && (mode == HarmonyMode.ARP || mode == HarmonyMode.THIRDS)) {
+                    mode = HarmonyMode.POWER_RIFF
                 }
 
                 when (mode) {
-                    HarmonyMode.COMP -> {
-                        var step = 0; var k = 0
-                        for (d in compRh) {
-                            if (d < 0) { step += -d; continue }
-                            if (step % 4 == 0 || k % 2 == 0) {
-                                putChord(harm, base + step, chordTones, d.coerceAtMost(4), hvel(if (step % 4 == 0) 10 else 8))
-                            } else {
-                                put(harm, base + step, tones[compOrder[k % 4]], d.coerceAtMost(4), hvel(if (step % 4 == 0) 10 else 8))
-                            }
-                            step += d; k++
-                        }
-                    }
-                    HarmonyMode.ARP -> {
-                        var k = 0
-                        for (s in 0 until 16) {
-                            if (arpMask[s] != 'x') continue
-                            val len = if (s + 1 < 16 && arpMask[s + 1] == 'x') 1 else 2
-                            val tone = tones[arpPat[k % arpPat.size]]
-                            put(harm, base + s, tone, len, hvel(if (s % 4 == 0) 9 else 7))
-                            k++
-                        }
-                    }
-                    HarmonyMode.OFFBEAT -> {
-                        val order = listOf(1, 2, 1, 3)
-                        for ((k, s) in listOf(2, 6, 10, 14).withIndex()) {
-                            put(harm, base + s, tones[order[k]], 2, hvel(9))
-                        }
-                    }
-                    HarmonyMode.THIRDS -> {
-                        for (ev in scaled) {
-                            val hi = (ev.idx - 2).coerceAtLeast(0)
-                            put(harm, base + ev.step, ladder[hi], ev.len, (ev.vel - 2).coerceIn(2, 15))
-                        }
-                    }
-                    HarmonyMode.SUSTAIN -> {
-                        if (j % 2 == 0) {
-                            putChord(harm, base, chordTones, 12, hvel(8))
-                        } else {
-                            putChord(harm, base, chordTones, 6, hvel(7))
-                            putChord(harm, base + 8, chordTones, 6, hvel(7))
-                        }
-                    }
-                    HarmonyMode.ALBERTI -> {
-                        // classical broken chord: root - fifth - third - fifth in eighth notes
-                        val pat = listOf(0, 2, 1, 2)
-                        for (k in 0 until 8) {
-                            put(harm, base + k * 2, tones[pat[k % 4]], 2, hvel(if (k % 4 == 0) 9 else 7))
-                        }
-                    }
-                    HarmonyMode.STRUM -> {
-                        // quick rolled "chick" on beats 2 and 4 landing on full chord
-                        for (s0 in listOf(4, 12)) {
-                            put(harm, base + s0, tones[0], 1, hvel(10))
-                            put(harm, base + s0 + 1, tones[1], 1, hvel(8))
-                            putChord(harm, base + s0 + 2, chordTones, 2, hvel(9))
-                        }
-                    }
-                    HarmonyMode.STAB -> {
-                        // short syncopated chord hits: power chords for guitars, triad stabs for piano/brass/EP
-                        val steps = listOf(0, 3, 6, 10)
-                        val lens = listOf(2, 2, 3, 2)
-                        for ((k, s0) in steps.withIndex()) {
-                            putChord(harm, base + s0, chordTones, lens[k], hvel(if (k == 0) 10 else 8))
-                        }
-                    }
                     HarmonyMode.POWER_RIFF -> {
                         val accentSteps = setOf(0, 3, 6, 8, 11, 14)
                         var s = 0
@@ -1414,62 +1299,36 @@ ENERGY: low, medium or high"""
                                 putChord(harm, base + s, chordTones, 2, hvel(13))
                                 s += 2
                             } else {
-                                put(harm, base + s, tones[0], 1, hvel(8))
+                                put(harm, base + s, chordTones[0], 1, hvel(8))
                                 s += 1
                             }
                         }
                     }
-                    HarmonyMode.SKANK -> {
-                        for (s0 in listOf(4, 12)) {
-                            putChord(harm, base + s0, chordTones, 1, hvel(11))
-                        }
-                    }
-                    HarmonyMode.WESTERN_STRUM -> {
-                        putChord(harm, base, chordTones, 4, hvel(10))
-                        putChord(harm, base + 6, chordTones, 2, hvel(8))
-                        putChord(harm, base + 10, chordTones, 4, hvel(11))
-                    }
-                    HarmonyMode.TWANG_COMP -> {
-                        put(harm, base, tones[0], 2, hvel(10))
-                        putChord(harm, base + 3, chordTones, 2, hvel(9))
-                        put(harm, base + 6, tones[2], 2, hvel(8))
-                        putChord(harm, base + 8, chordTones, 3, hvel(10))
-                        putChord(harm, base + 12, chordTones, 2, hvel(9))
-                    }
-                    HarmonyMode.G_FUNK_STAB -> {
-                        for (s0 in listOf(2, 6, 10, 14)) {
-                            putChord(harm, base + s0, tones.take(3), 2, hvel(9))
-                        }
-                    }
-                    HarmonyMode.FOLK_STOMP_COMP -> {
+                    HarmonyMode.STAB, HarmonyMode.G_FUNK_STAB -> {
                         for (s0 in listOf(0, 4, 8, 12)) {
-                            putChord(harm, base + s0, chordTones, 3, hvel(if (s0 == 0 || s0 == 8) 11 else 9))
+                            putChord(harm, base + s0, chordTones, 2, hvel(if (s0 == 0 || s0 == 8) 11 else 9))
                         }
                     }
-                    HarmonyMode.JAZZ_COMP -> {
-                        for (s0 in listOf(0, 6, 10, 14)) {
-                            putChord(harm, base + s0, tones.take(4), 2, hvel(if (s0 == 0) 10 else 8))
+                    HarmonyMode.STRUM, HarmonyMode.TWANG_COMP -> {
+                        put(harm, base, chordTones[0], 2, hvel(10))
+                        putChord(harm, base + 4, chordTones, 3, hvel(9))
+                        put(harm, base + 8, chordTones[1], 2, hvel(8))
+                        putChord(harm, base + 12, chordTones, 3, hvel(10))
+                    }
+                    HarmonyMode.SUSTAIN, HarmonyMode.MIDDLE_EAST_DRONE -> {
+                        putChord(harm, base, chordTones, 16, hvel(8))
+                    }
+                    HarmonyMode.COMP -> {
+                        var step = 0
+                        for (d in compRh) {
+                            if (d < 0) { step += -d; continue }
+                            putChord(harm, base + step, chordTones, d.coerceAtMost(4), hvel(9))
+                            step += d
                         }
                     }
-                    HarmonyMode.SOUL_COMP -> {
-                        for (s0 in listOf(0, 4, 7, 10, 12)) {
-                            putChord(harm, base + s0, tones.take(4), 2, hvel(if (s0 == 0 || s0 == 10) 10 else 8))
-                        }
-                    }
-                    HarmonyMode.LOFI_CHORDS -> {
-                        putChord(harm, base, tones.take(4), 6, hvel(9))
-                        putChord(harm, base + 7, tones.take(4), 5, hvel(8))
-                    }
-                    HarmonyMode.DUBSTEP_GROWLS -> {
-                        for (s0 in listOf(0, 3, 6, 10, 12, 14)) {
-                            putChord(harm, base + s0, chordTones, 2, hvel(13))
-                        }
-                    }
-                    HarmonyMode.CLASSICAL_COUNTERPOINT -> {
-                        val pat = listOf(0, 1, 2, 1)
-                        for (k in 0 until 4) {
-                            put(harm, base + k * 4, tones[pat[k % 4]], 3, hvel(if (k == 0) 10 else 8))
-                        }
+                    else -> {
+                        putChord(harm, base, chordTones, 8, hvel(9))
+                        putChord(harm, base + 8, chordTones, 8, hvel(9))
                     }
                 }
 
@@ -1478,153 +1337,125 @@ ENERGY: low, medium or high"""
                 val noSnare = sec == Sec.INTRO && j < 2
                 for (s in 0 until 16) {
                     when (kit.k.getOrElse(s) { '.' }) {
-                        'x' -> hit(base + s, B_KICK, sv(13))
+                        'x' -> hit(base + s, B_KICK, sv(if (isMetal) 15 else 13))
                         'X' -> hit(base + s, B_KICK, sv(15))
                     }
-                    if (!noSnare && kit.s.getOrElse(s) { '.' } == 'x') hit(base + s, B_SNARE, sv(12))
+                    if (!noSnare && kit.s.getOrElse(s) { '.' } == 'x') hit(base + s, B_SNARE, sv(if (isMetal) 14 else 12))
                     when (kit.h.getOrElse(s) { '.' }) {
-                        'x' -> hit(base + s, B_HAT, sv(7))
-                        'X' -> hit(base + s, B_HAT, sv(10))
+                        'x' -> hit(base + s, B_HAT, sv(if (isMetal) 5 else 7)) // Softer hats in metal!
+                        'X' -> hit(base + s, B_HAT, sv(if (isMetal) 7 else 10))
                     }
-                }
-                if (j == 0 && (sec == Sec.B || (sec == Sec.A && occ > 0)) && p.kit != DrumKit.NONE) {
-                    hit(base, B_CRASH, sv(14))
-                } else if (j == 0 && sec == Sec.A && occ == 0 && p.kit != DrumKit.NONE) {
-                    hit(base, B_CRASH, sv(12))
                 }
 
-                if (p.kit !in QUIET_KITS && j != 3) {
-                    val snareProb = if (occ > 0) 0.50f else 0.35f
-                    if (r.nextFloat() < snareProb) {
-                        val s = listOf(7, 10, 15)[r.nextInt(3)]
-                        if (dMask[base + s] == 0) hit(base + s, B_SNARE, 5)           // ghost snare
+                // Metal double kick support
+                if (isMetal && j != 3) {
+                    for (s in listOf(2, 6, 10, 14)) {
+                        hit(base + s, B_KICK, sv(12))
                     }
-                    if ((p.kit == DrumKit.ROCK || p.kit == DrumKit.DRIVE || p.kit == DrumKit.FANFARE) && r.nextFloat() < 0.3f) {
-                        val s = listOf(10, 14)[r.nextInt(2)]
-                        if ((dMask[base + s] and B_KICK) == 0) hit(base + s, B_KICK, sv(10))
-                    }
+                }
+
+                if (j == 0 && (sec == Sec.B || (sec == Sec.A && occ > 0)) && p.kit != DrumKit.NONE) {
+                    hit(base, B_CRASH, sv(if (isMetal) 12 else 14))
                 }
 
                 if (j == 3 && p.kit != DrumKit.NONE) {
-                    val fill = if (p.kit in QUIET_KITS) {
-                        if (r.nextFloat() < 0.6f) 3 else 4
-                    } else r.nextInt(3)
-                    when (fill) {
-                        0 -> {
-                            clearDrums(base + 12, base + 15)
-                            for (q in 0..3) hit(base + 12 + q, B_SNARE, sv(8 + 2 * q))
-                        }
-                        1 -> {
-                            clearDrums(base + 12, base + 15)
-                            hit(base + 12, B_TOM_HI, sv(11))
-                            hit(base + 13, B_TOM_HI, sv(11))
-                            hit(base + 14, B_TOM_LO, sv(12))
-                            hit(base + 15, B_TOM_LO, sv(13))
-                        }
-                        2 -> {
-                            clearDrums(base + 8, base + 15)
-                            for (s in listOf(8, 10, 12, 13, 14, 15)) hit(base + s, B_SNARE, sv(7 + (s - 8)))
-                        }
-                        3 -> {
-                            hit(base + 12, B_TOM_LO, 8)
-                            hit(base + 14, B_TOM_LO, 9)
-                        }
-                    }
+                    clearDrums(base + 12, base + 15)
+                    for (q in 0..3) hit(base + 12 + q, B_SNARE, sv(8 + 2 * q))
                 }
             }
         }
 
-        val leadInst = pickLeadInst(def.leadInst, p.energy, r, isGenre = def.genre)
-        val harmInst = pickHarmInst(def.harmInst, leadInst, r, isGenre = def.genre)
-        val bassInst = pickBassInst(def.bassInst, p.energy, r, isGenre = def.genre)
+        val leadInst = p.leadInst
+        val harmInst = p.harmInst
+        val bassInst = p.bassInst
 
-        val swingToken = when (p.style.lowercase()) {
-            "hiphop", "lofi", "jazz", "soul", "blues", "country", "bluegrass" -> " sw52"
-            "reggae", "funk" -> " sw28"
+        val swingToken = when {
+            isRap || isCountry || p.genres.contains("jazz") || p.genres.contains("lofi") -> " sw52"
+            p.genres.contains("reggae") || p.genres.contains("funk") -> " sw28"
             else -> ""
         }
         val label = if (p.scene.isNotEmpty()) "${p.style}+${p.scene}" else p.style
         val head = "// $label ${NOTE_NAMES[p.rootPc]} ${p.scale.name.lowercase()} ${p.bpm}bpm"
+        val outLines = mutableListOf<String>()
+        outLines.add(head)
+        if (p.mixDirective.isNotEmpty()) {
+            outLines.add(p.mixDirective)
+        }
+        outLines.add(emitPitched("A", "t${p.bpm}$swingToken l16 q${p.leadGate} @$leadInst", lead))
+        outLines.add(emitPitched("B", "t${p.bpm}$swingToken l16 q${p.harmGate} @$harmInst", harm))
+        outLines.add(emitPitched("C", "t${p.bpm}$swingToken l16 q${p.bassGate} @$bassInst", bass))
+        outLines.add(emitDrums("D", "t${p.bpm}$swingToken l16", dMask, dVel))
+
+        return outLines.joinToString("\n")
+    }
+
+    private fun composeHorror(p: ComposeParams): String {
+        // Horror mode: Slow (42..56 bpm), off-key detuned piano, long rests, sub drone bass, no songs
+        val bpm = p.bpm.coerceIn(40, 56)
+        val r = Random(p.seed)
+        val bars = 16
+        val steps = bars * 16
+
+        val lead = Lane(steps)
+        val harm = Lane(steps)
+        val bass = Lane(steps)
+        val dMask = IntArray(steps)
+        val dVel = IntArray(steps)
+
+        val rootMidi = 48 + p.rootPc // C3 / root in low/mid register
+        val dissonantIntervals = listOf(0, 1, 6, 11, 13, 18, -1, -6) // minor 2nd, tritone, maj 7th, b9
+
+        fun put(lane: Lane, step: Int, midi: Int, len: Int, vel: Int, detuneCents: Int = 0) {
+            if (step < 0 || step >= lane.note.size) return
+            lane.note[step] = midi
+            lane.chord[step] = null
+            lane.vel[step] = vel
+            lane.detune[step] = detuneCents
+            for (k in 1 until len) {
+                val s = step + k
+                if (s < lane.note.size) {
+                    lane.note[s] = HOLD
+                    lane.chord[s] = null
+                } else break
+            }
+        }
+
+        // Single eerie piano notes separated by long pauses of 6..14 steps
+        var cursor = 4
+        while (cursor < steps - 8) {
+            val interval = dissonantIntervals[r.nextInt(dissonantIntervals.size)]
+            val noteMidi = rootMidi + interval + if (r.nextFloat() < 0.25f) 12 else 0
+            val detune = listOf(-35, -22, 18, 25, 0)[r.nextInt(5)]
+            val len = listOf(4, 6, 8)[r.nextInt(3)]
+            val vel = r.nextInt(7, 11)
+
+            put(lead, cursor, noteMidi, len, vel, detuneCents = detune)
+            cursor += len + r.nextInt(8, 16) // Long terrifying rests
+        }
+
+        // Bass: deep sub drone (inst 6 sine or inst 5 triangle)
+        for (bar in 0 until bars step 2) {
+            val step = bar * 16
+            val bassPitch = if (bar % 4 == 0) 36 + p.rootPc else 36 + p.rootPc + if (r.nextBoolean()) 1 else 6
+            put(bass, step, bassPitch, 28, 8)
+        }
+
+        // Drums: faint heartbeat kick on beat 1 every 2 bars
+        for (bar in 0 until bars step 2) {
+            val step = bar * 16
+            dMask[step] = B_KICK
+            dVel[step] = 8
+        }
+
+        val head = "// horror+${p.style} ${NOTE_NAMES[p.rootPc]} phrygian ${bpm}bpm"
         return listOf(
             head,
-            emitPitched("A", "t${p.bpm}$swingToken l16 q${def.leadGate} @$leadInst", lead),
-            emitPitched("B", "t${p.bpm}$swingToken l16 q${def.harmGate} @$harmInst", harm),
-            emitPitched("C", "t${p.bpm}$swingToken l16 q${def.bassGate} @$bassInst", bass),
-            emitDrums("D", "t${p.bpm}$swingToken l16", dMask, dVel)
+            "#mix lead=0.85 harm=0.5 bass=1.0 drums=0.7",
+            emitPitched("A", "t$bpm l16 q7 @9", lead),   // Felt piano
+            emitPitched("B", "t$bpm l16 q8 @6", harm),   // Sine ambient
+            emitPitched("C", "t$bpm l16 q8 @5", bass),   // Low triangle sub drone
+            emitDrums("D", "t$bpm l16", dMask, dVel)
         ).joinToString("\n")
-    }
-
-    private fun pickLeadInst(base: Int, energy: Float, r: Random, isGenre: Boolean = false): Int {
-        if (isGenre) return base
-        if (base in 7..15) {
-            if (r.nextFloat() < 0.85f) return base
-        } else if (r.nextFloat() < 0.40f) {
-            return base
-        }
-        val candidates = when (base) {
-            0 -> listOf(0, 1, 3)
-            1 -> listOf(1, 2, 0, if (energy > 0.7f) 4 else 3)
-            2 -> listOf(2, 1, 4, 3)
-            4 -> listOf(4, 2, 1, 8)
-            5 -> listOf(5, 6, 2, 1, 9)
-            6 -> listOf(6, 5, 2, 10)
-            7 -> listOf(7, 9)
-            8 -> listOf(8, 4)
-            9 -> listOf(9, 2, 5, 11)
-            10 -> listOf(10, 6, 5)
-            11 -> listOf(11, 5, 9)
-            12 -> listOf(12, 4, 3)
-            13 -> listOf(13, 9, 11)
-            14 -> listOf(14, 4, 0)
-            15 -> listOf(15, 12, 8)
-            else -> listOf(1, 2, 4)
-        }
-        return candidates[r.nextInt(candidates.size)]
-    }
-
-    private fun pickHarmInst(base: Int, leadInst: Int, r: Random, isGenre: Boolean = false): Int {
-        if (isGenre) return base
-        if (base in 7..15) {
-            if (r.nextFloat() < 0.85f) return base
-        } else if (r.nextFloat() < 0.40f) {
-            return base
-        }
-        val candidates = when (base) {
-            0 -> listOf(0, 1, 5)
-            1 -> listOf(1, 2, 5, 6)
-            2 -> listOf(2, 1, 5)
-            3 -> listOf(3, 0, 5, 12)
-            4 -> listOf(4, 2, 5, 8)
-            5 -> listOf(5, 6, 1, 9)
-            6 -> listOf(6, 5, 2, 10)
-            7 -> listOf(7, 9)
-            8 -> listOf(8, 4)
-            9 -> listOf(9, 5, 11, 2)
-            10 -> listOf(10, 6, 5)
-            11 -> listOf(11, 5, 9, 6)
-            12 -> listOf(12, 4, 3, 9)
-            13 -> listOf(13, 9, 11)
-            14 -> listOf(14, 4)
-            15 -> listOf(15, 12)
-            else -> listOf(0, 1, 5)
-        }.filter { it != leadInst || r.nextFloat() < 0.3f }
-        return if (candidates.isNotEmpty()) candidates[r.nextInt(candidates.size)] else base
-    }
-
-    private fun pickBassInst(base: Int, energy: Float, r: Random, isGenre: Boolean = false): Int {
-        if (isGenre) return base
-        if (base in 7..15) {
-            if (r.nextFloat() < 0.85f) return base
-        } else if (r.nextFloat() < 0.45f) {
-            return base
-        }
-        return when (base) {
-            4 -> if (r.nextBoolean()) 4 else 2
-            5 -> listOf(5, 2, 6, 4)[r.nextInt(4)]
-            6 -> listOf(6, 5, 2)[r.nextInt(3)]
-            2 -> listOf(2, 4, 5)[r.nextInt(3)]
-            else -> base
-        }
     }
 
     // ------------------------------------------------------------------ patterns
@@ -1637,6 +1468,15 @@ ENERGY: low, medium or high"""
                 BNote(s, 2, tone, if (s == 0) 14 else if (s == 8) 12 else 10)
             }
         }
+        BassStyle.ROLLING_16TH -> (0 until 16).map { s ->
+            val tone = if (s % 4 == 0) 0 else if (s % 2 == 0) 3 else 0
+            BNote(s, 1, tone, if (s % 4 == 0) 14 else if (s % 2 == 0) 11 else 9)
+        }
+        BassStyle.MIDDLE_EAST_DRONE -> listOf(
+            BNote(0, 8, 0, 13),
+            BNote(8, 4, 2, 11),
+            BNote(12, 4, 0, 12)
+        )
         BassStyle.OCTAVE_PUMP -> {
             val altPattern = r.nextFloat() < 0.25f
             (0 until 16 step 2).map { s ->
@@ -1663,7 +1503,6 @@ ENERGY: low, medium or high"""
         }
         BassStyle.SYNCOPATED -> listOf(0 to 3, 3 to 3, 6 to 2, 8 to 3, 11 to 3, 14 to 2)
             .mapIndexed { i, (s, l) -> BNote(s, l, if (i == 2 || i == 5) 2 else 0, if (i == 0) 14 else 10) }
-        // tone codes: 0 root, 1 third, 2 fifth, 3 octave
         BassStyle.ROOT_FIFTH -> listOf(BNote(0, 3, 0, 13), BNote(4, 3, 2, 10), BNote(8, 3, 0, 12), BNote(12, 3, 2, 10))
         BassStyle.SUB -> when (r.nextInt(3)) {
             0 -> listOf(BNote(0, 6, 0, 14), BNote(6, 2, 0, 9), BNote(10, 6, 0, 12))
@@ -1671,7 +1510,7 @@ ENERGY: low, medium or high"""
             else -> listOf(BNote(0, 4, 0, 14), BNote(6, 2, 3, 9), BNote(8, 8, 0, 12))
         }
         BassStyle.WOBBLE -> {
-            val lfo = listOf(14, 9, 5, 9)   // volume "wub" cycle
+            val lfo = listOf(14, 9, 5, 9)
             when (r.nextInt(3)) {
                 0 -> (0 until 16).map { s -> BNote(s, 1, 0, lfo[s % 4]) }
                 1 -> (0 until 8).map { s -> BNote(s, 1, 0, lfo[s % 4]) } +
@@ -1706,7 +1545,6 @@ ENERGY: low, medium or high"""
         )
     }
 
-    // k = kick lane, s = snare lane, h = hat lane. x = hit, X = accent, . = rest
     private fun kitFor(kit: DrumKit, alt: Boolean): KitPattern = when (kit) {
         DrumKit.ROCK -> KitPattern("x...x...x..x....", "....x.......x...", if (alt) "XxxxXxxxXxxxXxxx" else "X.x.X.x.X.x.X.x.")
         DrumKit.DRIVE -> KitPattern("x..x..x.x..x..x.", "....x.......x...", if (alt) "XxxxXxxxXxxxXxxx" else "X.x.X.x.X.x.X.x.")
@@ -1719,7 +1557,7 @@ ENERGY: low, medium or high"""
         DrumKit.TRAP -> KitPattern("x.....x...x.....", "........x.......", if (alt) "x.x.xxx.x.x.xxxx" else "x.x.x.x.x.x.x.x.")
         DrumKit.DUBSTEP -> KitPattern("x.........x.....", "........x.......", if (alt) "x.x.x.x.xxxxxxxx" else "..x...x...x...x.")
         DrumKit.DNB -> KitPattern("x.........x.....", "....x.......x...", if (alt) "XxxxXxxxXxxxXxxx" else "x.x.x.x.x.x.x.x.")
-        DrumKit.METAL -> KitPattern(if (alt) "x.xxx.xxx.xxx.xx" else "x.x.x.x.x.x.x.x.", "....x.......x...", "X.x.X.x.X.x.X.x.")
+        DrumKit.METAL -> KitPattern(if (alt) "x.xxx.xxx.xxx.xx" else "x.x.x.x.x.x.x.x.", "....x.......x...", "x.x.x.x.x.x.x.x.")
         DrumKit.FUNK -> KitPattern("x..x......x.x...", "....x.......x..x", if (alt) "X.xxX.xxX.xxX.xx" else "x.x.x.x.x.x.x.x.")
         DrumKit.SOUL -> KitPattern("x.....x...x..x..", "....x.......x...", if (alt) "X.x.X.x.X.x.X.x." else "x.x.x.x.x.x.x.x.")
         DrumKit.JAZZ -> KitPattern("x.......x.......", "....x.......x...", if (alt) "x.x.x.x.x.x.x.x." else "x...x.x.x...x.x.")
@@ -1727,6 +1565,7 @@ ENERGY: low, medium or high"""
         DrumKit.MARCH -> KitPattern("x...x...x...x...", if (alt) "x.x.xxx.x.x.xxx." else "..x...x...x...x.", "................")
         DrumKit.ORCHESTRA -> KitPattern(if (alt) "x.......x......." else "x...............", "................", "................")
         DrumKit.FOLK_STOMP -> KitPattern("x...x...x...x...", "....x.......x...", "X.X.X.X.X.X.X.X.")
+        DrumKit.DARBUKA -> KitPattern("x.........x.....", "....x...x.....x.", "X.x.X.x.X.x.X.x.")
         DrumKit.NONE -> KitPattern("................", "................", "................")
     }
 
@@ -1749,6 +1588,7 @@ ENERGY: low, medium or high"""
         val sb = StringBuilder("$prefix: $header")
         var curOct = -1
         var curVel = -1
+        var curDetune = 0
         var restRun = 0
         fun flushRest() {
             if (restRun > 0) {
@@ -1761,12 +1601,18 @@ ENERGY: low, medium or high"""
         while (i < n) {
             val m = lane.note[i]
             val ch = lane.chord[i]
+            val dt = lane.detune[i]
             if (m >= 0) {
                 flushRest()
                 var len = 1
                 while (i + len < n && lane.note[i + len] == HOLD) len++
                 val v = lane.vel[i].coerceIn(1, 15)
                 if (v != curVel) { sb.append(" v").append(v); curVel = v }
+                if (dt != curDetune) {
+                    val sign = if (dt >= 0) "+$dt" else "$dt"
+                    sb.append(" ~").append(sign)
+                    curDetune = dt
+                }
                 val toks = durTokens(len)
 
                 if (ch != null && ch.size > 1) {
@@ -1798,8 +1644,10 @@ ENERGY: low, medium or high"""
                     }
                 }
                 i += len
-            } else {
+            } else if (m == REST) {
                 restRun++
+                i++
+            } else {
                 i++
             }
         }
@@ -1807,29 +1655,33 @@ ENERGY: low, medium or high"""
         return sb.toString()
     }
 
-    private fun emitDrums(prefix: String, header: String, mask: IntArray, vel: IntArray): String {
+    private fun emitDrums(prefix: String, header: String, dMask: IntArray, dVel: IntArray): String {
         val sb = StringBuilder("$prefix: $header")
-        var restRun = 0
         var curVel = -1
+        var restRun = 0
         fun flushRest() {
             if (restRun > 0) {
                 for (t in durTokens(restRun)) sb.append(" r").append(t)
                 restRun = 0
             }
         }
-        for (s in mask.indices) {
-            val m = mask[s]
-            if (m == 0) { restRun++; continue }
-            flushRest()
-            val v = vel[s].coerceIn(1, 15)
-            if (v != curVel) { sb.append(" v").append(v); curVel = v }
-            sb.append(' ')
-            if ((m and B_KICK) != 0) sb.append('k')
-            if ((m and B_SNARE) != 0) sb.append('s')
-            if ((m and B_HAT) != 0) sb.append('h')
-            if ((m and B_CRASH) != 0) sb.append('c')
-            if ((m and B_TOM_HI) != 0) sb.append('m')
-            if ((m and B_TOM_LO) != 0) sb.append('n')
+        for (i in dMask.indices) {
+            val mask = dMask[i]
+            if (mask == 0) {
+                restRun++
+            } else {
+                flushRest()
+                val v = dVel[i].coerceIn(1, 15)
+                if (v != curVel) { sb.append(" v").append(v); curVel = v }
+                val letters = StringBuilder()
+                if ((mask and B_KICK) != 0) letters.append('k')
+                if ((mask and B_SNARE) != 0) letters.append('s')
+                if ((mask and B_HAT) != 0) letters.append('h')
+                if ((mask and B_CRASH) != 0) letters.append('c')
+                if ((mask and B_TOM_HI) != 0) letters.append('m')
+                if ((mask and B_TOM_LO) != 0) letters.append('n')
+                sb.append(' ').append(letters.toString()).append("16")
+            }
         }
         flushRest()
         return sb.toString()

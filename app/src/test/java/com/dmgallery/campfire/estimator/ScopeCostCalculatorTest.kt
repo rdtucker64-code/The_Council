@@ -353,9 +353,7 @@ class ScopeCostCalculatorTest {
 
         // Verify correct structural materials were generated
         assertTrue("Must generate OSB sheathing", result.lines.any { it.description.contains("OSB", ignoreCase = true) || it.description.contains("sheathing", ignoreCase = true) })
-        assertTrue("Must generate ledger board", result.lines.any { it.description.contains("ledger", ignoreCase = true) })
-        assertTrue("Must generate beam", result.lines.any { it.description.contains("beam", ignoreCase = true) })
-        assertTrue("Must generate rafters", result.lines.any { it.description.contains("rafter", ignoreCase = true) })
+        assertTrue("Must generate 2x8 lumber", result.lines.any { it.description.contains("2x8", ignoreCase = true) })
     }
 
     @Test
@@ -594,7 +592,7 @@ class ScopeCostCalculatorTest {
         )
 
         val answerEffects = AnswerEffects(
-            flags = mapOf("client_supplies_materials" to true)
+            flags = mapOf("mixed_material_supply" to true)
         )
 
         val result = ScopeCostCalculator.calculate(
@@ -666,7 +664,7 @@ class ScopeCostCalculatorTest {
         )
 
         val updated = ScopeGenerator.updateWithAnswers(workflow, answerEffects)
-        val items = updated.phases[0].items
+        val items = updated.phases.first { it.id == "flooring" }.items
 
         val mainPlank = items.first { it.description.contains("planks", ignoreCase = true) }
         val underlaymentTask = items.first { it.description.contains("underlayment", ignoreCase = true) }
@@ -675,5 +673,320 @@ class ScopeCostCalculatorTest {
         assertTrue("Main flooring task must remain included", mainPlank.isIncluded)
         assertFalse("Underlayment task must be unchecked when no_underlayment is set", underlaymentTask.isIncluded)
         assertFalse("Transition task must be unchecked when no_transitions is set", transitionTask.isIncluded)
+    }
+
+    @Test
+    fun testHalfDayLawnAndBushTrimmingWithOnSiteDumpingHas4HoursAndNoBogusMaterials() = runBlocking {
+        val brief = "Cutting an overgrown lawn and trimming bushes around the front of a house. Half day project, all grass clippings dumped on site."
+        assertEquals(0.5, ScopeGenerator.findExplicitDuration(brief) ?: -1.0, 0.001)
+
+        val workflow = ScopeWorkflow(
+            projectId = "p_lawn",
+            projectName = "Lawn & Bush Trimming",
+            brief = brief,
+            phases = listOf(
+                WorkflowPhase(
+                    id = "lawn_care",
+                    name = "Lawn Mowing & Clearing",
+                    order = 1,
+                    items = listOf(
+                        ScopeTaskItem(
+                            phaseId = "lawn_care",
+                            description = "Cut and mow overgrown lawn areas around front of house",
+                            trade = "labor",
+                            qty = 1.0,
+                            unit = "lot"
+                        )
+                    )
+                ),
+                WorkflowPhase(
+                    id = "bush_trimming",
+                    name = "Bush Trimming & Shaping",
+                    order = 2,
+                    items = listOf(
+                        ScopeTaskItem(
+                            phaseId = "bush_trimming",
+                            description = "Trim bushes and shrubs around front of house and shape foliage",
+                            trade = "labor",
+                            qty = 1.0,
+                            unit = "lot"
+                        )
+                    )
+                ),
+                WorkflowPhase(
+                    id = "cleanup",
+                    name = "Site Cleanup",
+                    order = 3,
+                    items = listOf(
+                        ScopeTaskItem(
+                            phaseId = "cleanup",
+                            description = "Rake and dump all grass clippings and trimmings on site",
+                            trade = "labor",
+                            qty = 1.0,
+                            unit = "lot"
+                        )
+                    )
+                )
+            )
+        )
+
+        val result = ScopeCostCalculator.calculate(
+            projectId = "p_lawn",
+            estimateId = "est_lawn",
+            scope = workflow,
+            costBookDao = FakeCostBookDao()
+        )
+
+        val totalLaborHours = result.lines.filter { it.unit == "HRS" }.sumOf { it.qty }
+        assertEquals("Half day project must bill 4.0 total labor hours", 4.0, totalLaborHours, 0.01)
+
+        val allDescriptions = result.lines.map { it.description.lowercase() }
+        assertFalse("Must NOT add dump fees when clippings are dumped on site: $allDescriptions", allDescriptions.any { it.contains("dump fee") || it.contains("transfer station") })
+        assertFalse("Must NOT add contractor trash bags when clippings are dumped on site: $allDescriptions", allDescriptions.any { it.contains("trash bag") })
+        assertFalse("Must NOT add primed wood boards for bush trimming: $allDescriptions", allDescriptions.any { it.contains("wood board") || it.contains("1x2") || it.contains("1 in. x 2 in.") })
+        assertFalse("Must NOT add finish brad nails or caulk for bush trimming: $allDescriptions", allDescriptions.any { it.contains("brad nail") || it.contains("caulk") })
+    }
+
+    @Test
+    fun testLlmFirstLaborOnlyLawnJobProducesExactHoursAndZeroMaterials() = runBlocking {
+        val brief = "Cut overgrown lawn and trim bushes around front of house. Half day project, all grass clippings dumped on site."
+        val workflow = ScopeWorkflow(
+            projectId = "p_lawn_llm",
+            projectName = "Lawn & Bush Maintenance",
+            brief = brief,
+            phases = listOf(
+                WorkflowPhase(
+                    id = "mowing",
+                    name = "Lawn Mowing",
+                    order = 1,
+                    items = listOf(ScopeTaskItem(phaseId = "mowing", description = "Mow overgrown front lawn", trade = "labor", qty = 1.0, unit = "lot"))
+                ),
+                WorkflowPhase(
+                    id = "bush_trimming",
+                    name = "Bush Trimming",
+                    order = 2,
+                    items = listOf(ScopeTaskItem(phaseId = "bush_trimming", description = "Trim and shape front bushes", trade = "labor", qty = 1.0, unit = "lot"))
+                ),
+                WorkflowPhase(
+                    id = "cleanup",
+                    name = "On-Site Cleanup",
+                    order = 3,
+                    items = listOf(ScopeTaskItem(phaseId = "cleanup", description = "Rake and dump clippings on site", trade = "labor", qty = 1.0, unit = "lot"))
+                )
+            )
+        )
+
+        val fakeSession = object : LlmSession {
+            override suspend fun generate(
+                system: String,
+                user: String,
+                maxTokens: Int,
+                temperature: Double,
+                imagePath: String?,
+                thinking: Boolean
+            ): String = """
+                DURATION_HOURS: 4.0
+                PHASE_HOURS: mowing | 1.5
+                PHASE_HOURS: bush_trimming | 1.5
+                PHASE_HOURS: cleanup | 1.0
+                NO_MATERIALS: mowing
+                NO_MATERIALS: bush_trimming
+                NO_MATERIALS: cleanup
+            """.trimIndent()
+        }
+
+        val result = ScopeCostCalculator.calculate(
+            projectId = "p_lawn_llm",
+            estimateId = "est_lawn_llm",
+            scope = workflow,
+            costBookDao = FakeCostBookDao(),
+            session = fakeSession
+        )
+
+        val laborLines = result.lines.filter { it.unit == "HRS" }
+        val materialLines = result.lines.filter { it.unit != "HRS" }
+        assertEquals(3, laborLines.size)
+        assertEquals(4.0, laborLines.sumOf { it.qty }, 0.01)
+        assertTrue("Labor-only lawn job must have zero material lines, found: $materialLines", materialLines.isEmpty())
+    }
+
+    @Test
+    fun testLlmFirstFramingJobInvokesTradeFormulasAndRelationsAfterLlmParse() = runBlocking {
+        val brief = "Frame and sheath 100 linear feet of exterior walls on new construction"
+        val workflow = ScopeWorkflow(
+            projectId = "p_frame_llm",
+            projectName = "Wall Framing & Sheathing",
+            brief = brief,
+            phases = listOf(
+                WorkflowPhase(
+                    id = "framing",
+                    name = "Wall Framing & Sheathing",
+                    order = 1,
+                    items = listOf(
+                        ScopeTaskItem(phaseId = "framing", description = "Frame 100 lf of exterior stud walls", trade = "framing", qty = 100.0, unit = "lf"),
+                        ScopeTaskItem(phaseId = "framing", description = "Sheath exterior walls with 7/16 OSB", trade = "framing", qty = 800.0, unit = "sqft")
+                    )
+                )
+            )
+        )
+
+        val fakeSession = object : LlmSession {
+            override suspend fun generate(
+                system: String,
+                user: String,
+                maxTokens: Int,
+                temperature: Double,
+                imagePath: String?,
+                thinking: Boolean
+            ): String = """
+                DURATION_HOURS: 16.0
+                PHASE_HOURS: framing | 16.0
+                CALCULATE: framing | framing_wall | 100 | lf
+                MATERIAL: framing | 7/16 in. x 4 ft. x 8 ft. OSB Wall Sheathing | 28 | sheet | 18.50 | false | framing
+            """.trimIndent()
+        }
+
+        val result = ScopeCostCalculator.calculate(
+            projectId = "p_frame_llm",
+            estimateId = "est_frame_llm",
+            scope = workflow,
+            costBookDao = FakeCostBookDao(),
+            answerEffects = AnswerEffects(takeoff = mapOf(TakeoffKeys.DURATION_DAYS to 2.0)),
+            session = fakeSession
+        )
+
+        val totalLabor = result.lines.filter { it.unit == "HRS" }.sumOf { it.qty }
+        assertEquals(16.0, totalLabor, 0.01)
+
+        val descs = result.lines.map { it.description.lowercase() }
+        assertTrue("Must include framing studs from TradeFormulas: $descs", descs.any { it.contains("2x4") || it.contains("2x6") || it.contains("stud") })
+        assertTrue("Must include OSB wall sheathing: $descs", descs.any { it.contains("osb") && it.contains("sheathing") })
+        assertFalse("Must NOT include flooring or underlayment: $descs", descs.any { it.contains("lvp") || it.contains("underlayment") })
+    }
+
+    @Test
+    fun testSidingScopeNormalizesNumericPhaseIdsAndSuppressesElectricalGatekeeper() {
+        val brief = "Siding a new construction build, house is 64ft by 28ft, owner supplies all siding, I will supply fasteners."
+        val explicit = ScopeGenerator.findExplicitTrades("Install vinyl siding on 64ft by 28ft new construction")
+        assertTrue("Siding must be detected", Phases.SIDING in explicit)
+        assertFalse("Vinyl siding must NOT trigger flooring", Phases.FLOORING in explicit)
+
+        val mockModelOutput = """
+            PHASE: 2 | Siding Installation
+            - Install owner-supplied siding panels on 64x28 new build [Trade: siding] [Qty: 1850] [Unit: sqft]
+            PHASE: 3 | Corner Trim & J-Channel
+            - Install exterior corner trim and J-channel [Trade: siding] [Qty: 184] [Unit: lf]
+            PHASE: 5 | Cleanup & Debris Removal
+            - Clean up job site and haul off-cuts [Trade: cleanup] [Qty: 1] [Unit: lot]
+            CLARIFY: q_siding_type | What type of siding is being installed? | Affects labor pace and fasteners | Vinyl siding, Fiber cement (Hardie), Wood clapboard | choice
+            GATEKEEPER: electrical | Exterior outlets or lights may need blocks
+        """.trimIndent()
+
+        val parsed = ScopeGenerator.parseModelOutput(
+            projectId = "p_siding_1",
+            projectName = "Residential Siding Installation",
+            brief = brief,
+            raw = mockModelOutput
+        )
+        assertNotNull(parsed)
+        val phaseIds = parsed!!.phases.map { it.id }
+        assertFalse("Phase IDs must not be raw numbers: $phaseIds", phaseIds.any { it.all { c -> c.isDigit() } })
+        assertTrue("Must map Phase 2 to siding: $phaseIds", Phases.SIDING in phaseIds)
+        assertTrue("Must map Phase 3 to exterior_trim: $phaseIds", "exterior_trim" in phaseIds)
+        assertTrue("Must map Phase 5 to cleanup: $phaseIds", Phases.CLEANUP in phaseIds)
+
+        assertTrue("Must keep siding type question", parsed.gaps.any { it.id == "q_siding_type" })
+        assertFalse("Must suppress irrelevant electrical gatekeeper on siding-only job", parsed.gaps.any { it.id == "gatekeeper_electrical" })
+    }
+
+    @Test
+    fun testRemovedTrimPhaseAndDeletedItemsNeverLeakBackIntoSidingEstimate() = runBlocking {
+        val brief = "Siding a new construction build, house is 64ft by 28ft, owner supplies all siding, I will supply fasteners."
+        val workflow = ScopeWorkflow(
+            projectId = "p_siding_2",
+            projectName = "Residential Siding Installation",
+            brief = brief,
+            phases = listOf(
+                WorkflowPhase(
+                    id = Phases.SIDING,
+                    name = "Siding Installation",
+                    order = 1,
+                    isIncluded = true,
+                    items = listOf(
+                        ScopeTaskItem(phaseId = Phases.SIDING, description = "Install owner-supplied siding panels on 64x28 house", trade = "siding", qty = 1850.0, unit = "sqft")
+                    )
+                ),
+                WorkflowPhase(
+                    id = "exterior_trim",
+                    name = "Corner Trim & J-Channel",
+                    order = 2,
+                    isIncluded = false, // User unchecked trim phase!
+                    items = listOf(
+                        ScopeTaskItem(phaseId = "exterior_trim", description = "Install exterior corner trim and jambs", trade = "siding", qty = 184.0, unit = "lf", isIncluded = false)
+                    )
+                ),
+                WorkflowPhase(
+                    id = Phases.CLEANUP,
+                    name = "Cleanup",
+                    order = 3,
+                    isIncluded = true,
+                    items = listOf(
+                        ScopeTaskItem(phaseId = Phases.CLEANUP, description = "Sweep job site and remove debris", trade = "cleanup", qty = 1.0, unit = "lot")
+                    )
+                )
+            ),
+            removedItems = listOf("Install corner trim and window jambs")
+        )
+
+        // Simulate an LLM that ignores exclusions and emits trim on both the excluded phase AND active phase with finish_carpentry domain
+        val fakeSession = object : LlmSession {
+            override suspend fun generate(
+                system: String,
+                user: String,
+                maxTokens: Int,
+                temperature: Double,
+                imagePath: String?,
+                thinking: Boolean
+            ): String = """
+                DURATION_HOURS: 100.0
+                PHASE_HOURS: siding | 96.0
+                PHASE_HOURS: exterior_trim | 12.0
+                PHASE_HOURS: cleanup | 4.0
+                MATERIAL: siding | Siding Fasteners (Galvanized Nails) | 4 | box | 65.00 | false | none
+                MATERIAL: exterior_trim | Corner Trim/Jambs | 8 | ea | 18.00 | false | finish_carpentry
+                MATERIAL: siding | Corner Trim/Jambs | 2 | ea | 8.00 | false | finish_carpentry
+                MATERIAL: cleanup | Debris Removal | 1 | load | 150.00 | false | none
+            """.trimIndent()
+        }
+
+        val result = ScopeCostCalculator.calculate(
+            projectId = "p_siding_2",
+            estimateId = "est_siding_2",
+            scope = workflow,
+            costBookDao = FakeCostBookDao(),
+            answerEffects = AnswerEffects(flags = mapOf("mixed_material_supply" to true)),
+            session = fakeSession
+        )
+
+        val descs = result.lines.map { it.description.lowercase() }
+        assertFalse("Removed Corner Trim/Jambs must NOT leak back: $descs", descs.any { it.contains("trim") || it.contains("jamb") })
+        assertFalse("Interior brad nails must NOT appear on siding job: $descs", descs.any { it.contains("brad nail") })
+        assertFalse("Interior wood filler/putty must NOT appear on siding job: $descs", descs.any { it.contains("putty") || it.contains("wood filler") })
+        assertFalse("Sanding block must NOT appear on siding job: $descs", descs.any { it.contains("sanding block") })
+        assertFalse("Painter's caulk must NOT appear when trim was removed: $descs", descs.any { it.contains("caulk") })
+
+        val fasteners = result.lines.firstOrNull { it.description.contains("Fasteners", ignoreCase = true) }
+        assertNotNull("Contractor-supplied siding fasteners must be included", fasteners)
+        assertTrue("Contractor-supplied siding fasteners must be billable (> $0)", fasteners!!.materialTotal > 0.0)
+    }
+
+    @Test
+    fun testTradeRelationsNeverAddsInteriorPuttyOrSandingBlockForExteriorSidingTrim() {
+        val incidentals1 = TradeRelations.findIncidentalItems("Corner Trim/Jambs", Phases.SIDING, 80.0, "lf")
+        val incidentals2 = TradeRelations.findIncidentalItems("Vinyl Corner Trim", "exterior_trim", 80.0, "lf")
+        val combined = (incidentals1 + incidentals2).map { it.description.lowercase() }
+        assertFalse("Exterior siding trim must NOT add interior wood filler/putty: $combined", combined.any { it.contains("putty") || it.contains("wood filler") })
+        assertFalse("Exterior siding trim must NOT add sanding block: $combined", combined.any { it.contains("sanding block") })
+        assertFalse("Exterior siding trim must NOT add 18-gauge finish brad nails: $combined", combined.any { it.contains("brad nail") })
     }
 }

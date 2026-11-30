@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
@@ -24,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dmgallery.campfire.estimator.*
@@ -41,6 +43,8 @@ import com.dmgallery.campfire.estimator.EstimateMath.PresentedPhase
 @Composable
 fun EstimateReviewScreen(
     projectName: String,
+    initialClientName: String = "",
+    initialClientAddress: String = "",
     lines: List<EstimateLineEntity>,
     fees: List<EstimateFeeEntity>,
     displayMode: String,
@@ -58,8 +62,9 @@ fun EstimateReviewScreen(
     onRenamePhase: (oldPhase: String, newName: String) -> Unit = { _, _ -> },
     onDeletePhase: (phase: String) -> Unit = {},
     onAddPhase: (phaseName: String) -> Unit = {},
-    onExportPdf: () -> Unit = {},
-    onSave: () -> Unit,
+    onExportPdf: (clientPhone: String) -> Unit = {},
+    onApproveQuote: (clientName: String, clientPhone: String, clientAddress: String) -> Unit = { _, _, _ -> },
+    onSave: () -> Unit = {},
     onDiscard: () -> Unit
 ) {
     val presentation = remember(lines.toList(), fees.toList(), displayMode, hideMarkup) {
@@ -75,6 +80,10 @@ fun EstimateReviewScreen(
     var renamingPhaseTarget by remember { mutableStateOf<PresentedPhase?>(null) }
     var addingNewPhase by remember { mutableStateOf(false) }
     var activeAiSuggestion by remember { mutableStateOf<String?>(null) }
+    var showApproveDialog by remember { mutableStateOf(false) }
+    var clientName by remember(initialClientName) { mutableStateOf(initialClientName) }
+    var clientPhone by remember { mutableStateOf("") }
+    var clientAddress by remember(initialClientAddress) { mutableStateOf(initialClientAddress) }
 
     // Collapsed state tracking for sections
     var collapsedSections by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -93,7 +102,7 @@ fun EstimateReviewScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = onExportPdf) {
+                    IconButton(onClick = { onExportPdf(clientPhone) }) {
                         Icon(Icons.Default.Share, contentDescription = "Export Printable PDF")
                     }
                 }
@@ -104,6 +113,8 @@ fun EstimateReviewScreen(
                 Column(
                     Modifier
                         .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .imePadding()
                         .padding(horizontal = 20.dp, vertical = 14.dp)
                 ) {
                     Row(
@@ -150,7 +161,7 @@ fun EstimateReviewScreen(
                             Text("DISCARD")
                         }
                         OutlinedButton(
-                            onClick = onExportPdf,
+                            onClick = { onExportPdf(clientPhone) },
                             modifier = Modifier.weight(1.1f),
                             shape = RoundedCornerShape(24.dp)
                         ) {
@@ -159,13 +170,13 @@ fun EstimateReviewScreen(
                             Text("PRINT / PDF")
                         }
                         Button(
-                            onClick = onSave,
+                            onClick = { showApproveDialog = true },
                             modifier = Modifier
                                 .weight(1.6f)
                                 .height(48.dp),
                             shape = RoundedCornerShape(24.dp)
                         ) {
-                            Text("Save Estimate", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text("Approve Quote", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         }
                     }
                 }
@@ -175,7 +186,8 @@ fun EstimateReviewScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
+                .padding(padding)
+                .imePadding(),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
@@ -483,6 +495,65 @@ fun EstimateReviewScreen(
             }
         )
     }
+
+    if (showApproveDialog) {
+        AlertDialog(
+            onDismissRequest = { showApproveDialog = false },
+            title = {
+                Text("Approve Quote & File Project", fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        "Enter the client details to finalize this quote and file it into an active project.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = clientName,
+                        onValueChange = { clientName = it },
+                        label = { Text("Client Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = clientPhone,
+                        onValueChange = { clientPhone = it },
+                        label = { Text("Phone Number") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = clientAddress,
+                        onValueChange = { clientAddress = it },
+                        label = { Text("Job / Client Address") },
+                        singleLine = false,
+                        maxLines = 2,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showApproveDialog = false
+                        onApproveQuote(clientName.trim(), clientPhone.trim(), clientAddress.trim())
+                    }
+                ) {
+                    Text("APPROVE & FILE")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showApproveDialog = false }) {
+                    Text("CANCEL")
+                }
+            }
+        )
+    }
 }
 
 /**
@@ -576,14 +647,15 @@ private fun PhaseSectionCard(
 
                                 Column(Modifier.weight(1f)) {
                                     Text(
-                                        line.description,
+                                        LineNamer.clean(line.description),
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.SemiBold
                                     )
-                                    val subText = if (isLabor) {
-                                        "${trim(line.qty)} ${line.unit} × ${Money.fmt(line.laborUnitCost)}"
-                                    } else {
-                                        "${trim(line.qty)} ${line.unit} × ${Money.fmt(line.materialUnitCost)}" +
+                                    val subText = when {
+                                        line.owned -> "${trim(line.qty)} ${line.unit} · Owned (excluded from total)"
+                                        line.excludeFromTotal -> "${trim(line.qty)} ${line.unit} · Excluded from total"
+                                        isLabor -> "${trim(line.qty)} ${line.unit} × ${Money.fmt(line.laborUnitCost)}"
+                                        else -> "${trim(line.qty)} ${line.unit} × ${Money.fmt(line.materialUnitCost)}" +
                                             if (line.laborTotal > 0) " + ${Money.fmt(line.laborTotal)} labour" else ""
                                     }
                                     Text(
@@ -593,7 +665,17 @@ private fun PhaseSectionCard(
                                     )
                                 }
 
-                                if (line.confidence < 0.6) {
+                                val needsPrice = !isLabor && !line.owned && !line.excludeFromTotal &&
+                                    line.materialUnitCost <= 0.0 && !line.description.contains("client supplied", ignoreCase = true)
+                                if (needsPrice) {
+                                    Text(
+                                        "⚠ Price needed",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.padding(end = 4.dp)
+                                    )
+                                } else if (line.confidence < 0.6) {
                                     Text(
                                         "check price",
                                         style = MaterialTheme.typography.labelSmall,
@@ -671,42 +753,6 @@ private fun PhaseSectionCard(
                         Text("Materials: ${Money.fmt(phase.materials)}", style = MaterialTheme.typography.labelSmall)
                         Text("Labor: ${Money.fmt(phase.labor)}", style = MaterialTheme.typography.labelSmall)
                         Text("Total: ${Money.fmt(phase.materials + phase.labor)}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                    }
-                }
-
-                // ── AI Suggestions chips (SimplyWise feature) ────────────────
-                Spacer(Modifier.height(8.dp))
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.2f))
-                ) {
-                    Column(Modifier.padding(10.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("✨", fontSize = 14.sp)
-                            Spacer(Modifier.width(4.dp))
-                            Text("AI Suggestions", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            listOf("💡 cheaper lumber ?", "✕ gravel base ?", "🧰 galvanized fasteners ?").forEach { chipText ->
-                                Surface(
-                                    modifier = Modifier.clickable { onAiSuggestion(chipText) },
-                                    shape = RoundedCornerShape(14.dp),
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                    color = MaterialTheme.colorScheme.surface
-                                ) {
-                                    Text(
-                                        chipText,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                    )
-                                }
-                            }
-                        }
                     }
                 }
             }

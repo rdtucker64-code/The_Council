@@ -25,21 +25,45 @@ data class TaskDef(
 
 object TaskLibrary {
 
-    fun rateForTrade(trade: String, effects: AnswerEffects = AnswerEffects()): Double {
-        effects.takeoff[TakeoffKeys.LABOR_RATE]?.let { return it }
+    /** Maps any raw trade/phase label to its canonical rate bucket using consistent substring rules. */
+    fun canonicalTradeKey(trade: String): String {
         val t = trade.lowercase()
         return when {
-            t.contains("mechanic") || t.contains("auto") -> EstimatorDefaults.RATE_MECHANIC
-            t.contains("electric") -> EstimatorDefaults.RATE_ELECTRICIAN
-            t.contains("plumb") -> EstimatorDefaults.RATE_PLUMBER
-            t.contains("roof") -> EstimatorDefaults.RATE_ROOFER
-            t.contains("tile") -> EstimatorDefaults.RATE_TILE
-            t.contains("hvac") -> EstimatorDefaults.RATE_HVAC
-            t.contains("drywall") -> EstimatorDefaults.RATE_DRYWALL
-            t.contains("paint") || t.contains("finish") || t.contains("stain") -> EstimatorDefaults.RATE_PAINTER
-            t.contains("labor") || t.contains("haul") || t.contains("dump") || t.contains("demo") || t.contains("clean") -> EstimatorDefaults.RATE_LABORER
+            t.contains("mechanic") || t.contains("auto") -> "mechanic"
+            t.contains("electric") -> "electrician"
+            t.contains("plumb") -> "plumber"
+            t.contains("roof") -> "roofer"
+            t.contains("tile") -> "tile"
+            t.contains("hvac") -> "hvac"
+            t.contains("drywall") -> "drywall"
             t.contains("carpent") || t.contains("fram") || t.contains("wood") || t.contains("floor") ||
-                t.contains("cabinet") || t.contains("trim") || t.contains("log") || t.contains("fixture") -> EstimatorDefaults.RATE_CARPENTER
+                t.contains("cabinet") || t.contains("trim") || t.contains("baseboard") ||
+                t.contains("siding") || t.contains("log") || t.contains("fixture") -> "carpenter"
+            t.contains("paint") || t.contains("finish") || t.contains("stain") -> "painter"
+            t.contains("labor") || t.contains("haul") || t.contains("dump") || t.contains("demo") || t.contains("clean") -> "laborer"
+            else -> "carpenter"
+        }
+    }
+
+    fun tradeRateKey(trade: String): String = "${TakeoffKeys.LABOR_RATE}.${canonicalTradeKey(trade)}"
+
+    fun rateForTrade(trade: String, effects: AnswerEffects = AnswerEffects()): Double {
+        val canonical = canonicalTradeKey(trade)
+        // 1. Per-trade override wins first (if > 0)
+        effects.takeoff["${TakeoffKeys.LABOR_RATE}.$canonical"]?.takeIf { it > 0.0 }?.let { return it }
+        // 2. Job-wide / profile default hourly rate override (if > 0)
+        effects.takeoff[TakeoffKeys.LABOR_RATE]?.takeIf { it > 0.0 }?.let { return it }
+        // 3. Built-in per-trade defaults
+        return when (canonical) {
+            "mechanic" -> EstimatorDefaults.RATE_MECHANIC
+            "electrician" -> EstimatorDefaults.RATE_ELECTRICIAN
+            "plumber" -> EstimatorDefaults.RATE_PLUMBER
+            "roofer" -> EstimatorDefaults.RATE_ROOFER
+            "tile" -> EstimatorDefaults.RATE_TILE
+            "hvac" -> EstimatorDefaults.RATE_HVAC
+            "drywall" -> EstimatorDefaults.RATE_DRYWALL
+            "painter" -> EstimatorDefaults.RATE_PAINTER
+            "laborer" -> EstimatorDefaults.RATE_LABORER
             else -> EstimatorDefaults.RATE_CARPENTER
         }
     }

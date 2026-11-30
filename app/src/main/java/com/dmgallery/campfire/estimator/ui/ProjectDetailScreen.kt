@@ -525,7 +525,7 @@ private fun EstimateDetailLineRow(line: EstimateLineEntity) {
     ) {
         Column(Modifier.weight(1f)) {
             Text(
-                line.description,
+                LineNamer.clean(line.description),
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold
             )

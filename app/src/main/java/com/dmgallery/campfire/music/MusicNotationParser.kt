@@ -82,13 +82,35 @@ object MusicNotationParser {
 
         var trackSwing = 0f
         var trackStyle = ""
+        var mixLead = 0.52f
+        var mixHarm = 0.48f
+        var mixBass = 0.42f
+        var mixDrums = 0.48f
+
         val headerComments = mmlCode.split("\n", ";")
             .map { it.trim() }
-            .filter { it.startsWith("//") }
         for (hc in headerComments) {
-            val text = hc.removePrefix("//").trim()
-            if (text.isNotBlank() && trackStyle.isEmpty()) {
-                trackStyle = text.split(" ").first().lowercase(Locale.ROOT)
+            if (hc.startsWith("//")) {
+                val text = hc.removePrefix("//").trim()
+                if (text.isNotBlank() && trackStyle.isEmpty()) {
+                    trackStyle = text.split(" ").first().lowercase(Locale.ROOT)
+                }
+            } else if (hc.startsWith("#mix", ignoreCase = true)) {
+                val parts = hc.substring(4).trim().split(Regex("\\s+"))
+                for (part in parts) {
+                    val kv = part.split("=")
+                    if (kv.size == 2) {
+                        val v = kv[1].toFloatOrNull()
+                        if (v != null) {
+                            when (kv[0].lowercase(Locale.ROOT)) {
+                                "lead" -> mixLead = v
+                                "harm", "harmony" -> mixHarm = v
+                                "bass" -> mixBass = v
+                                "drums", "drum" -> mixDrums = v
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -139,6 +161,7 @@ object MusicNotationParser {
             var defaultLength = 4
             var tempo = globalBpm
             var volume = 0.8f
+            var detuneCents = 0.0
             var cursorMs = 0.0          // exact running time, so all channels stay aligned
             var cursorBeats = 0.0       // running position in 16th-note beats
             var pendingTie = false
@@ -179,6 +202,14 @@ object MusicNotationParser {
                         }
                         pos = np
                     }
+                    lc == 's' && pos + 1 < line.length && line[pos + 1].lowercaseChar() == 'w' -> {
+                        pos += 2
+                        val (num, np) = readNumber(line, pos)
+                        if (num != null && num in 0..75) {
+                            trackSwing = num / 100f
+                        }
+                        pos = np
+                    }
                     lc == 'o' -> {
                         pos++
                         val (num, np) = readNumber(line, pos)
@@ -201,6 +232,13 @@ object MusicNotationParser {
                         pos++
                         val (num, np) = readNumber(line, pos)
                         if (num != null && num in 1..8) gate = num / 8f
+                        pos = np
+                    }
+                    ch == '~' -> {
+                        pos++
+                        val neg = if (pos < line.length && line[pos] == '-') { pos++; -1.0 } else if (pos < line.length && line[pos] == '+') { pos++; 1.0 } else 1.0
+                        val (num, np) = readNumber(line, pos)
+                        if (num != null) detuneCents = neg * num.toDouble()
                         pos = np
                     }
                     ch == '@' -> {
@@ -378,7 +416,8 @@ object MusicNotationParser {
                                         instrument = instNum,
                                         filterCutoffHz = filterCutoff,
                                         lfoRateHz = lfoRate,
-                                        slideSemitones = slideSemi
+                                        slideSemitones = slideSemi,
+                                        detuneCents = detuneCents
                                     )
                                 )
                             }
@@ -472,7 +511,8 @@ object MusicNotationParser {
                                             instrument = instNum,
                                             filterCutoffHz = filterCutoff,
                                             lfoRateHz = lfoRate,
-                                            slideSemitones = slideSemi
+                                            slideSemitones = slideSemi,
+                                            detuneCents = detuneCents
                                         )
                                     )
                                 }
@@ -497,10 +537,10 @@ object MusicNotationParser {
                         notes = notes,
                         role = role,
                         volume = when (role) {
-                            ChannelRole.LEAD -> 0.52f
-                            ChannelRole.HARMONY -> 0.48f
-                            ChannelRole.BASS -> 0.42f
-                            ChannelRole.DRUMS -> 0.48f
+                            ChannelRole.LEAD -> mixLead
+                            ChannelRole.HARMONY -> mixHarm
+                            ChannelRole.BASS -> mixBass
+                            ChannelRole.DRUMS -> mixDrums
                         }
                     )
                 )

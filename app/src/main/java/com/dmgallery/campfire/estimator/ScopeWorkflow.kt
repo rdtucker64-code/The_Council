@@ -18,7 +18,8 @@ data class ScopeWorkflow(
     val projectName: String,
     val brief: String,
     val phases: List<WorkflowPhase>,
-    val gaps: List<Question> = emptyList()
+    val gaps: List<Question> = emptyList(),
+    val removedItems: List<String> = emptyList()
 ) {
     /** Total count of active/included tasks across all included phases. */
     val totalTaskCount: Int
@@ -66,6 +67,12 @@ data class ScopeWorkflow(
             phasesArray.put(phase.toJson())
         }
         root.put("phases", phasesArray)
+
+        if (removedItems.isNotEmpty()) {
+            val removedArr = JSONArray()
+            removedItems.forEach { removedArr.put(it) }
+            root.put("removedItems", removedArr)
+        }
         return root
     }
 
@@ -124,11 +131,21 @@ data class ScopeWorkflow(
                 }
             }
 
+            val removedList = mutableListOf<String>()
+            val removedArr = json.optJSONArray("removedItems")
+            if (removedArr != null) {
+                for (i in 0 until removedArr.length()) {
+                    val v = removedArr.optString(i, "")
+                    if (v.isNotBlank()) removedList.add(v)
+                }
+            }
+
             return ScopeWorkflow(
                 projectId = projectId,
                 projectName = projectName,
                 brief = brief,
-                phases = phasesList
+                phases = phasesList,
+                removedItems = removedList
             )
         }
     }
@@ -184,6 +201,12 @@ data class WorkflowPhase(
     }
 }
 
+object QtySource {
+    const val MEASURED = "measured"
+    const val UNKNOWN = "unknown"
+    const val DEFAULT = "default"
+}
+
 /**
  * A bulletized, actionable task within a workflow phase.
  */
@@ -195,7 +218,9 @@ data class ScopeTaskItem(
     val qty: Double = 1.0,
     val unit: String = "lot",
     val notes: String = "",
-    val isIncluded: Boolean = true
+    val isIncluded: Boolean = true,
+    val qtyKnown: Boolean = true,
+    val qtySource: String = QtySource.MEASURED
 ) {
     fun toJson(): JSONObject {
         val o = JSONObject()
@@ -207,6 +232,8 @@ data class ScopeTaskItem(
         o.put("unit", unit)
         o.put("notes", notes)
         o.put("isIncluded", isIncluded)
+        o.put("qtyKnown", qtyKnown)
+        o.put("qtySource", qtySource)
         return o
     }
 
@@ -220,7 +247,9 @@ data class ScopeTaskItem(
                 qty = o.optDouble("qty", 1.0),
                 unit = o.optString("unit", "lot"),
                 notes = o.optString("notes", ""),
-                isIncluded = o.optBoolean("isIncluded", true)
+                isIncluded = o.optBoolean("isIncluded", true),
+                qtyKnown = o.optBoolean("qtyKnown", true),
+                qtySource = o.optString("qtySource", QtySource.MEASURED)
             )
         }
     }

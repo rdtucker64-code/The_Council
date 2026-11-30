@@ -113,7 +113,19 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     val themes = rawTokens.map { it.trim() }.filter { it.isNotBlank() }
                     for (t in themes) {
-                        val normalized = if (t.startsWith("mate", ignoreCase = true)) "Checkmate" else t.replaceFirstChar { c -> c.titlecase() }
+                        val normalized = when {
+                            t.contains("fork", ignoreCase = true) -> "Fork"
+                            t.contains("pin", ignoreCase = true) -> "Pin"
+                            t.contains("skewer", ignoreCase = true) -> "Skewer"
+                            t.contains("discovered", ignoreCase = true) -> "Discovered Attack"
+                            t.contains("sacrifice", ignoreCase = true) -> "Sacrifice"
+                            t.contains("advancedPawn", ignoreCase = true) || t.contains("promotion", ignoreCase = true) -> "Advanced Pawn"
+                            t.contains("mate", ignoreCase = true) -> "Checkmate"
+                            t.contains("deflection", ignoreCase = true) || t.contains("attraction", ignoreCase = true) -> "Deflection"
+                            t.contains("hanging", ignoreCase = true) -> "Hanging Piece"
+                            t.contains("endgame", ignoreCase = true) -> "Endgame"
+                            else -> t.replaceFirstChar { c -> c.titlecase() }
+                        }
                         val current = themeMap.getOrDefault(normalized, Pair(0, 0))
                         themeMap[normalized] = Pair(current.first + 1, current.second + (if (att.passed) 1 else 0))
                     }
@@ -142,6 +154,10 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
     var activeTab by mutableIntStateOf(0) // 0: Hub/Dashboard, 1: Play Board, 2: Review/Import, 3: Tactics, 4: Openings
 
     // Match Setup State
+    var selectedVariant by mutableStateOf(ChessVariant.STANDARD)
+    var selectedBreachAnomalies by mutableStateOf(
+        setOf(ScpAnomalyType.SCP_173, ScpAnomalyType.SCP_096, ScpAnomalyType.SCP_049)
+    )
     var opponentType by mutableStateOf(OpponentType.MAIA)
     var selectedMaiaPresetId by mutableStateOf("maia_1100")
     var stockfishElo by mutableIntStateOf(1000) // 400..3000
@@ -152,6 +168,15 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
     var showLiveEvalBar by mutableStateOf(true)
     var showCasualPlayOptions by mutableStateOf(false)
     var currentHintUci by mutableStateOf<String?>(null)
+        private set
+
+    // Variant & SCP State
+    var scpState by mutableStateOf<ScpBoardState?>(null)
+        private set
+    private var scpHistory: List<ScpBoardState?> = emptyList()
+    var lastExplodedSquares by mutableStateOf<Set<Square>>(emptySet())
+        private set
+    var lastExplosionCenter by mutableStateOf<Square?>(null)
         private set
 
     // Board & Game State
@@ -241,7 +266,7 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
 
     var bundledLoadProgress by mutableIntStateOf(0)
         private set
-    var bundledLoadTarget by mutableIntStateOf(15000)
+    var bundledLoadTarget by mutableIntStateOf(100000)
         private set
     @Volatile
     private var isLoadingBundledPuzzles = false
@@ -270,7 +295,7 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
                 chessDao.deleteUnsolvedLegacyBlunderPuzzles()
 
                 val lichessCount = chessDao.getLichessPuzzleCount()
-                if (lichessCount < 1000 || forceReload) {
+                if (lichessCount < 90000 || forceReload) {
                     val app = context.applicationContext as Application
                     val res = app.resources
                     val rawId = res.getIdentifier("lichess_100k", "raw", app.packageName)
@@ -280,7 +305,7 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
                     if (rawId != 0) {
                         try {
                             withContext(Dispatchers.Main) {
-                                bundledLoadTarget = 15000
+                                bundledLoadTarget = 100000
                                 bundledLoadProgress = 1
                             }
                             res.openRawResource(rawId).use { inputStream ->
@@ -361,7 +386,9 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         opponent: OpponentType = opponentType,
         maiaPresetId: String = selectedMaiaPresetId,
         sfElo: Int = stockfishElo,
-        hintsEnabled: Boolean = showCasualPlayOptions
+        hintsEnabled: Boolean = showCasualPlayOptions,
+        variant: ChessVariant = selectedVariant,
+        breachAnomalies: Set<ScpAnomalyType> = selectedBreachAnomalies
     ) {
         activeTab = 1
         activePuzzleState = null
@@ -369,6 +396,8 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         showCasualPlayOptions = hintsEnabled
         currentHintUci = null
         precalculatedHintUci = null
+        selectedVariant = variant
+        selectedBreachAnomalies = breachAnomalies
         playerColorChoice = choice
         val assignedColor = when (choice) {
             PlayerColorChoice.WHITE -> ChessColor.WHITE
@@ -377,12 +406,19 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         }
         playerColor = assignedColor
         reviewPlayerColor = assignedColor
-        opponentType = opponent
+        // Antichess & Atomic don't support standard Maia weights; auto-switch to Fairy-Stockfish if Maia was chosen
+        val effectiveOpponent = if ((variant == ChessVariant.ANTICHESS || variant == ChessVariant.ATOMIC) && opponent == OpponentType.MAIA) {
+            OpponentType.STOCKFISH
+        } else {
+            opponent
+        }
+        opponentType = effectiveOpponent
         selectedMaiaPresetId = maiaPresetId
         stockfishElo = sfElo
         isFlipped = (assignedColor == ChessColor.BLACK)
 
-        boardState = ChessRulesEngine.initialBoard()
+        val initBoard = ChessVariantRules.initialBoard(variant)
+        boardState = initBoard
         moveHistory = emptyList()
         currentPly = 0
         selectedSquare = null
@@ -392,14 +428,30 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         lastSavedGameId = null
         loadedGameEntity = null
         currentAnalysis = null
+        lastExplodedSquares = emptySet()
+        lastExplosionCenter = null
         clearCoachMessage()
 
-        val opponentName = when (opponent) {
-            OpponentType.PASS_AND_PLAY -> "Pass & Play"
-            OpponentType.MAIA -> MaiaPresets.get(maiaPresetId).displayName
-            OpponentType.STOCKFISH -> if (sfElo <= 1000) "Stockfish $sfElo Elo" else "Stockfish Lvl ${(sfElo - 1000) / 100 + 1}"
+        if (variant.isScp) {
+            val activeAnomalies = if (variant == ChessVariant.SCP_BREACH) {
+                breachAnomalies.ifEmpty { variant.defaultScpAnomalies }
+            } else {
+                variant.defaultScpAnomalies
+            }
+            val initScp = ScpChessEngine.createInitialState(activeAnomalies, initBoard)
+            scpState = initScp
+            scpHistory = listOf(initScp)
+        } else {
+            scpState = null
+            scpHistory = emptyList()
         }
-        currentGameTitle = "Vs $opponentName"
+
+        val opponentName = getOpponentName()
+        currentGameTitle = if (variant == ChessVariant.STANDARD) {
+            "Vs $opponentName"
+        } else {
+            "${variant.emoji} ${variant.shortName} • $opponentName"
+        }
         updateStatus(boardState)
 
         triggerEngineMoveIfNeeded()
@@ -410,6 +462,7 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         hintJob?.cancel()
         precalculatedHintUci = null
 
+        if (selectedVariant != ChessVariant.STANDARD) return
         if (!showCasualPlayOptions || isEngineThinking || isGameOver) return
         if (currentPly < moveHistory.size) return
 
@@ -461,6 +514,38 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         if (currentPly < moveHistory.size) return
 
         val currentBoard = boardState
+        if (selectedVariant != ChessVariant.STANDARD) {
+            statusMessage = "Finding variant hint..."
+            val context = getApplication<Application>()
+            val variant = selectedVariant
+            val currentScp = scpState
+            val movesUci = moveHistory.map { it.move.uci }
+            val startFen = if (moveHistory.isNotEmpty()) moveHistory.first().fenBefore else ChessRulesEngine.toFen(currentBoard)
+            viewModelScope.launch(Dispatchers.IO) {
+                val hintMove = ChessVariantAi.chooseBestMove(
+                    context = context,
+                    board = currentBoard,
+                    variant = variant,
+                    scpState = currentScp,
+                    opponentType = OpponentType.STOCKFISH,
+                    maiaPresetId = selectedMaiaPresetId,
+                    stockfishElo = 1800,
+                    movesUci = movesUci,
+                    startFen = startFen
+                )
+                withContext(Dispatchers.Main) {
+                    if (hintMove != null) {
+                        currentHintUci = hintMove.uci
+                        val san = ChessVariantRules.moveToSan(currentBoard, hintMove, variant, currentScp)
+                        statusMessage = "Hint: Consider $san"
+                    } else {
+                        statusMessage = "Hint unavailable."
+                    }
+                }
+            }
+            return
+        }
+
         val availableHint = precalculatedHintUci
 
         if (availableHint != null) {
@@ -520,7 +605,11 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             } else {
-                val legals = ChessRulesEngine.generateLegalMoves(currentBoard)
+                val legals = if (activeTab == 3 && activePuzzleState != null || activeTab == 4 && activeOpeningState != null) {
+            ChessRulesEngine.generateLegalMoves(currentBoard)
+        } else {
+            ChessVariantRules.generateLegalMoves(currentBoard, selectedVariant, scpState)
+        }
                 val bestMove = legals.firstOrNull() ?: return
                 currentHintUci = bestMove.uci
                 val san = ChessRulesEngine.moveToSan(currentBoard, bestMove)
@@ -541,10 +630,18 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         currentPly = remainingMoves.size
 
         val newBoard = if (remainingMoves.isEmpty()) {
-            ChessRulesEngine.initialBoard()
+            ChessVariantRules.initialBoard(selectedVariant)
         } else {
             ChessRulesEngine.parseFen(remainingMoves.last().fenAfter)
         }
+
+        if (selectedVariant.isScp && scpHistory.isNotEmpty()) {
+            val trimmedScp = scpHistory.take(remainingMoves.size + 1)
+            scpHistory = trimmedScp
+            scpState = trimmedScp.lastOrNull()
+        }
+        lastExplodedSquares = emptySet()
+        lastExplosionCenter = null
 
         boardState = newBoard
         selectedSquare = null
@@ -598,7 +695,7 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
             val piece = currentBoard.pieceAt(square)
             if (piece != null && piece.color == currentBoard.sideToMove) {
                 selectedSquare = square
-                legalMovesForSelected = ChessRulesEngine.generateLegalMoves(currentBoard).filter { it.from == square }
+                legalMovesForSelected = ChessVariantRules.generateLegalMoves(currentBoard, selectedVariant, scpState).filter { it.from == square }
             }
         } else {
             if (sel == square) {
@@ -610,7 +707,7 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
             val friendlyPiece = currentBoard.pieceAt(square)?.takeIf { it.color == currentBoard.sideToMove }
             if (friendlyPiece != null) {
                 selectedSquare = square
-                legalMovesForSelected = ChessRulesEngine.generateLegalMoves(currentBoard).filter { it.from == square }
+                legalMovesForSelected = ChessVariantRules.generateLegalMoves(currentBoard, selectedVariant, scpState).filter { it.from == square }
                 return
             }
 
@@ -639,7 +736,11 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
             activeTab == 4 && activeOpeningState != null -> activeOpeningState!!.boardState
             else -> getBoardAtPly(currentPly)
         }
-        val legals = ChessRulesEngine.generateLegalMoves(currentBoard)
+        val legals = if (activeTab == 3 && activePuzzleState != null || activeTab == 4 && activeOpeningState != null) {
+            ChessRulesEngine.generateLegalMoves(currentBoard)
+        } else {
+            ChessVariantRules.generateLegalMoves(currentBoard, selectedVariant, scpState)
+        }
         val move = legals.firstOrNull { it.from == pair.first && it.to == pair.second && it.promotion == promotionType }
             ?: Move(pair.first, pair.second, promotion = promotionType)
 
@@ -663,11 +764,21 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
     private fun executeMove(move: Move) {
         // Always apply move to the latest position in moveHistory so stepping back mid-engine-turn never corrupts history
         val currentBoard = if (moveHistory.isEmpty()) boardState else ChessRulesEngine.parseFen(moveHistory.last().fenAfter)
-        val san = ChessRulesEngine.moveToSan(currentBoard, move)
+        val currentScp = if (selectedVariant.isScp) scpHistory.lastOrNull() ?: scpState else null
+        val san = ChessVariantRules.moveToSan(currentBoard, move, selectedVariant, currentScp)
         val fenBefore = ChessRulesEngine.toFen(currentBoard)
-        val nextBoard = ChessRulesEngine.applyMove(currentBoard, move)
-        val fenAfter = ChessRulesEngine.toFen(nextBoard)
+        val outcome = ChessVariantRules.applyMove(currentBoard, move, selectedVariant)
+        var nextBoard = outcome.nextBoard
 
+        var nextScp: ScpBoardState? = currentScp
+        if (selectedVariant.isScp && currentScp != null) {
+            val resolution = ScpChessEngine.resolveAfterMove(currentBoard, nextBoard, move, currentScp)
+            nextBoard = resolution.board
+            nextScp = resolution.scpState
+            scpHistory = scpHistory + nextScp
+        }
+
+        val fenAfter = ChessRulesEngine.toFen(nextBoard)
         val record = MoveRecord(move, san, fenBefore, fenAfter)
         val isReviewing = currentPly < moveHistory.size
         val newHistory = moveHistory + record
@@ -676,6 +787,11 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         if (!isReviewing) {
             currentPly = newHistory.size
             boardState = nextBoard
+            if (selectedVariant.isScp) {
+                scpState = nextScp
+            }
+            lastExplodedSquares = outcome.explodedSquares
+            lastExplosionCenter = outcome.explosionCenter
             selectedSquare = null
             legalMovesForSelected = emptyList()
             currentHintUci = null
@@ -703,11 +819,37 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
 
         isEngineThinking = true
         val context = getApplication<Application>()
+        val variant = selectedVariant
+        val currentScp = if (variant.isScp) scpHistory.lastOrNull() ?: scpState else null
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val movesUci = moveHistory.map { it.move.uci }
                 val startFen = if (moveHistory.isNotEmpty()) moveHistory.first().fenBefore else ChessRulesEngine.toFen(currentBoard)
+
+                if (variant != ChessVariant.STANDARD) {
+                    val chosenMove = ChessVariantAi.chooseBestMove(
+                        context = context,
+                        board = currentBoard,
+                        variant = variant,
+                        scpState = currentScp,
+                        opponentType = opponentType,
+                        maiaPresetId = selectedMaiaPresetId,
+                        stockfishElo = stockfishElo,
+                        movesUci = movesUci,
+                        startFen = startFen
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (chosenMove != null) {
+                            executeMove(chosenMove)
+                        } else {
+                            statusMessage = "Engine couldn't find a legal move."
+                        }
+                        isEngineThinking = false
+                    }
+                    return@launch
+                }
+
                 val currentFen = ChessRulesEngine.toFen(currentBoard)
                 var bestUciMove: String? = null
 
@@ -830,23 +972,20 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun checkEndGameAndAutoSave(board: BoardState) {
-        val isMate = ChessRulesEngine.isCheckmate(board)
-        val isStalemate = ChessRulesEngine.isStalemate(board)
+        val result = ChessVariantRules.evaluateGameResult(board, selectedVariant, scpState)
 
-        if (isMate || isStalemate) {
+        if (result.isGameOver) {
             isGameOver = true
+            statusMessage = result.reason
             val whiteName = if (playerColor == ChessColor.WHITE) "Player" else getOpponentName()
             val blackName = if (playerColor == ChessColor.BLACK) "Player" else getOpponentName()
-            val resultStr = when {
-                isMate -> if (board.sideToMove == ChessColor.WHITE) "0-1" else "1-0"
-                else -> "1/2-1/2"
-            }
+            val variantPrefix = if (selectedVariant == ChessVariant.STANDARD) "" else "[${selectedVariant.shortName}] "
 
             saveGameToDb(
-                title = "$whiteName vs $blackName",
+                title = "$variantPrefix$whiteName vs $blackName",
                 whitePlayer = whiteName,
                 blackPlayer = blackName,
-                result = resultStr
+                result = result.pgnResult
             )
         }
     }
@@ -870,7 +1009,14 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
     fun getOpponentName(): String = when (opponentType) {
         OpponentType.PASS_AND_PLAY -> "Pass & Play"
         OpponentType.MAIA -> MaiaPresets.get(selectedMaiaPresetId).displayName
-        OpponentType.STOCKFISH -> if (stockfishElo <= 1000) "Stockfish $stockfishElo Elo" else "Stockfish Lvl ${(stockfishElo - 1000) / 100 + 1}"
+        OpponentType.STOCKFISH -> {
+            val engineLabel = if (selectedVariant == ChessVariant.ANTICHESS || selectedVariant == ChessVariant.ATOMIC) {
+                "Fairy-Stockfish"
+            } else {
+                "Stockfish"
+            }
+            if (stockfishElo <= 1000) "$engineLabel $stockfishElo Elo" else "$engineLabel Lvl ${(stockfishElo - 1000) / 100 + 1}"
+        }
     }
 
     private fun saveGameToDb(title: String, whitePlayer: String, blackPlayer: String, result: String) {
@@ -902,8 +1048,9 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         loadedGameEntity = entity
         reviewPlayerColor = playerColor
 
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             chessDao.saveGame(entity)
+            ChessProfileSync.syncToKb(database, userPuzzleRating)
         }
     }
 
@@ -930,6 +1077,9 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
                     if (analysis != null) {
                         reviewPlayerColor = analysis.resolvedPlayerColor
                         isFlipped = (reviewPlayerColor == ChessColor.BLACK)
+                        viewModelScope.launch(Dispatchers.IO) {
+                            ChessProfileSync.syncToKb(database, userPuzzleRating)
+                        }
                     }
                     isAnalyzingGame = false
                 }
@@ -953,11 +1103,11 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         isCoachThinking = true
         coachExplanationText = ""
 
-        val prompt = ChessCoachPromptBuilder.buildCoachPrompt(plyAnalysis)
-
         coachJob = viewModelScope.launch(Dispatchers.IO) {
             var rawResponse = ""
             try {
+                val profile = ChessProfileAnalyzer.buildProfile(chessDao, userPuzzleRating)
+                val prompt = ChessCoachPromptBuilder.buildCoachPrompt(plyAnalysis, profile)
                 chatVm.askChessCoach(
                     systemPrompt = ChessCoachPromptBuilder.SYSTEM_PROMPT,
                     userPrompt = prompt,
@@ -1113,14 +1263,36 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
+        val themeQuery = when (puzzleThemeFilter) {
+            "ALL" -> "ALL"
+            "Fork" -> "fork"
+            "Pin" -> "pin"
+            "Skewer" -> "skewer"
+            "Discovered Attack" -> "discovered"
+            "Sacrifice" -> "sacrifice"
+            "Advanced Pawn" -> "advancedPawn"
+            "Checkmate" -> "mate"
+            "Deflection" -> "deflection"
+            "Hanging Piece" -> "hanging"
+            "Endgame" -> "endgame"
+            else -> puzzleThemeFilter.lowercase()
+        }
+
         viewModelScope.launch(Dispatchers.IO) {
-            val dbNext = chessDao.getNextTrainingPuzzle(targetRating, puzzleSourceFilter)
+            val dbNext = chessDao.getNextTrainingPuzzle(targetRating, themeQuery)
                 ?.takeIf { it.id != currentId }
             val fallback = if (dbNext == null) {
                 val allPuzzles = savedPuzzles.value
-                val matching = allPuzzles.filter { it.id != currentId && !it.solved && Math.abs(it.rating - targetRating) <= 250 }
+                val matching = allPuzzles.filter { p ->
+                    p.id != currentId && !p.solved &&
+                    (themeQuery == "ALL" || p.themes.contains(themeQuery, ignoreCase = true)) &&
+                    Math.abs(p.rating - targetRating) <= 300
+                }
                 matching.minByOrNull { Math.abs(it.rating - targetRating) }
-                    ?: allPuzzles.filter { it.id != currentId && !it.solved }.minByOrNull { Math.abs(it.rating - targetRating) }
+                    ?: allPuzzles.filter { p ->
+                        p.id != currentId && !p.solved &&
+                        (themeQuery == "ALL" || p.themes.contains(themeQuery, ignoreCase = true))
+                    }.minByOrNull { Math.abs(it.rating - targetRating) }
                     ?: allPuzzles.firstOrNull { it.id != currentId }
             } else dbNext
 
@@ -1252,6 +1424,7 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
                         timestamp = System.currentTimeMillis()
                     )
                 )
+                ChessProfileSync.syncToKb(database, userPuzzleRating)
             }
         }
     }
@@ -1437,8 +1610,9 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         legalMovesForSelected = emptyList()
 
         if (newState.isCompleted) {
-            viewModelScope.launch {
+            viewModelScope.launch(Dispatchers.IO) {
                 chessDao.saveOpening(newState.opening.copy(timesPracticed = newState.opening.timesPracticed + 1))
+                ChessProfileSync.syncToKb(database, userPuzzleRating)
             }
         }
     }
@@ -1601,6 +1775,9 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 val board = getBoardAtPly(clamped)
                 boardState = board
+                if (selectedVariant.isScp && clamped in scpHistory.indices) {
+                    scpState = scpHistory[clamped]
+                }
             }
         }
 
@@ -1627,11 +1804,24 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun updateStatus(board: BoardState) {
+        val result = ChessVariantRules.evaluateGameResult(board, selectedVariant, scpState)
+        if (result.isGameOver) {
+            statusMessage = result.reason
+            return
+        }
+        val sideName = board.sideToMove.name.lowercase().replaceFirstChar { it.uppercase() }
+        val inCheck = ChessVariantRules.isInCheck(board, board.sideToMove, selectedVariant)
+        val mandatoryCapture = selectedVariant == ChessVariant.ANTICHESS &&
+                ChessVariantRules.generateLegalMoves(board, ChessVariant.ANTICHESS).any {
+                    board.pieceAt(it.to) != null || it.isEnPassant
+                }
+        val latestScpEvent = if (selectedVariant.isScp) scpState?.lastEvents?.firstOrNull() else null
+
         statusMessage = when {
-            ChessRulesEngine.isCheckmate(board) -> "Checkmate! ${board.sideToMove.opposite.name.lowercase().replaceFirstChar { it.uppercase() }} wins!"
-            ChessRulesEngine.isStalemate(board) -> "Draw by Stalemate!"
-            ChessRulesEngine.isInCheck(board, board.sideToMove) -> "${board.sideToMove.name.lowercase().replaceFirstChar { it.uppercase() }} is in Check!"
-            else -> "${board.sideToMove.name.lowercase().replaceFirstChar { it.uppercase() }} to move"
+            inCheck -> "$sideName is in Check!"
+            mandatoryCapture -> "$sideName to move • Mandatory capture!"
+            latestScpEvent != null -> "$sideName to move • $latestScpEvent"
+            else -> "$sideName to move"
         }
     }
 

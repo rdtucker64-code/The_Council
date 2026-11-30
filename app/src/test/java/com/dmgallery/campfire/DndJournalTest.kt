@@ -92,13 +92,13 @@ class DndJournalTest {
     fun testAttitudeWording() {
         assertEquals("hostile", NoteFormat.attitudeLabel(-10))
         assertEquals("hostile", NoteFormat.attitudeLabel(-6))
-        assertEquals("wary", NoteFormat.attitudeLabel(-5))
-        assertEquals("wary", NoteFormat.attitudeLabel(-2))
-        assertEquals("neutral", NoteFormat.attitudeLabel(-1))
+        assertEquals("hostile", NoteFormat.attitudeLabel(-5))
+        assertEquals("hostile", NoteFormat.attitudeLabel(-2))
+        assertEquals("wary", NoteFormat.attitudeLabel(-1))
         assertEquals("neutral", NoteFormat.attitudeLabel(0))
-        assertEquals("neutral", NoteFormat.attitudeLabel(1))
+        assertEquals("friendly", NoteFormat.attitudeLabel(1))
         assertEquals("friendly", NoteFormat.attitudeLabel(2))
-        assertEquals("friendly", NoteFormat.attitudeLabel(5))
+        assertEquals("devoted", NoteFormat.attitudeLabel(5))
         assertEquals("devoted", NoteFormat.attitudeLabel(6))
         assertEquals("devoted", NoteFormat.attitudeLabel(10))
     }

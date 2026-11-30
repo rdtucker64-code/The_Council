@@ -14,6 +14,9 @@
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <queries>
@@ -24,10 +27,24 @@
             <action android:name="android.intent.action.SEND" />
             <data android:mimeType="text/plain" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.SENDTO" />
+            <data android:scheme="mailto" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SENDTO" />
+            <data android:scheme="smsto" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
         <package android:name="com.samsung.android.app.notes" />
+        <package android:name="com.google.android.gm" />
     </queries>
 
     <application
+        android:largeHeap="true"
+        android:name=".CampfireApplication"
         android:allowBackup="true"
         android:extractNativeLibs="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -40,6 +57,26 @@
         android:theme="@style/Theme.Campfire">
         <uses-native-library android:name="libvndksupport.so" android:required="false"/>
         <uses-native-library android:name="libOpenCL.so" android:required="false"/>
+
+        <!-- Digital Assistant / Side-Button Service -->
+        <service
+            android:name=".assistant.CampfireVoiceInteractionService"
+            android:label="Campfire Assistant"
+            android:permission="android.permission.BIND_VOICE_INTERACTION"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.voice_interaction"
+                android:resource="@xml/voice_interaction_service" />
+        </service>
+
+        <service
+            android:name=".assistant.CampfireVoiceInteractionSessionService"
+            android:permission="android.permission.BIND_VOICE_INTERACTION"
+            android:exported="true" />
+
         <service
             android:name=".ModelDownloadService"
             android:exported="false"
@@ -64,6 +101,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:label="@string/app_name"
+            android:launchMode="singleTop"
             android:theme="@style/Theme.Campfire"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
@@ -75,6 +113,9 @@
 
         <receiver
             android:name=".ReminderReceiver"
+            android:exported="false" />
+        <receiver
+            android:name=".nudge.NudgeActionReceiver"
             android:exported="false" />
         <receiver
             android:name=".BootReceiver"

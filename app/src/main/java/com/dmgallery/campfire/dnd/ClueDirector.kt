@@ -22,13 +22,13 @@ class ClueDirector(
         val curLocName = currentLocationName.trim().lowercase()
 
         if (cLoc == curLocId || cLoc == curLocName) return true
-        if (curLocName.isNotBlank() && (curLocName.contains(cLoc) || cLoc.contains(curLocName))) return true
+        // Strict room/location containment: never use loose substring matching on location names
+        // (e.g., "Red Rock" must NOT leak into "Red Rock Inn" or "Red Rock Square").
 
         for (i in presentNpcIds.indices) {
             val npcId = presentNpcIds[i].trim().lowercase()
             val npcName = presentNpcNames.getOrNull(i)?.trim()?.lowercase().orEmpty()
             if (cLoc == npcId || cLoc == npcName) return true
-            if (npcName.isNotBlank() && (npcName.contains(cLoc) || cLoc.contains(npcName))) return true
         }
 
         return false

@@ -19,6 +19,9 @@
 // ─── Takeoff input keys ──────────────────────────────────────────────────────
 
 object TakeoffKeys {
+    // Overall project dimensions
+    const val PROJECT_SQFT = "project.sqft"
+
     // Interior room
     const val ROOM_LENGTH_FT = "room.length_ft"
     const val ROOM_WIDTH_FT = "room.width_ft"
@@ -58,6 +61,9 @@ object TakeoffKeys {
     const val DURATION_DAYS = "job.duration_days"
     const val LABOR_HOURS = "job.labor_hours"
     const val LABOR_RATE = "job.labor_rate"
+    const val CONTINGENCY_PCT = "job.contingency_pct"
+    const val MARKUP_PCT = "job.markup_pct"
+    const val TAX_PCT = "job.tax_pct"
 }
 
 /**
@@ -218,6 +224,9 @@ object EstimatorDefaults {
     const val FALLBACK_PLUMB_FIXTURE = 145.0
     const val FALLBACK_TRIM_PER_LF = 3.00
     const val FALLBACK_DECK_BOARD_PER_SQFT = 3.95
+    /** Single canonical unit price for drop cloths & surface protection across all pricing paths. */
+    const val CANONICAL_DROP_CLOTH_PRICE = 9.50
+    const val CANONICAL_DROP_CLOTH_NAME = "Plastic drop cloths & surface protection"
 }
 
 // ─── Line builder ────────────────────────────────────────────────────────────
@@ -232,10 +241,12 @@ data class CalcLine(
     val laborUnitCost: Double = 0.0,
     val wastePct: Double = EstimatorDefaults.WASTE_DEFAULT,
     val confidence: Double = 0.75,
-    val source: String = LineSource.CALCULATOR
+    val source: String = LineSource.CALCULATOR,
+    val owned: Boolean = false,
+    val excludeFromTotal: Boolean = false
 ) {
-    val materialTotal: Double get() = Money.round(qty * (1.0 + wastePct) * materialUnitCost)
-    val laborTotal: Double get() = Money.round(qty * laborUnitCost)
+    val materialTotal: Double get() = if (owned || excludeFromTotal) 0.0 else Money.round(qty * (1.0 + wastePct) * materialUnitCost)
+    val laborTotal: Double get() = if (owned || excludeFromTotal) 0.0 else Money.round(qty * laborUnitCost)
 
     fun toEntity(estimateId: String, sortOrder: Int, runId: String? = null) = EstimateLineEntity(
         id = java.util.UUID.randomUUID().toString(),
@@ -253,7 +264,9 @@ data class CalcLine(
         source = source,
         confidence = confidence,
         sortOrder = sortOrder,
-        generationRunId = runId
+        generationRunId = runId,
+        owned = owned,
+        excludeFromTotal = excludeFromTotal
     )
 }
 

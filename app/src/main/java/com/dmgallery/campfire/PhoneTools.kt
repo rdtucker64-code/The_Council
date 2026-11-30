@@ -98,7 +98,24 @@ class AlarmTools(
     private val onSources: (String) -> Unit = {}
 ) : ToolSet {
 
-    @Tool(description = "Set an alarm on the device clock.")
+    private fun parseDaysOfWeek(daysStr: String): ArrayList<Int> {
+        val days = ArrayList<Int>()
+        val parts = daysStr.split(",", ";", " ")
+        for (p in parts) {
+            when (p.trim().lowercase()) {
+                "monday", "mon" -> days.add(java.util.Calendar.MONDAY)
+                "tuesday", "tue" -> days.add(java.util.Calendar.TUESDAY)
+                "wednesday", "wed" -> days.add(java.util.Calendar.WEDNESDAY)
+                "thursday", "thu" -> days.add(java.util.Calendar.THURSDAY)
+                "friday", "fri" -> days.add(java.util.Calendar.FRIDAY)
+                "saturday", "sat" -> days.add(java.util.Calendar.SATURDAY)
+                "sunday", "sun" -> days.add(java.util.Calendar.SUNDAY)
+            }
+        }
+        return days
+    }
+
+    @Tool(description = "Set an alarm on the device clock app.")
     fun setAlarm(
         @ToolParam(description = "Time in 24h 'HH:mm' format, e.g. '07:30'") time: String,
         @ToolParam(description = "Alarm label/message, e.g. 'Work'") label: String,
@@ -117,6 +134,12 @@ class AlarmTools(
                 putExtra(AlarmClock.EXTRA_HOUR, hour)
                 putExtra(AlarmClock.EXTRA_MINUTES, minute)
                 putExtra(AlarmClock.EXTRA_MESSAGE, label.trim())
+                if (days.isNotBlank()) {
+                    val dayList = parseDaysOfWeek(days)
+                    if (dayList.isNotEmpty()) {
+                        putExtra(AlarmClock.EXTRA_DAYS, dayList)
+                    }
+                }
                 putExtra(AlarmClock.EXTRA_SKIP_UI, true)
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK
             }
@@ -128,7 +151,30 @@ class AlarmTools(
         }
     }
 
-    @Tool(description = "Set a countdown timer on the device clock.")
+    fun dismissAlarm(): String = dismissAlarm("")
+
+    @Tool(description = "Dismiss an active or ringing alarm on the device clock.")
+    fun dismissAlarm(
+        @ToolParam(description = "Alarm label to dismiss, or 'all' for any active alarm") label: String
+    ): String {
+        val cleanLabel = if (label.trim().equals("all", ignoreCase = true)) "" else label.trim()
+        return try {
+            val intent = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
+                if (cleanLabel.isNotBlank()) {
+                    putExtra(AlarmClock.EXTRA_MESSAGE, cleanLabel)
+                }
+                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            context.startActivity(intent)
+            onSources("Alarm dismissal requested")
+            "Requested dismissal of clock alarm."
+        } catch (t: Throwable) {
+            "Could not dismiss alarm: ${t.message}"
+        }
+    }
+
+    @Tool(description = "Set a countdown timer on the device clock app.")
     fun setTimer(
         @ToolParam(description = "Timer duration in seconds, e.g. 300 for 5 minutes") durationSeconds: Int,
         @ToolParam(description = "Timer label, e.g. 'Eggs'") label: String
@@ -172,7 +218,39 @@ class ReminderTools(
     private val onSources: (String) -> Unit = {}
 ) : ToolSet {
 
-    @Tool(description = "Add a reminder at a specific future date and time.")
+    private fun getPrimaryCalendarId(): Long? {
+        val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
+        if (!hasPerm) return null
+        return try {
+            val projection = arrayOf(
+                android.provider.CalendarContract.Calendars._ID,
+                android.provider.CalendarContract.Calendars.IS_PRIMARY,
+                android.provider.CalendarContract.Calendars.VISIBLE
+            )
+            context.contentResolver.query(
+                android.provider.CalendarContract.Calendars.CONTENT_URI,
+                projection,
+                "${android.provider.CalendarContract.Calendars.VISIBLE} = 1",
+                null,
+                null
+            )?.use { cursor ->
+                var fallback: Long? = null
+                val idIdx = cursor.getColumnIndex(android.provider.CalendarContract.Calendars._ID)
+                val primaryIdx = cursor.getColumnIndex(android.provider.CalendarContract.Calendars.IS_PRIMARY)
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(idIdx)
+                    val isPrimary = if (primaryIdx >= 0) cursor.getInt(primaryIdx) == 1 else false
+                    if (isPrimary) return id
+                    if (fallback == null) fallback = id
+                }
+                fallback
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @Tool(description = "Add a reminder at a specific future date and time. Schedules in the device's native Calendar & Reminders provider with system alerts, plus phone notification.")
     fun addReminder(
         @ToolParam(description = "Reminder title/text") title: String,
         @ToolParam(description = "Target date and time in 'yyyy-MM-dd HH:mm' format, e.g. '2026-11-03 14:30'") dateTime: String
@@ -195,6 +273,38 @@ class ReminderTools(
             val item = ReminderItem(id, title.trim(), targetMillis)
             ReminderStore.add(context, item)
 
+            // 1. Native device calendar reminder (syncs with Google Calendar / phone system reminders outside the app)
+            var externalSyncNote = ""
+            val hasWriteCal = ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED
+            val calId = getPrimaryCalendarId()
+            if (hasWriteCal && calId != null) {
+                try {
+                    val eventValues = android.content.ContentValues().apply {
+                        put(android.provider.CalendarContract.Events.DTSTART, targetMillis)
+                        put(android.provider.CalendarContract.Events.DTEND, targetMillis + 15 * 60 * 1000L)
+                        put(android.provider.CalendarContract.Events.TITLE, title.trim())
+                        put(android.provider.CalendarContract.Events.DESCRIPTION, "Reminder created by Campfire Assistant")
+                        put(android.provider.CalendarContract.Events.CALENDAR_ID, calId)
+                        put(android.provider.CalendarContract.Events.EVENT_TIMEZONE, java.util.TimeZone.getDefault().id)
+                        put(android.provider.CalendarContract.Events.HAS_ALARM, 1)
+                    }
+                    val eventUri = context.contentResolver.insert(android.provider.CalendarContract.Events.CONTENT_URI, eventValues)
+                    val eventId = eventUri?.lastPathSegment?.toLongOrNull()
+                    if (eventId != null) {
+                        val remValues = android.content.ContentValues().apply {
+                            put(android.provider.CalendarContract.Reminders.EVENT_ID, eventId)
+                            put(android.provider.CalendarContract.Reminders.METHOD, android.provider.CalendarContract.Reminders.METHOD_ALERT)
+                            put(android.provider.CalendarContract.Reminders.MINUTES, 0)
+                        }
+                        context.contentResolver.insert(android.provider.CalendarContract.Reminders.CONTENT_URI, remValues)
+                        externalSyncNote = " (Scheduled in system Calendar with native alert)"
+                    }
+                } catch (ce: Throwable) {
+                    android.util.Log.w("ReminderTools", "Could not sync reminder to system calendar: ${ce.message}")
+                }
+            }
+
+            // 2. Local AlarmManager fallback
             val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val intent = Intent(context, ReminderReceiver::class.java).apply {
                 putExtra("REMINDER_ID", id)
@@ -217,15 +327,8 @@ class ReminderTools(
                 alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, targetMillis, pendingIntent)
             }
 
-            val notifGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-            } else true
-
-            val notifNote = if (!notifGranted) " (Note: Notification permission is disabled. Please enable notifications in settings to see alerts)." else ""
-            val exactNote = if (!exactAllowed) " (Exact alarm permission is missing; delivery may be slightly windowed)." else ""
-
-            onSources("Reminder added: '$title' at $dateTime")
-            "Added reminder '$title' for $dateTime.$exactNote$notifNote"
+            onSources("Reminder added: '$title' at $dateTime$externalSyncNote")
+            "Added reminder '$title' for $dateTime.$externalSyncNote"
         } catch (t: Throwable) {
             "Could not set reminder: ${t.message}"
         }
@@ -373,6 +476,7 @@ class BootReceiver : BroadcastReceiver() {
                         }
                     }
                 }
+                com.dmgallery.campfire.nudge.NudgeScheduler.reconcileAll(context)
             } finally {
                 pendingResult.finish()
             }

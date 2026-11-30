@@ -95,23 +95,6 @@ class Phase0BaselineTest {
     // -------------------------------------------------------------------------
     @Test
     fun testDmReplyParserAllTags() {
-        // Standard reply with options
-        val optionText = """
-            You stand at a crossroads in the dark forest.
-            1. [Perception, Easy] Search the bushes for tracks.
-            2. [Athletics, Hard] Scale the cliff face.
-            3. Light a torch and wait.
-        """.trimIndent()
-        val parsedOptions = DmReplyParser.parse(optionText)
-        assertEquals("You stand at a crossroads in the dark forest.", parsedOptions.narration)
-        assertEquals(3, parsedOptions.options.size)
-        assertEquals("Search the bushes for tracks.", parsedOptions.options[0].text)
-        assertEquals("Perception", parsedOptions.options[0].skill)
-        assertEquals(Difficulty.EASY, parsedOptions.options[0].difficulty)
-        assertEquals("Scale the cliff face.", parsedOptions.options[1].text)
-        assertEquals("Athletics", parsedOptions.options[1].skill)
-        assertEquals(Difficulty.HARD, parsedOptions.options[1].difficulty)
-
         // ROLL tag
         val rollText = """
             The lock is intricate and rusted.
@@ -140,13 +123,10 @@ class Phase0BaselineTest {
         assertTrue(parsedCombatEnd.combatEnd)
 
         // Unrecognized brackets should not crash or ruin narration
-        val unknownTagText = """
-            You feel a strange surge of magic. [UNKNOWN_TAG: 123] What will you do next?
-            1. Investigate the altar.
-        """.trimIndent()
+        val unknownTagText = "You feel a strange surge of magic. [UNKNOWN_TAG: 123] What will you do next?"
         val parsedUnknown = DmReplyParser.parse(unknownTagText)
         assertNotNull(parsedUnknown)
-        assertEquals(1, parsedUnknown.options.size)
+        assertTrue(parsedUnknown.narration.contains("strange surge of magic"))
     }
 
     // -------------------------------------------------------------------------

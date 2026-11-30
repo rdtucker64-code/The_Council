@@ -67,6 +67,9 @@ interface ChessDao {
     @Query("SELECT * FROM chess_games ORDER BY createdAt DESC")
     fun observeAllGames(): Flow<List<ChessGameEntity>>
 
+    @Query("SELECT MAX(createdAt) FROM chess_games")
+    suspend fun getLatestGameTimestamp(): Long?
+
     @Query("SELECT * FROM chess_games WHERE id = :id LIMIT 1")
     suspend fun getGameById(id: String): ChessGameEntity?
 
@@ -100,10 +103,10 @@ interface ChessDao {
 
     @Query(
         "SELECT * FROM chess_puzzles WHERE solved = 0 " +
-        "AND (:sourceFilter = 'ALL' OR (:sourceFilter = 'BLUNDERS' AND sourceGameId IS NOT NULL) OR (:sourceFilter = 'LICHESS' AND sourceGameId IS NULL)) " +
+        "AND (:themeFilter = 'ALL' OR themes LIKE '%' || :themeFilter || '%') " +
         "ORDER BY ABS(rating - :targetRating) ASC, RANDOM() LIMIT 1"
     )
-    suspend fun getNextTrainingPuzzle(targetRating: Int, sourceFilter: String): ChessPuzzleEntity?
+    suspend fun getNextTrainingPuzzle(targetRating: Int, themeFilter: String = "ALL"): ChessPuzzleEntity?
 
     @Query("SELECT * FROM chess_puzzles WHERE id = :id LIMIT 1")
     suspend fun getPuzzleById(id: String): ChessPuzzleEntity?

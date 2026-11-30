@@ -17,17 +17,19 @@ object ScopeGenerator {
     private const val TAG = "ScopeGenerator"
 
     val EXPLICIT_TRADE_KEYWORDS = mapOf(
-        Phases.FRAMING to listOf("frame", "framing", "stud", "wall", "partition", "header", "joist", "rafter", "beam", "sill", "post", "sheathing"),
+        Phases.FRAMING to listOf("frame", "framing", "stud", "studs", "partition", "header", "joist", "rafter", "beam", "sill", "post", "sheathing", "sheath"),
         Phases.DRYWALL to listOf("drywall", "sheetrock", "sheet rock", "mud", "tape", "patch wall", "greenboard", "backer board", "plaster"),
         Phases.PAINT to listOf("paint", "repaint", "prime", "primer", "stain", "finish wall", "painting"),
-        Phases.PLUMBING to listOf("plumb", "pipe", "drain", "faucet", "sink", "toilet", "shower", "tub", "valve", "pex", "pvc", "water line", "fixture"),
-        Phases.ELECTRICAL to listOf("outlet", "switch", "light", "wire", "romex", "breaker", "panel", "electrical", "receptacle", "circuit", "wiring"),
-        Phases.FLOORING to listOf("floor", "flooring", "tile", "lvp", "vinyl", "plank", "hardwood", "carpet", "subfloor", "laminate"),
+        Phases.PLUMBING to listOf("plumb", "plumbing", "pipe", "drain", "faucet", "sink", "toilet", "shower", "tub", "valve", "pex", "pvc", "water line", "fixture"),
+        Phases.ELECTRICAL to listOf("outlet", "outlets", "switch", "switches", "light fixture", "lighting", "romex", "breaker", "panel", "electrical", "electric", "receptacle", "circuit", "wiring", "rewire"),
+        Phases.FLOORING to listOf("flooring", "tile", "lvp", "vinyl plank", "vinyl floor", "vinyl flooring", "sheet vinyl", "plank", "hardwood", "carpet", "laminate"),
         Phases.ROOFING to listOf("roof", "roofing", "shingle", "shingles", "flashing", "underlayment", "fascia", "soffit", "gutter"),
-        Phases.SIDING to listOf("siding", "clapboard", "vinyl siding", "hardie", "wrap", "tyvek"),
+        Phases.SIDING to listOf("siding", "clapboard", "vinyl siding", "hardie", "housewrap", "tyvek"),
         Phases.WINDOWS_DOORS to listOf("window", "door", "entry door", "slider", "casing", "jamb"),
+        Phases.FINISH_CARPENTRY to listOf("baseboard", "baseboards", "molding", "moulding", "crown", "trim", "wainscoting"),
         Phases.DEMO to listOf("demo", "demolish", "tear out", "remove", "gut", "strip", "replacement", "replace"),
-        Phases.SITEPREP to listOf("site prep", "protection", "plastic", "containment", "runner"),
+        Phases.FOUNDATION to listOf("foundation", "deck block", "deck blocks", "pier block", "pier", "footing", "footings", "slab", "piers", "sonotube", "grading", "grade"),
+        Phases.SITEPREP to listOf("site prep", "protection", "plastic", "containment", "runner", "drop cloth", "drop cloths", "tarp", "tarps", "protect"),
         Phases.CLEANUP to listOf("cleanup", "dumpster", "haul", "clean up", "sweep", "disposal")
     )
 
@@ -35,18 +37,56 @@ object ScopeGenerator {
         val lower = text.lowercase()
         val found = mutableSetOf<String>()
         EXPLICIT_TRADE_KEYWORDS.forEach { (trade, keywords) ->
-            if (keywords.any { lower.contains(it) }) {
+            val matched = keywords.any { kw ->
+                val wordRe = Regex("""\b${Regex.escape(kw)}\b""")
+                if (!wordRe.containsMatchIn(lower)) return@any false
+                // Ignore explicitly negated trade mentions like "no paint" / "without electrical"
+                val negatedRe = Regex("""\b(?:no|without|exclude|excluding|skip)\s+(?:\w+\s+)?${Regex.escape(kw)}\b""")
+                if (negatedRe.containsMatchIn(lower)) return@any false
+                true
+            }
+            if (matched) {
                 found += trade
             }
         }
         return found
     }
 
+    /**
+     * Deterministic gatekeeper filter: on single-trade jobs (framing-only, siding-only, roofing,
+     * painting, flooring, trim-only, decks, fencing), unrelated trades (electrical, plumbing, HVAC,
+     * drywall, etc.) must NEVER be asked as gatekeeper or clarify questions.
+     * Allowed only on multi-trade builds/remodels (2+ core trades or whole-room remodel context).
+     */
+    fun isTradePlausibleGatekeeper(
+        brief: String,
+        explicit: Set<String>,
+        candidateTrade: String
+    ): Boolean {
+        val bLower = brief.lowercase()
+        val explicitCoreTrades = explicit - setOf(Phases.DEMO, Phases.SITEPREP, Phases.CLEANUP)
+        val multiTradeRemodelKeywords = listOf(
+            "basement", "kitchen", "bathroom", "bath ", "remodel", "renovat",
+            "addition", "gut", "adu", "in-law", "in law", "suite"
+        )
+        val isMultiTradeContext = explicitCoreTrades.size >= 2 ||
+            multiTradeRemodelKeywords.any { bLower.contains(it) }
+
+        val unrelatedTrades = setOf(
+            Phases.ELECTRICAL, Phases.PLUMBING, Phases.HVAC,
+            Phases.DRYWALL, Phases.FLOORING, Phases.ROOFING, Phases.SIDING, Phases.PAINT
+        )
+        if (candidateTrade in unrelatedTrades && !isMultiTradeContext) {
+            return false
+        }
+        return true
+    }
+
     fun findExplicitDuration(text: String): Double? {
         val lower = text.lowercase()
 
-        // 1. "half day", "half-day", "0.5 days"
-        if (Regex("""\bhalf[- ]a?[- ]day\b""").containsMatchIn(lower)) {
+        // 1. "half day", "half-day", "half a day", "0.5 days"
+        if (Regex("""\bhalf(?:[- ]a)?[- ]day\b""").containsMatchIn(lower)) {
             return 0.5
         }
 
@@ -177,8 +217,8 @@ object ScopeGenerator {
             kind = QuestionKind.CHOICE,
             options = listOf(
                 QuestionOption("permit_yes", "Yes, permit required", implies = listOf("flag:permit=on")),
-                QuestionOption("permit_no", "No permit needed", implies = listOf("flag:permit_off=on")),
-                QuestionOption("permit_unknown", "Not sure — include $425 allowance", implies = listOf("flag:permit=on"))
+                QuestionOption("permit_no", "No permit needed", implies = listOf("flag:permit=off", "flag:permit_off=on")),
+                QuestionOption("permit_unknown", "Not sure — decide later (no fee added yet)", implies = listOf("flag:permit_unknown=on"))
             ),
             emoji = "📜",
             important = true
@@ -211,9 +251,38 @@ object ScopeGenerator {
         )
     }
 
+    suspend fun generateProjectName(session: LlmSession?, brief: String): String {
+        if (session != null && brief.isNotBlank()) {
+            try {
+                val res = session.generate(
+                    system = "Generate a concise 3-5 word professional title for this construction/remodeling project. Output ONLY the title text, nothing else.",
+                    user = brief.take(400),
+                    maxTokens = 20,
+                    temperature = 0.2,
+                    thinking = false
+                )
+                val clean = res.lines().firstOrNull { it.isNotBlank() }?.trim() ?: ""
+                if (clean.isNotBlank() && clean.length in 3..80) {
+                    return clean
+                }
+            } catch (_: Throwable) {}
+        }
+        return fallbackProjectName(brief)
+    }
+
+    fun fallbackProjectName(brief: String): String {
+        val clean = brief.trim().lines().firstOrNull { it.isNotBlank() } ?: ""
+        val words = clean.split(Regex("""\s+""")).filter { it.isNotBlank() }
+        if (words.isEmpty()) return "New Project"
+        return words.take(5).joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
+    }
+
     /**
      * Generates a complete ScopeWorkflow.
-     * Uses LLM if available, with an intelligent deterministic fallback.
+     *
+     * When [allowDeterministicFallback] is false (the default for the live app), an active LLM
+     * [session] is required and failures propagate as exceptions rather than silently substituting
+     * hardcoded scenario templates.
      */
     suspend fun generate(
         projectId: String = UUID.randomUUID().toString(),
@@ -222,27 +291,43 @@ object ScopeGenerator {
         takeoff: Map<String, Double> = emptyMap(),
         photoPaths: List<String> = emptyList(),
         session: LlmSession? = null,
-        answerEffects: AnswerEffects = AnswerEffects()
+        answerEffects: AnswerEffects = AnswerEffects(),
+        allowDeterministicFallback: Boolean = true,
+        useVision: Boolean = true
     ): ScopeWorkflow {
         val mergedTakeoff = takeoff.toMutableMap().apply {
             putAll(answerEffects.takeoff)
         }
         val inputs = TakeoffInputs(mergedTakeoff).withWorkContext(brief)
 
+        if (!allowDeterministicFallback) {
+            val activeSession = session
+                ?: throw IllegalStateException("No AI model is loaded. Load a model in Model Manager first.")
+            if (brief.isBlank()) {
+                throw IllegalArgumentException("Project description cannot be empty.")
+            }
+            val modelWorkflow = generateWithModel(projectId, projectName, brief, inputs, mergedTakeoff, photoPaths, useVision, activeSession, answerEffects)
+            if (modelWorkflow == null || modelWorkflow.phases.isEmpty() || modelWorkflow.totalTaskCount == 0) {
+                throw IllegalStateException("The AI model did not return a valid Scope of Work. Please retry or add more job details.")
+            }
+            return ScopeGapAnalyzer.apply(modelWorkflow, brief, answerEffects)
+        }
+
         // If an LLM session is available, attempt model-based generation
         if (session != null && brief.isNotBlank()) {
             try {
-                val modelWorkflow = generateWithModel(projectId, projectName, brief, inputs, mergedTakeoff, session, answerEffects)
+                val modelWorkflow = generateWithModel(projectId, projectName, brief, inputs, mergedTakeoff, photoPaths, useVision, session, answerEffects)
                 if (modelWorkflow != null && modelWorkflow.phases.isNotEmpty() && modelWorkflow.totalTaskCount > 0) {
-                    return modelWorkflow
+                    return ScopeGapAnalyzer.apply(modelWorkflow, brief, answerEffects)
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "Model scope generation failed, falling back to deterministic: ${t.message}")
             }
         }
 
-        // Deterministic domain-rich generator
-        return generateDeterministic(projectId, projectName, brief, inputs, answerEffects)
+        // Deterministic domain-rich generator (used only when allowDeterministicFallback = true)
+        val deterministic = generateDeterministic(projectId, projectName, brief, inputs, answerEffects)
+        return ScopeGapAnalyzer.apply(deterministic, brief, answerEffects)
     }
 
     // ─── LLM-Assisted Generation ─────────────────────────────────────────────
@@ -253,11 +338,14 @@ object ScopeGenerator {
         brief: String,
         inputs: TakeoffInputs,
         takeoff: Map<String, Double>,
+        photoPaths: List<String> = emptyList(),
+        useVision: Boolean = true,
         session: LlmSession,
         answerEffects: AnswerEffects = AnswerEffects()
     ): ScopeWorkflow? {
         val explicitTrades = findExplicitTrades(brief)
         val excludedTrades = answerEffects.excludePhases
+        val primaryPhoto = if (useVision) photoPaths.firstOrNull { it.isNotBlank() } else null
 
         val systemPrompt = """
             You are a master general contractor, builder, craftsman, and senior project estimator.
@@ -265,49 +353,43 @@ object ScopeGenerator {
             You handle any project trade or discipline: residential remodeling, framing, roofing, siding, flooring, drywall, painting, electrical, plumbing, HVAC, log cabin repair, fine woodworking (e.g. custom furniture, chessboards), automotive repair, site work, dump runs & hauling.
 
             STRICT TRADE RELEVANCE & SCOPE DETAIL RULES:
-            1. Propose job-specific phases in realistic, chronological order of operations (e.g. Demolition / Disassembly -> Structural / Prep -> Core Work -> Finishes -> Cleanup).
-            2. ONLY include phases for trades that are explicitly mentioned or directly required in the brief. Do NOT assume unmentioned trades (like electrical, plumbing, or roofing) are in scope!
-            3. If a trade is NOT mentioned in the description, you MUST NOT output phases or tasks for it directly.
-            4. If you believe an unmentioned trade is commonly needed (e.g. electrical outlets in a finished basement), output a GATEKEEPER line instead of detailed tasks:
+            1. Propose job-specific phases in realistic, chronological order of operations (e.g. Site Prep & Protection -> Core Trade Work -> Finishes -> Cleanup).
+            2. Always include required physical prerequisite phases when relevant. Do NOT assume unrelated trades (like electrical, plumbing, HVAC, roofing, or drywall) are in scope!
+            3. If an unrelated trade is NOT mentioned in the description, you MUST NOT output phases or tasks for it directly.
+            4. GATEKEEPER RULE: For single-trade jobs (such as siding, roofing, painting, flooring, fencing, decks, or framing-only), NEVER emit GATEKEEPER or CLARIFY questions about unrelated trades like electrical, plumbing, HVAC, or drywall. Only emit GATEKEEPER on multi-trade interior remodels (e.g., full kitchen, bathroom, or basement renovations) where an unmentioned trade is genuinely ambiguous:
                GATEKEEPER: <trade_id> | <Explanation>
-            5. MANDATORY BULLET COUNT: For EACH included phase, you MUST provide at least 4 to 6 detailed, bulletized, actionable work tasks required to execute that phase completely and safely. NEVER output fewer than 4 bullet points for any phase!
+            5. TASK DETAIL: Provide actionable craftsmanship work tasks required to execute that phase completely and safely. Describe operational procedures, surface prep, installation techniques, fastening, and cleanup steps. Avoid redundant filler tasks.
             6. Include specific measurements and trade info on each bullet:
-               - Task description [Trade: <trade>] [Qty: <number>] [Unit: <unit>]
+               - Task description [Trade: <trade>] [Qty: <number|unknown>] [Unit: <unit>]
                Supported units: sqft, lf, ea, lot, hrs, sheet, roll, bag, gal.
+               NEVER invent or guess a measurement (sq ft, linear ft, count) that was not supplied in the brief, takeoff, or photo — write [Qty: unknown] instead.
             7. NO ITEMIZED MATERIALS OR PRICES IN SCOPE TASKS: Do NOT output dollar costs, prices, or itemized material counts/carton listings in scope tasks! Tasks must strictly describe craftsmanship actions, operational procedures, surface prep, installation techniques, fastening, and cleanup steps.
-            8. Respect all client-stated requirements, materials, and exclusions.
+            8. Respect all client-stated requirements, owner-supplied materials, and exclusions.
             9. NEVER ask about paint sheen (flat, eggshell, satin, semi-gloss), paint color, stain color, plank color, or brand preferences unless it fundamentally changes the installation method or unit price.
 
-            OUTPUT FORMAT:
-            PHASE: <phase_id> | <Phase Title>
-            - Specific task description [Trade: <trade>] [Qty: <num>] [Unit: <unit>]
-
-            Example:
-            PHASE: site_prep | Site Preparation & Protection
-            - Install neoprene floor runners from exterior entry to work area [Trade: general] [Qty: 1] [Unit: lot]
-            - Erect zippered poly dust containment barrier across room openings [Trade: general] [Qty: 1] [Unit: lot]
-            - Move furniture and clear work area of obstructions [Trade: general] [Qty: 1] [Unit: lot]
-            - High-vacuum and inspect substrate prior to work [Trade: general] [Qty: 1] [Unit: lot]
-
-            PHASE: flooring | Flooring Preparation & Installation
-            - Inspect subfloor, fill low spots with floor patch compound, and sand high joints smooth [Trade: carpenter] [Qty: 400] [Unit: sqft]
-            - Roll out and lay acoustic vapor barrier underlayment with 2-inch overlapping taped seams [Trade: carpenter] [Qty: 400] [Unit: sqft]
-            - Undercut door casings and jambs with oscillating multi-tool for flush slide-under [Trade: carpenter] [Qty: 400] [Unit: sqft]
-            - Lay luxury vinyl click-lock flooring planks staggered across room maintaining 1/4 in. perimeter expansion gaps [Trade: carpenter] [Qty: 400] [Unit: sqft]
-            - Engage click-lock joints with tapping block and dead-blow mallet for tight seams [Trade: carpenter] [Qty: 400] [Unit: sqft]
+            OUTPUT FORMAT (follow this exact plain-text structure, no markdown bold or headings):
+            PHASE: <semantic_phase_id> | <Phase Title>
+            (Use short descriptive lowercase snake_case phase_ids like site_prep, siding, exterior_trim, cleanup — NEVER use numbers like 1, 2, 3 as phase_id.)
+            - Specific task description [Trade: <trade>] [Qty: <num|unknown>] [Unit: <unit>]
+            - Another task description [Trade: <trade>] [Qty: <num|unknown>] [Unit: <unit>]
 
             CLARIFYING QUESTIONS (ONLY IF UNRESOLVED GAPS EXIST):
-            If essential measurements or key decisions are completely missing from the brief (e.g. unknown room sq ft, unknown linear footage, or unknown client procurement), list each question at the end:
+            If essential measurements, specs, or key decisions needed to price THIS specific job are missing from the brief (e.g., siding material type, number of stories / wall height, wall linear footage/height, stud spacing, sheathing type/thickness, timeline/duration, or client procurement), generate dynamic, job-appropriate questions at the end:
             CLARIFY: <id> | <Prompt question for user> | <Help explanation> | <Option 1>, <Option 2>, <Option 3> | <measurement or choice>
             GATEKEEPER: <trade_id> | <Reason why trade might be needed>
 
-            IMPORTANT: Never output literal placeholder text like "<Option 1>" or "<Prompt question for user>". Provide real, project-specific questions and options only, or output NO clarify lines if all facts are known.
+            CRITICAL QUESTION RULES:
+            - Ask ONLY questions that are directly relevant to the job being prompted. Never ask about unrelated trades or finishes (e.g. never ask about electrical, plumbing, flooring, underlayment, tile, or paint on an exterior siding or wall framing job).
+            - Never output literal placeholder text like "<Option 1>" or "<Prompt question for user>". Provide real, project-specific questions and options only, or output NO clarify lines if all facts are known.
         """.trimIndent()
 
         val userPrompt = buildString {
             appendLine("PROJECT NAME: $projectName")
             appendLine("BRIEF: $brief")
-            appendLine("EXPLICITLY REQUESTED TRADES: ${if (explicitTrades.isEmpty()) "None explicitly specified" else explicitTrades.joinToString(", ") { Phases.display(it) }}")
+            if (primaryPhoto != null) {
+                val extraNote = if (photoPaths.size > 1) " (${photoPaths.size} photos attached; primary photo sent for visual inspection)" else ""
+                appendLine("SITE PHOTO ATTACHED: Inspect the attached job-site photo for existing conditions, substrates, access/staging needs, and scope details.$extraNote")
+            }
             if (excludedTrades.isNotEmpty()) {
                 appendLine("EXCLUDED TRADES (DO NOT INCLUDE UNDER ANY CIRCUMSTANCES): ${excludedTrades.joinToString(", ") { Phases.display(it) }}")
             }
@@ -330,20 +412,67 @@ object ScopeGenerator {
             user = userPrompt,
             maxTokens = 1500,
             temperature = 0.2,
+            imagePath = primaryPhoto,
             thinking = false
         )
 
         val parsed = parseModelOutput(projectId, projectName, brief, raw, takeoff, answerEffects) ?: return null
-        val deterministicGaps = buildDeterministicGaps(brief, parsed.phases, inputs, answerEffects)
-        val detIds = deterministicGaps.map { it.id }.toSet()
-        val detTargetKeys = deterministicGaps.mapNotNull { it.targetKey }.toSet()
+        val normalizedPhases = ensureMinimumScopeDetail(parsed.phases)
+        val deterministicGaps = buildDeterministicGaps(brief, normalizedPhases, inputs, answerEffects)
+        val mergedGaps = mergeClarifyingGaps(deterministicGaps, parsed.gaps)
 
-        val filteredModelGaps = parsed.gaps.filterNot { mg ->
-            mg.id in detIds || (mg.targetKey != null && mg.targetKey in detTargetKeys)
+        return parsed.copy(
+            gaps = mergedGaps,
+            phases = normalizedPhases
+        )
+    }
+
+    /**
+     * Merges deterministic floor questions (duration, missing measurements, permits, supplier)
+     * with model-generated job-specific questions without duplicating the same topic.
+     */
+    private fun mergeClarifyingGaps(
+        deterministic: List<Question>,
+        fromModel: List<Question>
+    ): List<Question> {
+        val result = mutableListOf<Question>()
+        val seenIds = mutableSetOf<String>()
+        val seenTargetKeys = mutableSetOf<String>()
+        val detById = deterministic.associateBy { it.id }
+
+        // Model-phrased questions first (preserving canonical targetKey from deterministic when IDs match)
+        for (q in fromModel) {
+            if (q.id in seenIds) continue
+            val detMatch = detById[q.id]
+            val merged = if (detMatch != null && detMatch.targetKey != null && q.targetKey != detMatch.targetKey) {
+                q.copy(targetKey = detMatch.targetKey)
+            } else {
+                q
+            }
+            seenIds.add(merged.id)
+            merged.targetKey?.let { seenTargetKeys.add(it) }
+            result.add(merged)
         }
 
-        val finalGaps = (deterministicGaps + filteredModelGaps).distinctBy { it.id }
-        return parsed.copy(gaps = finalGaps, phases = ensureMinimumScopeDetail(parsed.phases))
+        // Deterministic floor safety net for anything the model omitted
+        val modelHasDuration = result.any {
+            it.id == "q_duration" || it.targetKey == TakeoffKeys.DURATION_DAYS ||
+                it.prompt.lowercase().let { p -> p.contains("how long") || p.contains("how many days") }
+        }
+        val modelHasPermit = result.any {
+            it.id == "q_permit" || it.prompt.contains("permit", ignoreCase = true)
+        }
+
+        for (q in deterministic) {
+            if (q.id in seenIds) continue
+            if (q.targetKey != null && q.targetKey in seenTargetKeys) continue
+            if (q.id == "q_duration" && modelHasDuration) continue
+            if (q.id == "q_permit" && modelHasPermit) continue
+            seenIds.add(q.id)
+            q.targetKey?.let { seenTargetKeys.add(it) }
+            result.add(q)
+        }
+        return result
     }
 
     fun parseModelOutput(
@@ -361,6 +490,45 @@ object ScopeGenerator {
         var currentItems = mutableListOf<ScopeTaskItem>()
         var phaseOrder = 1
 
+        fun slugifyPhaseName(name: String): String {
+            return name.lowercase()
+                .replace(Regex("""[^a-z0-9]+"""), "_")
+                .trim('_')
+        }
+
+        fun normalizePhaseId(rawId: String, phaseName: String): String {
+            val cleaned = rawId.trim().lowercase().replace(Regex("""[\s-]+"""), "_").trim('_')
+            val isNumericOrGeneric = cleaned.isBlank() ||
+                Regex("""^(?:(?:phase|step|stage|section)[_-]?)?\d+$""").matches(cleaned)
+            if (!isNumericOrGeneric) return cleaned
+
+            val n = phaseName.lowercase()
+            return when {
+                n.contains("clean") || n.contains("debris") || n.contains("disposal") || n.contains("haul") || n.contains("walkthrough") -> Phases.CLEANUP
+                n.contains("site prep") || n.contains("site_prep") || n.contains("protection") || n.contains("mobiliz") || n.contains("staging") || n.contains("prep") -> Phases.SITEPREP
+                n.contains("demo") || n.contains("tear out") || n.contains("tear-out") || n.contains("removal") -> Phases.DEMO
+                n.contains("siding") || n.contains("cladding") || n.contains("clapboard") || n.contains("hardie") || n.contains("housewrap") || n.contains("weather barrier") -> Phases.SIDING
+                n.contains("roof") || n.contains("shingle") -> Phases.ROOFING
+                n.contains("foundation") || n.contains("footing") || n.contains("pier") || n.contains("slab") || n.contains("concrete") -> Phases.FOUNDATION
+                n.contains("fram") || n.contains("sheathing") || n.contains("structural") -> Phases.FRAMING
+                n.contains("window") || n.contains("door") -> Phases.WINDOWS_DOORS
+                n.contains("electr") -> Phases.ELECTRICAL
+                n.contains("plumb") -> Phases.PLUMBING
+                n.contains("hvac") || n.contains("duct") -> Phases.HVAC
+                n.contains("insul") -> Phases.INSULATION
+                n.contains("drywall") || n.contains("sheetrock") -> Phases.DRYWALL
+                n.contains("floor") || n.contains("tile") || n.contains("lvp") || n.contains("hardwood") -> Phases.FLOORING
+                n.contains("paint") || n.contains("stain") || n.contains("prime") -> Phases.PAINT
+                n.contains("fixture") -> Phases.FIXTURES
+                n.contains("fascia") || n.contains("soffit") || n.contains("exterior trim") || n.contains("corner trim") || n.contains("j-channel") || n.contains("j channel") -> "exterior_trim"
+                n.contains("finish carpentry") || n.contains("baseboard") || n.contains("molding") || n.contains("casing") || n.contains("trim") -> {
+                    val bLower = brief.lowercase()
+                    if (bLower.contains("siding") || bLower.contains("exterior")) "exterior_trim" else Phases.FINISH_CARPENTRY
+                }
+                else -> slugifyPhaseName(phaseName).ifBlank { cleaned.ifBlank { "general" } }
+            }
+        }
+
         val addOrMergePhase = { id: String, name: String, items: List<ScopeTaskItem> ->
             val existing = phases.firstOrNull { it.id == id }
             if (existing != null) {
@@ -369,12 +537,13 @@ object ScopeGenerator {
                     val idx = phases.indexOf(existing)
                     phases[idx] = existing.copy(items = existing.items + items)
                 } else {
-                    // Distinct sub-phase name, assign unique ID so keys never collide
-                    var uniqueId = "${id}_2"
+                    // Distinct sub-phase name: prefer semantic slug of name over opaque "_2"
+                    val nameSlug = slugifyPhaseName(name)
+                    var uniqueId = if (nameSlug.isNotBlank() && phases.none { it.id == nameSlug }) nameSlug else "${id}_2"
                     var c = 2
                     while (phases.any { it.id == uniqueId }) {
                         c++
-                        uniqueId = "${id}_$c"
+                        uniqueId = "${nameSlug.ifBlank { id }}_$c"
                     }
                     phases.add(
                         WorkflowPhase(
@@ -403,10 +572,11 @@ object ScopeGenerator {
 
         raw.lines().forEach { rawLine ->
             val line = rawLine.trim()
+            val tagLine = line.replace(Regex("""^[#*_`\s]+"""), "").replace(Regex("""[*_`]+$"""), "").trim()
 
             // Gatekeeper tag emitted by model
-            if (line.startsWith("GATEKEEPER:", ignoreCase = true)) {
-                val tradeRaw = line.substringAfter("GATEKEEPER:").substringBefore("|").trim().lowercase().replace(" ", "_")
+            if (tagLine.startsWith("GATEKEEPER:", ignoreCase = true)) {
+                val tradeRaw = tagLine.substringAfter(":", "").substringBefore("|").trim().lowercase().replace(" ", "_")
                 val trade = when {
                     tradeRaw.contains("elec") -> Phases.ELECTRICAL
                     tradeRaw.contains("plumb") -> Phases.PLUMBING
@@ -415,17 +585,13 @@ object ScopeGenerator {
                     tradeRaw.contains("hvac") -> Phases.HVAC
                     else -> tradeRaw
                 }
-                if (trade !in excludedTrades && trade !in activeAllowedTrades) {
+                if (trade !in excludedTrades && trade !in activeAllowedTrades && isTradePlausibleGatekeeper(brief, explicitTrades, trade)) {
                     if (gaps.none { it.id == "gatekeeper_$trade" }) {
                         gaps.add(makeGatekeeperQuestion(trade))
                     }
                 }
-            } else if (line.startsWith("CLARIFY:", ignoreCase = true) || line.startsWith("GAP:", ignoreCase = true)) {
-                val payload = if (line.startsWith("CLARIFY:", ignoreCase = true)) {
-                    line.substringAfter("CLARIFY:")
-                } else {
-                    line.substringAfter("GAP:")
-                }
+            } else if (tagLine.startsWith("CLARIFY:", ignoreCase = true) || tagLine.startsWith("GAP:", ignoreCase = true)) {
+                val payload = tagLine.substringAfter(":", "")
                 val parts = payload.split("|").map { it.trim() }
                 if (parts.isNotEmpty()) {
                     val qId = parts[0].ifBlank { "q_${UUID.randomUUID().toString().take(6)}" }
@@ -460,9 +626,11 @@ object ScopeGenerator {
                             return@forEach // Suppress for excluded trade
                         }
                         if (tradeInPrompt !in activeAllowedTrades) {
-                            // Gatekeep instead of detailed question
-                            if (gaps.none { it.id == "gatekeeper_$tradeInPrompt" }) {
-                                gaps.add(makeGatekeeperQuestion(tradeInPrompt))
+                            if (isTradePlausibleGatekeeper(brief, explicitTrades, tradeInPrompt)) {
+                                // Gatekeep instead of detailed question
+                                if (gaps.none { it.id == "gatekeeper_$tradeInPrompt" }) {
+                                    gaps.add(makeGatekeeperQuestion(tradeInPrompt))
+                                }
                             }
                             return@forEach
                         }
@@ -476,7 +644,7 @@ object ScopeGenerator {
                         prompt.contains("dimensions", ignoreCase = true) ||
                         prompt.contains("how many", ignoreCase = true)
 
-                    val optTokens = optRaw.split(",")
+                    val optTokens = optRaw.split(Regex(""",(?!\d{3}\b)"""))
                         .map { it.trim() }
                         .filter { it.isNotBlank() && !(it.contains("<") && it.contains(">")) }
 
@@ -495,19 +663,20 @@ object ScopeGenerator {
                         return@forEach
                     }
 
+                    val canonicalTargetKey = resolveCanonicalTargetKey(qId, prompt, isMeasurement)
                     gaps.add(
                         Question(
                             id = qId,
                             prompt = prompt,
                             help = help,
                             kind = if (isMeasurement) QuestionKind.MEASUREMENT else QuestionKind.CHOICE,
-                            targetKey = if (isMeasurement) qId else null,
+                            targetKey = canonicalTargetKey,
                             options = options,
                             emoji = if (isMeasurement) "📐" else "❓"
                         )
                     )
                 }
-            } else if (line.startsWith("PHASE:", ignoreCase = true)) {
+            } else if (tagLine.startsWith("PHASE:", ignoreCase = true)) {
                 // Save previous phase
                 if (currentPhaseId != null && currentItems.isNotEmpty()) {
                     if (currentPhaseId !in excludedTrades) {
@@ -520,12 +689,14 @@ object ScopeGenerator {
                     currentItems.clear()
                 }
 
-                val header = line.substringAfter("PHASE:", "").trim()
+                val header = tagLine.substringAfter(":", "").trim()
                 if (header.contains("|")) {
-                    currentPhaseId = header.substringBefore("|").trim().lowercase().replace(" ", "_")
-                    currentPhaseName = header.substringAfter("|").trim()
+                    val rawId = header.substringBefore("|").trim()
+                    val rawName = header.substringAfter("|").trim()
+                    currentPhaseId = normalizePhaseId(rawId, rawName)
+                    currentPhaseName = rawName.ifBlank { Phases.display(currentPhaseId!!) }
                 } else {
-                    currentPhaseId = header.lowercase().replace(" ", "_")
+                    currentPhaseId = normalizePhaseId(header, header)
                     currentPhaseName = Phases.display(currentPhaseId!!)
                 }
 
@@ -567,10 +738,28 @@ object ScopeGenerator {
         )
     }
 
+    fun resolveCanonicalTargetKey(qId: String, prompt: String, isMeasurement: Boolean): String? {
+        val combined = "$qId $prompt".lowercase()
+        return when {
+            combined.contains("duration") || combined.contains("how many days") || combined.contains("how long") -> TakeoffKeys.DURATION_DAYS
+            combined.contains("contingency") -> TakeoffKeys.CONTINGENCY_PCT
+            combined.contains("floor") && (isMeasurement || combined.contains("sq ft") || combined.contains("sqft")) -> TakeoffKeys.FLOOR_SQFT
+            (combined.contains("drywall") || combined.contains("sheetrock") || combined.contains("backer")) && isMeasurement -> TakeoffKeys.DRYWALL_SQFT
+            combined.contains("paint") && isMeasurement -> TakeoffKeys.PAINT_SQFT
+            combined.contains("siding") && isMeasurement -> TakeoffKeys.SIDING_SQFT
+            combined.contains("roof") && isMeasurement -> TakeoffKeys.ROOF_SQFT
+            (combined.contains("wall") || combined.contains("linear")) && (combined.contains("lf") || combined.contains("linear")) -> TakeoffKeys.WALL_LINEAR_FT
+            isMeasurement -> TakeoffKeys.PROJECT_SQFT
+            else -> null
+        }
+    }
+
     private fun parseBulletLine(content: String, phaseId: String): ScopeTaskItem {
         var desc = content
         var trade = phaseId
-        var qty = 1.0
+        var qty = 0.0
+        var qtyKnown = false
+        var qtySource = QtySource.UNKNOWN
         var unit = "lot"
         var notes = ""
 
@@ -580,9 +769,19 @@ object ScopeGenerator {
             desc = desc.replace(tradeMatch.value, "").trim()
         }
 
-        val qtyMatch = Regex("""\[Qty:\s*([0-9.]+)\]""", RegexOption.IGNORE_CASE).find(desc)
+        val qtyMatch = Regex("""\[Qty:\s*([^\]]+)\]""", RegexOption.IGNORE_CASE).find(desc)
         if (qtyMatch != null) {
-            qty = qtyMatch.groupValues[1].toDoubleOrNull() ?: 1.0
+            val rawQty = qtyMatch.groupValues[1].trim().lowercase()
+            val parsedNum = rawQty.toDoubleOrNull()
+            if (parsedNum != null && parsedNum > 0.0) {
+                qty = parsedNum
+                qtyKnown = true
+                qtySource = QtySource.MEASURED
+            } else {
+                qty = 0.0
+                qtyKnown = false
+                qtySource = QtySource.UNKNOWN
+            }
             desc = desc.replace(qtyMatch.value, "").trim()
         }
 
@@ -606,7 +805,9 @@ object ScopeGenerator {
             qty = qty,
             unit = unit,
             notes = notes,
-            isIncluded = true
+            isIncluded = true,
+            qtyKnown = qtyKnown,
+            qtySource = qtySource
         )
     }
 
@@ -624,12 +825,21 @@ object ScopeGenerator {
         val hasPhase = { id: String -> phaseIds.any { it.contains(id) } }
 
         val sqftMatch = Regex("""(\d+(?:\.\d+)?)\s*(?:sq\s*ft|sqft|sf|square\s*feet)""", RegexOption.IGNORE_CASE).find(lowerBrief)
-        val extractedSqft = sqftMatch?.groupValues?.get(1)?.toDoubleOrNull()
+        val dimMatch = Regex("""(\d+(?:\.\d+)?)\s*(?:ft|'|feet)?\s*(?:x|by)\s*(\d+(?:\.\d+)?)\s*(?:ft|'|feet)?""", RegexOption.IGNORE_CASE).find(lowerBrief)
+        val dimArea = dimMatch?.let { m ->
+            val a = m.groupValues[1].toDoubleOrNull()
+            val b = m.groupValues[2].toDoubleOrNull()
+            if (a != null && b != null && a > 0.0 && b > 0.0) a * b else null
+        }
+        val projectSqft = answerEffects.takeoff[TakeoffKeys.PROJECT_SQFT]
+            ?: inputs.v(TakeoffKeys.PROJECT_SQFT).takeIf { it > 0.0 }
+            ?: (inputs.v(TakeoffKeys.ROOM_LENGTH_FT).takeIf { it > 0.0 }?.let { l ->
+                inputs.v(TakeoffKeys.ROOM_WIDTH_FT).takeIf { it > 0.0 }?.let { w -> l * w }
+            })
+        val extractedSqft = sqftMatch?.groupValues?.get(1)?.toDoubleOrNull() ?: projectSqft ?: dimArea
 
         // 1. Flooring Domain Questions
-        val isFlooring = lowerBrief.contains("floor") || lowerBrief.contains("lvp") ||
-            lowerBrief.contains("vinyl") || lowerBrief.contains("plank") ||
-            lowerBrief.contains("laminate") || lowerBrief.contains("hardwood") || hasPhase("floor")
+        val isFlooring = Phases.isFinishFlooring(if (hasPhase("flooring")) Phases.FLOORING else "", brief)
 
         if (isFlooring) {
             val floorSqft = answerEffects.takeoff[TakeoffKeys.FLOOR_SQFT]
@@ -655,13 +865,9 @@ object ScopeGenerator {
                 )
             }
 
-            // Material Supplier Question
-            val supplierSpecified = lowerBrief.contains("client") || lowerBrief.contains("homeowner") ||
-                lowerBrief.contains("furnish") || lowerBrief.contains("contractor provide") ||
-                lowerBrief.contains("supplying") || lowerBrief.contains("supplied")
-            if (!supplierSpecified && answerEffects.flags["client_supplies_materials"] == null &&
-                answerEffects.flags["contractor_supplies_materials"] == null && answerEffects.raw["q_material_supplier"] == null
-            ) {
+            // Material Supplier Question (handled generically in section 6C below)
+            val _floorSupplierHandledGenerically = true
+            if (!_floorSupplierHandledGenerically) {
                 gaps.add(
                     Question(
                         id = "q_material_supplier",
@@ -835,6 +1041,126 @@ object ScopeGenerator {
             }
         }
 
+        // 6B. Siding / Roofing / Unknown-Quantity Area Question (when no area/dimensions supplied)
+        val hasSiding = hasPhase(Phases.SIDING) || lowerBrief.contains("siding")
+        val hasRoofing = hasPhase(Phases.ROOFING) || lowerBrief.contains("roof")
+        val hasUnknownAreaTask = phases.any { p ->
+            p.items.any { item ->
+                !item.qtyKnown && item.unit.lowercase() in setOf("sqft", "sf", "sq", "lf")
+            }
+        }
+        val hasAnySqftQuestion = gaps.any {
+            it.targetKey in setOf(
+                TakeoffKeys.FLOOR_SQFT, TakeoffKeys.DRYWALL_SQFT, TakeoffKeys.PAINT_SQFT,
+                TakeoffKeys.SIDING_SQFT, TakeoffKeys.ROOF_SQFT, TakeoffKeys.PROJECT_SQFT
+            )
+        }
+        val lfMentioned = Regex("""\d+(?:\.\d+)?\s*(?:linear\s*ft|lin\s*ft|lnft|lf|ft\s+long)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lowerBrief)
+
+        if (!hasAnySqftQuestion && extractedSqft == null && !lfMentioned && (hasSiding || hasRoofing || hasUnknownAreaTask)) {
+            val targetKey = when {
+                hasSiding -> TakeoffKeys.SIDING_SQFT
+                hasRoofing -> TakeoffKeys.ROOF_SQFT
+                else -> TakeoffKeys.PROJECT_SQFT
+            }
+            val alreadyHaveTarget = answerEffects.takeoff[targetKey] != null || inputs.v(targetKey) > 0.0
+            if (!alreadyHaveTarget && answerEffects.raw["q_project_sqft"] == null && answerEffects.raw["q_siding_sqft"] == null) {
+                val (qId, qPrompt) = when {
+                    hasSiding -> "q_siding_sqft" to "What is the approximate siding area (sq ft) or wall dimensions?"
+                    hasRoofing -> "q_roof_sqft" to "What is the approximate roof area (sq ft)?"
+                    else -> "q_project_sqft" to "What is the approximate work area (sq ft) for this job?"
+                }
+                gaps.add(
+                    Question(
+                        id = qId,
+                        prompt = qPrompt,
+                        help = "Used to calculate material quantities and labor instead of guessing.",
+                        kind = QuestionKind.MEASUREMENT,
+                        targetKey = targetKey,
+                        emoji = "📐",
+                        options = listOf(
+                            QuestionOption("area_200", "200 sq ft", numeric = 200.0),
+                            QuestionOption("area_500", "500 sq ft", numeric = 500.0, isRecommended = true),
+                            QuestionOption("area_1000", "1,000 sq ft", numeric = 1000.0),
+                            QuestionOption("area_2000", "2,000 sq ft", numeric = 2000.0)
+                        )
+                    )
+                )
+            }
+        }
+
+        // 6C. Generic Material Supplier Question (for any material-bearing trade)
+        val hasMaterialTrade = phaseIds.any { pid ->
+            pid in setOf(
+                Phases.FLOORING, Phases.SIDING, Phases.ROOFING, Phases.DRYWALL,
+                Phases.PAINT, Phases.FRAMING, Phases.FINISH_CARPENTRY, Phases.WINDOWS_DOORS
+            )
+        }
+        val supplierSpecifiedInBrief = lowerBrief.contains("client") || lowerBrief.contains("homeowner") ||
+            lowerBrief.contains("owner supplies") || lowerBrief.contains("i supply") ||
+            lowerBrief.contains("furnish") || lowerBrief.contains("contractor provide") ||
+            lowerBrief.contains("supplying") || lowerBrief.contains("supplied")
+        val supplierAlreadyAnswered = answerEffects.flags["client_supplies_materials"] != null ||
+            answerEffects.flags["contractor_supplies_materials"] != null ||
+            answerEffects.flags["mixed_material_supply"] != null ||
+            answerEffects.raw["q_material_supplier"] != null
+        if (hasMaterialTrade && !supplierSpecifiedInBrief && !supplierAlreadyAnswered && gaps.none { it.id == "q_material_supplier" }) {
+            gaps.add(
+                Question(
+                    id = "q_material_supplier",
+                    prompt = "Who supplies the materials for this job?",
+                    help = "Determines whether primary materials are billed, client-supplied, or mixed (client supplies main material, contractor supplies fasteners/consumables).",
+                    kind = QuestionKind.CHOICE,
+                    emoji = "📦",
+                    options = listOf(
+                        QuestionOption(
+                            "mat_contractor",
+                            "Contractor supplies all materials",
+                            isRecommended = true,
+                            implies = listOf("flag:contractor_supplies_materials=on", "flag:client_supplies_materials=off", "flag:mixed_material_supply=off")
+                        ),
+                        QuestionOption(
+                            "mat_client",
+                            "Client / homeowner supplies all materials",
+                            implies = listOf("flag:client_supplies_materials=on", "flag:mixed_material_supply=off")
+                        ),
+                        QuestionOption(
+                            "mat_mixed",
+                            "Mixed (client supplies primary material, contractor supplies fasteners/consumables)",
+                            implies = listOf("flag:mixed_material_supply=on", "flag:client_supplies_materials=off")
+                        )
+                    )
+                )
+            )
+        }
+
+        // 6D. Painting Inclusion Question (when drywall, trim, or interior finish work is in scope without explicit paint decision)
+        val explicitlyNoPaint = Regex("""\bno\s+paint(?:ing)?\b""").containsMatchIn(lowerBrief) ||
+            Phases.PAINT in answerEffects.excludePhases
+        val paintingAlreadyDecided = hasPhase(Phases.PAINT) ||
+            Phases.PAINT in answerEffects.forcePhases ||
+            explicitlyNoPaint ||
+            answerEffects.raw["q_paint_included"] != null ||
+            answerEffects.raw["q_paint_after_drywall"] != null ||
+            answerEffects.raw["q_paint"] != null
+        val tradesOftenNeedPaint = hasPhase(Phases.DRYWALL) || hasPhase(Phases.FINISH_CARPENTRY) ||
+            (hasPhase(Phases.FLOORING) && (lowerBrief.contains("baseboard") || lowerBrief.contains("trim")))
+        if (tradesOftenNeedPaint && !paintingAlreadyDecided && gaps.none { it.id == "q_paint_included" }) {
+            gaps.add(
+                Question(
+                    id = "q_paint_included",
+                    prompt = "Is painting included in this job?",
+                    help = "If yes, a Painting phase (primer + finish coats) will be added to the scope.",
+                    kind = QuestionKind.CHOICE,
+                    emoji = "🎨",
+                    options = listOf(
+                        QuestionOption("paint_yes", "Yes, include painting", implies = listOf("phase:paint")),
+                        QuestionOption("paint_no", "No, painting is excluded", isRecommended = true, implies = listOf("exclude:paint"))
+                    )
+                )
+            )
+        }
+
         // 7. Duration & Permit
         val explicitDuration = findExplicitDuration(brief)
         val durationFromInputs = inputs.v(TakeoffKeys.DURATION_DAYS) ?: 0.0
@@ -877,33 +1203,16 @@ object ScopeGenerator {
         val extractedLf = lfMatch?.groupValues?.get(1)?.toDoubleOrNull()
 
         // ── 1. FLOORING DOMAIN ──
-        val isFlooring = lowerBrief.contains("floor") || lowerBrief.contains("lvp") ||
+        val isFlooring = lowerBrief.contains("flooring") || lowerBrief.contains("lvp") ||
             lowerBrief.contains("vinyl") || lowerBrief.contains("plank") ||
-            lowerBrief.contains("laminate") || lowerBrief.contains("hardwood")
+            lowerBrief.contains("laminate") || lowerBrief.contains("hardwood") ||
+            lowerBrief.contains("carpet") ||
+            Regex("""\b(?:click[- ]lock|wood|tile)\s+floor\b""").containsMatchIn(lowerBrief)
 
         if (isFlooring) {
             val floorSqft = answerEffects.takeoff[TakeoffKeys.FLOOR_SQFT]
                 ?: inputs.v(TakeoffKeys.FLOOR_SQFT).takeIf { it > 0.0 }
                 ?: extractedSqft
-
-            if (floorSqft == null) {
-                gaps.add(
-                    Question(
-                        id = "q_floor_sqft",
-                        prompt = "What is the total floor area to cover (sq ft)?",
-                        help = "Needed to calculate flooring cartons, underlayment rolls, and labor hours.",
-                        kind = QuestionKind.MEASUREMENT,
-                        targetKey = TakeoffKeys.FLOOR_SQFT,
-                        emoji = "📐",
-                        options = listOf(
-                            QuestionOption("fl_250", "250 sq ft", numeric = 250.0),
-                            QuestionOption("fl_400", "400 sq ft", numeric = 400.0, isRecommended = true),
-                            QuestionOption("fl_600", "600 sq ft", numeric = 600.0),
-                            QuestionOption("fl_1000", "1,000 sq ft", numeric = 1000.0)
-                        )
-                    )
-                )
-            }
             val targetSqft = floorSqft ?: 400.0
             val hasBaseboard = lowerBrief.contains("baseboard") || lowerBrief.contains("trim")
 
@@ -1663,7 +1972,7 @@ object ScopeGenerator {
             )
         }
 
-        if (lowerBrief.contains("elect") || lowerBrief.contains("wire") || lowerBrief.contains("outlet") || lowerBrief.contains("light")) {
+        if (Regex("""\b(?:electr\w*|wiring|rewir\w*|outlets?|receptacles?|light\s+fixture|lighting|circuits?|breakers?)\b""").containsMatchIn(lowerBrief)) {
             phases.add(
                 WorkflowPhase(
                     id = Phases.ELECTRICAL,
@@ -1707,6 +2016,7 @@ object ScopeGenerator {
                 )
             }
             val drywallQty = clarifiedDrywallSqft ?: 64.0
+            val drywallKnown = clarifiedDrywallSqft != null
             phases.add(
                 WorkflowPhase(
                     id = Phases.DRYWALL,
@@ -1718,7 +2028,9 @@ object ScopeGenerator {
                             description = "Hang moisture-resistant drywall / backer board panels, tape joints, and apply joint compound ($drywallQty sq ft)",
                             trade = "drywall",
                             qty = drywallQty,
-                            unit = "sqft"
+                            unit = "sqft",
+                            qtyKnown = drywallKnown,
+                            qtySource = if (drywallKnown) QtySource.MEASURED else QtySource.DEFAULT
                         )
                     )
                 )
@@ -1817,6 +2129,7 @@ object ScopeGenerator {
                 )
             }
             val paintQty = clarifiedPaintSqft ?: 150.0
+            val paintKnown = clarifiedPaintSqft != null
             phases.add(
                 WorkflowPhase(
                     id = Phases.PAINT,
@@ -1828,7 +2141,9 @@ object ScopeGenerator {
                             description = "Apply 1 coat primer and 2 finish coats of premium paint ($paintQty sq ft)",
                             trade = "paint",
                             qty = paintQty,
-                            unit = "sqft"
+                            unit = "sqft",
+                            qtyKnown = paintKnown,
+                            qtySource = if (paintKnown) QtySource.MEASURED else QtySource.DEFAULT
                         )
                     )
                 )
@@ -1854,15 +2169,13 @@ object ScopeGenerator {
         )
 
         val filteredPhases = phases.filter { it.id !in answerEffects.excludePhases }
-        val deterministicGaps = buildDeterministicGaps(brief, filteredPhases, inputs, answerEffects)
-        val finalGaps = (gaps + deterministicGaps).distinctBy { it.id }
 
         return ScopeWorkflow(
             projectId = projectId,
             projectName = projectName,
             brief = brief,
             phases = ensureMinimumScopeDetail(filteredPhases),
-            gaps = finalGaps
+            gaps = emptyList()
         )
     }
 
@@ -1875,30 +2188,7 @@ object ScopeGenerator {
         answerEffects: AnswerEffects = AnswerEffects()
     ): ScopeWorkflow {
         val phases = mutableListOf<WorkflowPhase>()
-        val gaps = mutableListOf<Question>()
         var order = 1
-
-        val hasDimensions = brief.contains(Regex("""\d+\s*['xX×by]\s*\d+""")) ||
-            (inputs != null && inputs.v(TakeoffKeys.FLOOR_SQFT) > 0.0) ||
-            (answerEffects.takeoff[TakeoffKeys.FLOOR_SQFT] ?: 0.0) > 0.0
-        if (!hasDimensions) {
-            gaps.add(
-                Question(
-                    id = "q_dimensions",
-                    prompt = "What are the dimensions (projection x length) of the lean-to or framing?",
-                    help = "Distance extending out from the wall by width along the wall.",
-                    emoji = "📐",
-                    options = listOf(
-                        QuestionOption("dim_6x10", "6 ft out × 10 ft wide (60 sq ft)", isRecommended = true, numeric = 60.0),
-                        QuestionOption("dim_8x12", "8 ft out × 12 ft wide (96 sq ft)", numeric = 96.0),
-                        QuestionOption("dim_10x12", "10 ft out × 12 ft wide (120 sq ft)", numeric = 120.0),
-                        QuestionOption("dim_10x16", "10 ft out × 16 ft wide (160 sq ft)", numeric = 160.0),
-                        QuestionOption("dim_12x16", "12 ft out × 16 ft wide (192 sq ft)", numeric = 192.0)
-                    ),
-                    important = true
-                )
-            )
-        }
 
         // 1. Site Prep
         phases.add(
@@ -1911,6 +2201,13 @@ object ScopeGenerator {
                         phaseId = Phases.SITEPREP,
                         description = "Clear work area and grade sloped ground level at post footing locations",
                         trade = "carpentry",
+                        qty = 1.0,
+                        unit = "lot"
+                    ),
+                    ScopeTaskItem(
+                        phaseId = Phases.SITEPREP,
+                        description = "Lay heavy-duty tarps along work perimeter to catch falling debris and protect landscaping",
+                        trade = "general",
                         qty = 1.0,
                         unit = "lot"
                     )
@@ -1934,6 +2231,13 @@ object ScopeGenerator {
                     ),
                     ScopeTaskItem(
                         phaseId = Phases.FOUNDATION,
+                        description = "Place 1 bag of crushed gravel base per deck block for drainage and level foundation bearing",
+                        trade = "carpentry",
+                        qty = spec.postCount.toDouble(),
+                        unit = "bag"
+                    ),
+                    ScopeTaskItem(
+                        phaseId = Phases.FOUNDATION,
                         description = "Install 4x4 pressure-treated ground-contact posts secured to deck blocks with post bases",
                         trade = "carpentry",
                         qty = spec.postCount.toDouble(),
@@ -1954,7 +2258,13 @@ object ScopeGenerator {
                 unit = "lf"
             )
         )
-        val pliesWord = if (spec.beamPlies == 2) "double-ply" else "triple-ply"
+        val pliesWord = when (spec.beamPlies) {
+            1 -> "single-ply"
+            2 -> "double-ply"
+            3 -> "triple-ply"
+            4 -> "4-ply"
+            else -> "${spec.beamPlies}-ply"
+        }
         framingItems.add(
             ScopeTaskItem(
                 phaseId = Phases.FRAMING,
@@ -2036,27 +2346,14 @@ object ScopeGenerator {
 
         val filteredPhases = phases.filter { it.id !in answerEffects.excludePhases }
 
-        val explicitDuration = findExplicitDuration(brief)
-        val durationFromInputs = inputs?.v(TakeoffKeys.DURATION_DAYS) ?: 0.0
-        val effectiveDuration = if (explicitDuration != null) explicitDuration else if (durationFromInputs > 0.0) durationFromInputs else null
-
-        if (effectiveDuration == null &&
-            TakeoffKeys.DURATION_DAYS !in answerEffects.takeoff && gaps.none { it.id == "q_duration" }) {
-            val baselineDays = computeBaselineDays(filteredPhases)
-            gaps.add(0, makeDurationQuestion(baselineDays))
-        }
-        if (shouldCheckPermit(brief, filteredPhases) && answerEffects.flags["permit"] == null && answerEffects.flags["permit_off"] == null && gaps.none { it.id == "q_permit" }) {
-            val insertIdx = if (gaps.any { it.id == "q_duration" }) 1 else 0
-            gaps.add(insertIdx.coerceAtMost(gaps.size), makePermitQuestion())
-        }
-
-        return ScopeWorkflow(
+        val wf = ScopeWorkflow(
             projectId = projectId,
             projectName = projectName,
             brief = brief,
             phases = ensureMinimumScopeDetail(filteredPhases),
-            gaps = gaps
+            gaps = emptyList()
         )
+        return ScopeGapAnalyzer.apply(wf, brief, answerEffects)
     }
 
     /**
@@ -2065,11 +2362,18 @@ object ScopeGenerator {
      */
     fun updateWithAnswers(workflow: ScopeWorkflow, answerEffects: AnswerEffects): ScopeWorkflow {
         val durationDays = answerEffects.takeoff[TakeoffKeys.DURATION_DAYS]
-            ?: answerEffects.raw["q_duration"]?.let { Regex("""\d+""").find(it)?.value?.toDoubleOrNull() }
-        val clientSupplied = answerEffects.flags["customer_supplied_fixtures"] == true ||
+            ?: answerEffects.raw["q_duration"]?.let { Regex("""\d+(?:\.\d+)?""").find(it)?.value?.toDoubleOrNull() }
+        val clientSupplied = answerEffects.flags["client_supplies_materials"] == true ||
+            answerEffects.flags["mixed_material_supply"] == true ||
+            answerEffects.flags["customer_supplied_fixtures"] == true ||
             answerEffects.flags["homeowner_supplies_shower"] == true ||
             answerEffects.raw["q_fixtures_supply"]?.contains("customer") == true ||
-            answerEffects.raw["q_fixtures_supply"]?.contains("client") == true
+            answerEffects.raw["q_fixtures_supply"]?.contains("client") == true ||
+            answerEffects.notes.any {
+                val n = it.lowercase()
+                (n.contains("client") || n.contains("homeowner") || n.contains("customer")) &&
+                    (n.contains("suppl") || n.contains("provid") || n.contains("furnish"))
+            }
         val noDumpster = answerEffects.flags["no_dumpster"] == true ||
             answerEffects.raw["q_dumpster"] == "dump_no"
         val noTransitions = answerEffects.flags["no_transitions"] == true ||
@@ -2077,126 +2381,255 @@ object ScopeGenerator {
         val noUnderlayment = answerEffects.flags["no_underlayment"] == true ||
             answerEffects.raw["q_underlayment"] == "und_no"
 
-        val updatedPhases = workflow.phases
+        // Determine primary trade phase (first non-prep/non-demo/non-cleanup included phase) for strict PROJECT_SQFT matching
+        val primaryTradePhaseId = workflow.phases
+            .firstOrNull { p ->
+                p.isIncluded && p.id !in answerEffects.excludePhases &&
+                    p.id !in setOf(Phases.SITEPREP, Phases.DEMO, Phases.CLEANUP)
+            }?.id
+
+        // 1. Update existing phases & items (and re-include any phase explicitly forced on)
+        val updatedPhasesMutable = workflow.phases
             .filter { it.id !in answerEffects.excludePhases }
             .map { phase ->
-            val updatedItems = phase.items.map { item ->
-                var updatedItem = item
+                val phaseIncluded = if (phase.id in answerEffects.forcePhases) true else phase.isIncluded
 
-                // Check no transitions
-                if (noTransitions && (item.description.contains("transition", ignoreCase = true) || item.description.contains("threshold", ignoreCase = true))) {
-                    updatedItem = updatedItem.copy(isIncluded = false)
-                }
+                // Strict PROJECT_SQFT eligibility: ONLY when there is exactly ONE sqft-unit, qty-unknown task in the primary trade phase
+                val unknownSqftIndices = if (phase.id == primaryTradePhaseId) {
+                    phase.items.mapIndexedNotNull { idx, it ->
+                        if (!it.qtyKnown && it.unit.equals("sqft", ignoreCase = true)) idx else null
+                    }
+                } else emptyList()
+                val singleUnambiguousProjectSqftIdx = if (unknownSqftIndices.size == 1) unknownSqftIndices.first() else null
 
-                // Check no underlayment
-                if (noUnderlayment && (item.description.contains("underlayment", ignoreCase = true) || item.description.contains("vapor barrier", ignoreCase = true))) {
-                    updatedItem = updatedItem.copy(isIncluded = false)
-                }
+                val updatedItems = phase.items.mapIndexed { itemIdx, item ->
+                    var updatedItem = item
 
-                // Check duration on site prep
-                if (durationDays != null && (phase.id == Phases.SITEPREP || item.description.contains("duration", ignoreCase = true) || item.notes.contains("duration", ignoreCase = true))) {
-                    updatedItem = updatedItem.copy(
-                        description = "Mobilize tools and establish site staging (Estimated duration: ${durationDays.toInt()} working days)",
-                        notes = "Projected duration: ${durationDays.toInt()} days"
-                    )
-                }
+                    // Check no transitions
+                    if (noTransitions && (item.description.contains("transition", ignoreCase = true) || item.description.contains("threshold", ignoreCase = true))) {
+                        updatedItem = updatedItem.copy(isIncluded = false)
+                    }
 
-                // Check client-supplied fixture
-                if (clientSupplied && phase.id == Phases.FIXTURES) {
-                    if (item.description.contains("shower", ignoreCase = true) || Regex("""\bshower\s*stall\b""", RegexOption.IGNORE_CASE).containsMatchIn(item.description)) {
+                    // Check no underlayment
+                    if (noUnderlayment && (item.description.contains("underlayment", ignoreCase = true) || item.description.contains("vapor barrier", ignoreCase = true))) {
+                        updatedItem = updatedItem.copy(isIncluded = false)
+                    }
+
+                    // Check duration on site prep notes only if explicit duration task exists
+                    if (durationDays != null && (item.description.contains("duration", ignoreCase = true) || item.notes.contains("duration", ignoreCase = true))) {
                         updatedItem = updatedItem.copy(
-                            description = "Install client-supplied walk-in shower stall enclosure and base per manufacturer specs",
-                            notes = "Client supplied unit"
+                            notes = "Projected duration: ${if (durationDays % 1.0 == 0.0) durationDays.toInt() else durationDays} days"
                         )
                     }
-                }
 
-                // Check no dumpster on demo
-                if (noDumpster && phase.id == Phases.DEMO) {
-                    if (item.description.contains("haul", ignoreCase = true) || item.description.contains("dumpster", ignoreCase = true) || item.description.contains("debris", ignoreCase = true)) {
+                    // Check client-supplied fixture
+                    if (clientSupplied && phase.id == Phases.FIXTURES) {
+                        if (item.description.contains("shower", ignoreCase = true) || Regex("""\bshower\s*stall\b""", RegexOption.IGNORE_CASE).containsMatchIn(item.description)) {
+                            updatedItem = updatedItem.copy(
+                                description = "Install client-supplied walk-in shower stall enclosure and base per manufacturer specs",
+                                notes = "Client supplied unit"
+                            )
+                        }
+                    }
+
+                    // Annotate client-supplied primary material on the primary trade phase
+                    if (clientSupplied && phase.id == primaryTradePhaseId &&
+                        phase.id != Phases.FIXTURES &&
+                        !updatedItem.notes.contains("client", ignoreCase = true)
+                    ) {
+                        val supplyNote = if (answerEffects.flags["mixed_material_supply"] == true) {
+                            "Primary material client supplied (contractor supplies fasteners/consumables)"
+                        } else {
+                            "Client supplied materials"
+                        }
                         updatedItem = updatedItem.copy(
-                            description = "Haul demo debris and offload off-site via truck (no dumpster rental required)",
-                            notes = "No dumpster rental"
+                            notes = if (updatedItem.notes.isBlank()) supplyNote else "${updatedItem.notes}; $supplyNote"
                         )
                     }
-                }
 
-                // Check if any answered measurement applies to this task
-                for ((key, numVal) in answerEffects.takeoff) {
-                    val keyLower = key.lowercase()
-                    val applies = when {
-                        keyLower.contains("floor") && (phase.id.contains("floor") || item.description.contains("floor", ignoreCase = true)) -> true
-                        keyLower.contains("drywall") && (phase.id.contains("drywall") || item.description.contains("drywall", ignoreCase = true) || item.description.contains("backer", ignoreCase = true)) -> true
-                        keyLower.contains("paint") && (phase.id.contains("paint") || item.description.contains("paint", ignoreCase = true)) -> true
-                        keyLower.contains("dimension") || keyLower.contains("area") -> item.unit == "sqft"
-                        else -> false
+                    // Check no dumpster on demo
+                    if (noDumpster && phase.id == Phases.DEMO) {
+                        if (item.description.contains("haul", ignoreCase = true) || item.description.contains("dumpster", ignoreCase = true) || item.description.contains("debris", ignoreCase = true)) {
+                            updatedItem = updatedItem.copy(
+                                description = "Haul demo debris and offload off-site via truck (no dumpster rental required)",
+                                notes = "No dumpster rental"
+                            )
+                        }
                     }
 
-                    if (applies && numVal > 0.0) {
-                        val newDesc = item.description.replace(Regex("""\(\d+(?:\.\d+)?\s*sq\s*ft\)"""), "(${numVal.toInt()} sq ft)")
-                        updatedItem = updatedItem.copy(
-                            qty = numVal,
-                            description = if (newDesc != item.description) newDesc else "${item.description} (${numVal.toInt()} sq ft)"
-                        )
-                    }
-                }
+                    // Apply canonical measurements to matching tasks and mark qtyKnown = true
+                    for ((key, numVal) in answerEffects.takeoff) {
+                        if (numVal <= 0.0) continue
+                        val keyLower = key.lowercase()
+                        val applies = when {
+                            key == TakeoffKeys.FLOOR_SQFT || keyLower.contains("floor") ->
+                                (phase.id.contains("floor") || item.description.contains("floor", ignoreCase = true)) &&
+                                    (item.unit.equals("sqft", ignoreCase = true) || !item.qtyKnown)
+                            key == TakeoffKeys.DRYWALL_SQFT || keyLower.contains("drywall") ->
+                                (phase.id.contains("drywall") || item.description.contains("drywall", ignoreCase = true) || item.description.contains("backer", ignoreCase = true)) &&
+                                    (item.unit.equals("sqft", ignoreCase = true) || !item.qtyKnown)
+                            key == TakeoffKeys.PAINT_SQFT || keyLower.contains("paint") ->
+                                (phase.id.contains("paint") || item.description.contains("paint", ignoreCase = true)) &&
+                                    (item.unit.equals("sqft", ignoreCase = true) || !item.qtyKnown)
+                            key == TakeoffKeys.SIDING_SQFT || keyLower.contains("siding") ->
+                                (phase.id.contains("siding") || item.description.contains("siding", ignoreCase = true)) &&
+                                    (item.unit.equals("sqft", ignoreCase = true) || !item.qtyKnown)
+                            key == TakeoffKeys.ROOF_SQFT || keyLower.contains("roof") ->
+                                (phase.id.contains("roof") || item.description.contains("roof", ignoreCase = true) || item.description.contains("shingle", ignoreCase = true)) &&
+                                    (item.unit.equals("sqft", ignoreCase = true) || !item.qtyKnown)
+                            key == TakeoffKeys.WALL_LINEAR_FT ->
+                                (phase.id.contains("fram") || item.description.contains("wall", ignoreCase = true)) &&
+                                    item.unit.equals("lf", ignoreCase = true)
+                            key == TakeoffKeys.PROJECT_SQFT ->
+                                singleUnambiguousProjectSqftIdx != null && itemIdx == singleUnambiguousProjectSqftIdx
+                            else -> false
+                        }
 
-                // Check notes for trade or choices
-                for (note in answerEffects.notes) {
-                    if (note.isNotBlank() && updatedItem.notes.isBlank()) {
-                        updatedItem = updatedItem.copy(notes = note)
+                        if (applies) {
+                            val cleanDesc = updatedItem.description
+                                .replace(Regex("""\(?\d+(?:\.\d+)?\s*sq\s*ft\)?""", RegexOption.IGNORE_CASE), "")
+                                .replace(Regex("""\s+"""), " ")
+                                .trim()
+                            val resolvedUnit = if (!updatedItem.qtyKnown && updatedItem.unit == "lot") {
+                                if (key == TakeoffKeys.WALL_LINEAR_FT) "lf" else "sqft"
+                            } else updatedItem.unit
+                            updatedItem = updatedItem.copy(
+                                qty = numVal,
+                                unit = resolvedUnit,
+                                qtyKnown = true,
+                                qtySource = QtySource.MEASURED,
+                                description = cleanDesc
+                            )
+                        }
                     }
-                }
 
-                updatedItem
+                    updatedItem
+                }
+                phase.copy(isIncluded = phaseIncluded, items = updatedItems)
             }
-            phase.copy(items = updatedItems)
+            .toMutableList()
+
+        // 2. Materialize newly forced phases (fixes Yes/No asymmetry where "yes" was previously dropped!)
+        val existingIds = updatedPhasesMutable.map { it.id }.toSet()
+        for (forcedId in answerEffects.forcePhases) {
+            if (forcedId in answerEffects.excludePhases || forcedId in existingIds) continue
+            val newPhase = materializeForcedPhase(forcedId, updatedPhasesMutable.size + 1, answerEffects)
+            if (newPhase != null) {
+                updatedPhasesMutable.add(newPhase)
+            }
         }
+
+        val updatedPhases = updatedPhasesMutable.toList()
 
         val answeredKeys = answerEffects.raw.keys + answerEffects.takeoff.keys
         val remainingGaps = workflow.gaps.filterNot { gap ->
             gap.id in answeredKeys || (gap.targetKey != null && gap.targetKey in answeredKeys)
         }
 
-        return workflow.copy(
+        val updatedWorkflow = workflow.copy(
             phases = ensureMinimumScopeDetail(updatedPhases),
             gaps = remainingGaps
         )
+        return ScopeGapAnalyzer.apply(updatedWorkflow, workflow.brief, answerEffects)
+    }
+
+    private fun materializeForcedPhase(
+        phaseId: String,
+        order: Int,
+        answerEffects: AnswerEffects
+    ): WorkflowPhase? {
+        return when (phaseId) {
+            Phases.PAINT -> {
+                val paintSqft = answerEffects.takeoff[TakeoffKeys.PAINT_SQFT]
+                    ?: answerEffects.takeoff[TakeoffKeys.DRYWALL_SQFT]
+                    ?: answerEffects.takeoff[TakeoffKeys.FLOOR_SQFT]
+                    ?: answerEffects.takeoff[TakeoffKeys.PROJECT_SQFT]
+                val hasArea = paintSqft != null && paintSqft > 0.0
+                WorkflowPhase(
+                    id = Phases.PAINT,
+                    name = Phases.display(Phases.PAINT),
+                    order = order,
+                    isIncluded = true,
+                    items = listOf(
+                        ScopeTaskItem(
+                            phaseId = Phases.PAINT,
+                            description = "Mask adjacent surfaces, spot-prime, and apply 2 finish coats of interior paint",
+                            trade = "painter",
+                            qty = if (hasArea) paintSqft!! else 0.0,
+                            unit = "sqft",
+                            qtyKnown = hasArea,
+                            qtySource = if (hasArea) QtySource.MEASURED else QtySource.UNKNOWN
+                        )
+                    )
+                )
+            }
+            Phases.SITEPREP -> WorkflowPhase(
+                id = Phases.SITEPREP,
+                name = Phases.display(Phases.SITEPREP),
+                order = order,
+                isIncluded = true,
+                items = listOf(
+                    ScopeTaskItem(
+                        phaseId = Phases.SITEPREP,
+                        description = "Protect adjacent surfaces and establish job-site containment",
+                        trade = "general",
+                        qty = 1.0,
+                        unit = "lot"
+                    )
+                )
+            )
+            Phases.DEMO -> WorkflowPhase(
+                id = Phases.DEMO,
+                name = Phases.display(Phases.DEMO),
+                order = order,
+                isIncluded = true,
+                items = listOf(
+                    ScopeTaskItem(
+                        phaseId = Phases.DEMO,
+                        description = "Demolish and remove existing finishes and haul debris",
+                        trade = "demo",
+                        qty = 1.0,
+                        unit = "lot"
+                    )
+                )
+            )
+            else -> WorkflowPhase(
+                id = phaseId,
+                name = Phases.display(phaseId),
+                order = order,
+                isIncluded = true,
+                items = listOf(
+                    ScopeTaskItem(
+                        phaseId = phaseId,
+                        description = "Complete ${Phases.display(phaseId).lowercase()} scope per project specifications",
+                        trade = phaseId,
+                        qty = 0.0,
+                        unit = "lot",
+                        qtyKnown = false,
+                        qtySource = QtySource.UNKNOWN
+                    )
+                )
+            )
+        }
     }
 
     fun ensureMinimumScopeDetail(phases: List<WorkflowPhase>): List<WorkflowPhase> {
-        return phases.map { phase ->
+        val cleaned = phases.map { phase ->
             val sanitizedItems = phase.items.map { item ->
                 val cleanDesc = item.description
                     .replace(Regex("""\$?\d+(?:\.\d+)?\s*(?:/|per)\s*\w+""", RegexOption.IGNORE_CASE), "")
                     .replace(Regex("""\$\d+(?:\.\d+)?"""), "")
                     .replace(Regex("""\b(unit cost|material cost|material price|line total)\b.*""", RegexOption.IGNORE_CASE), "")
+                    .replace("(", " ")
+                    .replace(")", " ")
+                    .replace(Regex("""\s+"""), " ")
                     .trim()
                 item.copy(description = cleanDesc)
-            }.filter { it.description.isNotBlank() }.toMutableList()
-
-            if (sanitizedItems.size < 4) {
-                val trade = sanitizedItems.firstOrNull()?.trade?.ifBlank { phase.id } ?: phase.id
-                val defaultBullets = generatePhaseExpansionBullets(phase.id, phase.name, trade)
-                for (bullet in defaultBullets) {
-                    if (sanitizedItems.size >= 4) break
-                    val bulletDesc = bullet.description
-                    if (sanitizedItems.none { it.description.equals(bulletDesc, ignoreCase = true) }) {
-                        sanitizedItems.add(
-                            ScopeTaskItem(
-                                phaseId = phase.id,
-                                description = bulletDesc,
-                                trade = trade,
-                                qty = bullet.qty,
-                                unit = bullet.unit
-                            )
-                        )
-                    }
-                }
-            }
+            }.filter { it.description.isNotBlank() }
 
             phase.copy(items = sanitizedItems)
         }
+        return ScopeNormalizer.dedupe(cleaned)
     }
 
     private fun generatePhaseExpansionBullets(phaseId: String, phaseName: String, trade: String): List<ScopeTaskItem> {

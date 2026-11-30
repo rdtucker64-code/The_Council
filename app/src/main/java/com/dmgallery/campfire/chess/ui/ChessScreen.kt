@@ -81,6 +81,7 @@ fun ChessHubScreen(
     var showImportDialog by remember { mutableStateOf(false) }
     var showSaveDialog by remember { mutableStateOf(false) }
     var showMatchSetupDialog by remember { mutableStateOf(false) }
+    var matchSetupInitialVariant by remember { mutableStateOf<ChessVariant?>(null) }
     var showAddCustomOpeningDialog by remember { mutableStateOf(false) }
 
     var importInput by rememberSaveable { mutableStateOf("") }
@@ -123,10 +124,15 @@ fun ChessHubScreen(
     if (showMatchSetupDialog) {
         MatchSetupDialog(
             vm = vm,
-            onDismiss = { showMatchSetupDialog = false },
-            onStartMatch = { choice, opponent, maiaPresetId, sfElo, hints ->
-                vm.startNewGame(choice, opponent, maiaPresetId, sfElo, hints)
+            initialVariant = matchSetupInitialVariant,
+            onDismiss = {
                 showMatchSetupDialog = false
+                matchSetupInitialVariant = null
+            },
+            onStartMatch = { choice, opponent, maiaPresetId, sfElo, hints, variant, breachAnomalies ->
+                vm.startNewGame(choice, opponent, maiaPresetId, sfElo, hints, variant, breachAnomalies)
+                showMatchSetupDialog = false
+                matchSetupInitialVariant = null
                 subScreen = ChessSubScreen.GAME
             }
         )
@@ -298,7 +304,14 @@ fun ChessHubScreen(
                         vm.activeTab = 1
                         subScreen = ChessSubScreen.GAME
                     },
-                    onNewGame = { showMatchSetupDialog = true },
+                    onNewGame = {
+                        matchSetupInitialVariant = ChessVariant.STANDARD
+                        showMatchSetupDialog = true
+                    },
+                    onPlayVariants = {
+                        matchSetupInitialVariant = if (vm.selectedVariant != ChessVariant.STANDARD) vm.selectedVariant else ChessVariant.SCP_173
+                        showMatchSetupDialog = true
+                    },
                     onReviewGames = {
                         vm.activeTab = 2
                         subScreen = ChessSubScreen.REVIEW_LIST
@@ -353,6 +366,7 @@ fun ChessHubScreen(
                     chatVm = chatVm,
                     openings = savedOpenings,
                     showAddDialog = showAddCustomOpeningDialog,
+                    onOpenAddDialog = { showAddCustomOpeningDialog = true },
                     onDismissAddDialog = { showAddCustomOpeningDialog = false },
                     onStartVsMaia = { subScreen = ChessSubScreen.GAME }
                 )
@@ -367,6 +381,7 @@ fun ChessDashboardContent(
     totalPuzzleCount: Int,
     onContinueGame: () -> Unit,
     onNewGame: () -> Unit,
+    onPlayVariants: () -> Unit,
     onReviewGames: () -> Unit,
     onTactics: () -> Unit,
     onOpenings: () -> Unit
@@ -414,6 +429,16 @@ fun ChessDashboardContent(
             containerColor = MaterialTheme.colorScheme.secondaryContainer,
             contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
             onClick = onNewGame
+        )
+
+        // 2b. CHESS VARIANTS & SCP CONTAINMENT BREACH
+        ChessDashboardCard(
+            title = "Chess Variants & SCP Breach",
+            subtitle = "Antichess, Nuclear/Atomic (Fairy-Stockfish), & SCP-173 / 096 / 049 / 106 / 939 / 4975 / 409",
+            icon = Icons.Default.AutoAwesome,
+            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f),
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            onClick = onPlayVariants
         )
 
         // 3. REVIEW GAMES & PGN
@@ -509,19 +534,35 @@ fun ChessDashboardCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MatchSetupDialog(
     vm: ChessViewModel,
+    initialVariant: ChessVariant? = null,
     onDismiss: () -> Unit,
-    onStartMatch: (PlayerColorChoice, OpponentType, String, Int, Boolean) -> Unit
+    onStartMatch: (PlayerColorChoice, OpponentType, String, Int, Boolean, ChessVariant, Set<ScpAnomalyType>) -> Unit
 ) {
+    val context = LocalContext.current
+    var selectedVariant by remember { mutableStateOf(initialVariant ?: vm.selectedVariant) }
+    var breachAnomalies by remember { mutableStateOf(vm.selectedBreachAnomalies) }
     var selectedColorChoice by remember { mutableStateOf(vm.playerColorChoice) }
     var selectedOpponent by remember { mutableStateOf(vm.opponentType) }
     var maiaPresetId by remember { mutableStateOf(vm.selectedMaiaPresetId) }
     var sfElo by remember { mutableIntStateOf(vm.stockfishElo) }
     var hintsEnabled by remember { mutableStateOf(vm.showCasualPlayOptions) }
 
+    val isFairyVariant = selectedVariant == ChessVariant.ANTICHESS || selectedVariant == ChessVariant.ATOMIC
+    LaunchedEffect(selectedVariant) {
+        if (isFairyVariant && selectedOpponent == OpponentType.MAIA) {
+            selectedOpponent = OpponentType.STOCKFISH
+        }
+    }
+
     val availablePresets = remember { vm.getAvailableMaiaPresets() }
+    val hasFairyNnue = remember(selectedVariant) {
+        val uciName = selectedVariant.uciVariantName
+        uciName != null && EngineBinaryResolver.getVariantNnueFile(context, uciName) != null
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -529,8 +570,93 @@ fun MatchSetupDialog(
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                // Variant Selector
+                Text("Game Variant:", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(ChessVariant.STANDARD, ChessVariant.ANTICHESS, ChessVariant.ATOMIC).forEach { v ->
+                        FilterChip(
+                            selected = selectedVariant == v,
+                            onClick = { selectedVariant = v },
+                            label = { Text("${v.emoji} ${v.shortName}", style = MaterialTheme.typography.labelMedium) }
+                        )
+                    }
+                }
+
+                Text("SCP Anomalies (iwantcheckmate):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ChessVariant.entries.filter { it.isScp }.forEach { v ->
+                        FilterChip(
+                            selected = selectedVariant == v,
+                            onClick = { selectedVariant = v },
+                            label = { Text("${v.emoji} ${v.shortName}", style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+
+                // Selected variant description card
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(0.dp),
+                    color = if (selectedVariant.isScp) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                    else MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "${selectedVariant.emoji} ${selectedVariant.displayName}",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            selectedVariant.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (isFairyVariant) {
+                            Text(
+                                if (hasFairyNnue) "✓ Fairy-Stockfish + Variant NNUE weights ready"
+                                else "✓ Fairy-Stockfish engine ready (optional NNUE in Model Manager)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+
+                // Multi-SCP toggles for Containment Breach mode
+                if (selectedVariant == ChessVariant.SCP_BREACH) {
+                    Text("Active Breach Anomalies (${breachAnomalies.size}):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ScpAnomalyType.entries.forEach { anomaly ->
+                            val active = anomaly in breachAnomalies
+                            FilterChip(
+                                selected = active,
+                                onClick = {
+                                    breachAnomalies = if (active && breachAnomalies.size > 1) {
+                                        breachAnomalies - anomaly
+                                    } else {
+                                        breachAnomalies + anomaly
+                                    }
+                                },
+                                label = { Text("${anomaly.emoji} ${anomaly.code}", style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
                 // Play as
                 Text("Play as:", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 Row(
@@ -562,16 +688,26 @@ fun MatchSetupDialog(
                 // Opponent Type
                 Text("Opponent Type:", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(
-                        selected = selectedOpponent == OpponentType.MAIA,
-                        onClick = { selectedOpponent = OpponentType.MAIA },
-                        label = { Text("Maia (Human-like Bot)") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    if (!isFairyVariant) {
+                        FilterChip(
+                            selected = selectedOpponent == OpponentType.MAIA,
+                            onClick = { selectedOpponent = OpponentType.MAIA },
+                            label = { Text(if (selectedVariant.isScp) "Maia (Human-like + SCP Aware)" else "Maia (Human-like Bot)") },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     FilterChip(
                         selected = selectedOpponent == OpponentType.STOCKFISH,
                         onClick = { selectedOpponent = OpponentType.STOCKFISH },
-                        label = { Text("Stockfish Engine") },
+                        label = {
+                            Text(
+                                when {
+                                    isFairyVariant -> "Fairy-Stockfish Engine"
+                                    selectedVariant.isScp -> "Stockfish (SCP-Aware)"
+                                    else -> "Stockfish Engine"
+                                }
+                            )
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
                     FilterChip(
@@ -650,34 +786,51 @@ fun MatchSetupDialog(
 
                 HorizontalDivider()
 
-                // Eval bar toggle
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Show Live Eval Bar", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                    Switch(
-                        checked = vm.showLiveEvalBar,
-                        onCheckedChange = { vm.showLiveEvalBar = it }
-                    )
-                }
-
                 // Casual Play toggle
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Casual Play (Hints & Takebacks)", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Casual Play Options", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+                        Text("Enables in-game hints, takebacks, and optional eval bar", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     Switch(
                         checked = hintsEnabled,
                         onCheckedChange = { hintsEnabled = it }
                     )
                 }
+
+                // Live Eval bar toggle (ONLY present when Casual Play is toggled ON)
+                if (hintsEnabled) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Show Live Evaluation Bar", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        Switch(
+                            checked = vm.showLiveEvalBar,
+                            onCheckedChange = { vm.showLiveEvalBar = it }
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
             Button(
-                onClick = { onStartMatch(selectedColorChoice, selectedOpponent, maiaPresetId, sfElo, hintsEnabled) },
+                onClick = {
+                    onStartMatch(
+                        selectedColorChoice,
+                        selectedOpponent,
+                        maiaPresetId,
+                        sfElo,
+                        hintsEnabled,
+                        selectedVariant,
+                        breachAnomalies
+                    )
+                },
                 shape = RoundedCornerShape(0.dp)
             ) { Text("Start Match") }
         },
@@ -695,6 +848,7 @@ fun ActiveGameScreen(
     onSetupMatchClick: () -> Unit,
     onReviewClicked: () -> Unit
 ) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -720,14 +874,24 @@ fun ActiveGameScreen(
                         Text("Game Completed", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                         Text(vm.statusMessage, style = MaterialTheme.typography.bodySmall)
                     }
-                    Button(
-                        onClick = {
-                            vm.jumpToStart()
-                            onReviewClicked()
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    ) {
-                        Text("Review Game")
+                    if (vm.selectedVariant == ChessVariant.STANDARD) {
+                        Button(
+                            onClick = {
+                                vm.jumpToStart()
+                                vm.analyzeCurrentGame(context)
+                                onReviewClicked()
+                            },
+                            shape = RoundedCornerShape(0.dp)
+                        ) {
+                            Text("Review Game")
+                        }
+                    } else {
+                        Button(
+                            onClick = { vm.resetGame() },
+                            shape = RoundedCornerShape(0.dp)
+                        ) {
+                            Text("Rematch")
+                        }
                     }
                 }
             }
@@ -747,7 +911,7 @@ fun ActiveGameScreen(
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        "🤖 ${if (vm.opponentType == OpponentType.MAIA) "Maia" else "Stockfish"} is thinking...",
+                        "🤖 ${if (vm.opponentType == OpponentType.MAIA) "Maia" else if (vm.selectedVariant == ChessVariant.ANTICHESS || vm.selectedVariant == ChessVariant.ATOMIC) "Fairy-Stockfish" else "Stockfish"} is thinking...",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold
                     )
@@ -771,33 +935,60 @@ fun ActiveGameScreen(
             )
         }
 
-        // Interactive Chessboard with Evaluation Bar
-        Row(
+        // Interactive Chessboard with Evaluation Bar (Eval bar ONLY shown in casual play)
+        BoxWithConstraints(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
+            contentAlignment = Alignment.Center
         ) {
-            // Live Evaluation Bar
-            if (vm.showLiveEvalBar) {
-                LiveEvaluationBar(
-                    evalScoreCp = vm.evalScoreCp,
-                    evalMateIn = vm.evalMateIn,
-                    modifier = Modifier
-                        .width(20.dp)
-                        .height(340.dp)
-                )
-                Spacer(Modifier.width(10.dp))
-            }
+            val showEval = vm.showCasualPlayOptions && vm.showLiveEvalBar
+            val evalBarWidth = if (showEval) 22.dp else 0.dp
+            val spacing = if (showEval) 10.dp else 0.dp
+            val boardSize = (maxWidth - evalBarWidth - spacing).coerceAtMost(380.dp)
 
-            // 8x8 Chess Board
-            ChessBoardComposable(
-                vm = vm,
-                modifier = Modifier.size(340.dp)
-            )
+            Row(
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (showEval) {
+                    LiveEvaluationBar(
+                        evalScoreCp = vm.evalScoreCp,
+                        evalMateIn = vm.evalMateIn,
+                        isFlipped = vm.isFlipped,
+                        modifier = Modifier
+                            .width(evalBarWidth)
+                            .height(boardSize)
+                    )
+                    Spacer(Modifier.width(spacing))
+                }
+
+                ChessBoardComposable(
+                    vm = vm,
+                    modifier = Modifier.size(boardSize)
+                )
+            }
         }
 
         // Transport Controls & Move List Strip
         ChessTransportControls(vm)
+
+        // Variant Info / SCP Containment HUD
+        if (vm.selectedVariant.isScp && vm.scpState != null) {
+            ScpContainmentHud(scpState = vm.scpState!!)
+        } else if (vm.selectedVariant != ChessVariant.STANDARD) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(0.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+            ) {
+                Text(
+                    text = "${vm.selectedVariant.emoji} ${vm.selectedVariant.displayName}: ${vm.selectedVariant.description}",
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.padding(10.dp),
+                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                )
+            }
+        }
 
         // Clean Bottom Control Bar
         Row(
@@ -863,6 +1054,13 @@ fun StandaloneGameReviewScreen(
         isPlayerPly && analysis != null && analysis.topSwingPlies.contains(vm.currentPly)
     }
 
+    // Automatically evaluate game with Stockfish immediately upon entering Review
+    LaunchedEffect(vm.loadedGameEntity?.id) {
+        if (vm.currentAnalysis == null && !vm.isAnalyzingGame && vm.moveHistory.isNotEmpty()) {
+            vm.analyzeCurrentGame(context)
+        }
+    }
+
     // Auto-explain in-line at bottom ONLY on the player's top critical swings
     LaunchedEffect(vm.currentPly, currentPlyAnalysis?.ply, vm.isAnimatingKeyMoment) {
         if (!vm.isAnimatingKeyMoment && currentPlyAnalysis != null && isPlayerPly && isTopCriticalSwing) {
@@ -922,26 +1120,34 @@ fun StandaloneGameReviewScreen(
         }
 
         // Interactive Chessboard with Evaluation Bar
-        Row(
+        BoxWithConstraints(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
+            contentAlignment = Alignment.Center
         ) {
-            // Live Evaluation Bar in Game Review
-            LiveEvaluationBar(
-                evalScoreCp = if (vm.continuationPreviewStep != null) vm.evalScoreCp else (currentPlyAnalysis?.evalAfterCp ?: vm.evalScoreCp),
-                evalMateIn = null,
-                projectedEvalCp = currentPlyAnalysis?.projectedEval5MovesCp ?: vm.evalScore5MovesCp,
-                modifier = Modifier
-                    .width(26.dp)
-                    .height(340.dp)
-            )
-            Spacer(Modifier.width(10.dp))
+            val evalBarWidth = 24.dp
+            val spacing = 10.dp
+            val boardSize = (maxWidth - evalBarWidth - spacing).coerceAtMost(380.dp)
 
-            ChessBoardComposable(
-                vm = vm,
-                modifier = Modifier.size(340.dp)
-            )
+            Row(
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LiveEvaluationBar(
+                    evalScoreCp = if (vm.continuationPreviewStep != null) vm.evalScoreCp else (currentPlyAnalysis?.evalAfterCp ?: vm.evalScoreCp),
+                    evalMateIn = null,
+                    projectedEvalCp = currentPlyAnalysis?.projectedEval5MovesCp ?: vm.evalScore5MovesCp,
+                    isFlipped = vm.isFlipped,
+                    modifier = Modifier
+                        .width(evalBarWidth)
+                        .height(boardSize)
+                )
+                Spacer(Modifier.width(spacing))
+
+                ChessBoardComposable(
+                    vm = vm,
+                    modifier = Modifier.size(boardSize)
+                )
+            }
         }
 
         // Transport Controls & Move List Strip
@@ -974,7 +1180,8 @@ fun EngineContinuationCard(
         plyAnalysis.classification == MoveClassification.GOOD) return
 
     val badgeColor = Color(plyAnalysis.classification.colorHex)
-    val startBoard = remember(plyAnalysis) { ChessRulesEngine.parseFen(plyAnalysis.fenBefore) }
+    val startBoardBefore = remember(plyAnalysis) { ChessRulesEngine.parseFen(plyAnalysis.fenBefore) }
+    val startBoardAfter = remember(plyAnalysis) { ChessRulesEngine.parseFen(plyAnalysis.fenAfter) }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1038,13 +1245,13 @@ fun EngineContinuationCard(
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(
-                                onClick = { vm.previewPrevContinuationStep(startBoard, plyAnalysis.bestPvUci) },
+                                onClick = { vm.previewPrevContinuationStep(startBoardBefore, plyAnalysis.bestPvUci) },
                                 modifier = Modifier.size(28.dp)
                             ) {
                                 Icon(Icons.Default.NavigateBefore, contentDescription = "Prev Move")
                             }
                             IconButton(
-                                onClick = { vm.previewNextContinuationStep(startBoard, plyAnalysis.bestPvUci) },
+                                onClick = { vm.previewNextContinuationStep(startBoardBefore, plyAnalysis.bestPvUci) },
                                 modifier = Modifier.size(28.dp)
                             ) {
                                 Icon(Icons.Default.NavigateNext, contentDescription = "Next Move")
@@ -1062,7 +1269,7 @@ fun EngineContinuationCard(
                             FilterChip(
                                 selected = isSelected,
                                 onClick = {
-                                    vm.previewContinuationStep(startBoard, plyAnalysis.bestPvUci, index)
+                                    vm.previewContinuationStep(startBoardBefore, plyAnalysis.bestPvUci, index)
                                 },
                                 label = { Text(san, style = MaterialTheme.typography.labelSmall) },
                                 shape = RoundedCornerShape(0.dp)
@@ -1093,7 +1300,7 @@ fun EngineContinuationCard(
                             FilterChip(
                                 selected = isSelected,
                                 onClick = {
-                                    vm.previewRefutationStep(startBoard, plyAnalysis.refutationPvUci, index)
+                                    vm.previewRefutationStep(startBoardAfter, plyAnalysis.refutationPvUci, index)
                                 },
                                 label = { Text(san, style = MaterialTheme.typography.labelSmall) },
                                 shape = RoundedCornerShape(0.dp)
@@ -1208,8 +1415,6 @@ fun CoachExplanationCard(
     chatVm: ChatViewModel,
     showExplainButton: Boolean = true
 ) {
-    var userQuestion by rememberSaveable { mutableStateOf("") }
-
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(0.dp),
@@ -1276,33 +1481,6 @@ fun CoachExplanationCard(
                     }
                 }
             }
-
-            // Ask Coach Question Row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = userQuestion,
-                    onValueChange = { userQuestion = it },
-                    label = { Text("Ask Coach a Question") },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    shape = RoundedCornerShape(0.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                IconButton(
-                    onClick = {
-                        if (userQuestion.isNotBlank()) {
-                            vm.askCoachCustomQuestion(chatVm, userQuestion)
-                            userQuestion = ""
-                        }
-                    },
-                    enabled = userQuestion.isNotBlank() && !vm.isCoachThinking
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Ask", modifier = Modifier.size(24.dp))
-                }
-            }
         }
     }
 }
@@ -1312,7 +1490,8 @@ fun LiveEvaluationBar(
     evalScoreCp: Int?,
     evalMateIn: Int?,
     modifier: Modifier = Modifier,
-    projectedEvalCp: Int? = null
+    projectedEvalCp: Int? = null,
+    isFlipped: Boolean = false
 ) {
     val whiteRatio = when {
         evalMateIn != null -> if (evalMateIn > 0) 1.0f else 0.0f
@@ -1329,13 +1508,16 @@ fun LiveEvaluationBar(
         else -> "0.0"
     }
 
-    val projText = when {
-        projectedEvalCp != null -> {
-            val formatted = String.format(Locale.US, "%+.1f", projectedEvalCp / 100.0f)
-            "5M: $formatted"
-        }
-        else -> null
-    }
+    val topIsWhite = isFlipped
+    val topRatio = if (topIsWhite) whiteRatio else (1.0f - whiteRatio)
+    val bottomRatio = 1.0f - topRatio
+
+    val topColor = if (topIsWhite) Color.White else Color.DarkGray
+    val bottomColor = if (topIsWhite) Color.DarkGray else Color.White
+
+    val scoreOnTop = topRatio >= bottomRatio
+    val topTextColor = if (topIsWhite) Color.Black else Color.White
+    val bottomTextColor = if (topIsWhite) Color.White else Color.Black
 
     Surface(
         modifier = modifier,
@@ -1347,30 +1529,47 @@ fun LiveEvaluationBar(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight((1.0f - whiteRatio).coerceAtLeast(0.01f))
-                    .background(Color.DarkGray),
-                contentAlignment = Alignment.TopCenter
+                    .weight(topRatio.coerceAtLeast(0.01f))
+                    .background(topColor),
+                contentAlignment = Alignment.Center
             ) {
-                Text(scoreText, fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                if (scoreOnTop) {
+                    Text(scoreText, fontSize = 9.sp, fontWeight = FontWeight.Bold, color = topTextColor)
+                }
             }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(whiteRatio.coerceAtLeast(0.01f))
-                    .background(Color.White),
-                contentAlignment = Alignment.BottomCenter
+                    .weight(bottomRatio.coerceAtLeast(0.01f))
+                    .background(bottomColor),
+                contentAlignment = Alignment.Center
             ) {
-                if (projText != null) {
-                    Text(
-                        projText,
-                        fontSize = 7.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.Black,
-                        maxLines = 1,
-                        modifier = Modifier.padding(bottom = 2.dp)
-                    )
+                if (!scoreOnTop) {
+                    Text(scoreText, fontSize = 9.sp, fontWeight = FontWeight.Bold, color = bottomTextColor)
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun getPieceDrawableRes(piece: Piece): Int {
+    return when (piece.color) {
+        ChessColor.WHITE -> when (piece.type) {
+            PieceType.PAWN -> R.drawable.ic_chess_wp
+            PieceType.KNIGHT -> R.drawable.ic_chess_wn
+            PieceType.BISHOP -> R.drawable.ic_chess_wb
+            PieceType.ROOK -> R.drawable.ic_chess_wr
+            PieceType.QUEEN -> R.drawable.ic_chess_wq
+            PieceType.KING -> R.drawable.ic_chess_wk
+        }
+        ChessColor.BLACK -> when (piece.type) {
+            PieceType.PAWN -> R.drawable.ic_chess_bp
+            PieceType.KNIGHT -> R.drawable.ic_chess_bn
+            PieceType.BISHOP -> R.drawable.ic_chess_bb
+            PieceType.ROOK -> R.drawable.ic_chess_br
+            PieceType.QUEEN -> R.drawable.ic_chess_bq
+            PieceType.KING -> R.drawable.ic_chess_bk
         }
     }
 }
@@ -1411,19 +1610,14 @@ fun ChessBoardComposable(
     val hintFrom = hintUci?.let { Square.parse(it.take(2)) }
     val hintTo = hintUci?.let { Square.parse(it.drop(2).take(2)) }
 
-    val kingInCheck = remember(board) {
-        if (ChessRulesEngine.isInCheck(board, board.sideToMove)) {
-            for (f in 0..7) {
-                for (r in 0..7) {
-                    val p = board.board[f][r]
-                    if (p != null && p.color == board.sideToMove && p.type == PieceType.KING) {
-                        return@remember Square(f, r)
-                    }
-                }
-            }
-        }
-        null
+    val kingInCheck = remember(board, vm.selectedVariant) {
+        if (ChessVariantRules.isInCheck(board, board.sideToMove, vm.selectedVariant)) {
+            ChessVariantRules.findKing(board, board.sideToMove)
+        } else null
     }
+    val activeScpState = if (vm.activeTab == 1 && vm.selectedVariant.isScp) vm.scpState else null
+    val atomicExploded = if (vm.activeTab == 1 && vm.selectedVariant == ChessVariant.ATOMIC) vm.lastExplodedSquares else emptySet()
+    val atomicCenter = if (vm.activeTab == 1 && vm.selectedVariant == ChessVariant.ATOMIC) vm.lastExplosionCenter else null
 
     // Pawn Promotion Dialog
     val pendingProm = vm.pendingPromotion
@@ -1437,21 +1631,23 @@ fun ChessBoardComposable(
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
                     val sideColor = board.sideToMove
-                    listOf(PieceType.QUEEN, PieceType.ROOK, PieceType.BISHOP, PieceType.KNIGHT).forEach { type ->
+                    val promTypes = if (vm.activeTab == 1) ChessVariantRules.allowedPromotions(vm.selectedVariant)
+                        else listOf(PieceType.QUEEN, PieceType.ROOK, PieceType.BISHOP, PieceType.KNIGHT)
+                    promTypes.forEach { type ->
                         val p = Piece(sideColor, type)
                         Surface(
                             modifier = Modifier
-                                .size(54.dp)
+                                .size(50.dp)
                                 .clickable { vm.choosePromotion(type) },
                             shape = RoundedCornerShape(0.dp),
                             color = MaterialTheme.colorScheme.primaryContainer,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = p.unicodeSymbol,
-                                    fontSize = 32.sp,
-                                    color = if (p.color == ChessColor.WHITE) Color.White else Color.Black
+                                androidx.compose.foundation.Image(
+                                    painter = androidx.compose.ui.res.painterResource(id = getPieceDrawableRes(p)),
+                                    contentDescription = "${p.color} ${p.type}",
+                                    modifier = Modifier.size(34.dp)
                                 )
                             }
                         }
@@ -1492,8 +1688,25 @@ fun ChessBoardComposable(
                             val lightSquareColor = Color(0xFFF0D9B5)
                             val baseColor = if (square.isLight) lightSquareColor else darkSquareColor
 
+                            val scpEntity = activeScpState?.entityAt(square)
+                            val isCorroded = activeScpState?.corrodedSquares?.contains(square) == true
+                            val isCrystalHazard = activeScpState?.crystalHazardSquares?.containsKey(square) == true
+                            val crystalTurns = activeScpState?.crystalInfected?.get(square)
+                            val isCrackedTarget = activeScpState?.crackedSquare == square
+                            val isZombie = activeScpState?.zombieSquares?.contains(square) == true
+                            val isExploded = square in atomicExploded
+
                             val squareBg = when {
+                                scpEntity != null -> when {
+                                    scpEntity.isEnraged -> Color(0xFFB71C1C)
+                                    scpEntity.type == ScpAnomalyType.SCP_173 && scpEntity.isObserved -> Color(0xFF2E5C3B)
+                                    scpEntity.type == ScpAnomalyType.SCP_173 && !scpEntity.isObserved -> Color(0xFF8E2424)
+                                    else -> Color(0xFF26262E)
+                                }
+                                isExploded -> Color(0xFFFF6D00).copy(alpha = 0.72f)
                                 isKingInCheck -> Color(0xFFE57373)
+                                isCorroded -> Color(0xFF4A148C).copy(alpha = 0.72f)
+                                isCrystalHazard -> Color(0xFF00ACC1).copy(alpha = 0.65f)
                                 isHintSquare -> Color(0xFFFF9800)
                                 isSelected -> Color(0xFFFBC02D)
                                 isLastMoveFrom || isLastMoveTo -> Color(0xFFCDDC39).copy(alpha = 0.7f)
@@ -1531,12 +1744,76 @@ fun ChessBoardComposable(
                                     )
                                 }
 
-                                if (piece != null) {
+                                if (scpEntity != null) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center
+                                    ) {
+                                        Text(
+                                            text = scpEntity.type.emoji,
+                                            fontSize = 18.sp,
+                                            lineHeight = 18.sp
+                                        )
+                                        Text(
+                                            text = scpEntity.type.code.removePrefix("SCP-"),
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = Color.White,
+                                            lineHeight = 9.sp
+                                        )
+                                    }
+                                } else if (piece != null) {
+                                    androidx.compose.foundation.Image(
+                                        painter = androidx.compose.ui.res.painterResource(id = getPieceDrawableRes(piece)),
+                                        contentDescription = "${piece.color} ${piece.type}",
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(3.dp)
+                                    )
+                                } else if (atomicCenter == square) {
+                                    Text("💥", fontSize = 18.sp)
+                                } else if (isCrystalHazard) {
+                                    Text("💎", fontSize = 15.sp)
+                                } else if (isCorroded) {
+                                    Text("🕳️", fontSize = 14.sp)
+                                }
+
+                                // Status badges on affected pieces
+                                if (isCrackedTarget && activeScpState != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .background(Color(0xFFD50000))
+                                            .padding(horizontal = 2.dp)
+                                    ) {
+                                        Text(
+                                            "⏳${activeScpState.crackCountdown}",
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
+                                if (crystalTurns != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .background(Color(0xFF00838F))
+                                            .padding(horizontal = 2.dp)
+                                    ) {
+                                        Text(
+                                            "💎$crystalTurns",
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
+                                if (isZombie) {
                                     Text(
-                                        text = piece.unicodeSymbol,
-                                        fontSize = 28.sp,
-                                        color = if (piece.color == ChessColor.WHITE) Color.White else Color.Black,
-                                        textAlign = TextAlign.Center
+                                        "☣️",
+                                        fontSize = 10.sp,
+                                        modifier = Modifier.align(Alignment.BottomStart).padding(1.dp)
                                     )
                                 }
 
@@ -1870,249 +2147,183 @@ fun TacticsTabContent(
     puzzles: List<ChessPuzzleEntity>,
     totalPuzzleCount: Int
 ) {
-    val context = LocalContext.current
     val activeState = vm.activePuzzleState
 
-    val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        uri?.let { vm.importPuzzleUri(context, it) }
+    val categories = listOf("All", "Fork", "Pin", "Skewer", "Discovered Attack", "Sacrifice", "Advanced Pawn", "Checkmate", "Deflection", "Hanging Piece", "Endgame")
+
+    val filteredPuzzles = remember(puzzles, vm.puzzleThemeFilter) {
+        if (vm.puzzleThemeFilter == "ALL") {
+            puzzles
+        } else {
+            val query = when (vm.puzzleThemeFilter) {
+                "Fork" -> "fork"
+                "Pin" -> "pin"
+                "Skewer" -> "skewer"
+                "Discovered Attack" -> "discovered"
+                "Sacrifice" -> "sacrifice"
+                "Advanced Pawn" -> "advancedPawn"
+                "Checkmate" -> "mate"
+                "Deflection" -> "deflection"
+                "Hanging Piece" -> "hanging"
+                "Endgame" -> "endgame"
+                else -> vm.puzzleThemeFilter.lowercase()
+            }
+            puzzles.filter { it.themes.contains(query, ignoreCase = true) }
+        }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+    if (activeState != null) {
+        // ACTIVE PUZZLE VIEW: clean screen with ONLY active puzzle, board, hint & solution buttons
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(
-                "Tactics & Blunders",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(Modifier.width(6.dp))
-            OutlinedButton(
-                onClick = { vm.downloadMorePuzzles(context) },
-                enabled = vm.bundledLoadProgress == 0,
-                shape = RoundedCornerShape(0.dp)
-            ) {
-                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Load 15k Pack")
-            }
-            Spacer(Modifier.width(6.dp))
-            Button(
-                onClick = { importLauncher.launch("*/*") },
-                shape = RoundedCornerShape(0.dp)
-            ) {
-                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Import CSV")
-            }
-        }
-
-        // Filters
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FilterChip(
-                selected = vm.puzzleSourceFilter == "ALL",
-                onClick = { vm.puzzleSourceFilter = "ALL" },
-                label = { Text("All Sources") },
-                modifier = Modifier.weight(1f)
-            )
-            FilterChip(
-                selected = vm.puzzleSourceFilter == "BLUNDERS",
-                onClick = { vm.puzzleSourceFilter = "BLUNDERS" },
-                label = { Text("My Blunders") },
-                modifier = Modifier.weight(1f)
-            )
-            FilterChip(
-                selected = vm.puzzleSourceFilter == "LICHESS",
-                onClick = { vm.puzzleSourceFilter = "LICHESS" },
-                label = { Text("Lichess Pack") },
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        // Background loading progress
-        AnimatedVisibility(visible = vm.bundledLoadProgress > 0) {
-            Surface(
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = RoundedCornerShape(0.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(
-                    modifier = Modifier.padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "Loading Lichess Puzzles... (${vm.bundledLoadProgress}/${vm.bundledLoadTarget})",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    LinearProgressIndicator(
-                        progress = { (vm.bundledLoadProgress.toFloat() / vm.bundledLoadTarget.coerceAtLeast(1)).coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Rating ${activeState.puzzle.rating}",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        "Find the winning move for ${activeState.userColor.name.lowercase().replaceFirstChar { it.titlecase() }}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
                     )
                 }
-            }
-        }
-
-        // Filtered Puzzles List
-        val filteredPuzzles = puzzles.filter { p ->
-            when (vm.puzzleSourceFilter) {
-                "BLUNDERS" -> p.sourceGameId != null
-                "LICHESS" -> p.sourceGameId == null
-                else -> true
-            }
-        }
-
-        // Active Puzzle Player
-        if (activeState != null) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "Rating ${activeState.puzzle.rating} • ${activeState.puzzle.themes}",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            if (activeState.puzzle.sourceGameId != null) "Personal Blunder" else "Lichess Pack",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    IconButton(onClick = { vm.closeActivePuzzle() }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close Puzzle")
-                    }
+                IconButton(onClick = { vm.closeActivePuzzle() }) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Exit Puzzle")
                 }
+            }
 
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(0.dp),
+                color = if (activeState.isSolved) Color(0xFF4CAF50).copy(alpha = 0.15f) else if (activeState.isFailed) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f) else MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, if (activeState.isSolved) Color(0xFF4CAF50) else if (activeState.isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+            ) {
                 Text(
                     text = activeState.feedbackMessage,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Bold,
-                    color = if (activeState.isSolved) Color(0xFF4CAF50) else if (activeState.isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                    modifier = Modifier.padding(12.dp),
+                    color = if (activeState.isSolved) Color(0xFF2E7D32) else if (activeState.isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
                 )
+            }
 
-                // Interactive Board
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                val boardSize = maxWidth.coerceAtMost(380.dp)
                 ChessBoardComposable(
                     vm = vm,
-                    modifier = Modifier.size(340.dp)
+                    modifier = Modifier.size(boardSize)
                 )
+            }
 
-                // Helper Action Buttons
+            // Transport Controls & Move List Strip
+            ChessTransportControls(vm)
+
+            // ONLY Hint and Solution buttons on bottom
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = { vm.showPuzzleHint() },
+                    shape = RoundedCornerShape(0.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Lightbulb, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Hint")
+                }
+
+                OutlinedButton(
+                    onClick = { vm.showPuzzleSolution() },
+                    shape = RoundedCornerShape(0.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Solution")
+                }
+            }
+
+            AnimatedVisibility(visible = activeState.isSolved || activeState.isFailed) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedButton(
-                        onClick = { vm.showPuzzleHint() },
+                        onClick = { vm.retryActivePuzzle() },
                         shape = RoundedCornerShape(0.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Default.Lightbulb, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Hint")
-                    }
-
-                    OutlinedButton(
-                        onClick = { vm.showPuzzleSolution() },
-                        shape = RoundedCornerShape(0.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Solution")
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Retry")
                     }
 
                     Button(
-                        onClick = { vm.explainPuzzleWithCoach(chatVm) },
+                        onClick = { vm.playNextPuzzle(filteredPuzzles) },
                         shape = RoundedCornerShape(0.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Ask Coach")
+                        Text("Next Puzzle")
+                        Spacer(Modifier.width(6.dp))
+                        Icon(Icons.Default.NavigateNext, contentDescription = null, modifier = Modifier.size(16.dp))
                     }
                 }
+            }
+        }
+    } else {
+        // TACTICS DASHBOARD VIEW
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Text(
+                "Tactics Trainer",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
 
-                AnimatedVisibility(visible = activeState.isSolved || activeState.isFailed) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedButton(
-                            onClick = { vm.retryActivePuzzle() },
-                            shape = RoundedCornerShape(0.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Retry Puzzle")
-                        }
-
-                        Button(
-                            onClick = { vm.playNextPuzzle(filteredPuzzles) },
-                            shape = RoundedCornerShape(0.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Next Puzzle")
-                            Spacer(Modifier.width(4.dp))
-                            Icon(Icons.Default.NavigateNext, contentDescription = null, modifier = Modifier.size(16.dp))
-                        }
-                    }
-                }
-
-                if (vm.coachExplanationText.isNotBlank()) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(0.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-                    ) {
-                        Text(
-                            vm.coachExplanationText,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(12.dp)
+            // Category filter chips
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Select Motif Category:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(categories) { cat ->
+                        val isSelected = (vm.puzzleThemeFilter.equals(cat, ignoreCase = true) || (cat == "All" && vm.puzzleThemeFilter == "ALL"))
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { vm.puzzleThemeFilter = if (cat == "All") "ALL" else cat },
+                            label = { Text(cat) },
+                            shape = RoundedCornerShape(0.dp)
                         )
                     }
                 }
             }
-        } else {
-            // Lichess-style Puzzle Dashboard when no active puzzle
+
+            // Stats Header, Radar Chart, and Strengths
             PuzzleDashboard(vm = vm, puzzles = filteredPuzzles)
 
-            val displayCount = if (vm.puzzleSourceFilter == "BLUNDERS") filteredPuzzles.size else maxOf(totalPuzzleCount, filteredPuzzles.size)
+            // Available Puzzles Header
+            val displayCount = maxOf(totalPuzzleCount, filteredPuzzles.size)
             Text(
-                "Select a Puzzle to Solve (${String.format(Locale.US, "%,d", displayCount)} available)",
+                "Browse ${if (vm.puzzleThemeFilter == "ALL") "All" else vm.puzzleThemeFilter} Puzzles (${String.format(Locale.US, "%,d", displayCount)} available)",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold
             )
@@ -2125,15 +2336,12 @@ fun TacticsTabContent(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
                 ) {
                     Box(modifier = Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                        Text("No puzzles match filter. Run Stockfish Game Review to extract personal blunders!", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.outline)
+                        Text("No puzzles match this category.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.outline)
                     }
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(filteredPuzzles) { puzzle ->
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    filteredPuzzles.take(25).forEach { puzzle ->
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2148,8 +2356,8 @@ fun TacticsTabContent(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("Rating ${puzzle.rating} • ${puzzle.themes}", fontWeight = FontWeight.Bold)
-                                    Text(if (puzzle.sourceGameId != null) "Personal Blunder" else "Lichess Pack", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+                                    Text("Rating ${puzzle.rating} • ${puzzle.themes.take(45)}", fontWeight = FontWeight.Bold)
+                                    Text(if (puzzle.sourceGameId != null) "Personal Blunder" else "Tactics Pack", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
                                 }
                                 if (puzzle.solved) {
                                     Surface(shape = RoundedCornerShape(0.dp), color = Color(0xFF4CAF50)) {
@@ -2170,21 +2378,21 @@ fun ThemeRadarChart(
     stats: PuzzleStatsSummary,
     modifier: Modifier = Modifier
 ) {
-    val themes = listOf("Sacrifice", "Attraction", "Deflection", "Endgame", "Fork", "Checkmate", "Pin", "Middlegame")
+    val themes = listOf("Fork", "Pin", "Skewer", "Discovered Attack", "Sacrifice", "Advanced Pawn", "Checkmate", "Deflection")
     val textMeasurer = rememberTextMeasurer()
     val primaryColor = MaterialTheme.colorScheme.primary
     val gridColor = Color.DarkGray.copy(alpha = 0.5f)
     val labelColor = MaterialTheme.colorScheme.onSurface
 
     val labelStyle = MaterialTheme.typography.labelSmall.copy(
-        fontSize = 9.sp,
+        fontSize = 8.5.sp,
         fontWeight = FontWeight.Bold,
         color = labelColor
     )
 
     Canvas(modifier = modifier) {
         val center = Offset(size.width / 2f, size.height / 2f)
-        val radius = minOf(size.width, size.height) / 2f - 32.dp.toPx()
+        val radius = minOf(size.width, size.height) / 2f - 38.dp.toPx()
         val numSides = themes.size
 
         // 1. Draw 3 Concentric Web Grid Rings
@@ -2202,7 +2410,7 @@ fun ThemeRadarChart(
             drawPath(gridPath, color = gridColor, style = Stroke(width = 1.dp.toPx()))
         }
 
-        // 2. Draw Web Spokes & Labels
+        // 2. Draw Web Spokes & Labels with Scores
         for (i in 0 until numSides) {
             val angle = (i * 2 * Math.PI / numSides) - (Math.PI / 2)
             val cosA = Math.cos(angle).toFloat()
@@ -2213,12 +2421,19 @@ fun ThemeRadarChart(
             drawLine(start = center, end = Offset(outerX, outerY), color = gridColor, strokeWidth = 1.dp.toPx())
 
             // Label Position
-            val labelRadius = radius + 16.dp.toPx()
+            val labelRadius = radius + 20.dp.toPx()
             val lx = center.x + labelRadius * cosA
             val ly = center.y + labelRadius * sinA
 
             val themeName = themes[i]
-            val layoutResult = textMeasurer.measure(AnnotatedString(themeName), labelStyle)
+            val stat = stats.themeStats.firstOrNull { it.theme.contains(themeName, ignoreCase = true) }
+            val scoreText = if (stat != null && stat.totalCount > 0) "${stat.successRate.toInt()}%" else "--"
+            val displayLabel = "$themeName\n$scoreText"
+
+            val layoutResult = textMeasurer.measure(
+                AnnotatedString(displayLabel),
+                labelStyle.copy(textAlign = TextAlign.Center)
+            )
             val tx = lx - (layoutResult.size.width / 2f)
             val ty = ly - (layoutResult.size.height / 2f)
             drawText(textLayoutResult = layoutResult, topLeft = Offset(tx, ty))
@@ -2262,8 +2477,8 @@ fun PuzzleDashboard(
     puzzles: List<ChessPuzzleEntity>
 ) {
     val stats by vm.puzzleStatsSummary.collectAsState()
-    val improvementAreas = stats.themeStats.filter { it.totalCount >= 1 && it.successRate < 40f }.sortedBy { it.successRate }
-    val strengths = stats.themeStats.filter { it.totalCount >= 1 && it.successRate > 60f }.sortedByDescending { it.successRate }
+    val improvementAreas = stats.themeStats.filter { it.totalCount >= 1 && it.successRate < 50f }.sortedBy { it.successRate }
+    val strengths = stats.themeStats.filter { it.totalCount >= 1 && it.successRate >= 50f }.sortedByDescending { it.successRate }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -2312,8 +2527,9 @@ fun PuzzleDashboard(
         ) {
             Icon(Icons.Default.PlayArrow, contentDescription = null)
             Spacer(Modifier.width(8.dp))
+            val targetLabel = if (vm.puzzleThemeFilter == "ALL") "Training" else "${vm.puzzleThemeFilter} Training"
             Text(
-                "Start Training (${vm.userPuzzleRating} Elo Target)",
+                "Start $targetLabel (${vm.userPuzzleRating} Target)",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -2323,7 +2539,7 @@ fun PuzzleDashboard(
         Text("Theme Mastery Radar", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
         ThemeRadarChart(
             stats = stats,
-            modifier = Modifier.fillMaxWidth().height(220.dp)
+            modifier = Modifier.fillMaxWidth().height(230.dp)
         )
 
         // 4. Strengths & Weaknesses
@@ -2331,7 +2547,6 @@ fun PuzzleDashboard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Improvement Areas
             Card(
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(0.dp),
@@ -2339,9 +2554,9 @@ fun PuzzleDashboard(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f))
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("⚠️ Improvement Areas", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                    Text("⚠️ Improvement", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
                     if (improvementAreas.isEmpty()) {
-                        Text("No weak areas identified yet! Keep solving.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                        Text("No weak areas yet!", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
                     } else {
                         improvementAreas.take(3).forEach { item ->
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -2353,7 +2568,6 @@ fun PuzzleDashboard(
                 }
             }
 
-            // Strengths
             Card(
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(0.dp),
@@ -2363,7 +2577,7 @@ fun PuzzleDashboard(
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("⭐ Strengths", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = Color(0xFF4CAF50))
                     if (strengths.isEmpty()) {
-                        Text("Solve more puzzles to reveal top skills!", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                        Text("Solve more puzzles to reveal!", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
                     } else {
                         strengths.take(3).forEach { item ->
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -2377,13 +2591,13 @@ fun PuzzleDashboard(
         }
     }
 }
-
 @Composable
 fun OpeningsTabContent(
     vm: ChessViewModel,
     chatVm: ChatViewModel,
     openings: List<ChessOpeningEntity>,
     showAddDialog: Boolean,
+    onOpenAddDialog: () -> Unit,
     onDismissAddDialog: () -> Unit,
     onStartVsMaia: () -> Unit
 ) {
@@ -2484,7 +2698,7 @@ fun OpeningsTabContent(
                     Spacer(Modifier.width(4.dp))
                     Text("Import")
                 }
-                Button(onClick = onDismissAddDialog, shape = RoundedCornerShape(0.dp)) {
+                Button(onClick = onOpenAddDialog, shape = RoundedCornerShape(0.dp)) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Add Line")
@@ -2531,10 +2745,13 @@ fun OpeningsTabContent(
                     )
 
                     // Board
-                    ChessBoardComposable(
-                        vm = vm,
-                        modifier = Modifier.size(280.dp)
-                    )
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        val bSize = maxWidth.coerceAtMost(380.dp)
+                        ChessBoardComposable(
+                            vm = vm,
+                            modifier = Modifier.size(bSize)
+                        )
+                    }
 
                     // Chessable Explanation Button
                     Button(
@@ -2653,6 +2870,116 @@ fun OpeningsTabContent(
                                 ) { Text("Drill") }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ScpContainmentHud(scpState: ScpBoardState) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(0.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f))
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                "🚨 SCP Containment Monitor",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.error
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                scpState.entities.forEach { entity ->
+                    val statusText = when (entity.type) {
+                        ScpAnomalyType.SCP_173 -> if (entity.isObserved) "👁 Watched (${entity.square.name})" else "⚠️ UNOBSERVED (${entity.square.name})"
+                        ScpAnomalyType.SCP_096 -> if (entity.isEnraged) "🔥 RAGING (${entity.rageTurnsLeft}t)" else "Docile (${entity.square.name})"
+                        ScpAnomalyType.SCP_939 -> "Noise ${scpState.lastNoiseLevel} (${entity.square.name})"
+                        else -> entity.square.name
+                    }
+                    val chipBg = when {
+                        entity.isEnraged || (entity.type == ScpAnomalyType.SCP_173 && !entity.isObserved) ->
+                            MaterialTheme.colorScheme.errorContainer
+                        else -> MaterialTheme.colorScheme.surface
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(0.dp),
+                        color = chipBg,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                    ) {
+                        Text(
+                            "${entity.type.emoji} ${entity.type.code}: $statusText",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                if (ScpAnomalyType.SCP_4975 in scpState.activeAnomalies && scpState.crackedSquare != null) {
+                    Surface(
+                        shape = RoundedCornerShape(0.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error)
+                    ) {
+                        Text(
+                            "⏳ 4975 Target: ${scpState.crackedSquare.name} (${scpState.crackCountdown}t)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            // Pocket Dimension Tray (SCP-106)
+            if (scpState.pocketDimension.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(0.dp),
+                    color = Color(0xFF311B92).copy(alpha = 0.25f),
+                    border = BorderStroke(1.dp, Color(0xFF7E57C2))
+                ) {
+                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "🕳️ Pocket Dimension (Capture an enemy to rescue!)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            scpState.pocketDimension.forEach { item ->
+                                Text(
+                                    "${item.piece.unicodeSymbol} (${item.turnsRemaining}t)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Recent Anomaly Events
+            if (scpState.eventLog.isNotEmpty()) {
+                HorizontalDivider()
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    scpState.eventLog.take(3).forEach { ev ->
+                        Text(
+                            ev,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }

@@ -38,7 +38,7 @@ object TradeFormulas {
 
         val lines = mutableListOf<CalcLine>()
 
-        // 1. Studs
+        // 1. Studs (totalStuds already includes 15% overage for corners/openings/waste -> wastePct = 0.0)
         lines += CalcLine(
             phase = Phases.FRAMING,
             trade = "carpenter",
@@ -47,7 +47,7 @@ object TradeFormulas {
             unit = "ea",
             materialUnitCost = studPrice,
             laborUnitCost = 0.0,
-            wastePct = 0.10,
+            wastePct = 0.0,
             confidence = 0.95,
             source = LineSource.CALCULATOR
         )
@@ -87,13 +87,13 @@ object TradeFormulas {
         isMoistureResistant: Boolean = false
     ): List<CalcLine> {
         val s = Math.max(10.0, sqft)
-        val sheetCount = Math.max(1.0, Math.ceil(s / 32.0 * 1.10))
+        val sheetCount = Math.max(1.0, Math.ceil(Money.round(s * 1.10) / 32.0))
         val panelType = if (isMoistureResistant) "Greenboard MR Water-Resistant Drywall / Cement Backer Board" else "Standard Drywall Panel"
         val panelCost = if (isMoistureResistant) 26.50 else EstimatorDefaults.FALLBACK_DRYWALL_SHEET
 
         val lines = mutableListOf<CalcLine>()
 
-        // 1. Panels
+        // 1. Panels (sheetCount already includes 10% waste overage -> wastePct = 0.0)
         lines += CalcLine(
             phase = Phases.DRYWALL,
             trade = "drywall",
@@ -102,7 +102,7 @@ object TradeFormulas {
             unit = "sheet",
             materialUnitCost = panelCost,
             laborUnitCost = 0.0,
-            wastePct = 0.05,
+            wastePct = 0.0,
             confidence = 0.95,
             source = LineSource.CALCULATOR
         )
@@ -176,7 +176,8 @@ object TradeFormulas {
         val s = Math.max(10.0, sqft)
         val lines = mutableListOf<CalcLine>()
 
-        val cartons = Math.max(1.0, Math.ceil(s * 1.10 / 20.0))
+        // Cartons already include 10% waste overage -> wastePct = 0.0
+        val cartons = Math.max(1.0, Math.ceil(Money.round(s * 1.10) / 20.0))
         lines += CalcLine(
             phase = Phases.FLOORING,
             trade = "carpenter",
@@ -185,7 +186,7 @@ object TradeFormulas {
             unit = "carton",
             materialUnitCost = 58.00,
             laborUnitCost = 0.0,
-            wastePct = 0.05,
+            wastePct = 0.0,
             confidence = 0.90,
             source = LineSource.CALCULATOR
         )
@@ -202,7 +203,9 @@ object TradeFormulas {
     fun matchAndCompute(
         description: String,
         phase: String,
-        answerEffects: AnswerEffects = AnswerEffects()
+        answerEffects: AnswerEffects = AnswerEffects(),
+        itemQty: Double? = null,
+        itemUnit: String? = null
     ): List<CalcLine>? {
         val d = description.lowercase()
 
@@ -222,27 +225,29 @@ object TradeFormulas {
             ((phase.equals(Phases.FRAMING, ignoreCase = true) || d.contains("fram")) &&
                 !d.contains("beam") && !d.contains("ledger") && !d.contains("rafter") && !d.contains("joist"))
 
-        if (lnftMatch != null && isWallFraming) {
-            val lf = lnftMatch.groupValues[1].toDoubleOrNull() ?: 0.0
-            if (lf > 0.0) {
-                return computeFramingWall(lf, isExterior = d.contains("exterior") || d.contains("2x6"))
-            }
+        val lf = (if (itemUnit?.equals("lf", ignoreCase = true) == true || itemUnit?.equals("lnft", ignoreCase = true) == true) itemQty else null)
+            ?: lnftMatch?.groupValues?.get(1)?.toDoubleOrNull()
+            ?: 0.0
+
+        if (lf > 0.0 && isWallFraming) {
+            return computeFramingWall(lf, isExterior = d.contains("exterior") || d.contains("2x6"))
         }
 
         // 2. Drywall match
         val sqftMatch = Regex("""(\d+(?:\.\d+)?)\s*(?:sq\s*ft|sqft|sf|square\s*feet)""").find(d)
-        if (sqftMatch != null) {
-            val sqft = sqftMatch.groupValues[1].toDoubleOrNull() ?: 0.0
-            if (sqft > 0.0) {
-                if (phase.equals(Phases.DRYWALL, ignoreCase = true) || d.contains("drywall") || d.contains("sheetrock")) {
-                    return computeDrywall(sqft, isMoistureResistant = d.contains("greenboard") || d.contains("bathroom") || d.contains("shower") || d.contains("backer"))
-                }
-                if (phase.equals(Phases.PAINT, ignoreCase = true) || d.contains("paint")) {
-                    return computePainting(sqft, coats = if (d.contains("1 coat") || d.contains("one coat")) 1 else 2)
-                }
-                if (phase.equals(Phases.FLOORING, ignoreCase = true) || d.contains("floor") || d.contains("lvp") || d.contains("plank")) {
-                    return computeFlooring(sqft)
-                }
+        val sqft = (if (itemUnit?.equals("sqft", ignoreCase = true) == true || itemUnit?.equals("sf", ignoreCase = true) == true) itemQty else null)
+            ?: sqftMatch?.groupValues?.get(1)?.toDoubleOrNull()
+            ?: 0.0
+
+        if (sqft > 0.0) {
+            if (phase.equals(Phases.DRYWALL, ignoreCase = true) || d.contains("drywall") || d.contains("sheetrock")) {
+                return computeDrywall(sqft, isMoistureResistant = d.contains("greenboard") || d.contains("bathroom") || d.contains("shower") || d.contains("backer"))
+            }
+            if (phase.equals(Phases.PAINT, ignoreCase = true) || d.contains("paint")) {
+                return computePainting(sqft, coats = if (d.contains("1 coat") || d.contains("one coat")) 1 else 2)
+            }
+            if (sqftMatch != null && Phases.isFinishFlooring(phase, description)) {
+                return computeFlooring(sqft)
             }
         }
 

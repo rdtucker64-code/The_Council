@@ -1,13 +1,17 @@
 package com.dmgallery.campfire.music
 
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -21,7 +25,7 @@ import kotlin.math.sin
 import kotlin.math.tanh
 import kotlin.random.Random
 
-class ChiptuneSynth {
+class ChiptuneSynth(private val context: Context? = null) {
 
     companion object {
         const val SAMPLE_RATE = 44100
@@ -31,9 +35,10 @@ class ChiptuneSynth {
         private const val TAIL_SECONDS = 1
     }
 
-    private var audioTrack: AudioTrack? = null
+    @Volatile private var audioTrack: AudioTrack? = null
+    @Volatile private var audioFocusRequest: AudioFocusRequest? = null
     private var playbackJob: Job? = null
-    private val scope = CoroutineScope(Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val generation = AtomicInteger(0)
     private val isPlayingState = AtomicBoolean(false)
 
@@ -50,7 +55,7 @@ class ChiptuneSynth {
      * folds the tail back onto the start when looping so the loop point is seamless,
      * then soft-limits to 16-bit PCM.
      */
-    fun synthesizeTrackPcm(track: MusicTrack): ShortArray {
+    fun synthesizeTrackPcm(track: MusicTrack, isCancelled: () -> Boolean = { false }): ShortArray {
         if (track.channels.isEmpty()) return ShortArray(0)
         val loopMs = track.totalDurationMs
         val loopLen = msToSamples(loopMs)
@@ -62,8 +67,10 @@ class ChiptuneSynth {
 
         val style = track.styleName
         for (ch in track.channels) {
+            if (isCancelled()) return ShortArray(0)
             var cursorMs = 0L
             for (note in ch.notes) {
+                if (isCancelled()) return ShortArray(0)
                 val start = msToSamples(cursorMs)
                 cursorMs += note.durationMs
                 if (note.isRest) continue
@@ -76,6 +83,8 @@ class ChiptuneSynth {
             }
         }
 
+        if (isCancelled()) return ShortArray(0)
+
         if (track.isLooping) {
             for (i in loopLen until mix.size) {
                 mix[(i - loopLen) % loopLen] += mix[i]
@@ -85,7 +94,7 @@ class ChiptuneSynth {
         val out = ShortArray(loopLen)
         for (i in 0 until loopLen) {
             val y = tanh((mix[i] * MASTER_GAIN).toDouble())
-            out[i] = (y * 32000.0).toInt().toShort()
+            out[i] = if (y.isNaN() || y.isInfinite()) 0.toShort() else (y * 32000.0).toInt().coerceIn(-32767, 32767).toShort()
         }
         return out
     }
@@ -102,7 +111,8 @@ class ChiptuneSynth {
 
         val count = freqs.size
         val phases = DoubleArray(count)
-        val baseIncs = DoubleArray(count) { freqs[it] / SAMPLE_RATE }
+        val detuneRatio = if (n.detuneCents != 0.0) 2.0.pow(n.detuneCents / 1200.0) else 1.0
+        val baseIncs = DoubleArray(count) { (freqs[it] * detuneRatio) / SAMPLE_RATE }
         val chordGain = if (count > 1) 1.0 / count.toDouble().pow(0.5) else 1.0
         var held = 0f
 
@@ -332,11 +342,12 @@ class ChiptuneSynth {
 
     private fun renderDrum(mix: FloatArray, start: Int, drum: DrumType, amp: Float, rng: Random, styleName: String = "") {
         val style = styleName.lowercase(java.util.Locale.ROOT)
-        val isTrapOrHiphop = style == "trap" || style == "hiphop"
+        val isTrapOrHiphop = style == "trap" || style == "hiphop" || style == "rap"
         val isLofi = style == "lofi"
         val isReggae = style == "reggae"
         val isJazzOrSoul = style == "jazz" || style == "soul"
         val isCountryOrFolk = style in listOf("country", "western", "bluegrass", "folk")
+        val isMetalOrRock = style == "metal" || style == "rock"
 
         val seconds = when (drum) {
             DrumType.KICK -> if (isTrapOrHiphop) 0.42 else if (isLofi) 0.28 else 0.22
@@ -434,6 +445,12 @@ class ChiptuneSynth {
                         val shim = (sin(TWO_PI * phase1) + sin(TWO_PI * phase2) + sin(TWO_PI * (phase1 * 1.83)) + sin(TWO_PI * (phase1 * 2.54))) * 0.22
                         val brushNoise = (rng.nextFloat() * 2f - 1f) * 0.30
                         (shim + brushNoise) * exp(-t * 18.0)
+                    } else if (isMetalOrRock) {
+                        // Tight, less harsh high hat so drums are heavy without ear-piercing sizzle
+                        val nz = rng.nextFloat() * 2f - 1f
+                        val hp = nz - prev
+                        prev = nz
+                        hp * exp(-t * 95.0) * 0.35
                     } else {
                         val nz = rng.nextFloat() * 2f - 1f
                         val hp = nz - prev
@@ -445,7 +462,9 @@ class ChiptuneSynth {
                     val nz = rng.nextFloat() * 2f - 1f
                     val hp = nz - prev
                     prev = nz
-                    hp * exp(-t * 5.5) * 0.35
+                    val decay = if (isMetalOrRock) 4.5 else 5.5
+                    val mult = if (isMetalOrRock) 0.30 else 0.35
+                    hp * exp(-t * decay) * mult
                 }
                 DrumType.TOM_HI -> {
                     phase1 += (120.0 + 130.0 * exp(-t * 18.0)) / SAMPLE_RATE
@@ -460,20 +479,80 @@ class ChiptuneSynth {
         }
     }
 
-    /** Plays a MusicTrack; looping uses AudioTrack loop points so there is no gap at the seam. */
-    fun playTrack(track: MusicTrack, onComplete: () -> Unit = {}) {
+    private fun requestAudioFocus(attributes: AudioAttributes) {
+        val ctx = context ?: return
+        try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attributes)
+                .setWillPauseWhenDucked(false)
+                .build()
+            audioFocusRequest = req
+            val res = am.requestAudioFocus(req)
+            Log.i(TAG, "requestAudioFocus result=$res")
+        } catch (t: Throwable) {
+            Log.w(TAG, "requestAudioFocus failed: ${t.message}")
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val ctx = context ?: return
+        val req = audioFocusRequest ?: return
+        audioFocusRequest = null
+        try {
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            am.abandonAudioFocusRequest(req)
+        } catch (_: Throwable) {}
+    }
+
+    /** Plays a MusicTrack; uses MODE_STREAM for seamless looping and safe memory usage across all devices. */
+    fun playTrack(
+        track: MusicTrack,
+        onStarted: () -> Unit = {},
+        onComplete: () -> Unit = {},
+        onError: (String) -> Unit = {}
+    ) {
+        val prevJob = playbackJob
         stop()
         val myGen = generation.incrementAndGet()
 
-        playbackJob = scope.launch {
+        playbackJob = scope.launch(Dispatchers.Default) {
+            // Wait for any previous playback coroutine to finish releasing its AudioTrack cleanly
+            try { prevJob?.join() } catch (_: Exception) {}
+            if (myGen != generation.get()) return@launch
+
             var local: AudioTrack? = null
             var finishedNaturally = false
             try {
-                val pcm = synthesizeTrackPcm(track)
-                if (pcm.isEmpty() || myGen != generation.get()) return@launch
+                val t0 = System.currentTimeMillis()
+                val pcm = synthesizeTrackPcm(track) { myGen != generation.get() }
+                val synthMs = System.currentTimeMillis() - t0
+                if (myGen != generation.get()) return@launch
+                if (pcm.isEmpty()) {
+                    Log.w(TAG, "synthesizeTrackPcm returned empty PCM for '${track.title}'")
+                    withContext(Dispatchers.Main) { onError("Generated audio buffer was empty") }
+                    return@launch
+                }
+
+                var peak = 0
+                for (s in pcm) {
+                    val a = abs(s.toInt())
+                    if (a > peak) peak = a
+                }
+                Log.i(TAG, "Synthesized '${track.title}': ${pcm.size} samples in ${synthMs}ms (peak=$peak, looping=${track.isLooping})")
+                if (peak == 0) {
+                    Log.w(TAG, "Synthesized PCM for '${track.title}' is silent (peak=0)")
+                }
+
+                val minBuf = AudioTrack.getMinBufferSize(
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                val bufferSize = if (minBuf > 0) maxOf(minBuf * 4, 16384) else 16384
 
                 val attributes = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
                 val format = AudioFormat.Builder()
@@ -482,40 +561,78 @@ class ChiptuneSynth {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
 
+                requestAudioFocus(attributes)
+
                 val t = AudioTrack.Builder()
                     .setAudioAttributes(attributes)
                     .setAudioFormat(format)
-                    .setBufferSizeInBytes(pcm.size * 2)
-                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .setBufferSizeInBytes(bufferSize)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
                 local = t
 
-                t.write(pcm, 0, pcm.size)
-                if (track.isLooping) t.setLoopPoints(0, pcm.size, -1)
+                if (t.state != AudioTrack.STATE_INITIALIZED) {
+                    val msg = "AudioTrack failed to initialize (state=${t.state}, minBuf=$minBuf, buf=$bufferSize)"
+                    Log.e(TAG, msg)
+                    withContext(Dispatchers.Main) { onError(msg) }
+                    return@launch
+                }
+
                 if (myGen != generation.get()) return@launch
 
+                t.setVolume(AudioTrack.getMaxVolume())
                 audioTrack = t
                 isPlayingState.set(true)
                 t.play()
+                Log.i(TAG, "AudioTrack started: state=${t.state}, playState=${t.playState}, buf=$bufferSize")
+                withContext(Dispatchers.Main) { onStarted() }
 
-                if (track.isLooping) {
-                    while (myGen == generation.get()) delay(100)
-                } else {
-                    while (myGen == generation.get() &&
-                        t.playState == AudioTrack.PLAYSTATE_PLAYING &&
-                        t.playbackHeadPosition < pcm.size
-                    ) delay(50)
-                    finishedNaturally = myGen == generation.get()
+                val chunkSize = 4096
+                var writeErrorCode = 0
+                outer@ do {
+                    var offset = 0
+                    while (offset < pcm.size && myGen == generation.get()) {
+                        val toWrite = minOf(chunkSize, pcm.size - offset)
+                        val written = t.write(pcm, offset, toWrite, AudioTrack.WRITE_BLOCKING)
+                        if (written < 0) {
+                            writeErrorCode = written
+                            break@outer
+                        }
+                        if (written == 0) {
+                            if (myGen != generation.get() || t.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                break@outer
+                            }
+                            delay(10)
+                            continue
+                        }
+                        offset += written
+                    }
+                } while (track.isLooping && myGen == generation.get())
+
+                if (writeErrorCode < 0 && myGen == generation.get()) {
+                    val msg = "AudioTrack write error ($writeErrorCode)"
+                    Log.e(TAG, msg)
+                    withContext(Dispatchers.Main) { onError(msg) }
+                } else if (myGen == generation.get() && !track.isLooping) {
+                    val tailDelayMs = (bufferSize.toDouble() / (SAMPLE_RATE * 2) * 1000.0).toLong() + 100L
+                    delay(tailDelayMs)
+                    finishedNaturally = (myGen == generation.get())
                 }
             } catch (c: CancellationException) {
                 throw c
             } catch (t: Throwable) {
                 Log.e(TAG, "AudioTrack playback error: ${t.message}", t)
+                withContext(Dispatchers.Main) { onError(t.message ?: "Playback error") }
             } finally {
+                if (audioTrack === local) audioTrack = null
+                try { local?.pause() } catch (_: Exception) {}
+                try { local?.flush() } catch (_: Exception) {}
                 try { local?.stop() } catch (_: Exception) {}
                 try { local?.release() } catch (_: Exception) {}
-                if (audioTrack === local) audioTrack = null
-                if (myGen == generation.get()) isPlayingState.set(false)
+                if (myGen == generation.get()) {
+                    isPlayingState.set(false)
+                    abandonAudioFocus()
+                }
             }
 
             if (finishedNaturally) {
@@ -529,6 +646,12 @@ class ChiptuneSynth {
         isPlayingState.set(false)
         playbackJob?.cancel()
         playbackJob = null
-        try { audioTrack?.stop() } catch (_: Exception) {}
+        // Stop/flush unblocks any active WRITE_BLOCKING call; release() happens exclusively in playTrack's finally block.
+        val t = audioTrack
+        audioTrack = null
+        try { t?.pause() } catch (_: Exception) {}
+        try { t?.flush() } catch (_: Exception) {}
+        try { t?.stop() } catch (_: Exception) {}
+        abandonAudioFocus()
     }
 }

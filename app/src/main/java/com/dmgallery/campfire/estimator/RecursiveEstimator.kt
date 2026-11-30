@@ -1,6 +1,7 @@
 package com.dmgallery.campfire.estimator
 
 import android.util.Log
+import com.dmgallery.campfire.LlmEngineManager
 import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
@@ -59,7 +60,7 @@ interface LlmSession {
 }
 
 object EngineLock {
-    val mutex = Mutex()
+    val mutex: Mutex get() = LlmEngineManager.engineMutex
 }
 
 /**

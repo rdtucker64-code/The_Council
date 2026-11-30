@@ -60,6 +60,42 @@ object EngineBinaryResolver {
         return null
     }
 
+    fun getFairyStockfishBinary(context: Context): File? {
+        val nativeDir = File(context.applicationInfo.nativeLibraryDir)
+        val libFsf = File(nativeDir, "libfairystockfish.so")
+        if (libFsf.exists() && libFsf.canExecute()) return libFsf
+        if (libFsf.exists()) {
+            val cached = copyToCacheAndMakeExecutable(context, libFsf, "fairystockfish.bin")
+            if (cached != null && cached.canExecute()) return cached
+        }
+
+        val extFiles = context.getExternalFilesDir(null)
+        val candidates = listOfNotNull(
+            extFiles?.let { File(it, "models/chess/libfairystockfish.so") },
+            extFiles?.let { File(it, "models/chess/fairy-stockfish") },
+            File(context.filesDir, "models/chess/libfairystockfish.so"),
+            File(context.filesDir, "models/chess/fairy-stockfish")
+        )
+
+        for (c in candidates) {
+            if (c.exists()) {
+                val cached = copyToCacheAndMakeExecutable(context, c, "fairystockfish.bin")
+                if (cached != null && cached.canExecute()) return cached
+            }
+        }
+
+        return null
+    }
+
+    fun getVariantNnueFile(context: Context, variantPrefix: String): File? {
+        val extFiles = context.getExternalFilesDir(null) ?: return null
+        val dir = File(extFiles, "models/chess")
+        if (!dir.exists()) return null
+        return dir.listFiles { _, name ->
+            name.startsWith(variantPrefix, ignoreCase = true) && name.endsWith(".nnue", ignoreCase = true)
+        }?.firstOrNull()
+    }
+
     private fun copyToCacheAndMakeExecutable(context: Context, source: File, targetName: String): File? {
         return try {
             val cacheFile = File(context.codeCacheDir, targetName)

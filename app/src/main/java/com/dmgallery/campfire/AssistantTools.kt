@@ -42,7 +42,7 @@ class CalculateTools(
     private val onSources: (String) -> Unit = {}
 ) : ToolSet {
 
-    @Tool(description = "Calculate a mathematical or construction expression. Supports arithmetic (+, -, *, /, ^), fractions, feet-inches (e.g. 5' 3 1/2\"), percentages, sqrt(), and construction helpers: boardfeet(tIn, wIn, lFt), sqft(lFt, wFt), cuyd(lFt, wFt, dIn), area_circle(r), pythag(a, b).")
+    @Tool(description = "Calculate a mathematical, unit-conversion, electrical, or construction expression. Supports arithmetic (+, -, *, /, ^), fractions, feet-inches (e.g. 5' 3 1/2\"), percentages, sqrt(), construction helpers: boardfeet(tIn, wIn, lFt), sqft(lFt, wFt), cuyd(lFt, wFt, dIn), area_circle(r), pythag(a, b), acres(sqft), unit conversions: c_to_f, f_to_c, nm_to_ftlb, ftlb_to_nm, psi_to_bar, bar_to_psi, gal_to_l, l_to_gal, lb_to_kg, kg_to_lb, and electrical: amps(w,v), watts(v,a), ohms(v,a).")
     fun calculate(
         @ToolParam(description = "Mathematical or construction expression, e.g. '5\\' 3 1/2\" + 2\\' 9 3/4\"' or '12 * boardfeet(2, 6, 10)'") expression: String
     ): String {
@@ -52,6 +52,7 @@ class CalculateTools(
             res
         } catch (t: Throwable) {
             val reason = t.message ?: "Invalid expression"
+            onSources("Calculate error: $reason")
             "Could not calculate: $reason. Rewrite the expression using numbers only."
         }
     }
@@ -407,6 +408,65 @@ class CalculateTools(
                         if (args.size != 2) throw IllegalArgumentException("pythag(a, b) expects 2 arguments")
                         ValueWithDim(Math.hypot(args[0].value, args[1].value), maxOf(args[0].dim, args[1].dim))
                     }
+                    "c_to_f" -> {
+                        if (args.size != 1) throw IllegalArgumentException("c_to_f(c) expects 1 argument")
+                        ValueWithDim(args[0].value * 9.0 / 5.0 + 32.0, 0)
+                    }
+                    "f_to_c" -> {
+                        if (args.size != 1) throw IllegalArgumentException("f_to_c(f) expects 1 argument")
+                        ValueWithDim((args[0].value - 32.0) * 5.0 / 9.0, 0)
+                    }
+                    "nm_to_ftlb" -> {
+                        if (args.size != 1) throw IllegalArgumentException("nm_to_ftlb(nm) expects 1 argument")
+                        ValueWithDim(args[0].value * 0.73756215, 0)
+                    }
+                    "ftlb_to_nm" -> {
+                        if (args.size != 1) throw IllegalArgumentException("ftlb_to_nm(ftlb) expects 1 argument")
+                        ValueWithDim(args[0].value * 1.35581795, 0)
+                    }
+                    "psi_to_bar" -> {
+                        if (args.size != 1) throw IllegalArgumentException("psi_to_bar(psi) expects 1 argument")
+                        ValueWithDim(args[0].value * 0.06894757, 0)
+                    }
+                    "bar_to_psi" -> {
+                        if (args.size != 1) throw IllegalArgumentException("bar_to_psi(bar) expects 1 argument")
+                        ValueWithDim(args[0].value * 14.5037738, 0)
+                    }
+                    "gal_to_l" -> {
+                        if (args.size != 1) throw IllegalArgumentException("gal_to_l(gal) expects 1 argument")
+                        ValueWithDim(args[0].value * 3.78541178, 0)
+                    }
+                    "l_to_gal" -> {
+                        if (args.size != 1) throw IllegalArgumentException("l_to_gal(l) expects 1 argument")
+                        ValueWithDim(args[0].value / 3.78541178, 0)
+                    }
+                    "lb_to_kg" -> {
+                        if (args.size != 1) throw IllegalArgumentException("lb_to_kg(lb) expects 1 argument")
+                        ValueWithDim(args[0].value * 0.45359237, 0)
+                    }
+                    "kg_to_lb" -> {
+                        if (args.size != 1) throw IllegalArgumentException("kg_to_lb(kg) expects 1 argument")
+                        ValueWithDim(args[0].value * 2.20462262, 0)
+                    }
+                    "amps" -> {
+                        if (args.size != 2) throw IllegalArgumentException("amps(watts, volts) expects 2 arguments")
+                        if (Math.abs(args[1].value) < 1e-15) throw ArithmeticException("Division by zero")
+                        ValueWithDim(args[0].value / args[1].value, 0)
+                    }
+                    "watts" -> {
+                        if (args.size != 2) throw IllegalArgumentException("watts(volts, amps) expects 2 arguments")
+                        ValueWithDim(args[0].value * args[1].value, 0)
+                    }
+                    "ohms" -> {
+                        if (args.size != 2) throw IllegalArgumentException("ohms(volts, amps) expects 2 arguments")
+                        if (Math.abs(args[1].value) < 1e-15) throw ArithmeticException("Division by zero")
+                        ValueWithDim(args[0].value / args[1].value, 0)
+                    }
+                    "acres" -> {
+                        if (args.size != 1) throw IllegalArgumentException("acres(sqft) expects 1 argument")
+                        val sqFt = if (args[0].dim == 2) args[0].value / 144.0 else args[0].value
+                        ValueWithDim(sqFt / 43560.0, 0)
+                    }
                     else -> throw IllegalArgumentException("Unknown function '$name'")
                 }
             }
@@ -419,6 +479,368 @@ class CalculateTools(
                 pos++
             }
         }
+    }
+}
+
+/**
+ * App-side deterministic header structural estimator (NOT exposed as an LLM @Tool).
+ *
+ * Called ONLY by the app when Session Facts (plus current user message) contain all four
+ * required inputs: span, depth/plies, ground snow load, and building width.
+ * Result is injected as reference context; otherwise the model asks one clarifying question.
+ */
+object HeaderCheckCalculator {
+
+    const val DISCLAIMER = "engineering estimate, verify against code table or engineer"
+    const val DEFAULT_SPECIES_GRADE = "SPF #2"
+    const val DEFAULT_OVERHANG_FT = 2.0
+    const val ROOF_SNOW_FACTOR = 0.7
+    const val ROOF_DEAD_PSF = 10.0
+    const val WALL_HEADER_DEAD_PSF = 5.0
+    const val SNOW_LOAD_DURATION_CD = 1.15
+    const val REPETITIVE_MEMBER_CR = 1.0
+
+    data class SpeciesDesignValues(
+        val canonicalName: String,
+        val fbPsi: Double,
+        val fvPsi: Double,
+        val fcPerpPsi: Double,
+        val ePsi: Double
+    )
+
+    // NDS Supplement Table 4A (2" to 4" thick visually graded dimension lumber)
+    private val SPECIES_TABLE = mapOf(
+        "spf #2" to SpeciesDesignValues("SPF #2", fbPsi = 875.0, fvPsi = 135.0, fcPerpPsi = 425.0, ePsi = 1_400_000.0),
+        "spf" to SpeciesDesignValues("SPF #2", fbPsi = 875.0, fvPsi = 135.0, fcPerpPsi = 425.0, ePsi = 1_400_000.0),
+        "spruce-pine-fir #2" to SpeciesDesignValues("SPF #2", fbPsi = 875.0, fvPsi = 135.0, fcPerpPsi = 425.0, ePsi = 1_400_000.0),
+        "df-l #2" to SpeciesDesignValues("DF-L #2", fbPsi = 900.0, fvPsi = 180.0, fcPerpPsi = 625.0, ePsi = 1_600_000.0),
+        "df-l" to SpeciesDesignValues("DF-L #2", fbPsi = 900.0, fvPsi = 180.0, fcPerpPsi = 625.0, ePsi = 1_600_000.0),
+        "douglas fir #2" to SpeciesDesignValues("DF-L #2", fbPsi = 900.0, fvPsi = 180.0, fcPerpPsi = 625.0, ePsi = 1_600_000.0),
+        "douglas fir-larch #2" to SpeciesDesignValues("DF-L #2", fbPsi = 900.0, fvPsi = 180.0, fcPerpPsi = 625.0, ePsi = 1_600_000.0),
+        "hem-fir #2" to SpeciesDesignValues("Hem-Fir #2", fbPsi = 850.0, fvPsi = 150.0, fcPerpPsi = 405.0, ePsi = 1_300_000.0),
+        "hem-fir" to SpeciesDesignValues("Hem-Fir #2", fbPsi = 850.0, fvPsi = 150.0, fcPerpPsi = 405.0, ePsi = 1_300_000.0)
+    )
+
+    data class HeaderCheckParams(
+        val spanIn: Double,
+        val depthIn: Double,
+        val plies: Int,
+        val buildingWidthFt: Double,
+        val groundSnowPsf: Double,
+        val speciesGrade: String = DEFAULT_SPECIES_GRADE,
+        val overhangFt: Double = DEFAULT_OVERHANG_FT,
+        val tribWidthFt: Double? = null
+    )
+
+    fun resolveSpecies(raw: String): SpeciesDesignValues? {
+        val key = raw.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
+        if (key.isBlank()) return SPECIES_TABLE["spf #2"]
+        return SPECIES_TABLE[key]
+    }
+
+    fun actualDepthInches(depthIn: Double): Double = when (depthIn) {
+        4.0 -> 3.5
+        6.0 -> 5.5
+        8.0 -> 7.25
+        10.0 -> 9.25
+        12.0 -> 11.25
+        else -> depthIn
+    }
+
+    // NDS Table 4A size factor C_F for F_b (2"-4" thick)
+    fun bendingSizeFactorCf(actualDepthIn: Double): Double = when {
+        actualDepthIn <= 3.6 -> 1.5
+        actualDepthIn <= 5.6 -> 1.3
+        actualDepthIn <= 7.35 -> 1.2
+        actualDepthIn <= 9.35 -> 1.1
+        else -> 1.0
+    }
+
+    fun headerCheck(
+        spanIn: Double,
+        depthIn: Double,
+        plies: Int,
+        speciesGrade: String = DEFAULT_SPECIES_GRADE,
+        buildingWidthFt: Double,
+        groundSnowPsf: Double,
+        overhangFt: Double = DEFAULT_OVERHANG_FT,
+        tribWidthFt: Double? = null
+    ): String = check(
+        HeaderCheckParams(
+            spanIn = spanIn,
+            depthIn = depthIn,
+            plies = plies,
+            buildingWidthFt = buildingWidthFt,
+            groundSnowPsf = groundSnowPsf,
+            speciesGrade = speciesGrade,
+            overhangFt = overhangFt,
+            tribWidthFt = tribWidthFt
+        )
+    )
+
+    fun check(params: HeaderCheckParams): String {
+        if (params.spanIn <= 0.0 || params.depthIn <= 0.0 || params.plies <= 0 ||
+            params.buildingWidthFt <= 0.0 || params.groundSnowPsf < 0.0
+        ) {
+            return "Header check error: all dimensions and plies must be positive (ground snow >= 0). ($DISCLAIMER)"
+        }
+
+        val species = resolveSpecies(params.speciesGrade)
+            ?: return "Header check error: unsupported species/grade '${params.speciesGrade}'. " +
+                    "Supported grades: SPF #2, DF-L #2, Hem-Fir #2. ($DISCLAIMER)"
+
+        val d = actualDepthInches(params.depthIn)
+        val b = 1.5 * params.plies
+        val area = b * d
+        val sectionModulus = b * d * d / 6.0
+        val momentOfInertia = b * d * d * d / 12.0
+
+        val roofSnowPsf = ROOF_SNOW_FACTOR * params.groundSnowPsf
+        val deadPsf = ROOF_DEAD_PSF + WALL_HEADER_DEAD_PSF
+        val totalPsf = roofSnowPsf + deadPsf
+
+        val tribAssumed = params.tribWidthFt == null
+        val effTribFt = params.tribWidthFt ?: (params.buildingWidthFt / 2.0 + params.overhangFt)
+
+        val wTotalPlf = totalPsf * effTribFt
+        val wTotalPli = wTotalPlf / 12.0
+        val wLivePli = (roofSnowPsf * effTribFt) / 12.0
+
+        val l = params.spanIn
+
+        // 1. Bending (C_r = 1.0, C_D = 1.15 snow, C_F from NDS Table 4A)
+        val momentLbIn = wTotalPli * l * l / 8.0
+        val fbActual = momentLbIn / sectionModulus
+        val cf = bendingSizeFactorCf(d)
+        val fbAllow = species.fbPsi * SNOW_LOAD_DURATION_CD * cf * REPETITIVE_MEMBER_CR
+        val bendingRatio = (fbActual / fbAllow) * 100.0
+
+        // 2. Shear (conservative V = wL/2)
+        val shearLb = wTotalPli * l / 2.0
+        val fvActual = 1.5 * shearLb / area
+        val fvAllow = species.fvPsi * SNOW_LOAD_DURATION_CD
+        val shearRatio = (fvActual / fvAllow) * 100.0
+
+        // 3. Snow/live deflection vs L/240
+        val deltaIn = if (wLivePli > 0.0) {
+            (5.0 * wLivePli * Math.pow(l, 4.0)) / (384.0 * species.ePsi * momentOfInertia)
+        } else 0.0
+        val deltaLimitIn = l / 240.0
+        val deflectionRatio = (deltaIn / deltaLimitIn) * 100.0
+
+        // 4. End bearing & minimum jack studs per end
+        val reactionLb = shearLb
+        val reqBearingIn = reactionLb / (species.fcPerpPsi * b)
+        val jackStudsPerEnd = maxOf(1, Math.ceil(reqBearingIn / 1.5).toInt())
+
+        val checks = listOf(
+            "Bending" to bendingRatio,
+            "Shear" to shearRatio,
+            "Deflection (L/240)" to deflectionRatio
+        )
+        val governing = checks.maxByOrNull { it.second }!!
+        val overallPass = bendingRatio <= 100.0 && shearRatio <= 100.0 && deflectionRatio <= 100.0
+
+        fun fmt1(v: Double) = String.format(Locale.US, "%.1f", v)
+        fun fmt2(v: Double) = String.format(Locale.US, "%.2f", v)
+        fun fmt3(v: Double) = String.format(Locale.US, "%.3f", v)
+
+        val tribLine = if (tribAssumed) {
+            "Tributary width: ${fmt1(effTribFt)} ft (assumed ${fmt1(params.buildingWidthFt)}/2 + ${fmt1(params.overhangFt)} ft overhang)"
+        } else {
+            "Tributary width: ${fmt1(effTribFt)} ft (specified)"
+        }
+
+        return buildString {
+            append("=== HEADER CHECK (${params.plies}-ply actual ${fmt2(b)}\"x${fmt2(d)}\" ${species.canonicalName}, span ${fmt1(l)}\" = ${fmt2(l / 12.0)} ft) ===\n")
+            append("Load assumptions: Roof snow = 0.7 x ${fmt1(params.groundSnowPsf)} psf ground = ${fmt1(roofSnowPsf)} psf; ")
+            append("Dead = ${fmt1(ROOF_DEAD_PSF)} psf roof + ${fmt1(WALL_HEADER_DEAD_PSF)} psf wall/header = ${fmt1(deadPsf)} psf; ")
+            append("Total = ${fmt1(totalPsf)} psf. $tribLine -> w = ${fmt1(wTotalPlf)} plf.\n")
+            append("Factors: C_D = $SNOW_LOAD_DURATION_CD (snow), C_F = $cf, C_r = $REPETITIVE_MEMBER_CR, S = ${fmt1(sectionModulus)} in^3.\n")
+            append("- Bending: ${fmt1(bendingRatio)}% (${fmt1(fbActual)} / ${fmt1(fbAllow)} psi) -> ${if (bendingRatio <= 100.0) "PASS" else "FAIL"}\n")
+            append("- Shear: ${fmt1(shearRatio)}% (${fmt1(fvActual)} / ${fmt1(fvAllow)} psi) -> ${if (shearRatio <= 100.0) "PASS" else "FAIL"}\n")
+            append("- Deflection (snow vs L/240): ${fmt1(deflectionRatio)}% (${fmt3(deltaIn)}\" / ${fmt3(deltaLimitIn)}\") -> ${if (deflectionRatio <= 100.0) "PASS" else "FAIL"}\n")
+            append("- End bearing: R = ${fmt1(reactionLb)} lb/end, min bearing ${fmt2(reqBearingIn)}\" -> >= $jackStudsPerEnd jack stud(s)/end (bearing only; check code table for NJ)\n")
+            append("Result: ${if (overallPass) "PASS" else "FAIL"} (governing: ${governing.first} at ${fmt1(governing.second)}%).\n")
+            append("Note: $DISCLAIMER")
+        }
+    }
+
+    /**
+     * Extracts HeaderCheckParams ONLY when all four required inputs (span, depth/plies,
+     * ground snow load, and building width) are explicitly present in user-supplied facts.
+     * Returns null if any required input is missing so the model asks a clarifying question.
+     */
+    fun extractFromFacts(sessionNotes: String, currentUserMessage: String = ""): HeaderCheckParams? {
+        val combined = listOf(sessionNotes, currentUserMessage)
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
+        if (combined.isBlank()) return null
+
+        val lower = combined.lowercase(Locale.ROOT)
+        // Must look like a header/framing discussion
+        if (!lower.contains("header") && !lower.contains("lintel") && !lower.contains("2x6") &&
+            !lower.contains("2x8") && !lower.contains("2x10") && !lower.contains("2x12")
+        ) {
+            return null
+        }
+
+        val (plies, depthNominal) = extractPliesAndDepth(combined) ?: return null
+        val spanIn = extractSpanInches(combined) ?: return null
+        val buildingWidthFt = extractBuildingWidthFt(combined) ?: return null
+        val groundSnowPsf = extractGroundSnowPsf(combined) ?: return null
+
+        val species = when {
+            Regex("""(?i)\b(?:df-?l|doug(?:las)?\s*fir)\b""").containsMatchIn(combined) -> "DF-L #2"
+            Regex("""(?i)\bhem-?fir\b""").containsMatchIn(combined) -> "Hem-Fir #2"
+            else -> DEFAULT_SPECIES_GRADE
+        }
+
+        val overhangFt = extractOverhangFt(combined) ?: DEFAULT_OVERHANG_FT
+
+        return HeaderCheckParams(
+            spanIn = spanIn,
+            depthIn = depthNominal,
+            plies = plies,
+            buildingWidthFt = buildingWidthFt,
+            groundSnowPsf = groundSnowPsf,
+            speciesGrade = species,
+            overhangFt = overhangFt
+        )
+    }
+
+    private fun extractPliesAndDepth(text: String): Pair<Int, Double>? {
+        // Explicit ply count + nominal 2xN: "3-ply 2x6", "3 ply 2x6", "triple 2x6", "double 2x10", "3-2x6", "2-2x10"
+        val wordPlyRegex = Regex("""(?i)\b(single|double|triple|quad|\d)\s*(?:-?\s*ply\s+|-)\s*2\s*x\s*(4|6|8|10|12)\b""")
+        val allMatches = wordPlyRegex.findAll(text).toList()
+        if (allMatches.isNotEmpty()) {
+            // Prefer the last match (most recent user update)
+            val m = allMatches.last()
+            val plyToken = m.groupValues[1].lowercase(Locale.ROOT)
+            val plies = when (plyToken) {
+                "single" -> 1
+                "double" -> 2
+                "triple" -> 3
+                "quad" -> 4
+                else -> plyToken.toIntOrNull() ?: return null
+            }
+            val depth = m.groupValues[2].toDoubleOrNull() ?: return null
+            if (plies in 1..6) return plies to depth
+        }
+        return null
+    }
+
+    private fun extractSpanInches(text: String): Double? {
+        // 1. Feet-inches near span/opening/door/window: e.g. 3'-2 1/2" span or 3' 2" opening
+        val ftInSpanRegex = Regex(
+            """(?i)(?:span|opening|door|window|header)[^.\n]{0,28}?\b(\d+)\s*'\s*[-]?\s*(\d+)(?:\s+(\d+)/(\d+))?\s*"?|\b(\d+)\s*'\s*[-]?\s*(\d+)(?:\s+(\d+)/(\d+))?\s*"?\s*(?:span|opening|door|window|header)"""
+        )
+        val ftInMatches = ftInSpanRegex.findAll(text).toList()
+        if (ftInMatches.isNotEmpty()) {
+            val m = ftInMatches.last()
+            val ft = (m.groupValues[1].ifEmpty { m.groupValues[5] }).toDoubleOrNull()
+            val ins = (m.groupValues[2].ifEmpty { m.groupValues[6] }).toDoubleOrNull()
+            val num = (m.groupValues[3].ifEmpty { m.groupValues[7] }).toDoubleOrNull() ?: 0.0
+            val den = (m.groupValues[4].ifEmpty { m.groupValues[8] }).toDoubleOrNull() ?: 1.0
+            if (ft != null && ins != null) {
+                val total = ft * 12.0 + ins + (if (den > 0) num / den else 0.0)
+                if (total in 12.0..240.0) return total
+            }
+        }
+
+        // 2. Inches near span/opening/door/window: e.g. "38 1/2 inch", "38.5\" span", "span is 38 1/2", "36\" windows"
+        val inSpanRegex = Regex(
+            """(?i)(?:span|opening|rough\s+opening|ro|door|window)[^.\n]{0,24}?\b(\d{2,3})(?:\s+(\d+)/(\d+)|\.(\d+))?\s*(?:"|in(?:ch(?:es)?)?)?\b|\b(\d{2,3})(?:\s+(\d+)/(\d+)|\.(\d+))?\s*(?:"|in(?:ch(?:es)?)?)\s*(?:span|opening|wide|door|window)"""
+        )
+        val inMatches = inSpanRegex.findAll(text).toList()
+        if (inMatches.isNotEmpty()) {
+            val m = inMatches.last()
+            val whole = (m.groupValues[1].ifEmpty { m.groupValues[5] }).toDoubleOrNull()
+            val num = (m.groupValues[2].ifEmpty { m.groupValues[6] }).toDoubleOrNull()
+            val den = (m.groupValues[3].ifEmpty { m.groupValues[7] }).toDoubleOrNull()
+            val dec = (m.groupValues[4].ifEmpty { m.groupValues[8] })
+            if (whole != null) {
+                val frac = when {
+                    num != null && den != null && den > 0 -> num / den
+                    dec.isNotEmpty() -> ("0.$dec").toDoubleOrNull() ?: 0.0
+                    else -> 0.0
+                }
+                val total = whole + frac
+                if (total in 18.0..240.0 && total !in 91.0..97.0) return total // skip 92 5/8" stud lengths
+            }
+        }
+
+        // 3. Feet near span/opening: e.g. "openings under 4ft", "4 ft span", "span of 4 feet"
+        val ftSpanRegex = Regex(
+            """(?i)(?:openings?|spans?|headers?)[^.\n]{0,20}?\b(\d+(?:\.\d+)?)\s*(?:'|ft\b|feet\b|foot\b)|\b(\d+(?:\.\d+)?)\s*(?:'|ft\b|feet\b|foot\b)\s*(?:span|opening|header)"""
+        )
+        val ftMatches = ftSpanRegex.findAll(text).toList()
+        if (ftMatches.isNotEmpty()) {
+            val m = ftMatches.last()
+            val ft = (m.groupValues[1].ifEmpty { m.groupValues[2] }).toDoubleOrNull()
+            if (ft != null && ft in 1.5..20.0) return ft * 12.0
+        }
+
+        return null
+    }
+
+    private fun extractBuildingWidthFt(text: String): Double? {
+        // 1. Footprint dimensions like "28x64" or "28 x 64 ft" (ignore small lumber dims where first < 12)
+        val footprintRegex = Regex("""(?i)\b(\d{2,3})\s*x\s*(\d{2,3})\s*(?:ft\b|feet\b|')?""")
+        for (m in footprintRegex.findAll(text).toList().reversed()) {
+            val a = m.groupValues[1].toDoubleOrNull() ?: continue
+            val b = m.groupValues[2].toDoubleOrNull() ?: continue
+            val smaller = minOf(a, b)
+            val larger = maxOf(a, b)
+            if (smaller in 12.0..80.0 && larger in 16.0..200.0) {
+                return smaller
+            }
+        }
+
+        // 2. Explicit building/house width: "28 ft wide", "28' wide", "building width 28", "width is 28 ft"
+        val widthRegex = Regex(
+            """(?i)(?:building|house|structure|truss)?\s*width\s*(?:is|of|:|=)?\s*(\d{2,3}(?:\.\d+)?)\s*(?:'|ft\b|feet\b)?|\b(\d{2,3}(?:\.\d+)?)\s*(?:'|ft\b|feet\b)\s*wide\b"""
+        )
+        val m = widthRegex.findAll(text).lastOrNull()
+        if (m != null) {
+            val w = (m.groupValues[1].ifEmpty { m.groupValues[2] }).toDoubleOrNull()
+            if (w != null && w in 12.0..80.0) return w
+        }
+        return null
+    }
+
+    private fun extractGroundSnowPsf(text: String): Double? {
+        // "50 psf", "50 psf ground snow", "ground snow load 60", "snow load is 70 psf"
+        val snowBeforeRegex = Regex(
+            """(?i)\b(\d{2,3}(?:\.\d+)?)\s*psf\b"""
+        )
+        val m1 = snowBeforeRegex.findAll(text).lastOrNull()
+        if (m1 != null) {
+            val v = m1.groupValues[1].toDoubleOrNull()
+            if (v != null && v in 10.0..200.0) return v
+        }
+
+        val snowAfterRegex = Regex(
+            """(?i)(?:ground\s+)?snow\s*(?:load)?\s*(?:is|of|:|=)?\s*(\d{2,3}(?:\.\d+)?)\b"""
+        )
+        val m2 = snowAfterRegex.findAll(text).lastOrNull()
+        if (m2 != null) {
+            val v = m2.groupValues[1].toDoubleOrNull()
+            if (v != null && v in 10.0..200.0) return v
+        }
+        return null
+    }
+
+    private fun extractOverhangFt(text: String): Double? {
+        val ftRegex = Regex("""(?i)\b(\d+(?:\.\d+)?)\s*(?:'|ft\b|feet\b)\s*(?:eave\s+)?overhang""")
+        ftRegex.find(text)?.groupValues?.get(1)?.toDoubleOrNull()?.let {
+            if (it in 0.0..6.0) return it
+        }
+        val inRegex = Regex("""(?i)\b(\d+(?:\.\d+)?)\s*(?:"|in(?:ch(?:es)?)?)\s*(?:eave\s+)?overhang""")
+        inRegex.find(text)?.groupValues?.get(1)?.toDoubleOrNull()?.let {
+            if (it in 0.0..72.0) return it / 12.0
+        }
+        return null
     }
 }
 

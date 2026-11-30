@@ -1,14 +1,7 @@
 package com.dmgallery.campfire
 
-data class DmOption(
-    val text: String,
-    val skill: String?,
-    val difficulty: Difficulty?
-)
-
 data class DmParsedReply(
     val narration: String,
-    val options: List<DmOption>,
     val pendingRoll: Pair<String, Difficulty>?,
     val encounter: String?,
     val combatEnd: Boolean,
@@ -21,10 +14,13 @@ object SkillResolver {
         "pick lock" to "Sleight of Hand",
         "thieves tools" to "Sleight of Hand",
         "thieves' tools" to "Sleight of Hand",
+        "thievery" to "Sleight of Hand",
+        "craft" to "Sleight of Hand",
         "pickpocket" to "Sleight of Hand",
         "sneak" to "Stealth",
         "climb" to "Athletics",
         "jump" to "Athletics",
+        "pry" to "Athletics",
         "force" to "Athletics",
         "break" to "Athletics",
         "shove" to "Athletics",
@@ -68,6 +64,12 @@ object SkillResolver {
         // 1. Direct match on 18 skills
         val exact = RollEngine.SKILL_ABILITY.keys.firstOrNull { it.equals(clean, ignoreCase = true) }
         if (exact != null) return exact
+
+        // 1b. Whole-word match on 18 skills inside a player sentence (e.g. "use insight at the faro table")
+        val embeddedSkill = RollEngine.SKILL_ABILITY.keys.firstOrNull { sk ->
+            Regex("\\b" + Regex.escape(sk.lowercase()) + "\\b").containsMatchIn(clean)
+        }
+        if (embeddedSkill != null) return embeddedSkill
 
         // 2. Saving throws
         if (clean.contains("save")) {
@@ -127,7 +129,6 @@ object DmReplyParser {
         var encounter: String? = null
         var combatEnd = false
         var pendingRoll: Pair<String, Difficulty>? = null
-        val options = mutableListOf<DmOption>()
         val narrationLines = mutableListOf<String>()
         val unrecognizedBrackets = mutableListOf<String>()
 
@@ -152,36 +153,9 @@ object DmReplyParser {
                 continue
             }
 
-            val optMatch = Regex("^\\d+[.)]\\s+(.*)$").find(trimmed)
-            if (optMatch != null) {
-                val optText = optMatch.groupValues[1].trim()
-                val bracketMatch = Regex("^\\[(.*?)(?:,\\s*(.*?))?\\]\\s*(.*)$").find(optText)
-                if (bracketMatch != null) {
-                    val skillRaw = bracketMatch.groupValues[1].trim()
-                    val diffStr = bracketMatch.groupValues.getOrNull(2)?.trim()
-                    val textRaw = bracketMatch.groupValues[3].trim().ifEmpty { bracketMatch.value }
-
-                    val resolvedSkill = SkillResolver.resolve(skillRaw)
-
-                    if (resolvedSkill != null) {
-                        options.add(DmOption(textRaw, resolvedSkill, Difficulty.parse(diffStr)))
-                    } else {
-                        unrecognizedBrackets.add(skillRaw)
-                        options.add(DmOption(textRaw, null, null))
-                    }
-                } else {
-                    options.add(DmOption(optText, null, null))
-                }
-                continue
-            }
-
             if (trimmed.isNotBlank() || narrationLines.isNotEmpty()) {
                 narrationLines.add(line)
             }
-        }
-
-        if (pendingRoll != null) {
-            options.clear()
         }
 
         while (narrationLines.isNotEmpty() && narrationLines.last().isBlank()) {
@@ -190,7 +164,6 @@ object DmReplyParser {
 
         return DmParsedReply(
             narrationLines.joinToString("\n").trim(),
-            options,
             pendingRoll,
             encounter,
             combatEnd,

@@ -266,16 +266,84 @@ data class CampaignSkin(
     val enemyNames: Map<String, List<String>> = EnemyTemplates.DEFAULT_ROLE_NAMES,
     val currencySingular: String = "gold coin",
     val currencyPlural: String = "gold coins",
-    val system: CampaignSystem = CampaignSystem.preset5e()
+    val system: CampaignSystem = CampaignSystem.preset5e(),
+    val raceNames: Map<String, String> = buildDefaultRaceNames(species),
+    val backgroundNames: Map<String, String> = DndRules.BASE_BACKGROUNDS.associateWith { it }
 ) {
     fun allEnemyDisplayNames(): List<String> =
         enemyNames.values.flatten().map { it.trim() }.filter { it.isNotBlank() }.distinct()
 
     fun allEnemyNamesFlat(): List<String> = allEnemyDisplayNames()
 
+    /** Compact HUD currency formatting, e.g. "$45" for dollars, "45g" for gold, or "45 buttons". */
+    fun formatCurrencyCompact(amount: Int): String {
+        val sing = currencySingular.trim().lowercase()
+        return when {
+            sing.contains("dollar") || sing == "usd" || sing == "$" -> "$$amount"
+            sing.contains("gold") || sing == "gp" || sing == "g" -> "${amount}g"
+            sing.contains("credit") -> "${amount}cr"
+            else -> "$amount ${if (amount == 1) currencySingular else currencyPlural}"
+        }
+    }
+
+    /** Long currency formatting for sheet / loot displays. */
+    fun formatCurrencyLong(amount: Int): String {
+        val sing = currencySingular.trim().lowercase()
+        return if (sing.contains("dollar") || sing == "usd" || sing == "$") {
+            "$$amount"
+        } else {
+            "$amount ${if (amount == 1) currencySingular else currencyPlural}"
+        }
+    }
+
+    /** Formats a reskinned class with its base 5e class in parentheses, e.g. "Gunslinger (Ranger)". */
+    fun classDisplayWithBase(baseClass: String): String {
+        val disp = classNames[baseClass]?.trim().orEmpty().ifBlank { baseClass }
+        return "$disp ($baseClass)"
+    }
+
+    /** Formats a reskinned species/race with its base 5e race in parentheses, e.g. "Voidborn (Elf)". */
+    fun raceDisplayWithBase(baseRace: String): String {
+        val disp = raceNames[baseRace]?.trim().orEmpty().ifBlank { baseRace }
+        return "$disp ($baseRace)"
+    }
+
+    /** Formats a reskinned background with its base 5e background in parentheses, e.g. "Bounty Hunter (Outlander)". */
+    fun backgroundDisplayWithBase(baseBg: String): String {
+        val disp = backgroundNames[baseBg]?.trim().orEmpty().ifBlank { baseBg }
+        return "$disp ($baseBg)"
+    }
+
+    /** Returns triples of (baseClass, skinClass, "SkinClass (BaseClass)"). */
+    fun classOptionsWithBase(): List<Triple<String, String, String>> =
+        DndRules.BASE_CLASSES.map { base ->
+            val disp = classNames[base]?.trim().orEmpty().ifBlank { base }
+            Triple(base, disp, "$disp ($base)")
+        }
+
+    /** Returns triples of (baseRace, skinSpecies, "SkinSpecies (BaseRace)"). */
+    fun raceOptionsWithBase(): List<Triple<String, String, String>> {
+        val baseList = DndRules.BASE_RACES
+        val spList = species.ifEmpty { listOf("Human", "Elf", "Dwarf", "Halfling") }
+        return spList.mapIndexed { idx, sp ->
+            val base = raceNames.entries.firstOrNull { it.value.equals(sp, ignoreCase = true) }?.key
+                ?: baseList.getOrElse(idx) { "Human" }
+            Triple(base, sp, "$sp ($base)")
+        }
+    }
+
+    /** Returns triples of (baseBackground, skinBackground, "SkinBackground (BaseBackground)"). */
+    fun backgroundOptionsWithBase(): List<Triple<String, String, String>> =
+        DndRules.BASE_BACKGROUNDS.map { base ->
+            val disp = backgroundNames[base]?.trim().orEmpty().ifBlank { base }
+            Triple(base, disp, "$disp ($base)")
+        }
+
     fun buildAliasMap(): Map<String, String> {
         val m = LinkedHashMap<String, String>()
         classNames.forEach { (base, disp) -> m[disp] = base }
+        raceNames.forEach { (base, disp) -> m[disp] = base }
+        backgroundNames.forEach { (base, disp) -> m[disp] = base }
         weaponNames.forEach { (base, disp) -> m[disp] = base }
         spellNames.forEach { (base, disp) -> m[disp] = base }
         armorNames.forEach { (base, disp) -> m[disp] = base }
@@ -291,6 +359,9 @@ data class CampaignSkin(
     fun toLabeledLines(): String = buildString {
         appendLine("Species: ${species.joinToString("; ")}")
         appendLine("Class names: ${classNames.entries.joinToString("; ") { "${it.key}=${it.value}" }}")
+        if (backgroundNames.any { !it.key.equals(it.value, ignoreCase = true) }) {
+            appendLine("Background names: ${backgroundNames.entries.joinToString("; ") { "${it.key}=${it.value}" }}")
+        }
         appendLine("Weapon names: ${weaponNames.entries.joinToString("; ") { "${it.key}=${it.value}" }}")
         appendLine("Spell names: ${spellNames.entries.joinToString("; ") { "${it.key}=${it.value}" }}")
         appendLine("Armor names: ${armorNames.entries.joinToString("; ") { "${it.key}=${it.value}" }}")
@@ -302,6 +373,7 @@ data class CampaignSkin(
         appendLine("SKIN:")
         appendLine("Species: ${species.joinToString("; ")}")
         appendLine("Class names: ${classNames.values.distinct().joinToString("; ")}")
+        appendLine("Background names: ${backgroundNames.values.distinct().joinToString("; ")}")
         appendLine("Weapon names: ${weaponNames.values.distinct().joinToString("; ")}")
         appendLine("Spell names: ${spellNames.values.distinct().joinToString("; ")}")
         appendLine("Armor names: ${armorNames.values.distinct().joinToString("; ")}")
@@ -317,6 +389,8 @@ data class CampaignSkin(
     fun toJson(): JSONObject = JSONObject().apply {
         put("species", JSONArray(species))
         put("classNames", JSONObject(classNames))
+        put("raceNames", JSONObject(raceNames))
+        put("backgroundNames", JSONObject(backgroundNames))
         put("weaponNames", JSONObject(weaponNames))
         put("spellNames", JSONObject(spellNames))
         put("armorNames", JSONObject(armorNames))
@@ -329,6 +403,17 @@ data class CampaignSkin(
     }
 
     companion object {
+        fun buildDefaultRaceNames(speciesList: List<String>): Map<String, String> {
+            val res = LinkedHashMap<String, String>()
+            val bases = DndRules.BASE_RACES
+            for (i in bases.indices) {
+                val base = bases[i]
+                val sp = speciesList.getOrNull(i)?.takeIf { it.isNotBlank() } ?: base
+                res[base] = sp
+            }
+            return res
+        }
+
         fun defaultFantasy(): CampaignSkin = CampaignSkin()
 
         fun fromJson(o: JSONObject?): CampaignSkin {
@@ -350,6 +435,7 @@ data class CampaignSkin(
                     if (v.isNotBlank()) sp.add(v)
                 }
             }
+            val finalSp = if (sp.isNotEmpty()) sp else listOf("Human", "Elf", "Dwarf", "Halfling")
             val eObj = o.optJSONObject("enemyNames")
             val eMap = LinkedHashMap<String, List<String>>()
             for (role in EnemyTemplates.ROLES) {
@@ -365,9 +451,11 @@ data class CampaignSkin(
             }
 
             val sys = CampaignSystem.fromJson(o.optJSONObject("system"))
+            val raceMap = if (o.has("raceNames")) readMap("raceNames", DndRules.BASE_RACES) else LinkedHashMap(buildDefaultRaceNames(finalSp))
+            val bgMap = readMap("backgroundNames", DndRules.BASE_BACKGROUNDS)
 
             return CampaignSkin(
-                species = if (sp.isNotEmpty()) sp else listOf("Human", "Elf", "Dwarf", "Halfling"),
+                species = finalSp,
                 classNames = readMap("classNames", DndRules.BASE_CLASSES),
                 weaponNames = readMap("weaponNames", DndRules.BASE_WEAPONS),
                 spellNames = readMap("spellNames", DndRules.BASE_SPELLS),
@@ -375,7 +463,9 @@ data class CampaignSkin(
                 enemyNames = eMap,
                 currencySingular = o.optString("currencySingular", "gold coin").ifBlank { "gold coin" },
                 currencyPlural = o.optString("currencyPlural", "gold coins").ifBlank { "gold coins" },
-                system = sys
+                system = sys,
+                raceNames = raceMap,
+                backgroundNames = bgMap
             )
         }
     }
@@ -423,13 +513,25 @@ object SkinValidator {
 
         val avoidLower = briefNamesToAvoid.map { it.lowercase().trim() }.filter { it.isNotBlank() }.toSet()
 
-        // 1. Species (4 to 6 playable kinds, 1 to 3 words, no digits)
+        // 1. Species (4 to 6 playable kinds, 1 to 3 words, no digits; supports plain list or Base=Setting Name)
         val rawSpecies = rawLines["species"].orEmpty()
             .split(";", ",")
             .map { it.trim() }
             .filter { it.isNotBlank() }
         val validSpecies = mutableListOf<String>()
-        for (sp in rawSpecies) {
+        val explicitRaceNames = LinkedHashMap<String, String>()
+        val baseRacesLower = DndRules.BASE_RACES.associateBy { it.lowercase() }
+        for (rawEntry in rawSpecies) {
+            val sp = if (rawEntry.contains("=")) {
+                val rawBase = rawEntry.substringBefore('=').trim()
+                val rawDisp = rawEntry.substringAfter('=').trim()
+                val canonBase = baseRacesLower[rawBase.lowercase()]
+                if (canonBase != null && isValidDisplayName(rawDisp) && rawDisp.lowercase() !in avoidLower) {
+                    explicitRaceNames[canonBase] = rawDisp
+                }
+                rawDisp
+            } else rawEntry
+
             if (!isValidDisplayName(sp)) {
                 repairs.add("Dropped invalid species '$sp'")
                 continue
@@ -451,6 +553,11 @@ object SkinValidator {
         }
         if (rawSpecies.isEmpty()) {
             repairs.add("Missing Species line; used fallback species")
+        }
+        val finalSpecies = validSpecies.take(6)
+        val raceNames = LinkedHashMap<String, String>()
+        DndRules.BASE_RACES.forEachIndexed { idx, baseRace ->
+            raceNames[baseRace] = explicitRaceNames[baseRace] ?: finalSpecies.getOrElse(idx) { baseRace }
         }
 
         // Helper for base=Setting Name maps
@@ -516,6 +623,11 @@ object SkinValidator {
         }
 
         val classNames = validateMappedCategory("Class names", rawLines["class names"], DndRules.BASE_CLASSES)
+        val backgroundNames = if (rawLines.containsKey("background names")) {
+            validateMappedCategory("Background names", rawLines["background names"], DndRules.BASE_BACKGROUNDS)
+        } else {
+            LinkedHashMap(DndRules.BASE_BACKGROUNDS.associateWith { it })
+        }
         val weaponNames = validateMappedCategory("Weapon names", rawLines["weapon names"], DndRules.BASE_WEAPONS)
         val spellNames = validateMappedCategory("Spell names", rawLines["spell names"], DndRules.BASE_SPELLS)
         val armorNames = validateMappedCategory("Armor names", rawLines["armor names"], DndRules.BASE_ARMORS)
@@ -604,14 +716,16 @@ object SkinValidator {
         }
 
         val skin = CampaignSkin(
-            species = validSpecies.take(6),
+            species = finalSpecies,
             classNames = classNames,
             weaponNames = weaponNames,
             spellNames = spellNames,
             armorNames = armorNames,
             enemyNames = enemyNames,
             currencySingular = currSingular,
-            currencyPlural = currPlural
+            currencyPlural = currPlural,
+            raceNames = raceNames,
+            backgroundNames = backgroundNames
         )
 
         DndLogger.logTag(
@@ -633,6 +747,8 @@ object CampaignAliasResolver {
     private var legacyMode: Boolean = false
 
     private val classAliasToBase = HashMap<String, String>()
+    private val raceAliasToBase = HashMap<String, String>()
+    private val backgroundAliasToBase = HashMap<String, String>()
     private val weaponAliasToBase = HashMap<String, String>()
     private val spellAliasToBase = HashMap<String, String>()
     private val armorAliasToBase = HashMap<String, String>()
@@ -645,6 +761,8 @@ object CampaignAliasResolver {
         activeKnobs = CampaignKnobs()
         legacyMode = false
         classAliasToBase.clear()
+        raceAliasToBase.clear()
+        backgroundAliasToBase.clear()
         weaponAliasToBase.clear()
         spellAliasToBase.clear()
         armorAliasToBase.clear()
@@ -661,6 +779,8 @@ object CampaignAliasResolver {
         activeKnobs = knobs
         this.legacyMode = legacyMode
         classAliasToBase.clear()
+        raceAliasToBase.clear()
+        backgroundAliasToBase.clear()
         weaponAliasToBase.clear()
         spellAliasToBase.clear()
         armorAliasToBase.clear()
@@ -671,6 +791,14 @@ object CampaignAliasResolver {
             skin.classNames.forEach { (base, disp) ->
                 classAliasToBase[disp.lowercase().trim()] = base
                 classAliasToBase[base.lowercase().trim()] = base
+            }
+            skin.raceNames.forEach { (base, disp) ->
+                raceAliasToBase[disp.lowercase().trim()] = base
+                raceAliasToBase[base.lowercase().trim()] = base
+            }
+            skin.backgroundNames.forEach { (base, disp) ->
+                backgroundAliasToBase[disp.lowercase().trim()] = base
+                backgroundAliasToBase[base.lowercase().trim()] = base
             }
             skin.weaponNames.forEach { (base, disp) ->
                 weaponAliasToBase[disp.lowercase().trim()] = base
@@ -750,7 +878,7 @@ object CampaignAliasResolver {
 
     @Synchronized
     fun resolveClass(name: String): String {
-        val clean = name.trim()
+        val clean = name.substringBefore('(').trim()
         if (clean.isBlank() || legacyMode || activeSkin == null) return clean
         val lower = clean.lowercase()
         val exact = classAliasToBase[lower]
@@ -770,6 +898,32 @@ object CampaignAliasResolver {
             return match.value
         }
         return clean
+    }
+
+    @Synchronized
+    fun resolveRace(name: String): String {
+        val clean = name.substringBefore('(').trim()
+        if (clean.isBlank() || legacyMode || activeSkin == null) return clean
+        val lower = clean.lowercase()
+        val exact = raceAliasToBase[lower]
+        if (exact != null) return exact
+        val match = raceAliasToBase.entries.firstOrNull { (alias, _) ->
+            alias.length >= 3 && (lower.contains(alias) || alias.contains(lower))
+        }
+        return match?.value ?: clean
+    }
+
+    @Synchronized
+    fun resolveBackground(name: String): String {
+        val clean = name.substringBefore('(').trim()
+        if (clean.isBlank() || legacyMode || activeSkin == null) return clean
+        val lower = clean.lowercase()
+        val exact = backgroundAliasToBase[lower]
+        if (exact != null) return exact
+        val match = backgroundAliasToBase.entries.firstOrNull { (alias, _) ->
+            alias.length >= 3 && (lower.contains(alias) || alias.contains(lower))
+        }
+        return match?.value ?: clean
     }
 
     @Synchronized

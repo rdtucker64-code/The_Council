@@ -158,10 +158,113 @@ object KbNotes {
         title: String,
         content: String,
         pinned: Boolean = false,
-        topic: String? = null
+        topic: String? = null,
+        extraData: Map<String, String> = emptyMap()
     ): KbEntryEntity {
+        val existing = id?.let { dao.getById(it, kbId) }
+        val targetTopic = topic?.trim()?.ifBlank { null } ?: kind.trim().ifBlank { "General" }
+
+        // Preserve Markdown formatting verbatim so headings (#) and bullet lists (- / *)
+        // are never flattened into a single-line "Notes: ..." string by NoteFormat.
+        if (KbUtils.isMarkdown(content)) {
+            val now = System.currentTimeMillis()
+            val mergedData = runCatching {
+                val obj = if (!existing?.data.isNullOrBlank()) JSONObject(existing!!.data) else JSONObject()
+                obj.put("kind", targetTopic)
+                obj.put("title", title.trim())
+                for ((k, v) in extraData) {
+                    if (v.isNotBlank()) obj.put(k, v)
+                }
+                obj.toString()
+            }.getOrDefault(existing?.data.orEmpty())
+
+            val entry = KbEntryEntity(
+                id = existing?.id ?: id ?: UUID.randomUUID().toString(),
+                kbId = kbId,
+                topic = targetTopic,
+                title = title.trim(),
+                content = content.trim(),
+                pinned = pinned,
+                data = mergedData,
+                createdAt = existing?.createdAt ?: now,
+                updatedAt = now
+            )
+            dao.save(entry)
+            return entry
+        }
+
         val noteData = NoteData.fromContent(kind, title, content)
-        return saveFromData(dao, kbId, id, noteData, pinned, topic)
+        val saved = saveFromData(dao, kbId, id, noteData, pinned, topic)
+        if (extraData.isNotEmpty() || !existing?.data.isNullOrBlank()) {
+            val mergedData = runCatching {
+                val obj = if (saved.data.isNotBlank()) JSONObject(saved.data) else JSONObject()
+                if (!existing?.data.isNullOrBlank()) {
+                    val prev = JSONObject(existing!!.data)
+                    for (k in listOf("chatId", "imagePath", "pdfPath", "projectId", "estimateId")) {
+                        if (prev.has(k) && !obj.has(k)) obj.put(k, prev.optString(k))
+                    }
+                }
+                for ((k, v) in extraData) {
+                    if (v.isNotBlank()) obj.put(k, v)
+                }
+                obj.toString()
+            }.getOrDefault(saved.data)
+            if (mergedData != saved.data) {
+                val updated = saved.copy(data = mergedData)
+                dao.save(updated)
+                return updated
+            }
+        }
+        return saved
+    }
+
+    fun getTitleSource(entry: KbEntryEntity): String {
+        if (entry.data.isBlank()) return "auto"
+        return runCatching {
+            JSONObject(entry.data).optString("titleSource", "auto").ifBlank { "auto" }
+        }.getOrDefault("auto")
+    }
+
+    suspend fun renameEntry(
+        dao: KbEntryDao,
+        relationDao: RelationDao? = null,
+        kbId: String,
+        entry: KbEntryEntity,
+        newTitle: String,
+        newTopic: String? = null,
+        titleSource: String = "user"
+    ): KbEntryEntity {
+        val cleanTitle = newTitle.trim().ifBlank { entry.title }
+        val cleanTopic = newTopic?.trim()?.ifBlank { null } ?: entry.topic
+        val now = System.currentTimeMillis()
+        val updatedData = runCatching {
+            val obj = if (entry.data.isNotBlank()) JSONObject(entry.data) else JSONObject()
+            obj.put("title", cleanTitle)
+            obj.put("kind", cleanTopic)
+            obj.put("titleSource", titleSource)
+            obj.toString()
+        }.getOrDefault(entry.data)
+
+        val updated = entry.copy(
+            title = cleanTitle,
+            topic = cleanTopic,
+            data = updatedData,
+            updatedAt = now
+        )
+        dao.save(updated)
+
+        if (relationDao != null && !entry.title.equals(cleanTitle, ignoreCase = true)) {
+            val touching = relationDao.getTouching(kbId, listOf(entry.title.lowercase()), 50)
+            for (rel in touching) {
+                val updatedRel = rel.copy(
+                    fromName = if (rel.fromName.equals(entry.title, ignoreCase = true)) cleanTitle else rel.fromName,
+                    toName = if (rel.toName.equals(entry.title, ignoreCase = true)) cleanTitle else rel.toName,
+                    updatedAt = now
+                )
+                relationDao.save(updatedRel)
+            }
+        }
+        return updated
     }
 
     fun getOrUpgradeData(entry: KbEntryEntity): NoteData {

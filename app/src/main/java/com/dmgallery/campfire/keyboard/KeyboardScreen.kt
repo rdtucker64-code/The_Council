@@ -69,7 +69,7 @@ fun KeyboardScreen(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(260.dp),
+            .height(290.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         tonalElevation = 4.dp
     ) {
@@ -77,7 +77,7 @@ fun KeyboardScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 4.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             when (page) {
                 KeyboardPage.QWERTY -> {
@@ -159,9 +159,25 @@ private fun QwertyLayout(
 ) {
     val isUpper = shiftState != ShiftState.OFF
 
+    val numbersRow = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
     val row1 = listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p")
     val row2 = listOf("a", "s", "d", "f", "g", "h", "j", "k", "l")
     val row3 = listOf("z", "x", "c", "v", "b", "n", "m")
+
+    // Number Row
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        for (num in numbersRow) {
+            KeyButton(
+                modifier = Modifier.weight(1f),
+                text = num,
+                height = 44.dp,
+                onClick = { onKey(num) }
+            )
+        }
+    }
 
     // Row 1
     Row(
@@ -173,6 +189,7 @@ private fun QwertyLayout(
             KeyButton(
                 modifier = Modifier.weight(1f),
                 text = text,
+                height = 46.dp,
                 onClick = { onKey(text) }
             )
         }
@@ -189,6 +206,7 @@ private fun QwertyLayout(
             KeyButton(
                 modifier = Modifier.weight(1f),
                 text = text,
+                height = 46.dp,
                 onClick = { onKey(text) }
             )
         }
@@ -208,6 +226,7 @@ private fun QwertyLayout(
         }
         FunctionButton(
             modifier = Modifier.weight(1.5f),
+            height = 46.dp,
             onClick = onShiftClick
         ) {
             Icon(
@@ -223,12 +242,14 @@ private fun QwertyLayout(
             KeyButton(
                 modifier = Modifier.weight(1f),
                 text = text,
+                height = 46.dp,
                 onClick = { onKey(text) }
             )
         }
 
         FunctionButton(
             modifier = Modifier.weight(1.5f),
+            height = 46.dp,
             onClick = onBackspace
         ) {
             Icon(
@@ -240,7 +261,7 @@ private fun QwertyLayout(
         }
     }
 
-    // Row 4 (Symbols, Emoji, Space bar with dictation long-press, Enter)
+    // Row 4 (Symbols, Emoji, Comma, Space bar with dictation long-press, Period, Enter)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -248,6 +269,7 @@ private fun QwertyLayout(
     ) {
         FunctionButton(
             modifier = Modifier.weight(1.3f),
+            height = 46.dp,
             onClick = onSwitchToSymbols
         ) {
             Text("?123", fontWeight = FontWeight.Bold, fontSize = 14.sp)
@@ -255,6 +277,7 @@ private fun QwertyLayout(
 
         FunctionButton(
             modifier = Modifier.weight(1f),
+            height = 46.dp,
             onClick = onSwitchToEmoji
         ) {
             Icon(
@@ -265,14 +288,30 @@ private fun QwertyLayout(
             )
         }
 
+        KeyButton(
+            modifier = Modifier.weight(1f),
+            text = ",",
+            height = 46.dp,
+            onClick = { onKey(",") }
+        )
+
         SpaceBar(
-            modifier = Modifier.weight(4.7f),
+            modifier = Modifier.weight(4.2f),
+            height = 46.dp,
             onTap = onSpaceTap,
             onLongPress = onSpaceLongPress
         )
 
+        KeyButton(
+            modifier = Modifier.weight(1f),
+            text = ".",
+            height = 46.dp,
+            onClick = { onKey(".") }
+        )
+
         FunctionButton(
             modifier = Modifier.weight(1.5f),
+            height = 46.dp,
             onClick = onEnter,
             containerColor = MaterialTheme.colorScheme.primary,
             contentColor = MaterialTheme.colorScheme.onPrimary
@@ -334,7 +373,9 @@ private fun Symbols1Layout(
         FunctionButton(modifier = Modifier.weight(1f), onClick = onSwitchToEmoji) {
             Icon(Icons.Default.Mood, contentDescription = "Emoji", modifier = Modifier.size(20.dp))
         }
-        SpaceBar(modifier = Modifier.weight(4.7f), onTap = onSpaceTap, onLongPress = onSpaceLongPress)
+        KeyButton(modifier = Modifier.weight(1f), text = ",", onClick = { onKey(",") })
+        SpaceBar(modifier = Modifier.weight(4.2f), onTap = onSpaceTap, onLongPress = onSpaceLongPress)
+        KeyButton(modifier = Modifier.weight(1f), text = ".", onClick = { onKey(".") })
         FunctionButton(modifier = Modifier.weight(1.5f), onClick = onEnter, containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary) {
             Icon(Icons.AutoMirrored.Filled.KeyboardReturn, contentDescription = "Enter", modifier = Modifier.size(20.dp))
         }
@@ -389,7 +430,9 @@ private fun Symbols2Layout(
         FunctionButton(modifier = Modifier.weight(1f), onClick = onSwitchToEmoji) {
             Icon(Icons.Default.Mood, contentDescription = "Emoji", modifier = Modifier.size(20.dp))
         }
-        SpaceBar(modifier = Modifier.weight(4.7f), onTap = onSpaceTap, onLongPress = onSpaceLongPress)
+        KeyButton(modifier = Modifier.weight(1f), text = ",", onClick = { onKey(",") })
+        SpaceBar(modifier = Modifier.weight(4.2f), onTap = onSpaceTap, onLongPress = onSpaceLongPress)
+        KeyButton(modifier = Modifier.weight(1f), text = ".", onClick = { onKey(".") })
         FunctionButton(modifier = Modifier.weight(1.5f), onClick = onEnter, containerColor = MaterialTheme.colorScheme.primary, contentColor = MaterialTheme.colorScheme.onPrimary) {
             Icon(Icons.AutoMirrored.Filled.KeyboardReturn, contentDescription = "Enter", modifier = Modifier.size(20.dp))
         }
@@ -461,11 +504,12 @@ private fun EmojiLayout(
 private fun KeyButton(
     modifier: Modifier = Modifier,
     text: String,
+    height: androidx.compose.ui.unit.Dp = 48.dp,
     onClick: () -> Unit
 ) {
     Surface(
         modifier = modifier
-            .height(50.dp)
+            .height(height)
             .clip(RoundedCornerShape(5.dp))
             .clickable(onClick = onClick),
         color = MaterialTheme.colorScheme.surface,
@@ -491,12 +535,13 @@ private fun FunctionButton(
     modifier: Modifier = Modifier,
     containerColor: Color = MaterialTheme.colorScheme.surfaceVariant,
     contentColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    height: androidx.compose.ui.unit.Dp = 48.dp,
     onClick: () -> Unit,
     content: @Composable () -> Unit
 ) {
     Surface(
         modifier = modifier
-            .height(50.dp)
+            .height(height)
             .clip(RoundedCornerShape(5.dp))
             .clickable(onClick = onClick),
         color = containerColor,
@@ -513,12 +558,13 @@ private fun FunctionButton(
 @Composable
 private fun SpaceBar(
     modifier: Modifier = Modifier,
+    height: androidx.compose.ui.unit.Dp = 48.dp,
     onTap: () -> Unit,
     onLongPress: () -> Unit
 ) {
     Surface(
         modifier = modifier
-            .height(50.dp)
+            .height(height)
             .clip(RoundedCornerShape(5.dp))
             .pointerInput(Unit) {
                 detectTapGestures(

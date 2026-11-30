@@ -44,7 +44,9 @@ data class LocationEntity(
     val layoutType: String = "",
     val pointsOfInterest: String = "[]",
     val kbEntryId: String = "",
-    val autoCreated: Boolean = false
+    val autoCreated: Boolean = false,
+    val baseDescription: String = "",
+    val layoutNotes: String = ""
 )
 
 @Entity(
@@ -78,7 +80,11 @@ data class NpcEntity(
     val lastSeenDay: Int = 0,
     val metState: String = "UNKNOWN", // UNKNOWN, HEARD_OF, MET
     val attitude: Int = 0,            // -10 to 10
-    val status: String = "ALIVE"      // ALIVE, DEAD, MISSING
+    val status: String = "ALIVE",      // ALIVE, DEAD, MISSING
+    val role: String = "",
+    val settlementId: String = "",
+    val personality: String = "",
+    val motivation: String = ""
 )
 
 @Entity(
@@ -91,7 +97,11 @@ data class FactionEntity(
     val rosterId: String,
     val name: String,
     val kbEntryId: String = "",
-    val standing: Int = 0
+    val standing: Int = 0,
+    val ideology: String = "",
+    val influence: String = "Moderate",
+    val goals: String = "",
+    val rivals: String = ""
 )
 
 @Entity(
@@ -149,8 +159,32 @@ data class ClueEntity(
     val npcId: String = "",
     val route: String = "",
     val pointsTo: String = "",
-    val found: Boolean = false,
-    val foundDay: Int = 0
+    val foundDay: Int = 0,
+    val recordType: String = "CLUE",   // CLUE, ITEM
+    val status: String = "HIDDEN",     // HIDDEN, FOUND, SPENT, TAMPERED (single source of truth)
+    val triggerSkill: String = "",     // e.g. Investigation, Perception
+    val triggerDc: Int = 0,
+    val plainSight: Boolean = false,
+    val active: Boolean = true
+) {
+    /** Derived from [status]; never stored separately in SQLite. */
+    val found: Boolean
+        get() = status.equals("FOUND", ignoreCase = true) || status.equals("SPENT", ignoreCase = true)
+}
+
+@Entity(
+    tableName = "location_event",
+    indices = [Index("campaignId"), Index("locationId")]
+)
+data class LocationEventEntity(
+    @PrimaryKey val id: String,
+    val campaignId: String,
+    val locationId: String,
+    val turnNumber: Int = 0,
+    val day: Int = 1,
+    val minute: Int = 480,
+    val text: String,
+    val source: String = "APP" // APP, SCRIBE
 )
 
 @Entity(
@@ -291,6 +325,19 @@ interface StoryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveEvent(event: StoryEventEntity)
 
+    // location_event
+    @Query("SELECT * FROM location_event WHERE campaignId = :campaignId AND locationId = :locationId ORDER BY turnNumber, day, minute")
+    suspend fun getLocationEvents(campaignId: String, locationId: String): List<LocationEventEntity>
+
+    @Query("SELECT * FROM location_event WHERE campaignId = :campaignId ORDER BY turnNumber, day, minute")
+    suspend fun getAllLocationEvents(campaignId: String): List<LocationEventEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveLocationEvent(event: LocationEventEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveLocationEvents(events: List<LocationEventEntity>)
+
     // proposal
     @Query("SELECT * FROM proposal WHERE campaignId = :campaignId ORDER BY sourceTurn, id")
     suspend fun getProposals(campaignId: String): List<ProposalEntity>
@@ -328,6 +375,9 @@ interface StoryDao {
 
     @Query("DELETE FROM story_event WHERE campaignId = :campaignId")
     suspend fun deleteEventsForCampaign(campaignId: String)
+
+    @Query("DELETE FROM location_event WHERE campaignId = :campaignId")
+    suspend fun deleteLocationEventsForCampaign(campaignId: String)
 
     @Query("DELETE FROM proposal WHERE campaignId = :campaignId")
     suspend fun deleteProposalsForCampaign(campaignId: String)

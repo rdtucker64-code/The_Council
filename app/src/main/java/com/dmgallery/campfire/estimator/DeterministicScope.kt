@@ -43,15 +43,15 @@ object DeterministicScope {
             weak = listOf("remove", "removal", "existing", "old", "replace", "convert")
         ),
         Phases.SITEPREP to Signal(
-            strong = listOf("site prep", "dust wall", "containment", "floor protection", "staging"),
+            strong = listOf("site prep", "dust wall", "containment", "floor protection", "staging", "drop cloth", "drop cloths", "tarp", "tarps", "runner", "runners"),
             weak = listOf("protect", "prep")
         ),
         Phases.FOUNDATION to Signal(
             strong = listOf(
                 "foundation", "footing", "footings", "slab", "piers", "pier ", "frost wall",
-                "sonotube", "concrete pour", "stem wall"
+                "sonotube", "concrete pour", "stem wall", "deck block", "deck blocks", "pier block", "pier blocks", "post base", "gravel base", "gravel pad"
             ),
-            weak = listOf("concrete", "grade", "excavation")
+            weak = listOf("concrete", "grade", "grading", "excavation", "gravel")
         ),
         Phases.FRAMING to Signal(
             strong = listOf(

@@ -35,7 +35,8 @@ data class TimeAdvanceResult(
     val dayAdvanced: Int = (newDay - previousDay).coerceAtLeast(0),
     val clockStageAdvanced: Boolean = false,
     val triggeredStageText: String? = null,
-    val waveEnemies: String? = null
+    val waveEnemies: String? = null,
+    val npcTravelMessages: List<String> = emptyList()
 )
 
 data class QuestTriggerOutcome(
@@ -63,8 +64,12 @@ class StoryRepository(
     private val kbDao: KbEntryDao,
     private val campaignDao: CampaignDao? = null,
     private val characterDao: CharacterDao? = null,
-    private val relationDao: RelationDao? = null
+    private val relationDao: RelationDao? = null,
+    private val settlementDao: SettlementDao? = null
 ) {
+
+    suspend fun loadActiveCanon(campaignId: String): CampaignCanon =
+        CampaignCanon.loadActive(campaignId, kbDao, campaignDao)
 
     private suspend fun resolveKbIdAndEntries(campaignId: String): Pair<String, List<KbEntryEntity>> {
         val primaryKbId = DndConfig.campaignKbId(campaignId)
@@ -104,6 +109,7 @@ class StoryRepository(
         storyDao.deleteQuestStepsForCampaign(campaignId)
         storyDao.deleteCluesForCampaign(campaignId)
         storyDao.deleteEventsForCampaign(campaignId)
+        storyDao.deleteLocationEventsForCampaign(campaignId)
         storyDao.deleteProposalsForCampaign(campaignId)
     }
 
@@ -132,6 +138,9 @@ class StoryRepository(
 
         val existing = storyDao.getState(campaignId)
         if (existing != null && existing.schemaVersion >= 1) {
+            if (existing.schemaVersion == 1 && !existing.legacyMode) {
+                upgradeSchemaV1ToV2(campaignId)
+            }
             val summary = StoryImportSummary(
                 campaignId = campaignId,
                 legacyMode = existing.legacyMode,
@@ -465,8 +474,8 @@ class StoryRepository(
                     npcId = npcMatchId,
                     route = tc.route,
                     pointsTo = tc.pointsTo,
-                    found = tc.found,
-                    foundDay = if (tc.found) 1 else 0
+                    foundDay = if (tc.found) 1 else 0,
+                    status = if (tc.found) "FOUND" else "HIDDEN"
                 )
             }
 
@@ -957,27 +966,59 @@ class StoryRepository(
         val locsById = storyDao.getLocations(campaignId).associateBy { it.id }
         val foundClues = storyDao.getClues(campaignId).filter { it.found }
         val entriesById = entries.associateBy { it.id }
+        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        val pinnedQuestId = NestedFlagsCodec.getPinnedQuestId(flagsObj)
+        val activeCrawl = NestedFlagsCodec.getActiveCrawl(flagsObj)
 
         val currencyPlural = CampaignAliasResolver.getActiveSkin()?.currencyPlural ?: "gold"
 
         return quests.map { q ->
             val qSteps = stepsByQuest[q.id].orEmpty().sortedBy { it.idx }
-            val stepItems = qSteps.map { s ->
+            val currentStep = qSteps.lastOrNull { it.status == "ACTIVE" && it.rosterId.startsWith("LEAD_") }
+                ?: qSteps.firstOrNull { it.status == "ACTIVE" }
+                ?: qSteps.firstOrNull { it.status == "PENDING" }
+            // Progressive reveal: show completed/failed steps + current active step + all active learned LEAD_* steps
+            val visibleSteps = qSteps.filter { s ->
+                s.status == "DONE" ||
+                    s.status == "FAILED" ||
+                    s.id == currentStep?.id ||
+                    (s.status == "ACTIVE" && (s.idx == 0 || s.rosterId.startsWith("LEAD_")))
+            }
+            val stepItems = visibleSteps.map { s ->
+                val bMeta = BeatMetaSpec.fromRoutesColumn(s.routes)
                 QuestStepJournalItem(
                     rosterId = s.rosterId,
                     idx = s.idx,
                     text = s.text,
                     status = s.status,
-                    routes = jsonArrayToStrings(s.routes)
+                    routes = bMeta.plainRoutes.ifEmpty { jsonArrayToStrings(s.routes) }
                 )
             }
-            val currentStep = qSteps.firstOrNull { it.status == "ACTIVE" || it.status == "PENDING" }
+            val currentBeatMeta = currentStep?.let { BeatMetaSpec.fromRoutesColumn(it.routes) }
+            val arcMeta = NestedFlagsCodec.getArcMeta(flagsObj, q.id)
+            val entryBadge = when (arcMeta?.entryState) {
+                CrawlEntryState.DISGUISED -> "Disguised"
+                CrawlEntryState.CAUTIOUS_ALERT -> "Cautious Alert"
+                CrawlEntryState.HIGH_ALERT -> "High Alert"
+                else -> arcMeta?.complicationState.orEmpty()
+            }
+            val worldSummary = when (q.status) {
+                "DONE" -> arcMeta?.onSuccess?.worldFactText?.takeIf { it.isNotBlank() }
+                "FAILED" -> arcMeta?.onFailure?.worldFactText?.takeIf { it.isNotBlank() }
+                else -> null
+            }
             val note = entriesById[q.kbEntryId]
             val noteData = note?.let { KbNotes.getOrUpgradeData(it) }
             val goal = noteData?.fields?.get("Goal")?.toString()?.trim().orEmpty()
                 .ifBlank { qSteps.lastOrNull()?.text.orEmpty() }
-            val nextStep = currentStep?.text
-                ?: noteData?.fields?.get("Next")?.toString()?.trim().orEmpty()
+            val briefing = NestedFlagsCodec.getOneShotBriefing(flagsObj)?.takeIf { it.questId == q.id }
+            val briefingNext = AllyBriefingEngine.nextUncompletedStepText(briefing)
+            val nextStep = if (briefing != null && currentStep?.rosterId?.startsWith("LEAD_") != true && !briefingNext.isNullOrBlank()) {
+                briefingNext
+            } else {
+                currentStep?.text
+                    ?: noteData?.fields?.get("Next")?.toString()?.trim().orEmpty()
+            }
 
             val statusUi = when (q.status) {
                 "DONE" -> "completed"
@@ -999,6 +1040,21 @@ class StoryRepository(
                 ?: (noteData?.fields?.get("Found") as? String)
                     ?.split("; ")?.map { it.trim() }?.filter { it.isNotBlank() }
                 ?: foundClues.filter { it.questId == q.id || it.questId == null }.map { "${it.title}: ${it.text}" }
+            val tamperedClueNotes = storyDao.getClues(campaignId)
+                .filter { (it.questId == q.id || it.questId == null) && it.status.equals("TAMPERED", ignoreCase = true) }
+                .map { "${it.title}: tampered / gone" }
+            val allClueLines = (noteFound + tamperedClueNotes).distinct()
+
+            val evidenceCount = if (briefing != null && briefing.evidenceCountingSet.isNotEmpty()) {
+                AllyBriefingEngine.countEvidenceGroups(
+                    foundClues = foundClues,
+                    countingSet = briefing.evidenceCountingSet.toSet()
+                )
+            } else 0
+            val evidenceTargetCount = briefing?.evidenceTargetCount ?: 0
+            val liveRuleSummary = if (briefing != null && briefing.ruleNote.isNotBlank()) {
+                briefing.ruleNote.replace("Evidence: X/3", "Evidence: $evidenceCount/${evidenceTargetCount.coerceAtLeast(1)}")
+            } else ""
 
             QuestJournalItem(
                 id = q.kbEntryId.ifBlank { q.id },
@@ -1006,14 +1062,25 @@ class StoryRepository(
                 status = statusUi,
                 goal = goal,
                 nextStep = nextStep,
-                clues = noteFound,
+                clues = allClueLines,
                 rosterId = q.rosterId,
                 steps = stepItems,
                 currentStepText = currentStep?.text.orEmpty(),
                 giverName = npcsById[q.giverNpcId]?.name.orEmpty(),
                 targetPlaceName = locsById[q.targetLocationId]?.name.orEmpty(),
                 rewardSummary = rewardSummary,
-                deadlineSummary = deadlineSummary
+                deadlineSummary = deadlineSummary,
+                rawQuestId = q.id,
+                isPinned = pinnedQuestId == q.id,
+                currentBeatType = currentBeatMeta?.beatType?.name.orEmpty(),
+                entryOrComplicationBadge = entryBadge,
+                activeCrawlTitle = activeCrawl?.takeIf { it.questId == q.id }?.siteName,
+                activeCrawlObjective = activeCrawl?.takeIf { it.questId == q.id }?.objectiveText,
+                worldOutcomeSummary = worldSummary,
+                briefing = briefing,
+                evidenceCount = evidenceCount,
+                evidenceTargetCount = evidenceTargetCount,
+                liveRuleSummary = liveRuleSummary
             )
         }.sortedWith(compareBy<QuestJournalItem> {
             when (it.status) {
@@ -1032,34 +1099,68 @@ class StoryRepository(
         if (state == null || state.legacyMode) {
             return DndJournal.extractMetNpcs(entries)
         }
-        val npcs = storyDao.getNpcs(campaignId).filter { it.metState == "MET" }
+        val npcs = storyDao.getNpcs(campaignId).filter { it.metState == "MET" || it.metState == "HEARD_OF" }
+        if (npcs.isEmpty()) return DndJournal.extractMetNpcs(entries)
+
         val locsById = storyDao.getLocations(campaignId).associateBy { it.id }
         val entriesById = entries.associateBy { it.id }
         val noteBased = DndJournal.extractMetNpcs(entries).associateBy { it.name.lowercase() }
+        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        val foundClueTexts = storyDao.getClues(campaignId).filter { it.found }.map { "${it.title} ${it.text}" }
+        val secretMarkers = listOf("hidden", "secret", "cover", "spy", "traitor", "disguise", "cultist")
+
+        fun maskIfSecret(text: String, npcName: String, fallbackLabel: String): String {
+            if (text.isBlank()) return ""
+            val lower = text.lowercase()
+            val exposed = foundClueTexts.any { it.contains(npcName, ignoreCase = true) }
+            return if (!exposed && secretMarkers.any { lower.contains(it) }) fallbackLabel else text
+        }
 
         return npcs.map { npc ->
             val fallback = noteBased[npc.name.lowercase()]
             val note = entriesById[npc.kbEntryId]
             val d = note?.let { KbNotes.getOrUpgradeData(it) }
-            val role = d?.fields?.get("Role")?.toString()?.trim().orEmpty().ifBlank { fallback?.role.orEmpty() }
-            val personality = d?.fields?.get("Personality")?.toString()?.trim().orEmpty().ifBlank { fallback?.personality.orEmpty() }
-            val motivation = d?.fields?.get("Motivation")?.toString()?.trim().orEmpty().ifBlank { fallback?.motivation.orEmpty() }
+            val rawRole = npc.role.trim()
+                .ifBlank { d?.fields?.get("Role")?.toString()?.trim().orEmpty() }
+                .ifBlank { fallback?.role.orEmpty() }
+            val rawPersonality = npc.personality.trim()
+                .ifBlank { d?.fields?.get("Personality")?.toString()?.trim().orEmpty() }
+                .ifBlank { fallback?.personality.orEmpty() }
+            val rawMotivation = npc.motivation.trim()
+                .ifBlank { d?.fields?.get("Motivation")?.toString()?.trim().orEmpty() }
+                .ifBlank { fallback?.motivation.orEmpty() }
+
+            val role = maskIfSecret(rawRole, npc.name, "Local acquaintance")
+            val personality = maskIfSecret(rawPersonality, npc.name, "Guarded and reserved.")
+            val motivation = maskIfSecret(rawMotivation, npc.name, "")
             val lastSeen = locsById[npc.lastSeenLocationId]?.name
                 ?: locsById[npc.homeLocationId]?.name
                 ?: fallback?.lastSeenLocation
                 ?: "Unknown"
             val attWord = NoteFormat.attitudeLabel(npc.attitude)
+            val revealedIds = NestedFlagsCodec.getNpcRevealedFacts(flagsObj, npc.id)
+            val revealedFactText = if (revealedIds.isNotEmpty()) {
+                NestedFlagsCodec.getNpcGatedFacts(flagsObj, npc.id)
+                    .lastOrNull { it.id in revealedIds }
+                    ?.text
+            } else null
+            val learnedNotes = NestedFlagsCodec.getNpcJournalNotes(flagsObj, npc.id)
+            val lastInteraction = revealedFactText
+                ?: fallback?.lastInteraction
+                ?: if (npc.metState == "MET") "Known" else "Heard of"
+
             NpcJournalItem(
                 id = npc.kbEntryId.ifBlank { npc.id },
                 name = npc.name,
                 role = role,
                 attitudeWord = attWord,
                 attitudeScore = npc.attitude,
-                lastInteraction = fallback?.lastInteraction ?: "Met on Day ${npc.lastSeenDay.coerceAtLeast(1)}",
+                lastInteraction = lastInteraction,
                 lastSeenLocation = lastSeen,
                 links = fallback?.links.orEmpty(),
                 personality = personality,
-                motivation = motivation
+                motivation = motivation,
+                learnedNotes = learnedNotes
             )
         }.sortedBy { it.name }
     }
@@ -1074,14 +1175,27 @@ class StoryRepository(
         val visitedLocs = storyDao.getLocations(campaignId).filter { it.visited || it.id == state.currentLocationId }
         if (visitedLocs.isEmpty()) return DndJournal.extractPlaces(entries)
         val npcs = storyDao.getNpcs(campaignId).filter { it.metState == "MET" }
+        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        val authLocked = NestedFlagsCodec.isAuthorityAccessLocked(flagsObj)
+        val allEdges = storyDao.getEdges(campaignId)
+        val lockedOfficeIds = setOf("${campaignId}_L5", "${campaignId}_L6")
 
         return visitedLocs.map { loc ->
             val peopleHere = npcs.filter { it.lastSeenLocationId == loc.id }.map { it.name }
+            val incomingEdges = allEdges.filter { it.toId == loc.id }
+            val lockMsg = when {
+                authLocked && loc.id in lockedOfficeIds ->
+                    "Locked by Captain Josiah Odell due to hostility — return to the Pilot House and apologize or show him real evidence to lift the lockout."
+                incomingEdges.isNotEmpty() && incomingEdges.all { it.locked } ->
+                    "Access is currently locked."
+                else -> ""
+            }
             PlaceJournalItem(
                 id = loc.kbEntryId.ifBlank { loc.id },
                 name = loc.name,
                 description = loc.region,
-                peopleLastSeen = peopleHere
+                peopleLastSeen = peopleHere,
+                lockedReason = lockMsg
             )
         }
     }
@@ -1227,6 +1341,32 @@ class StoryRepository(
         var updatedState = state.copy(day = newDay, minuteOfDay = newMinute, currentLocationId = newLocationId)
         storyDao.saveState(updatedState)
 
+        // Advance any NPCs currently traveling along graph edges by deltaMinutes, then evaluate open-world schedules
+        val npcTravelMessages = mutableListOf<String>()
+        if (deltaMinutes > 0) {
+            val transitOutcomes = TieredMapEngine.advanceInTransitNpcs(this, campaignId, deltaMinutes)
+            val scheduleOutcomes = TieredMapEngine.evaluateNpcSchedules(this, campaignId, elapsedMinutesForNewTrips = 0)
+            val allTravel = (transitOutcomes + scheduleOutcomes).filter { it.message.isNotBlank() }
+            for (outcome in allTravel) {
+                npcTravelMessages.add(outcome.message)
+                if (outcome.arrived && outcome.currentLocationId.isNotBlank()) {
+                    storyDao.saveLocationEvent(
+                        LocationEventEntity(
+                            id = UUID.randomUUID().toString(),
+                            campaignId = campaignId,
+                            locationId = outcome.currentLocationId,
+                            turnNumber = updatedState.clockValue,
+                            day = newDay,
+                            minute = newMinute,
+                            text = outcome.message,
+                            source = "APP"
+                        )
+                    )
+                }
+            }
+            updatedState = storyDao.getState(campaignId) ?: updatedState
+        }
+
         val formatted = formatDayAndTime(newDay, newMinute)
         DndLogger.logTag(
             "TIME_ADVANCE",
@@ -1267,7 +1407,10 @@ class StoryRepository(
             updatedState = storyDao.getState(campaignId) ?: updatedState
         }
 
-        // Check quest deadlines after time advance
+        // Check quest deadlines and background arc clocks after time advance
+        if (dayDelta > 0) {
+            NestedArcEngine.tickBackgroundArcClocks(this, campaignId, newDay)
+        }
         checkQuestDeadlines(campaignId)
 
         return TimeAdvanceResult(
@@ -1281,7 +1424,33 @@ class StoryRepository(
             dayAdvanced = dayDelta,
             clockStageAdvanced = stageAdvanced,
             triggeredStageText = triggeredStage,
-            waveEnemies = waveEnemies
+            waveEnemies = waveEnemies,
+            npcTravelMessages = npcTravelMessages
+        )
+    }
+
+    suspend fun saveBriefingKbNote(campaignId: String, briefing: OneShotBriefing) {
+        val (kbId, existing) = resolveKbIdAndEntries(campaignId)
+        val noteTitle = "Mission Briefing"
+        val existingNote = existing.firstOrNull { it.title.equals(noteTitle, ignoreCase = true) }
+        val fields = LinkedHashMap<String, Any>().apply {
+            if (briefing.target.isNotBlank()) put("Target", briefing.target)
+            if (briefing.exitOrRendezvous.isNotBlank()) put("Exit/Rendezvous", briefing.exitOrRendezvous)
+            if (briefing.successCondition.isNotBlank()) put("Success", briefing.successCondition)
+            if (briefing.crew.isNotEmpty()) {
+                put("Crew", briefing.crew.joinToString("; ") { "${it.name}: ${it.jobSummary}" })
+            }
+            if (briefing.planSteps.isNotEmpty()) {
+                put("Plan", briefing.planSteps.joinToString(" | ") { "${it.stepIndex}. ${it.text}" })
+            }
+        }
+        KbNotes.saveFromData(
+            kbDao,
+            kbId,
+            existingNote?.id,
+            NoteData("BRIEFING", noteTitle, fields),
+            pinned = true,
+            topic = "Quests"
         )
     }
 
@@ -2056,10 +2225,22 @@ class StoryRepository(
                 if (cleanNpc.isBlank() || cleanNpc.equals("Player", ignoreCase = true) || cleanNpc.equals("none", ignoreCase = true)) continue
                 val matchedNpc = matchNpcByIdOrAlias(null, cleanNpc, npcs)
                 if (matchedNpc != null) {
+                    val npcActualLoc = matchedNpc.lastSeenLocationId.ifBlank { matchedNpc.homeLocationId }
+                    if (npcActualLoc.isNotBlank() && npcActualLoc != state.currentLocationId) {
+                        // App-side anti-teleport guard: Scribe/LLM cannot teleport an NPC from another location.
+                        reject("Blocked NPC teleport: '${matchedNpc.name}' is at '$npcActualLoc', not '${state.currentLocationId}'")
+                        if (matchedNpc.metState == "UNKNOWN") {
+                            val heardNpc = matchedNpc.copy(metState = "HEARD_OF")
+                            storyDao.saveNpc(heardNpc)
+                            val nIdx = npcs.indexOfFirst { it.id == heardNpc.id }
+                            if (nIdx >= 0) npcs[nIdx] = heardNpc
+                        }
+                        continue
+                    }
                     val wasMet = matchedNpc.metState == "MET"
                     val updatedNpc = matchedNpc.copy(
                         metState = "MET",
-                        lastSeenLocationId = state.currentLocationId,
+                        lastSeenLocationId = npcActualLoc.ifBlank { state.currentLocationId },
                         lastSeenDay = state.day
                     )
                     storyDao.saveNpc(updatedNpc)
@@ -2079,13 +2260,15 @@ class StoryRepository(
             }
         }
 
-        // Also check if the player directly addressed a known NPC in playerAction
+        // Also check if the player directly addressed a known NPC who is ACTUALLY at the current location
         for (nIdx in npcs.indices) {
             val npc = npcs[nIdx]
-            if (npc.metState != "MET" && playerAction.contains(npc.name, ignoreCase = true)) {
+            val npcActualLoc = npc.lastSeenLocationId.ifBlank { npc.homeLocationId }
+            val isHere = npcActualLoc == state.currentLocationId
+            if (isHere && npc.metState != "MET" && playerAction.contains(npc.name, ignoreCase = true)) {
                 val updatedNpc = npc.copy(
                     metState = "MET",
-                    lastSeenLocationId = state.currentLocationId,
+                    lastSeenLocationId = npcActualLoc,
                     lastSeenDay = state.day
                 )
                 storyDao.saveNpc(updatedNpc)
@@ -2093,9 +2276,9 @@ class StoryRepository(
                 newlyMetNpcs.add(updatedNpc)
                 DndLogger.logTag(
                     "MET_NPC",
-                    "campaign='$campaignId' id='${updatedNpc.rosterId}' name='${updatedNpc.name}' reason='addressed by player' day=${state.day}"
+                    "campaign='$campaignId' id='${updatedNpc.rosterId}' name='${updatedNpc.name}' reason='addressed by player at ${state.currentLocationId}' day=${state.day}"
                 )
-            } else if (npc.metState == "UNKNOWN" && dmReply.contains(npc.name, ignoreCase = true)) {
+            } else if (npc.metState == "UNKNOWN" && (dmReply.contains(npc.name, ignoreCase = true) || playerAction.contains(npc.name, ignoreCase = true))) {
                 val updatedNpc = npc.copy(metState = "HEARD_OF")
                 storyDao.saveNpc(updatedNpc)
                 npcs[nIdx] = updatedNpc
@@ -2167,6 +2350,23 @@ class StoryRepository(
                     updatedSheet = sheet
                 }
             }
+        }
+
+        // 3b. Step 3(e): Validate & apply Scribe-proposed narrative location_events
+        if (root.has("clues") || root.has("clue_status") || root.has("clue_updates")) {
+            reject("Blocked Scribe clue status modification: clue status is strictly app-owned")
+        }
+        val locEventsArr = root.optJSONArray("location_events")
+        if (locEventsArr != null) {
+            val savedLocEvents = applyScribeLocationEventsArray(
+                campaignId = campaignId,
+                eventsArr = locEventsArr,
+                locations = locations,
+                state = state,
+                turnNumber = turnNumber,
+                onReject = ::reject
+            )
+            appliedCount += savedLocEvents.size
         }
 
         // 4. Validate Notes / Roster Entity Updates & Proposals
@@ -2627,7 +2827,7 @@ class StoryRepository(
             text = text.trim(),
             locationId = locationId,
             pointsTo = pointsTo,
-            found = false
+            status = "HIDDEN"
         )
         storyDao.saveClue(newClue)
         return newClue
@@ -3035,5 +3235,317 @@ class StoryRepository(
         val start = raw.indexOf('[')
         val end = raw.lastIndexOf(']')
         return if (start >= 0 && end > start) raw.substring(start, end + 1) else null
+    }
+
+    /**
+     * Empty milestone checkpoint hook called automatically on beat completion, arc resolution,
+     * and character death. Milestone 4 will persist snapshot copies here.
+     */
+    suspend fun checkpoint(campaignId: String, reason: String, refId: String = "") {
+        DndLogger.logTag("CHECKPOINT", "campaign='$campaignId' reason='$reason' refId='$refId'")
+    }
+
+    suspend fun getActiveCrawlState(campaignId: String): ActiveCrawlState? {
+        val state = storyDao.getState(campaignId) ?: return null
+        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        return NestedFlagsCodec.getActiveCrawl(flagsObj)
+    }
+
+    suspend fun getTieredMapSnapshot(campaignId: String): TieredMapSnapshot =
+        TieredMapEngine.buildSnapshot(campaignId, storyDao)
+
+    suspend fun setPinnedQuest(campaignId: String, questId: String) {
+        val state = storyDao.getState(campaignId) ?: return
+        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        val current = NestedFlagsCodec.getPinnedQuestId(flagsObj)
+        NestedFlagsCodec.setPinnedQuestId(flagsObj, if (current == questId) "" else questId)
+        storyDao.saveState(state.copy(flags = flagsObj.toString()))
+    }
+
+    suspend fun getJournalWorldChangesAndRumors(campaignId: String): List<WorldChangeAndRumorItem> {
+        val state = storyDao.getState(campaignId) ?: return emptyList()
+        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        val items = mutableListOf<WorldChangeAndRumorItem>()
+
+        // 1. Heard-of / RUMORED hooks only (UNDISCOVERED background clocks stay hidden)
+        val quests = storyDao.getQuests(campaignId)
+        val allMeta = NestedFlagsCodec.getAllArcMeta(flagsObj)
+        for ((questId, meta) in allMeta) {
+            if (meta.discoveryState == ArcDiscoveryState.RUMORED) {
+                val q = quests.firstOrNull { it.id == questId } ?: continue
+                val urgency = if (meta.deadlineDay > 0) {
+                    val daysLeft = (meta.deadlineDay - state.day).coerceAtLeast(0)
+                    if (daysLeft <= 2) "Urgent rumor" else "Developing rumor"
+                } else "Rumor"
+                items.add(
+                    WorldChangeAndRumorItem(
+                        title = "${q.title} ($urgency)",
+                        detail = meta.rumorText.ifBlank { "Locals are talking about developments tied to ${meta.factionOrFaithName.ifBlank { q.title }}." },
+                        kind = "RUMOR"
+                    )
+                )
+            }
+        }
+
+        // 2. Permanent World Changes (WORLD_FACTS)
+        for (fact in NestedFlagsCodec.getWorldFacts(flagsObj).reversed()) {
+            items.add(
+                WorldChangeAndRumorItem(
+                    title = "World Event",
+                    detail = fact,
+                    kind = "WORLD_CHANGE"
+                )
+            )
+        }
+        return items
+    }
+
+    suspend fun getCharacterSheet(campaignId: String): CharacterSheet? {
+        val row = characterDao?.getForCampaign(campaignId) ?: return null
+        return runCatching { CharacterSheet.fromJson(row.json) }.getOrNull()
+    }
+
+    suspend fun saveCharacterSheet(campaignId: String, sheet: CharacterSheet) {
+        characterDao?.save(CharacterEntity(campaignId, sheet.toJson().toString(), System.currentTimeMillis()))
+    }
+
+    suspend fun updateSettlementControl(campaignId: String, settlementName: String, newControllingFaction: String) {
+        val sDao = settlementDao ?: return
+        val match = sDao.getAllForCampaign(campaignId).firstOrNull {
+            it.name.equals(settlementName, ignoreCase = true)
+        } ?: return
+        sDao.save(match.copy(controllingFaction = newControllingFaction))
+    }
+
+    suspend fun recordRelation(
+        campaignId: String,
+        fromName: String,
+        rel: String,
+        toName: String,
+        secret: Boolean = false
+    ) {
+        val rDao = relationDao ?: return
+        val kbId = DndConfig.campaignKbId(campaignId)
+        val now = System.currentTimeMillis()
+        rDao.save(
+            RelationEntity(
+                id = UUID.randomUUID().toString(),
+                kbId = kbId,
+                fromName = fromName,
+                rel = rel,
+                toName = toName,
+                secret = secret,
+                note = "",
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+    }
+
+    suspend fun rebuildKbMirrorFromTables(campaignId: String, externalKbDao: KbEntryDao? = null) {
+        val targetKbDao = externalKbDao ?: kbDao
+        val kbId = DndConfig.campaignKbId(campaignId)
+        val state = storyDao.getState(campaignId) ?: return
+        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        val worldFacts = NestedFlagsCodec.getWorldFacts(flagsObj)
+        val existingEntries = targetKbDao.getAllForKb(kbId)
+
+        val worldNote = existingEntries.firstOrNull { it.title.equals("World State", ignoreCase = true) }
+        val worldData = worldNote?.let { KbNotes.getOrUpgradeData(it) } ?: NoteData("WORLD", "World State")
+        worldData.fields["Current stage"] = state.worldStage
+        if (worldFacts.isNotEmpty()) {
+            worldData.fields["World facts"] = worldFacts.joinToString(" | ")
+        }
+        KbNotes.saveFromData(targetKbDao, kbId, worldNote?.id, worldData, pinned = true, topic = "DM Only: Story")
+        syncMirror(campaignId)
+    }
+
+    private suspend fun upgradeSchemaV1ToV2(campaignId: String) {
+        val state = storyDao.getState(campaignId) ?: return
+        if (state.schemaVersion >= 2 || state.legacyMode) return
+        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        val quests = storyDao.getQuests(campaignId)
+        val steps = storyDao.getQuestSteps(campaignId)
+
+        for (q in quests) {
+            val qSteps = steps.filter { it.questId == q.id }.sortedBy { it.idx }
+            for ((i, s) in qSteps.withIndex()) {
+                val existingMeta = BeatMetaSpec.fromRoutesColumn(s.routes)
+                val inferredType = when (s.triggerType) {
+                    "CLUE_FOUND" -> ArcBeatType.INVESTIGATE
+                    "HAVE_ITEM" -> ArcBeatType.ACQUIRE
+                    "VISIT_LOCATION", "VISIT_LOC" -> if (i == qSteps.lastIndex) ArcBeatType.TURN_IN else ArcBeatType.DUNGEON_CRAWL
+                    "MEET_NPC", "TALK_NPC" -> ArcBeatType.TURN_IN
+                    else -> existingMeta.beatType
+                }
+                val updatedMeta = existingMeta.copy(
+                    beatType = inferredType,
+                    isClimax = existingMeta.isClimax || (i == qSteps.lastIndex && inferredType == ArcBeatType.TURN_IN)
+                )
+                storyDao.saveQuestStep(s.copy(routes = updatedMeta.toJsonString()))
+            }
+            if (NestedFlagsCodec.getArcMeta(flagsObj, q.id) == null) {
+                NestedFlagsCodec.putArcMeta(
+                    flagsObj,
+                    ArcMetaSpec(
+                        questId = q.id,
+                        arcTier = "SHORT_ARC",
+                        discoveryState = if (q.status == "DONE" || q.status == "FAILED") ArcDiscoveryState.RESOLVED else ArcDiscoveryState.ACTIVE,
+                        deadlineDay = q.deadlineDay ?: 0
+                    )
+                )
+            }
+        }
+        storyDao.saveState(state.copy(schemaVersion = 2, flags = flagsObj.toString()))
+    }
+
+    suspend fun getConversationState(campaignId: String): ConversationModeState {
+        val state = storyDao.getState(campaignId) ?: return ConversationModeState()
+        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        return NestedFlagsCodec.getConversationState(flagsObj)
+    }
+
+    suspend fun getActiveConversationNpcName(campaignId: String): String? {
+        val state = storyDao.getState(campaignId) ?: return null
+        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        val convState = NestedFlagsCodec.getConversationState(flagsObj)
+        if (convState.mode != ChatInteractionMode.CONVERSATION) return null
+        val npcId = convState.activeNpcId ?: return null
+        val npc = storyDao.getNpcs(campaignId).firstOrNull {
+            it.id == npcId &&
+                it.status == "ALIVE" &&
+                (it.lastSeenLocationId.ifBlank { it.homeLocationId }) == state.currentLocationId
+        }
+        return npc?.name
+    }
+
+    suspend fun getPresentNpcsAtCurrentLocation(campaignId: String): List<Pair<String, String>> {
+        val state = storyDao.getState(campaignId) ?: return emptyList()
+        val locId = state.currentLocationId
+        return storyDao.getNpcs(campaignId)
+            .filter {
+                it.status == "ALIVE" &&
+                    (it.lastSeenLocationId.ifBlank { it.homeLocationId }) == locId
+            }
+            .map { it.id to it.name }
+    }
+
+    suspend fun getNpcAssignedVoiceByName(campaignId: String, speakerName: String): String? {
+        val state = storyDao.getState(campaignId) ?: return null
+        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        val npc = storyDao.getNpcs(campaignId).firstOrNull { it.name.equals(speakerName, ignoreCase = true) }
+            ?: return null
+        return NestedFlagsCodec.getNpcAssignedVoice(flagsObj, npc.id)
+    }
+
+    /**
+     * Step 3(e): Dedicated Scribe entry point for TurnEngine narration turns.
+     * Parses ONLY narrative `location_events` validated against existing [LocationEntity] IDs.
+     * Strictly rejects any clue-status or NPC-movement fields — clue status and NPC travel are 100% app-owned.
+     */
+    suspend fun applyScribeLocationEvents(
+        campaignId: String,
+        rawScribeJson: String,
+        turnNumber: Int = 0
+    ): Pair<List<LocationEventEntity>, List<String>> {
+        val state = storyDao.getState(campaignId) ?: return emptyList<LocationEventEntity>() to emptyList()
+        val locations = storyDao.getLocations(campaignId)
+        val rejected = mutableListOf<String>()
+        fun reject(reason: String) {
+            rejected.add(reason)
+            DndLogger.logTag("PROPOSAL_REJECTED", "campaign='$campaignId' $reason")
+        }
+
+        val jsonStr = extractJsonObject(rawScribeJson.trim()) ?: return emptyList<LocationEventEntity>() to rejected
+        val root = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return emptyList<LocationEventEntity>() to rejected
+
+        if (root.has("clues") || root.has("clue_status") || root.has("clue_updates")) {
+            reject("Blocked Scribe clue status modification: clue status is strictly app-owned")
+        }
+        if (root.has("move_npc") || root.has("npc_moves") || root.has("npc_location")) {
+            reject("Blocked Scribe NPC movement: NPC movement is strictly app-owned")
+        }
+
+        val eventsArr = root.optJSONArray("location_events") ?: return emptyList<LocationEventEntity>() to rejected
+        val saved = applyScribeLocationEventsArray(
+            campaignId = campaignId,
+            eventsArr = eventsArr,
+            locations = locations,
+            state = state,
+            turnNumber = turnNumber,
+            onReject = ::reject
+        )
+        return saved to rejected
+    }
+
+    private suspend fun applyScribeLocationEventsArray(
+        campaignId: String,
+        eventsArr: JSONArray,
+        locations: List<LocationEntity>,
+        state: StoryStateEntity,
+        turnNumber: Int,
+        onReject: (String) -> Unit
+    ): List<LocationEventEntity> {
+        val saved = mutableListOf<LocationEventEntity>()
+        val clueFoundPattern = Regex("\\b(found\\s+clue|clue\\s+found|discovered\\s+clue|marked\\s+found|status\\s*=\\s*found)\\b", RegexOption.IGNORE_CASE)
+
+        for (i in 0 until eventsArr.length()) {
+            val evObj = eventsArr.optJSONObject(i) ?: continue
+            val locRef = evObj.optString("location_id").trim()
+                .ifBlank { evObj.optString("locationId").trim() }
+                .ifBlank { evObj.optString("location").trim() }
+            val rawText = evObj.optString("text").trim()
+                .ifBlank { evObj.optString("event").trim() }
+                .take(140)
+
+            if (locRef.isBlank() || rawText.isBlank()) {
+                onReject("Rejected malformed location_event (missing location_id or text)")
+                continue
+            }
+            if (clueFoundPattern.containsMatchIn(rawText)) {
+                onReject("Blocked Scribe clue-found location_event '$rawText': clue discovery events are app-owned")
+                continue
+            }
+
+            val matchedLoc = locations.firstOrNull { loc ->
+                loc.id.equals(locRef, ignoreCase = true) ||
+                    loc.rosterId.equals(locRef, ignoreCase = true) ||
+                    loc.name.equals(locRef, ignoreCase = true)
+            }
+            if (matchedLoc == null) {
+                onReject("Rejected location_event for unknown location '$locRef'")
+                continue
+            }
+
+            val existingHere = storyDao.getLocationEvents(campaignId, matchedLoc.id)
+            if (existingHere.any { it.text.equals(rawText, ignoreCase = true) }) {
+                continue
+            }
+
+            val entity = LocationEventEntity(
+                id = UUID.randomUUID().toString(),
+                campaignId = campaignId,
+                locationId = matchedLoc.id,
+                turnNumber = turnNumber,
+                day = state.day,
+                minute = state.minuteOfDay,
+                text = rawText,
+                source = "SCRIBE"
+            )
+            storyDao.saveLocationEvent(entity)
+            saved.add(entity)
+            DndLogger.logTag(
+                "LOCATION_EVENT_SCRIBE",
+                "campaign='$campaignId' loc='${matchedLoc.id}' (${matchedLoc.name}) text='$rawText'"
+            )
+        }
+        return saved
+    }
+
+    suspend fun clearActiveConversation(
+        campaignId: String,
+        llmSummarize: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
+    ): String {
+        return NpcConversationEngine.exitConversation(this, campaignId, llmSummarize)
     }
 }

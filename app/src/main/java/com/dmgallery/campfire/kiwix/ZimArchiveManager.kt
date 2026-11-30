@@ -6,66 +6,695 @@ import android.os.Environment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.kiwix.libzim.Archive
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.RandomAccessFile
 import java.net.URLDecoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.InflaterInputStream
 
 data class ZimAssetResult(
     val bytes: ByteArray,
     val mimeType: String
 )
 
+data class ZimHeaderInfo(
+    val isValid: Boolean,
+    val majorVersion: Int = 0,
+    val minorVersion: Int = 0,
+    val articleCount: Long = 0,
+    val clusterCount: Long = 0,
+    val urlPtrPos: Long = 0L,
+    val titlePtrPos: Long = 0L,
+    val clusterPtrPos: Long = 0L,
+    val mimeListPos: Long = 0L,
+    val mainPage: Long = 0xFFFFFFFFL,
+    val layoutPage: Long = 0xFFFFFFFFL,
+    val checksumPos: Long = 0L,
+    val error: String? = null
+)
+
+data class ZimDirent(
+    val index: Long,
+    val mimeId: Int,
+    val isRedirect: Boolean,
+    val namespace: Char,
+    val revision: Long,
+    val redirectIndex: Long,
+    val clusterNumber: Long,
+    val blobNumber: Long,
+    val url: String,
+    val title: String
+)
+
 object ZimArchiveManager {
     private val openedArchives = ConcurrentHashMap<String, Archive>()
     private val openErrors = ConcurrentHashMap<String, String>()
+    private val mimeCache = ConcurrentHashMap<String, List<String>>()
+
     @Volatile
     private var lastOpenedArchive: Archive? = null
 
-    private var nativeInitError: String? = null
+    @Volatile
+    var isNativeLoaded: Boolean = false
+        private set
+
+    @Volatile
+    var nativeInitError: String? = null
+        private set
+
+    @Volatile
+    private var cachedZimFiles: List<File>? = null
+    @Volatile
+    private var lastActiveZimPath: String? = null
+    @Volatile
+    private var lastScanTimeMs: Long = 0L
 
     init {
         try {
-            try { System.loadLibrary("c++_shared") } catch (_: Throwable) {}
-            try { System.loadLibrary("zim") } catch (_: Throwable) {}
-            try { System.loadLibrary("zim_wrapper") } catch (_: Throwable) {}
-            try { System.loadLibrary("kiwix") } catch (_: Throwable) {}
-            try { System.loadLibrary("kiwix_wrapper") } catch (_: Throwable) {}
-        } catch (t: Throwable) {
-            nativeInitError = "${t.javaClass.name}:${t.message}"
-            android.util.Log.e("ZimArchiveManager", "Failed to load native libzim: $nativeInitError", t)
+            initNative(null)
+        } catch (_: Throwable) {}
+    }
+
+    fun initNative(context: Context? = null): Boolean {
+        if (isNativeLoaded) return true
+        synchronized(this) {
+            if (isNativeLoaded) return true
+
+            var lastErr: Throwable? = null
+
+            // 1. Try loading via ReLinker if context is provided
+            if (context != null) {
+                try {
+                    try {
+                        com.getkeepsafe.relinker.ReLinker.loadLibrary(context, "c++_shared")
+                    } catch (_: Throwable) {}
+                    com.getkeepsafe.relinker.ReLinker.loadLibrary(context, "zim")
+                    com.getkeepsafe.relinker.ReLinker.loadLibrary(context, "zim_wrapper")
+                    try { com.getkeepsafe.relinker.ReLinker.loadLibrary(context, "kiwix") } catch (_: Throwable) {}
+                    try { com.getkeepsafe.relinker.ReLinker.loadLibrary(context, "kiwix_wrapper") } catch (_: Throwable) {}
+                    isNativeLoaded = true
+                    nativeInitError = null
+                    return true
+                } catch (t: Throwable) {
+                    lastErr = t
+                    android.util.Log.w("ZimArchiveManager", "ReLinker load failed: ${t.message}, trying System.loadLibrary fallback...")
+                }
+            }
+
+            // 2. Standard System.loadLibrary fallback
+            try {
+                try { System.loadLibrary("c++_shared") } catch (_: Throwable) {}
+                System.loadLibrary("zim")
+                System.loadLibrary("zim_wrapper")
+                try { System.loadLibrary("kiwix") } catch (_: Throwable) {}
+                try { System.loadLibrary("kiwix_wrapper") } catch (_: Throwable) {}
+                isNativeLoaded = true
+                nativeInitError = null
+                return true
+            } catch (t: Throwable) {
+                val err = lastErr ?: t
+                nativeInitError = "${err.javaClass.simpleName}: ${err.message}"
+                android.util.Log.e("ZimArchiveManager", "Failed to load native libzim: $nativeInitError", err)
+                isNativeLoaded = false
+                return false
+            }
         }
     }
 
-    fun findAllZimFiles(context: Context): List<File> {
-        val roots = mutableListOf<File>()
-        context.getExternalFilesDir(null)?.let { roots.add(it) }
-        roots.add(context.filesDir)
-        try {
-            context.externalMediaDirs?.filterNotNull()?.forEach { roots.add(it) }
-        } catch (_: Throwable) {}
+    private fun readUInt16LE(raf: RandomAccessFile): Int {
+        val b = ByteArray(2)
+        raf.readFully(b)
+        return (b[0].toInt() and 0xFF) or ((b[1].toInt() and 0xFF) shl 8)
+    }
 
-        val publicCandidates = listOfNotNull(
-            try { Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS) } catch (_: Throwable) { null },
-            try { Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS) } catch (_: Throwable) { null },
-            File("/storage/emulated/0/Download"),
-            File("/storage/emulated/0/Kiwix"),
-            File("/storage/emulated/0/Android/media/org.kiwix.kiwixmobile"),
-            File("/storage/emulated/0/Android/data/org.kiwix.kiwixmobile/files")
+    private fun readUInt32LE(raf: RandomAccessFile): Long {
+        val b = ByteArray(4)
+        raf.readFully(b)
+        return (b[0].toLong() and 0xFF) or
+                ((b[1].toLong() and 0xFF) shl 8) or
+                ((b[2].toLong() and 0xFF) shl 16) or
+                ((b[3].toLong() and 0xFF) shl 24)
+    }
+
+    private fun readUInt64LE(raf: RandomAccessFile): Long {
+        val b = ByteArray(8)
+        raf.readFully(b)
+        return (b[0].toLong() and 0xFF) or
+                ((b[1].toLong() and 0xFF) shl 8) or
+                ((b[2].toLong() and 0xFF) shl 16) or
+                ((b[3].toLong() and 0xFF) shl 24) or
+                ((b[4].toLong() and 0xFF) shl 32) or
+                ((b[5].toLong() and 0xFF) shl 40) or
+                ((b[6].toLong() and 0xFF) shl 48) or
+                ((b[7].toLong() and 0xFF) shl 56)
+    }
+
+    private fun readNullTerminatedString(raf: RandomAccessFile, maxLen: Int = 4096): String {
+        val baos = ByteArrayOutputStream(64)
+        var count = 0
+        while (count < maxLen) {
+            val b = raf.read()
+            if (b <= 0) break // 0 = null terminator, -1 = EOF
+            baos.write(b)
+            count++
+        }
+        return baos.toString(Charsets.UTF_8.name())
+    }
+
+    fun readZimHeader(file: File): ZimHeaderInfo {
+        if (!file.exists() || file.length() < 80) {
+            return ZimHeaderInfo(false, error = "File too small or does not exist")
+        }
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                readZimHeader(raf)
+            }
+        } catch (e: Exception) {
+            ZimHeaderInfo(false, error = "${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    fun readZimHeader(raf: RandomAccessFile): ZimHeaderInfo {
+        if (raf.length() < 80) {
+            return ZimHeaderInfo(false, error = "File too small or does not exist")
+        }
+        raf.seek(0)
+        val magic = ByteArray(4)
+        raf.readFully(magic)
+        if (magic[0] != 0x5A.toByte() || magic[1] != 0x49.toByte() || magic[2] != 0x4D.toByte() || magic[3] != 0x04.toByte()) {
+            val hex = magic.joinToString(" ") { "%02X".format(it) }
+            return ZimHeaderInfo(false, error = "Invalid magic bytes: [$hex] (expected [5A 49 4D 04])")
+        }
+        val major = readUInt16LE(raf)
+        val minor = readUInt16LE(raf)
+        raf.skipBytes(16) // skip UUID
+        val articleCount = readUInt32LE(raf)
+        val clusterCount = readUInt32LE(raf)
+        val urlPtrPos = readUInt64LE(raf)
+        val titlePtrPos = readUInt64LE(raf)
+        val clusterPtrPos = readUInt64LE(raf)
+        val mimeListPos = readUInt64LE(raf)
+        val mainPage = readUInt32LE(raf)
+        val layoutPage = readUInt32LE(raf)
+        val checksumPos = if (raf.length() >= 80) {
+            try { readUInt64LE(raf) } catch (_: Throwable) { 0L }
+        } else 0L
+
+        return ZimHeaderInfo(
+            isValid = true,
+            majorVersion = major,
+            minorVersion = minor,
+            articleCount = articleCount,
+            clusterCount = clusterCount,
+            urlPtrPos = urlPtrPos,
+            titlePtrPos = titlePtrPos,
+            clusterPtrPos = clusterPtrPos,
+            mimeListPos = mimeListPos,
+            mainPage = mainPage,
+            layoutPage = layoutPage,
+            checksumPos = checksumPos
         )
-        roots.addAll(publicCandidates)
+    }
+
+    fun getMimeList(file: File, header: ZimHeaderInfo): List<String> {
+        mimeCache[file.absolutePath]?.let { return it }
+        val list = try {
+            RandomAccessFile(file, "r").use { raf ->
+                if (header.mimeListPos <= 0 || header.mimeListPos >= raf.length()) {
+                    emptyList()
+                } else {
+                    raf.seek(header.mimeListPos)
+                    val mimes = mutableListOf<String>()
+                    while (true) {
+                        val s = readNullTerminatedString(raf, 256)
+                        if (s.isEmpty()) break
+                        mimes.add(s)
+                    }
+                    mimes
+                }
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        mimeCache[file.absolutePath] = list
+        return list
+    }
+
+    fun readDirentAtIndex(raf: RandomAccessFile, header: ZimHeaderInfo, index: Long): ZimDirent? {
+        if (!header.isValid || index < 0 || index >= header.articleCount) return null
+        val ptrOffset = header.urlPtrPos + index * 8L
+        if (ptrOffset + 8L > raf.length()) return null
+
+        raf.seek(ptrOffset)
+        val direntOffset = readUInt64LE(raf)
+        if (direntOffset <= 0 || direntOffset + 12L > raf.length()) return null
+
+        raf.seek(direntOffset)
+        val mimeId = readUInt16LE(raf)
+        val paramLen = raf.read() and 0xFF
+        val namespace = (raf.read() and 0xFF).toChar()
+        val revision = readUInt32LE(raf)
+
+        val isRedirect = (mimeId == 0xFFFF)
+        val redirectIndex: Long
+        val clusterNumber: Long
+        val blobNumber: Long
+
+        if (isRedirect) {
+            redirectIndex = readUInt32LE(raf)
+            clusterNumber = -1L
+            blobNumber = -1L
+        } else {
+            redirectIndex = -1L
+            clusterNumber = readUInt32LE(raf)
+            blobNumber = readUInt32LE(raf)
+        }
+
+        val url = readNullTerminatedString(raf, 2048)
+        val title = readNullTerminatedString(raf, 2048)
+
+        return ZimDirent(
+            index = index,
+            mimeId = mimeId,
+            isRedirect = isRedirect,
+            namespace = namespace,
+            revision = revision,
+            redirectIndex = redirectIndex,
+            clusterNumber = clusterNumber,
+            blobNumber = blobNumber,
+            url = url,
+            title = if (title.isNotBlank()) title else url.replace('_', ' ')
+        )
+    }
+
+    fun resolveRedirect(raf: RandomAccessFile, header: ZimHeaderInfo, entry: ZimDirent, maxHops: Int = 5): ZimDirent {
+        var cur = entry
+        var hops = 0
+        while (cur.isRedirect && hops < maxHops) {
+            val targetIdx = cur.redirectIndex
+            if (targetIdx < 0 || targetIdx >= header.articleCount) break
+            val target = readDirentAtIndex(raf, header, targetIdx) ?: break
+            cur = target
+            hops++
+        }
+        return cur
+    }
+
+    fun findEntryByNamespaceAndUrl(
+        raf: RandomAccessFile,
+        header: ZimHeaderInfo,
+        targetNs: Char,
+        targetUrl: String
+    ): ZimDirent? {
+        if (!header.isValid || header.articleCount <= 0) return null
+        var low = 0L
+        var high = header.articleCount - 1L
+
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            val entry = readDirentAtIndex(raf, header, mid) ?: break
+            val nsCmp = entry.namespace.compareTo(targetNs)
+            val cmp = if (nsCmp != 0) nsCmp else entry.url.compareTo(targetUrl)
+
+            if (cmp < 0) {
+                low = mid + 1L
+            } else if (cmp > 0) {
+                high = mid - 1L
+            } else {
+                return resolveRedirect(raf, header, entry)
+            }
+        }
+        return null
+    }
+
+    fun findLowerBound(
+        raf: RandomAccessFile,
+        header: ZimHeaderInfo,
+        targetNs: Char,
+        targetPrefix: String
+    ): Long {
+        var low = 0L
+        var high = header.articleCount - 1L
+        var ans = header.articleCount
+
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            val entry = readDirentAtIndex(raf, header, mid) ?: break
+            val nsCmp = entry.namespace.compareTo(targetNs)
+            val cmp = if (nsCmp != 0) nsCmp else entry.url.compareTo(targetPrefix)
+
+            if (cmp >= 0) {
+                ans = mid
+                high = mid - 1L
+            } else {
+                low = mid + 1L
+            }
+        }
+        return ans
+    }
+
+    fun findEntry(file: File, rawPath: String): ZimDirent? {
+        val header = readZimHeader(file)
+        if (!header.isValid) return null
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                findEntry(raf, header, rawPath)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun findEntry(raf: RandomAccessFile, header: ZimHeaderInfo, rawPath: String): ZimDirent? {
+        val clean = rawPath.substringBefore('?').substringBefore('#').trim().trimStart('/')
+
+        // Main page lookup
+        if (clean.isBlank() || clean.equals("main", ignoreCase = true) || clean.equals("__main__", ignoreCase = true) || clean.equals("index.html", ignoreCase = true)) {
+            if (header.mainPage in 0 until header.articleCount) {
+                val mainEntry = readDirentAtIndex(raf, header, header.mainPage)
+                if (mainEntry != null) return resolveRedirect(raf, header, mainEntry)
+            }
+            val mainCandidates = listOf(
+                'C' to "wiki/Main_Page",
+                'C' to "wiki/Wikipedia:Main_Page",
+                'A' to "Main_Page",
+                'A' to "Main_Page.html",
+                'A' to "Wikipedia:Main_Page",
+                'A' to "Wikipedia:Main_Page.html",
+                'C' to "main", 'A' to "main",
+                'C' to "index.html", 'A' to "index.html",
+                'C' to "home", 'A' to "home",
+                'C' to "welcome", 'A' to "welcome"
+            )
+            for ((ns, u) in mainCandidates) {
+                findEntryByNamespaceAndUrl(raf, header, ns, u)?.let { return it }
+            }
+        }
+
+        // Direct namespace prefix check, e.g. "A/..." or "C/..." or "-/..."
+        if (clean.length >= 2 && clean[1] == '/') {
+            val ns = clean[0]
+            val sub = clean.substring(2)
+            findEntryByNamespaceAndUrl(raf, header, ns, sub)?.let { return it }
+            findEntryByNamespaceAndUrl(raf, header, 'C', clean)?.let { return it }
+            findEntryByNamespaceAndUrl(raf, header, 'C', sub)?.let { return it }
+            findEntryByNamespaceAndUrl(raf, header, 'A', sub)?.let { return it }
+        }
+
+        // Without namespace prefix
+        val candidates = listOf(
+            'C' to clean,
+            'A' to clean,
+            'C' to clean.replace(' ', '_'),
+            'A' to clean.replace(' ', '_'),
+            'C' to "A/$clean",
+            'C' to "wiki/$clean",
+            '-' to clean,
+            'I' to clean,
+            'M' to clean
+        )
+        for ((ns, u) in candidates) {
+            findEntryByNamespaceAndUrl(raf, header, ns, u)?.let { return it }
+        }
+        return null
+    }
+
+    @Volatile
+    private var lastDecompClusterKey: String? = null
+    @Volatile
+    private var lastDecompClusterBytes: ByteArray? = null
+
+    fun readEntryData(file: File, dirent: ZimDirent, context: Context? = null): ByteArray? {
+        // 1. Integer-index access via Archive if native is loaded (bypasses C++ path/transliterator lookups)
+        val arc = if (isNativeLoaded || context != null) getOrOpenArchive(file.absolutePath, context) else null
+        if (arc != null) {
+            try {
+                val entry = arc.getEntryByPath(dirent.index.toInt())
+                var hops = 0
+                var cur = entry
+                while (cur.isRedirect && hops < 5) {
+                    cur = cur.redirectEntry
+                    hops++
+                }
+                val item = cur.getItem(false)
+                val bytes = item.data.data
+                if (bytes != null && bytes.isNotEmpty()) {
+                    return bytes
+                }
+            } catch (t: Throwable) {
+                android.util.Log.w("ZimArchiveManager", "Native readEntryData(${dirent.index}) failed: ${t.message}, trying pure Kotlin fallback...")
+            }
+        }
+
+        // 2. Pure-Kotlin uncompressed & Deflate cluster reader fallback
+        return try {
+            val header = readZimHeader(file)
+            if (!header.isValid || dirent.clusterNumber < 0 || dirent.clusterNumber >= header.clusterCount) return null
+            RandomAccessFile(file, "r").use { raf ->
+                val cPtrOffset = header.clusterPtrPos + dirent.clusterNumber * 8L
+                if (cPtrOffset + 8L > raf.length()) return null
+                raf.seek(cPtrOffset)
+                val clusterOffset = readUInt64LE(raf)
+                if (clusterOffset <= 0 || clusterOffset >= raf.length()) return null
+
+                raf.seek(clusterOffset)
+                val compType = raf.read() and 0xFF
+                val isExtendedOffsets = (compType and 0x10) != 0
+                val rawComp = compType and 0x0F
+                val offsetSize = if (isExtendedOffsets) 8L else 4L
+
+                if (rawComp <= 1) {
+                    val blobIdx = dirent.blobNumber
+                    val blobPtrPos = clusterOffset + 1L + blobIdx * offsetSize
+                    raf.seek(blobPtrPos)
+                    val blobStart = if (isExtendedOffsets) readUInt64LE(raf) else readUInt32LE(raf)
+                    val blobEnd = if (isExtendedOffsets) readUInt64LE(raf) else readUInt32LE(raf)
+                    val blobLen = (blobEnd - blobStart).toInt()
+                    if (blobLen in 1..99_999_999) {
+                        raf.seek(clusterOffset + 1L + blobStart)
+                        val data = ByteArray(blobLen)
+                        raf.readFully(data)
+                        return data
+                    }
+                } else if (rawComp == 2 || rawComp == 3) {
+                    val clusterCacheKey = "${file.absolutePath}:${dirent.clusterNumber}"
+                    val decompBytes = if (lastDecompClusterKey == clusterCacheKey && lastDecompClusterBytes != null) {
+                        lastDecompClusterBytes!!
+                    } else {
+                        val nextClusterOffset = if (dirent.clusterNumber + 1 < header.clusterCount) {
+                            raf.seek(header.clusterPtrPos + (dirent.clusterNumber + 1) * 8L)
+                            readUInt64LE(raf)
+                        } else raf.length()
+                        val compLen = (nextClusterOffset - clusterOffset - 1L).toInt()
+                        if (compLen !in 1..99_999_999) return null
+                        val compBytes = ByteArray(compLen)
+                        raf.seek(clusterOffset + 1L)
+                        raf.readFully(compBytes)
+                        val inflated = InflaterInputStream(ByteArrayInputStream(compBytes)).readBytes()
+                        lastDecompClusterKey = clusterCacheKey
+                        lastDecompClusterBytes = inflated
+                        inflated
+                    }
+                    val blobIdx = dirent.blobNumber.toInt()
+                    val step = offsetSize.toInt()
+                    if (decompBytes.size >= (blobIdx + 2) * step) {
+                        fun readOffset(pos: Int): Int {
+                            return (decompBytes[pos].toInt() and 0xFF) or
+                                    ((decompBytes[pos + 1].toInt() and 0xFF) shl 8) or
+                                    ((decompBytes[pos + 2].toInt() and 0xFF) shl 16) or
+                                    ((decompBytes[pos + 3].toInt() and 0xFF) shl 24)
+                        }
+                        val blobOffset0 = readOffset(blobIdx * step)
+                        val blobOffset1 = readOffset((blobIdx + 1) * step)
+                        if (blobOffset1 > blobOffset0 && blobOffset1 <= decompBytes.size) {
+                            return decompBytes.copyOfRange(blobOffset0, blobOffset1)
+                        }
+                    }
+                }
+                null
+            }
+        } catch (t: Throwable) {
+            android.util.Log.e("ZimArchiveManager", "Kotlin cluster read error: ${t.message}")
+            null
+        }
+    }
+
+    fun getMetadataString(file: File, key: String): String? {
+        if (isNativeLoaded) {
+            try {
+                val arc = getOrOpenArchive(file.absolutePath)
+                if (arc != null) {
+                    val str = arc.getMetadata(key)
+                    if (!str.isNullOrBlank()) return str.trim()
+                    val lower = arc.getMetadata(key.lowercase())
+                    if (!lower.isNullOrBlank()) return lower.trim()
+                }
+            } catch (_: Throwable) {}
+        }
+
+        val candidates = listOf(
+            "M/$key",
+            "M/${key.lowercase()}",
+            key,
+            key.lowercase()
+        )
+        for (cand in candidates) {
+            val dirent = findEntry(file, cand)
+            if (dirent != null && (dirent.namespace == 'M' || dirent.url.startsWith("M/") || dirent.namespace == 'C')) {
+                val bytes = readEntryData(file, dirent)
+                if (bytes != null && bytes.isNotEmpty()) {
+                    val str = String(bytes, Charsets.UTF_8).trim()
+                    if (str.isNotBlank()) return str
+                }
+            }
+        }
+        return null
+    }
+
+    fun searchArchive(file: File, query: String, maxHits: Int = 8): List<ZimHit> {
+        val header = readZimHeader(file)
+        if (!header.isValid || header.articleCount <= 0) return emptyList()
+
+        val cleanQuery = query.trim().replace(Regex("[\"'`]+"), "")
+        if (cleanQuery.isBlank()) return emptyList()
+
+        val searchTerms = mutableListOf<String>()
+        searchTerms.add(cleanQuery)
+        searchTerms.add(cleanQuery.replace(' ', '_'))
+
+        val titleCased = cleanQuery.split(Regex("\\s+")).joinToString("_") { word ->
+            word.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
+        }
+        searchTerms.add(titleCased)
+
+        val stopWords = CodeBookQueryCleaner.FILLER_WORDS + setOf("timeline", "history")
+        val coreWords = cleanQuery.split(Regex("[^a-zA-Z0-9]+"))
+            .filter { it.lowercase(Locale.ROOT) !in stopWords && it.length > 2 }
+        if (coreWords.size >= 2) {
+            val coreJoined = coreWords.joinToString("_")
+            searchTerms.add(coreJoined)
+            searchTerms.add(
+                coreWords.joinToString("_") { word ->
+                    word.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
+                }
+            )
+        }
+        for (cw in coreWords) {
+            searchTerms.add(cw)
+            searchTerms.add(cw.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() })
+        }
+
+        val hits = mutableListOf<ZimHit>()
+        val seenPaths = HashSet<String>()
+
+        try {
+            RandomAccessFile(file, "r").use { raf ->
+                for (term in searchTerms.distinct()) {
+                    if (hits.size >= maxHits) break
+                    val targetNamespaces = charArrayOf('C', 'A')
+                    for (ns in targetNamespaces) {
+                        if (hits.size >= maxHits) break
+                        val lb = findLowerBound(raf, header, ns, term)
+                        val scanEnd = minOf(lb + 40L, header.articleCount)
+
+                        for (idx in lb until scanEnd) {
+                            if (hits.size >= maxHits) break
+                            val rawEntry = readDirentAtIndex(raf, header, idx) ?: break
+                            if (rawEntry.namespace != ns) break // Passed the namespace
+
+                            val entry = resolveRedirect(raf, header, rawEntry)
+                            if (entry.namespace != 'C' && entry.namespace != 'A') continue
+
+                            val p = entry.url
+                            val t = entry.title
+
+                            // Exclude layout, images, and search metadata
+                            if (p.startsWith("-/") || p.startsWith("I/") || p.startsWith("M/") || p.startsWith("X/")) continue
+                            if (p.endsWith(".css") || p.endsWith(".js") || p.endsWith(".png") || p.endsWith(".jpg")) continue
+
+                            val normP = p.replace('_', ' ').lowercase()
+                            val normT = t.replace('_', ' ').lowercase()
+                            val qLower = cleanQuery.lowercase()
+                            val termLower = term.replace('_', ' ').lowercase()
+
+                            val matches = normT.contains(termLower) || normP.contains(termLower) ||
+                                    normT.contains(qLower) || normP.contains(qLower)
+
+                            if (matches) {
+                                val pathKey = "${entry.namespace}/${entry.url}"
+                                if (seenPaths.add(pathKey)) {
+                                    hits.add(
+                                        ZimHit(
+                                            title = t,
+                                            path = pathKey,
+                                            snippet = "",
+                                            archivePath = file.absolutePath,
+                                            archiveFilename = file.name
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            android.util.Log.e("ZimArchiveManager", "searchArchive error on ${file.name}: ${t.message}", t)
+        }
+
+        return hits
+    }
+
+    fun readArticleHtml(archivePath: String, path: String, context: Context? = null): String? {
+        val file = File(archivePath)
+        if (!file.exists()) return null
+        val dirent = findEntry(file, path) ?: return null
+        val data = readEntryData(file, dirent, context) ?: return null
+        return String(data, Charsets.UTF_8)
+    }
+
+    fun findAllZimFiles(context: Context, forceRefresh: Boolean = false): List<File> {
+        val now = System.currentTimeMillis()
+        val cached = cachedZimFiles
+        if (!forceRefresh && cached != null && (now - lastScanTimeMs < 10_000L)) {
+            return cached
+        }
+
+        val roots = mutableListOf<File>()
+        // App-specific external storage (models/kiwix)
+        context.getExternalFilesDir(null)?.let { ext ->
+            roots.add(File(ext, "models/kiwix"))
+            roots.add(ext)
+        }
+        // App-specific internal storage
+        roots.add(File(context.filesDir, "models/kiwix"))
+        roots.add(context.filesDir)
+
+        // Standard public locations (safe checks)
+        try {
+            val pubKiwix = File("/storage/emulated/0/Kiwix")
+            if (pubKiwix.exists()) roots.add(pubKiwix)
+        } catch (_: Throwable) {}
+        try {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)?.let { dl ->
+                if (dl.exists()) roots.add(dl)
+            }
+        } catch (_: Throwable) {}
 
         val found = mutableListOf<File>()
         val visitedDirs = HashSet<String>()
 
         fun scanDir(dir: File, depth: Int) {
-            if (depth > 6) return
+            if (depth > 2) return // Guard against deep directory traversal
             val dirPath = try { dir.canonicalPath } catch (_: Throwable) { dir.absolutePath }
             if (!visitedDirs.add(dirPath)) return
             val children = try { dir.listFiles() } catch (_: Throwable) { null } ?: return
             for (child in children) {
                 try {
-                    if (child.isDirectory) {
+                    if (child.isDirectory && depth < 2) {
                         scanDir(child, depth + 1)
                     } else if (
                         child.isFile &&
@@ -73,7 +702,7 @@ object ZimArchiveManager {
                         !child.name.endsWith(".meta4", ignoreCase = true) &&
                         !child.name.endsWith(".part", ignoreCase = true) &&
                         !child.name.contains(".tmp", ignoreCase = true) &&
-                        child.length() > 1024L
+                        child.length() > 80L
                     ) {
                         found.add(child)
                     }
@@ -87,13 +716,37 @@ object ZimArchiveManager {
             } catch (_: Throwable) {}
         }
 
-        return found.distinctBy {
+        val distinct = found.distinctBy {
             try { it.canonicalPath } catch (_: Throwable) { it.absolutePath }
         }
+        cachedZimFiles = distinct
+        lastScanTimeMs = now
+        return distinct
     }
 
-    fun getOrOpenArchive(path: String): Archive? {
+    fun getOrOpenArchive(path: String, context: Context? = null): Archive? {
         openedArchives[path]?.let { return it }
+
+        if (!isNativeLoaded) {
+            if (context != null) {
+                initNative(context)
+            }
+            if (!isNativeLoaded) {
+                val err = "Native libzim library is not loaded (${nativeInitError ?: "Unknown error"}). Cannot open archive."
+                openErrors[path] = err
+                android.util.Log.e("ZimArchiveManager", err)
+                return null
+            }
+        }
+
+        val file = File(path)
+        val header = readZimHeader(file)
+        if (!header.isValid) {
+            val err = "File verification failed: ${header.error}"
+            openErrors[path] = err
+            android.util.Log.e("ZimArchiveManager", "Invalid ZIM archive $path: $err")
+            return null
+        }
 
         var mainError: Throwable? = null
         try {
@@ -107,7 +760,7 @@ object ZimArchiveManager {
         }
 
         try {
-            val pfd = android.os.ParcelFileDescriptor.open(File(path), android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+            val pfd = android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
             if (pfd != null && pfd.fileDescriptor.valid()) {
                 val archive = Archive(pfd.fileDescriptor)
                 openedArchives[path] = archive
@@ -118,29 +771,23 @@ object ZimArchiveManager {
             android.util.Log.e("ZimArchiveManager", "Archive(FileDescriptor) also failed for $path: ${fallbackErr.message}")
         }
 
-        val t = mainError ?: IllegalStateException("Could not open archive")
-        val magicHex = try {
-            File(path).inputStream().use { ins ->
-                val buf = ByteArray(4)
-                val read = ins.read(buf)
-                buf.take(read.coerceAtLeast(0)).joinToString(" ") { "%02X".format(it) }
-            }
-        } catch (e: Throwable) {
-            "unreadable (${e.message})"
-        }
-        val errDetail = "Exception: ${t.javaClass.name}:${t.message} | MagicBytes: [$magicHex] (Expected: [5A 49 4D 04]) | NativeInit:${nativeInitError ?: "OK"}"
+        val t = mainError
+        val errDetail = "Exception: ${t.javaClass.name}: ${t.message} | Header: [v${header.majorVersion}.${header.minorVersion}, articles=${header.articleCount}]"
         openErrors[path] = errDetail
         android.util.Log.e("ZimArchiveManager", "Could not open ZIM archive $path: $errDetail", t)
         return null
     }
 
     fun getAllArchives(context: Context): List<Archive> {
-        return findAllZimFiles(context).mapNotNull { getOrOpenArchive(it.absolutePath) }
+        if (!isNativeLoaded && !initNative(context)) return emptyList()
+        return findAllZimFiles(context).mapNotNull { getOrOpenArchive(it.absolutePath, context) }
     }
 
     fun generateLibraryIndexHtml(context: Context): ZimAssetResult {
+        initNative(context)
+
         val distinctFiles = try {
-            findAllZimFiles(context)
+            findAllZimFiles(context, forceRefresh = true)
         } catch (t: Throwable) {
             android.util.Log.e("ZimArchiveManager", "Error scanning ZIM files: ${t.message}", t)
             emptyList()
@@ -160,6 +807,7 @@ object ZimArchiveManager {
                   <style>
                     body { font-family: system-ui, -apple-system, sans-serif; padding: 20px; background-color: #121212; color: #e0e0e0; margin: 0; }
                     h1 { color: #ff9800; font-size: 22px; border-bottom: 2px solid #333; padding-bottom: 10px; margin-top: 0; }
+                    .warning { background: #3e2723; border-left: 4px solid #ff9800; padding: 12px 16px; margin-bottom: 16px; border-radius: 4px; font-size: 14px; }
                     .archive-card { background: #1e1e1e; border: 1px solid #333; border-radius: 8px; padding: 16px; margin-bottom: 14px; }
                     .archive-card.error { border-color: #d32f2f; }
                     .archive-title { font-size: 18px; font-weight: bold; color: #64b5f6; text-decoration: none; display: block; margin-bottom: 6px; }
@@ -187,33 +835,33 @@ object ZimArchiveManager {
                     val sizeGb = String.format(Locale.US, "%.2f GB", file.length() / (1024.0 * 1024.0 * 1024.0))
                     val sizeStr = if (file.length() >= 1024L * 1024L * 1024L) sizeGb else sizeMb
 
-                    val archive = getOrOpenArchive(file.absolutePath)
-                    if (archive == null) {
-                        val openErrorStr = openErrors[file.absolutePath] ?: "Unknown error"
+                    val header = readZimHeader(file)
+                    if (!header.isValid) {
                         append("""
                             <div class="archive-card error">
-                              <div class="archive-title" style="color: #ef5350;">⚠️ $filename (Unreadable ZIM)</div>
-                              <div class="archive-meta">Size: $sizeStr • Path: ${file.absolutePath}<br>$openErrorStr</div>
+                              <div class="archive-title" style="color: #ef5350;">⚠️ $filename (Invalid ZIM Archive)</div>
+                              <div class="archive-meta">Size: $sizeStr • Path: ${file.absolutePath}<br>${header.error ?: "Corrupt header"}</div>
                             </div>
                         """.trimIndent())
                         continue
                     }
 
-                    val displayTitle = try {
-                        val titleMeta = archive.getMetadata("Title")
-                        if (!titleMeta.isNullOrBlank()) titleMeta else filename
-                    } catch (_: Throwable) {
-                        filename
-                    }
+                    val displayTitle = getMetadataString(file, "Title")
+                        ?: file.nameWithoutExtension.replace('_', ' ')
 
-                    val articleCountStr = try {
-                        archive.articleCount.toString()
-                    } catch (_: Throwable) {
-                        "Unknown"
-                    }
-
+                    val articleCountStr = header.articleCount.toString()
                     val encodedFile = Uri.encode(filename)
-                    val linkUrl = "https://campfire.zim/$encodedFile/__main__"
+
+                    val mainPath = (if (isNativeLoaded) {
+                        try {
+                            val arc = getOrOpenArchive(file.absolutePath, context)
+                            if (arc != null && arc.hasMainEntry()) {
+                                arc.mainEntry.path.trimStart('/')
+                            } else null
+                        } catch (_: Throwable) { null }
+                    } else null) ?: getMetadataString(file, "mainPage")?.trimStart('/') ?: "__main__"
+
+                    val linkUrl = "https://campfire.zim/$encodedFile/$mainPath"
 
                     append("""
                         <div class="archive-card">
@@ -233,32 +881,83 @@ object ZimArchiveManager {
         return ZimAssetResult(html.toByteArray(Charsets.UTF_8), "text/html")
     }
 
-    private fun generateArchiveFallbackIndexHtml(archive: Archive, archiveFilename: String): ZimAssetResult {
+    private fun generateArchiveFallbackIndexHtml(file: File, archiveFilename: String): ZimAssetResult {
         val encodedFile = Uri.encode(archiveFilename)
         val linksHtml = StringBuilder()
         var count = 0
 
-        try {
-            val iter = try {
-                archive.findByTitle("")
-            } catch (_: Throwable) {
-                archive.findByPath("")
-            }
-            while (iter.hasNext() && count < 100) {
-                var entry = iter.next()
-                var hops = 0
-                while (entry.isRedirect && hops < 5) {
-                    entry = entry.redirectEntry
-                    hops++
+        // 1. Try native archive integer index iteration if available
+        if (isNativeLoaded) {
+            try {
+                val arc = getOrOpenArchive(file.absolutePath)
+                if (arc != null) {
+                    val total = arc.allEntryCount
+                    for (i in 0 until minOf(total, 2500)) {
+                        if (count >= 100) break
+                        try {
+                            val entry = arc.getEntryByPath(i)
+                            var cur = entry
+                            var hops = 0
+                            while (cur.isRedirect && hops < 3) {
+                                cur = cur.redirectEntry
+                                hops++
+                            }
+                            val p = cur.path.trimStart('/')
+                            if (p.startsWith("-/") || p.startsWith("I/") || p.startsWith("M/") || p.startsWith("X/") ||
+                                p.endsWith(".css") || p.endsWith(".js") || p.endsWith(".png") || p.endsWith(".jpg") ||
+                                p.endsWith(".svg") || p.endsWith(".woff") || p.endsWith(".woff2") || p.endsWith(".ttf") || p.endsWith(".json")) {
+                                continue
+                            }
+                            val t = try { cur.title } catch (_: Throwable) { "" }.ifBlank { p }
+                            linksHtml.append("""<li><a href="https://campfire.zim/$encodedFile/$p">$t</a></li>""")
+                            count++
+                        } catch (_: Throwable) {}
+                    }
                 }
-                val p = entry.path.trimStart('/')
-                if (p.startsWith("-/") || p.startsWith("I/") || p.startsWith("M/")) continue
-                val t = entry.title.ifBlank { p }
-                linksHtml.append("""<li><a href="https://campfire.zim/$encodedFile/$p">$t</a></li>""")
-                count++
+            } catch (t: Throwable) {
+                android.util.Log.w("ZimArchiveManager", "Native fallback index generation failed: ${t.message}")
             }
-        } catch (t: Throwable) {
-            android.util.Log.e("ZimArchiveManager", "Fallback index enumeration error: ${t.message}")
+        }
+
+        // 2. Pure Kotlin fallback prefix scanner
+        if (count == 0) {
+            val header = readZimHeader(file)
+            if (header.isValid) {
+                try {
+                    RandomAccessFile(file, "r").use { raf ->
+                        val searchPrefixes = listOf(
+                            'C' to "wiki/",
+                            'C' to "A/",
+                            'A' to "",
+                            'C' to ""
+                        )
+                        for ((ns, prefix) in searchPrefixes) {
+                            if (count >= 100) break
+                            val lb = findLowerBound(raf, header, ns, prefix)
+                            if (lb >= header.articleCount) continue
+                            val maxScan = minOf(lb + 1000L, header.articleCount)
+                            for (idx in lb until maxScan) {
+                                if (count >= 100) break
+                                val raw = readDirentAtIndex(raf, header, idx) ?: break
+                                if (raw.namespace != ns) break
+                                val entry = resolveRedirect(raf, header, raw)
+                                val u = entry.url.trimStart('/')
+                                if (u.startsWith("-/") || u.startsWith("I/") || u.startsWith("M/") || u.startsWith("X/") ||
+                                    u.endsWith(".css") || u.endsWith(".js") || u.endsWith(".png") || u.endsWith(".jpg") ||
+                                    u.endsWith(".svg") || u.endsWith(".woff") || u.endsWith(".woff2") || u.endsWith(".ttf") || u.endsWith(".json")) {
+                                    continue
+                                }
+                                val p = if (entry.namespace == 'C') u else "${entry.namespace}/$u"
+                                val t = entry.title.ifBlank { u }
+                                linksHtml.append("""<li><a href="https://campfire.zim/$encodedFile/$p">$t</a></li>""")
+                                count++
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    android.util.Log.e("ZimArchiveManager", "Fallback index enumeration error: ${t.message}")
+                }
+            }
         }
 
         val html = """
@@ -305,101 +1004,130 @@ object ZimArchiveManager {
             return generateLibraryIndexHtml(context)
         }
 
-        val archives = getAllArchives(context)
-        if (archives.isEmpty()) return null
+        val files = findAllZimFiles(context)
+        if (files.isEmpty()) return null
 
         // 2. Check if the first path segment matches an installed .zim filename
         val firstSegment = decodedPath.substringBefore('/')
-        val matchedArchive = archives.firstOrNull {
-            File(it.filename).name.equals(firstSegment, ignoreCase = true)
-        }
+        val matchedFile = files.firstOrNull { it.name.equals(firstSegment, ignoreCase = true) }
 
         val internalPath: String
-        val searchList: List<Archive>
+        val searchFiles: List<File>
 
-        if (matchedArchive != null) {
-            lastOpenedArchive = matchedArchive
+        if (matchedFile != null) {
+            lastActiveZimPath = matchedFile.absolutePath
             internalPath = if (decodedPath.contains('/')) decodedPath.substringAfter('/') else ""
-            searchList = listOf(matchedArchive)
+            searchFiles = listOf(matchedFile)
         } else {
             internalPath = decodedPath
-            val recent = lastOpenedArchive
-            searchList = if (recent != null) {
-                (listOf(recent) + archives).distinctBy { it.filename }
+            val active = lastActiveZimPath?.let { path -> files.firstOrNull { it.absolutePath == path } }
+            searchFiles = if (active != null) {
+                listOf(active) + files.filter { it.absolutePath != active.absolutePath }
             } else {
-                archives
+                files
             }
         }
 
-        for (archive in searchList) {
+        for (file in searchFiles) {
             try {
+                val header = readZimHeader(file)
+                if (!header.isValid) continue
+
                 // 3. Handle archive main page request
-                if (
-                    internalPath.isBlank() ||
-                    internalPath.equals("__main__", ignoreCase = true) ||
-                    internalPath.equals("main", ignoreCase = true) ||
-                    internalPath.equals("index.html", ignoreCase = true)
-                ) {
-                    if (archive.hasMainEntry()) {
-                        var mainEntry = archive.mainEntry
-                        var hops = 0
-                        while (mainEntry.isRedirect && hops < 5) {
-                            mainEntry = mainEntry.redirectEntry
-                            hops++
+                val isMainRequest = internalPath.isBlank() ||
+                        internalPath.equals("__main__", ignoreCase = true) ||
+                        internalPath.equals("main", ignoreCase = true) ||
+                        internalPath.equals("index.html", ignoreCase = true)
+
+                if (isMainRequest) {
+                    // A. Native archive hasMainEntry / mainEntry
+                    if (isNativeLoaded) {
+                        val arc = getOrOpenArchive(file.absolutePath, context)
+                        if (arc != null) {
+                            try {
+                                if (arc.hasMainEntry()) {
+                                    var cur = arc.mainEntry
+                                    var hops = 0
+                                    while (cur.isRedirect && hops < 5) {
+                                        cur = cur.redirectEntry
+                                        hops++
+                                    }
+                                    val item = cur.getItem(false)
+                                    val bytes = item.data.data
+                                    if (bytes != null && bytes.isNotEmpty()) {
+                                        val mime = try { item.mimetype } catch (_: Throwable) { null } ?: guessMimeType(cur.path)
+                                        return ZimAssetResult(bytes, mime)
+                                    }
+                                }
+                            } catch (t: Throwable) {
+                                android.util.Log.w("ZimArchiveManager", "Native hasMainEntry() failed: ${t.message}")
+                            }
                         }
-                        val item = mainEntry.getItem(true)
-                        val mime = item.mimetype.ifBlank { "text/html" }
-                        return ZimAssetResult(item.data.data, mime)
-                    } else if (matchedArchive != null) {
-                        return generateArchiveFallbackIndexHtml(archive, File(archive.filename).name)
+                    }
+
+                    // B. Metadata mainPage lookup
+                    val metaMain = getMetadataString(file, "mainPage") ?: getMetadataString(file, "MainPage")
+                    if (!metaMain.isNullOrBlank()) {
+                        val dirent = findEntry(file, metaMain)
+                        if (dirent != null) {
+                            val bytes = readEntryData(file, dirent, context)
+                            if (bytes != null && bytes.isNotEmpty()) {
+                                val mimes = getMimeList(file, header)
+                                val mime = mimes.getOrNull(dirent.mimeId) ?: guessMimeType(dirent.url)
+                                return ZimAssetResult(bytes, mime)
+                            }
+                        }
+                    }
+
+                    // C. Kotlin main entry lookup
+                    val mainDirent = findEntry(file, "")
+                    if (mainDirent != null) {
+                        val bytes = readEntryData(file, mainDirent, context)
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            val mimes = getMimeList(file, header)
+                            val mime = mimes.getOrNull(mainDirent.mimeId) ?: guessMimeType(mainDirent.url)
+                            return ZimAssetResult(bytes, mime)
+                        }
+                    }
+
+                    if (matchedFile != null) {
+                        return generateArchiveFallbackIndexHtml(file, file.name)
                     }
                 }
 
                 // 4. Try candidate paths inside the archive
                 val cleanInternal = internalPath.trimStart('/')
                 val rawInternal = strippedRaw.let {
-                    if (matchedArchive != null && it.contains('/')) it.substringAfter('/') else it
+                    if (matchedFile != null && it.contains('/')) it.substringAfter('/') else it
                 }.trimStart('/')
 
-                val baseVariants = listOf(cleanInternal, rawInternal).filter { it.isNotBlank() }.distinct()
-                val candidatePaths = mutableListOf<String>()
-                for (v in baseVariants) {
-                    candidatePaths.add(v)
-                    candidatePaths.add("A/$v")
-                    candidatePaths.add("C/$v")
-                    candidatePaths.add("I/$v")
-                    candidatePaths.add("-/$v")
-                    candidatePaths.add("M/$v")
-                }
-
-                for (cand in candidatePaths.distinct()) {
-                    if (archive.hasEntryByPath(cand)) {
-                        var entry = archive.getEntryByPath(cand)
-                        var hops = 0
-                        while (entry.isRedirect && hops < 5) {
-                            entry = entry.redirectEntry
-                            hops++
+                val candidates = listOf(cleanInternal, rawInternal).filter { it.isNotBlank() }.distinct()
+                for (cand in candidates) {
+                    val dirent = findEntry(file, cand)
+                    if (dirent != null) {
+                        val bytes = readEntryData(file, dirent, context)
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            val mimes = getMimeList(file, header)
+                            val mime = mimes.getOrNull(dirent.mimeId) ?: guessMimeType(cand)
+                            return ZimAssetResult(bytes, mime)
                         }
-                        val item = entry.getItem(true)
-                        val mime = item.mimetype.ifBlank { guessMimeType(cand) }
-                        return ZimAssetResult(item.data.data, mime)
                     }
                 }
 
-                if (matchedArchive != null && internalPath.equals("__main__", ignoreCase = true)) {
-                    return generateArchiveFallbackIndexHtml(archive, File(archive.filename).name)
+                if (matchedFile != null && internalPath.equals("__main__", ignoreCase = true)) {
+                    return generateArchiveFallbackIndexHtml(file, file.name)
                 }
             } catch (t: Throwable) {
-                android.util.Log.e("ZimArchiveManager", "Error resolving '$rawPath' in ${archive.filename}:${t.message}", t)
-                if (matchedArchive != null && internalPath.equals("__main__", ignoreCase = true)) {
-                    return generateArchiveFallbackIndexHtml(archive, File(archive.filename).name)
+                android.util.Log.e("ZimArchiveManager", "Error resolving '$rawPath' in ${file.name}: ${t.message}", t)
+                if (matchedFile != null && internalPath.equals("__main__", ignoreCase = true)) {
+                    return generateArchiveFallbackIndexHtml(file, file.name)
                 }
             }
         }
         return null
     }
 
-    private fun guessMimeType(path: String): String {
+    fun guessMimeType(path: String): String {
         val lower = path.lowercase().substringBefore("?")
         return when {
             lower.endsWith(".css") -> "text/css"
@@ -416,11 +1144,11 @@ object ZimArchiveManager {
         }
     }
 
-    suspend fun getArchivesForCategories(
+    suspend fun getFilesForCategories(
         context: Context,
         categories: List<String>,
         bookDao: KiwixBookDao
-    ): List<Archive> = withContext(Dispatchers.IO) {
+    ): List<File> = withContext(Dispatchers.IO) {
         val foundFiles = findAllZimFiles(context)
         if (foundFiles.isEmpty()) return@withContext emptyList()
 
@@ -430,17 +1158,24 @@ object ZimArchiveManager {
             emptyMap()
         }
 
-        val filteredFiles = foundFiles.filter { file ->
+        foundFiles.filter { file ->
             val assignedCat = savedMap[file.name].orEmpty().trim()
             categories.isEmpty() ||
-            categories.any { it.equals("All", ignoreCase = true) } ||
-            (assignedCat.isNotBlank() && categories.any { it.equals(assignedCat, ignoreCase = true) }) ||
-            (assignedCat.isBlank() && categories.any { it.equals("General", ignoreCase = true) })
+                    categories.any { it.equals("All", ignoreCase = true) } ||
+                    (assignedCat.isNotBlank() && categories.any { it.equals(assignedCat, ignoreCase = true) }) ||
+                    (assignedCat.isBlank() && categories.any { it.equals("General", ignoreCase = true) })
         }.ifEmpty {
             foundFiles
         }
+    }
 
-        filteredFiles.mapNotNull { getOrOpenArchive(it.absolutePath) }
+    suspend fun getArchivesForCategories(
+        context: Context,
+        categories: List<String>,
+        bookDao: KiwixBookDao
+    ): List<Archive> = withContext(Dispatchers.IO) {
+        val filteredFiles = getFilesForCategories(context, categories, bookDao)
+        filteredFiles.mapNotNull { getOrOpenArchive(it.absolutePath, context) }
     }
 
     fun closeAll() {
@@ -451,5 +1186,6 @@ object ZimArchiveManager {
         }
         openedArchives.clear()
         lastOpenedArchive = null
+        mimeCache.clear()
     }
 }

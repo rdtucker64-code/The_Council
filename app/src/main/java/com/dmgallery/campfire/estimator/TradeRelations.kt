@@ -406,7 +406,9 @@ object TradeRelations {
         }
 
         // ── 5. PAINTING RELATIONS ────────────────────────────────────────────
-        if (parentPhase.equals(Phases.PAINT, ignoreCase = true) || descLower.contains("paint")) {
+        val isPaintExcludedOrNegated = Regex("""\bno\s+paint(?:ing)?\b""").containsMatchIn(descLower) ||
+            Phases.PAINT in answerEffects.excludePhases
+        if (!isPaintExcludedOrNegated && (parentPhase.equals(Phases.PAINT, ignoreCase = true) || descLower.contains("paint"))) {
             if (descLower.contains("wall") || descLower.contains("ceiling") || descLower.contains("interior") || descLower.contains("paint")) {
                 val sqft = if (parentUnit.equals("sqft", ignoreCase = true)) parentQty else 250.0
                 val tapeRolls = Math.max(1.0, Math.ceil(sqft / 150.0))
@@ -447,17 +449,21 @@ object TradeRelations {
                     confidence = 0.95,
                     source = LineSource.CALCULATOR
                 )
+                val ownsDropCloths = answerEffects.flags["owns_drop_cloths"] == true ||
+                    answerEffects.flags["contractor_owns_tools"] == true
                 out += CalcLine(
                     phase = Phases.PAINT,
                     trade = "painter",
-                    description = "Heavyweight 9 ft x 12 ft plastic drop cloths & surface protection",
+                    description = EstimatorDefaults.CANONICAL_DROP_CLOTH_NAME,
                     qty = 1.0,
                     unit = "lot",
-                    materialUnitCost = 9.50,
+                    materialUnitCost = EstimatorDefaults.CANONICAL_DROP_CLOTH_PRICE,
                     laborUnitCost = 0.0,
                     wastePct = 0.0,
                     confidence = 0.95,
-                    source = LineSource.CALCULATOR
+                    source = LineSource.CALCULATOR,
+                    owned = ownsDropCloths,
+                    excludeFromTotal = ownsDropCloths
                 )
             }
 
@@ -500,13 +506,56 @@ object TradeRelations {
             descLower.contains("masking tape") ||
             (descLower.contains("paint") && !descLower.contains("nail") && !descLower.contains("install"))
 
-        val isTrimOrCarpentry = parentPhase.equals(Phases.FINISH_CARPENTRY, ignoreCase = true) ||
-            parentPhase.contains("trim") ||
+        val isLandscapingTrim = listOf("bush", "shrub", "hedge", "tree", "branch", "lawn", "grass", "weed", "yard", "garden", "landscap", "foliage", "prune", "clipping")
+            .any { descLower.contains(it) || parentPhase.lowercase().contains(it) }
+
+        val isExteriorOrSiding = parentPhase.equals(Phases.SIDING, ignoreCase = true) ||
+            parentPhase.lowercase().contains("siding") ||
+            parentPhase.lowercase().contains("exterior") ||
+            parentPhase.equals(Phases.ROOFING, ignoreCase = true) ||
+            parentPhase.lowercase().contains("roof") ||
+            listOf(
+                "siding", "j-channel", "j channel", "corner trim", "corner post",
+                "starter strip", "fascia", "soffit", "drip edge", "exterior",
+                "clapboard", "hardie", "vinyl", "fiber cement", "housewrap", "tyvek", "flashing"
+            ).any { descLower.contains(it) }
+
+        // Require a real finish-carpentry/trim signal beyond bare "trim" alone
+        val hasTrimInstallOrFinishSignal = descLower.contains("baseboard") ||
+            descLower.contains("molding") ||
+            descLower.contains("moulding") ||
+            descLower.contains("casing") ||
+            descLower.contains("crown") ||
+            descLower.contains("wainscot") ||
+            (Regex("""\btrim\b""").containsMatchIn(descLower) && !descLower.contains("trimming") &&
+                listOf("install", "reinstall", "fasten", "nail", "miter", "replace", "wood", "mdf", "sand", "paint", "stain", "caulk", "finish")
+                    .any { descLower.contains(it) })
+
+        val isTrimOrCarpentry = !isLandscapingTrim && !isExteriorOrSiding && (
+            parentPhase.equals(Phases.FINISH_CARPENTRY, ignoreCase = true) ||
             parentPhase.contains("finish_carpentry") ||
-            (!isPaintPhaseOrAction && (descLower.contains("baseboard") || descLower.contains("trim") || descLower.contains("molding") || descLower.contains("casing")))
+            (!isPaintPhaseOrAction && hasTrimInstallOrFinishSignal)
+        )
 
         if (isTrimOrCarpentry && !isPaintPhaseOrAction) {
             val lf = if (parentUnit.equals("lf", ignoreCase = true)) parentQty else 80.0
+            val isNoPaint = Regex("""\bno\s+paint(?:ing)?\b""").containsMatchIn(descLower) ||
+                Phases.PAINT in answerEffects.excludePhases
+            val isPrePrimedOrPrefinished = descLower.contains("primed") ||
+                descLower.contains("pre-primed") ||
+                descLower.contains("prefinished") ||
+                descLower.contains("pre-finished")
+            val needsSandingOrWoodFiller = !isNoPaint && (
+                descLower.contains("sand") ||
+                descLower.contains("unfinished") ||
+                descLower.contains("raw wood") ||
+                descLower.contains("stain") ||
+                descLower.contains("repaint") ||
+                descLower.contains("putty") ||
+                descLower.contains("fill nail") ||
+                (!isPrePrimedOrPrefinished && (descLower.contains("paint") || descLower.contains("finish coat")))
+            )
+            val needsCaulk = !isNoPaint || descLower.contains("caulk")
 
             val nailBoxes = Math.max(1.0, Math.ceil(lf / 150.0))
             out += CalcLine(
@@ -522,47 +571,51 @@ object TradeRelations {
                 source = LineSource.CALCULATOR
             )
 
-            val caulkTubes = Math.max(1.0, Math.ceil(lf / 50.0))
-            out += CalcLine(
-                phase = Phases.FINISH_CARPENTRY,
-                trade = "carpenter",
-                description = "Premium acrylic latex painter's caulk with silicone (10.1 oz tube)",
-                qty = caulkTubes,
-                unit = "ea",
-                materialUnitCost = 3.85,
-                laborUnitCost = 0.0,
-                wastePct = 0.0,
-                confidence = 0.95,
-                source = LineSource.CALCULATOR
-            )
+            if (needsCaulk) {
+                val caulkTubes = Math.max(1.0, Math.ceil(lf / 50.0))
+                out += CalcLine(
+                    phase = Phases.FINISH_CARPENTRY,
+                    trade = "carpenter",
+                    description = "Premium acrylic latex painter's caulk with silicone (10.1 oz tube)",
+                    qty = caulkTubes,
+                    unit = "ea",
+                    materialUnitCost = 3.85,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
 
-            out += CalcLine(
-                phase = Phases.FINISH_CARPENTRY,
-                trade = "carpenter",
-                description = "Interior water-based wood filler & spackling putty (8 oz tub)",
-                qty = 1.0,
-                unit = "ea",
-                materialUnitCost = 6.25,
-                laborUnitCost = 0.0,
-                wastePct = 0.0,
-                confidence = 0.95,
-                source = LineSource.CALCULATOR
-            )
+            if (needsSandingOrWoodFiller) {
+                out += CalcLine(
+                    phase = Phases.FINISH_CARPENTRY,
+                    trade = "carpenter",
+                    description = "Interior water-based wood filler & spackling putty (8 oz tub)",
+                    qty = 1.0,
+                    unit = "ea",
+                    materialUnitCost = 6.25,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
 
-            out += CalcLine(
-                phase = Phases.FINISH_CARPENTRY,
-                trade = "carpenter",
-                description = "Dual-grit sanding block and fine abrasive sheets",
-                qty = 1.0,
-                unit = "pack",
-                materialUnitCost = 4.50,
-                laborUnitCost = 0.0,
-                wastePct = 0.0,
-                confidence = 0.95,
-                source = LineSource.CALCULATOR
-            )
+                out += CalcLine(
+                    phase = Phases.FINISH_CARPENTRY,
+                    trade = "carpenter",
+                    description = "Dual-grit sanding block and fine abrasive sheets",
+                    qty = 1.0,
+                    unit = "pack",
+                    materialUnitCost = 4.50,
+                    laborUnitCost = 0.0,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR
+                )
+            }
 
-            if (descLower.contains("paint") || descLower.contains("stain") || descLower.contains("finish") || descLower.contains("repainting")) {
+            if (!isNoPaint && (descLower.contains("paint") || descLower.contains("stain") || descLower.contains("finish coat") || descLower.contains("repainting"))) {
                 val paintCans = Math.max(1.0, Math.ceil(lf / 120.0))
                 out += CalcLine(
                     phase = Phases.FINISH_CARPENTRY,
@@ -579,8 +632,32 @@ object TradeRelations {
             }
         }
 
+        // ── 7. EXTERIOR SIDING FASTENERS ─────────────────────────────────────
+        if ((parentPhase.equals(Phases.SIDING, ignoreCase = true) || parentPhase.lowercase().contains("siding")) &&
+            (descLower.contains("siding panel") || (descLower.contains("siding") && !descLower.contains("fastener") && !descLower.contains("nail") && !descLower.contains("housewrap") && !descLower.contains("trim")))
+        ) {
+            val squares = when {
+                parentUnit.equals("sq", ignoreCase = true) || parentUnit.equals("square", ignoreCase = true) -> parentQty.coerceAtLeast(1.0)
+                parentUnit.equals("sqft", ignoreCase = true) -> Math.ceil(parentQty / 100.0).coerceAtLeast(1.0)
+                else -> 1.0
+            }
+            val fastenerBoxes = Math.max(1.0, Math.ceil(squares / 5.0))
+            out += CalcLine(
+                phase = Phases.SIDING,
+                trade = "carpenter",
+                description = "Galvanized Siding Fasteners / Nails (box)",
+                qty = fastenerBoxes,
+                unit = "box",
+                materialUnitCost = 65.00,
+                laborUnitCost = 0.0,
+                wastePct = 0.0,
+                confidence = 0.90,
+                source = LineSource.CALCULATOR
+            )
+        }
+
         // ── 6. FLOORING RELATIONS ────────────────────────────────────────────
-        if (parentPhase.equals(Phases.FLOORING, ignoreCase = true) || descLower.contains("floor") || descLower.contains("lvp") || descLower.contains("vinyl plank")) {
+        if (Phases.isFinishFlooring(parentPhase, parentDesc)) {
             val isSalvagedOrReused = descLower.contains("salvage") || descLower.contains("reinstall") || descLower.contains("reuse") || descLower.contains("keep") || descLower.contains("existing") || descLower.contains("repurpose") || descLower.contains("reinstalled")
             val noUnderlayment = answerEffects.flags["no_underlayment"] == true || answerEffects.raw["q_underlayment"] == "und_no"
             val noTransitions = answerEffects.flags["no_transitions"] == true || answerEffects.raw["q_transitions"] == "trans_no"
@@ -596,7 +673,7 @@ object TradeRelations {
                         unit = "roll",
                         materialUnitCost = 35.00,
                         laborUnitCost = 0.0,
-                        wastePct = 0.05,
+                        wastePct = 0.0,
                         confidence = 0.95,
                         source = LineSource.CALCULATOR
                     )

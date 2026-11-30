@@ -21,7 +21,24 @@ data class QuestJournalItem(
     val giverName: String = "",
     val targetPlaceName: String = "",
     val rewardSummary: String = "",
-    val deadlineSummary: String = ""
+    val deadlineSummary: String = "",
+    val rawQuestId: String = "",
+    val isPinned: Boolean = false,
+    val currentBeatType: String = "",
+    val entryOrComplicationBadge: String = "",
+    val activeCrawlTitle: String? = null,
+    val activeCrawlObjective: String? = null,
+    val worldOutcomeSummary: String? = null,
+    val briefing: OneShotBriefing? = null,
+    val evidenceCount: Int = 0,
+    val evidenceTargetCount: Int = 0,
+    val liveRuleSummary: String = ""
+)
+
+data class WorldChangeAndRumorItem(
+    val title: String,
+    val detail: String,
+    val kind: String // "RUMOR" or "WORLD_CHANGE"
 )
 
 data class NpcLink(
@@ -40,14 +57,16 @@ data class NpcJournalItem(
     val lastSeenLocation: String,
     val links: List<NpcLink>,
     val personality: String = "",
-    val motivation: String = ""
+    val motivation: String = "",
+    val learnedNotes: List<String> = emptyList()
 )
 
 data class PlaceJournalItem(
     val id: String,
     val name: String,
     val description: String,
-    val peopleLastSeen: List<String>
+    val peopleLastSeen: List<String>,
+    val lockedReason: String = ""
 )
 
 object DndJournal {

@@ -150,6 +150,7 @@ data class CombatRoundResult(
     val combatEnded: Boolean,
     val victory: Boolean,
     val defeat: Boolean,
+    val fled: Boolean = false,
     val dmCombatMessage: String,
     val logSummary: String,
     val lootReward: LootReward? = null
@@ -273,11 +274,20 @@ object CombatEngine {
 
         val tpl = EnemyTemplates.find(defaultName)
         val defaultStats = AttackDetector.defaultEnemyStats(defaultName, level)
-        val hp = hpMatch?.groupValues?.get(1)?.toIntOrNull() ?: defaultStats.first
-        val ac = acMatch?.groupValues?.get(1)?.toIntOrNull() ?: defaultStats.second
+        val extraLevels = (level - 1).coerceAtLeast(0)
+        val roleHpStep = when (tpl.role) {
+            "elite" -> 8
+            "brute", "tough" -> 6
+            else -> 4
+        }
+        val scaledDefaultHp = if (extraLevels > 0) defaultStats.first + extraLevels * roleHpStep else defaultStats.first
+        val scaledDefaultAc = if (extraLevels > 0) (defaultStats.second + extraLevels / 3).coerceAtMost(19) else defaultStats.second
+        val hp = hpMatch?.groupValues?.get(1)?.toIntOrNull() ?: scaledDefaultHp
+        val ac = acMatch?.groupValues?.get(1)?.toIntOrNull() ?: scaledDefaultAc
 
         val parsedWeaponName = atkMatch?.groupValues?.get(1)?.trim()?.takeIf { it.isNotBlank() }
-        val atkBonus = atkMatch?.groupValues?.get(2)?.toIntOrNull() ?: tpl.attackBonus
+        val levelBonusDelta = extraLevels / 2
+        val atkBonus = atkMatch?.groupValues?.get(2)?.toIntOrNull() ?: (tpl.attackBonus + levelBonusDelta)
         val dmgExpr = atkMatch?.groupValues?.get(3)?.trim()?.ifBlank { null } ?: tpl.damageExpr
 
         val ppMatch = Regex("(?:PP|Passive\\s*Perception)\\s*(\\d+)", RegexOption.IGNORE_CASE).find(statsText)
@@ -618,7 +628,8 @@ object CombatEngine {
         npcStatsMap: Map<String, EnemyStats> = emptyMap(),
         namedNpcList: List<String> = emptyList(),
         sceneLocation: String = "Battlefield",
-        sceneDescription: String = ""
+        sceneDescription: String = "",
+        playerLevel: Int = 1
     ): CombatState {
         val existingEnemies = currentState.enemies.toMutableList()
         val isAlreadyActive = currentState.active
@@ -650,7 +661,7 @@ object CombatEngine {
             val allowedCount = if (isNamedCharacter) 1 else requestedCount
 
             val stats = npcStatsMap[cleanBaseName]
-                ?: parseNpcStats("", baseName)
+                ?: parseNpcStats("", baseName, playerLevel)
 
             for (i in 1..allowedCount) {
                 val label = if (allowedCount > 1) "$baseName $i" else baseName

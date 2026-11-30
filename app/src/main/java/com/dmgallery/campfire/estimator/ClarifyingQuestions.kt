@@ -179,9 +179,9 @@ object QuestionEngine {
                 help = "A pulled permit adds a fee and inspection time.",
                 emoji = "📜",
                 options = listOf(
-                    QuestionOption("permit_yes", "Yes, permit required", isRecommended = true),
-                    QuestionOption("permit_no", "No permit needed", implies = listOf("flag:permit=off")),
-                    QuestionOption("permit_unknown", "Not sure — include an allowance")
+                    QuestionOption("permit_yes", "Yes, permit required", isRecommended = true, implies = listOf("flag:permit=on")),
+                    QuestionOption("permit_no", "No permit needed", implies = listOf("flag:permit=off", "flag:permit_off=on")),
+                    QuestionOption("permit_unknown", "Not sure — decide later (no fee added yet)", implies = listOf("flag:permit_unknown=on"))
                 ),
                 important = true,
                 slot = "admin.permit"
@@ -298,9 +298,9 @@ object QuestionEngine {
                 help = "A pulled permit adds a fee and inspection time.",
                 emoji = "📜",
                 options = listOf(
-                    QuestionOption("permit_yes", "Yes, permit required", isRecommended = true),
-                    QuestionOption("permit_no", "No permit needed", implies = listOf("flag:permit=off")),
-                    QuestionOption("permit_unknown", "Not sure — include an allowance")
+                    QuestionOption("permit_yes", "Yes, permit required", isRecommended = true, implies = listOf("flag:permit=on")),
+                    QuestionOption("permit_no", "No permit needed", implies = listOf("flag:permit=off", "flag:permit_off=on")),
+                    QuestionOption("permit_unknown", "Not sure — decide later (no fee added yet)", implies = listOf("flag:permit_unknown=on"))
                 ),
                 important = true,
                 slot = "admin.permit"
@@ -889,10 +889,6 @@ object QuestionEngine {
                     Regex("""\d+(?:\.\d+)?""").find(a.value)?.value?.toDoubleOrNull()
                 }
                 if (n != null && n > 0.0) takeoff[q.targetKey] = n
-            } else {
-                opt?.numeric?.let { n ->
-                    if (q.id == "q_contingency") flags["contingency"] = false
-                }
             }
 
             opt?.implies?.forEach { token ->
@@ -914,14 +910,54 @@ object QuestionEngine {
             if (opt != null && q.important && q.showIf == null) {
                 notes += "${q.prompt} → ${opt.label}"
             }
-            // Contingency captured as a rate.
-            if (q.id == "q_contingency") {
-                opt?.numeric?.let { flags["contingency_pct_${(it * 100).toInt()}"] = true }
+            // Contingency captured as a canonical rate in takeoff[CONTINGENCY_PCT].
+            if (q.id == "q_contingency" || q.targetKey == TakeoffKeys.CONTINGENCY_PCT) {
+                val pct = opt?.numeric ?: a.custom?.let { txt ->
+                    Regex("""(\d+(?:\.\d+)?)\s*%?""").find(txt)?.groupValues?.get(1)?.toDoubleOrNull()?.let { v ->
+                        if (v > 1.0) v / 100.0 else v
+                    }
+                }
+                if (pct != null && pct > 0.0) {
+                    takeoff[TakeoffKeys.CONTINGENCY_PCT] = pct
+                    flags["contingency_pct_${(pct * 100).toInt()}"] = true
+                }
             }
 
-            if (q.id == "q_duration") {
-                val d = opt?.numeric ?: Regex("""\d+""").find(a.value)?.value?.toDoubleOrNull()
-                if (d != null) takeoff[TakeoffKeys.DURATION_DAYS] = d
+            // Permit handling (unsure/unknown must NEVER set flags["permit"] = true)
+            if (q.id == "q_permit" || q.prompt.contains("permit", ignoreCase = true)) {
+                val ans = (a.custom ?: opt?.label ?: a.value).lowercase()
+                when {
+                    a.value == "permit_unknown" || ans.contains("not sure") || ans.contains("unsure") || ans.contains("unknown") || ans.contains("decide later") -> {
+                        flags["permit_unknown"] = true
+                        flags.remove("permit")
+                    }
+                    a.value == "permit_no" || ans.startsWith("no") || ans.contains("no permit") -> {
+                        flags["permit"] = false
+                        flags["permit_off"] = true
+                    }
+                    a.value == "permit_yes" || ans.startsWith("yes") || ans.contains("required") -> {
+                        flags["permit"] = true
+                    }
+                }
+            }
+
+            // Duration handling regardless of question id (no silent 2.0 fallback on unparseable answers)
+            val isDurationQ = q.id == "q_duration" ||
+                q.targetKey == TakeoffKeys.DURATION_DAYS ||
+                q.id.contains("duration", ignoreCase = true) ||
+                q.prompt.contains("how many days", ignoreCase = true) ||
+                q.prompt.contains("how long", ignoreCase = true)
+            if (isDurationQ) {
+                val parsedDays = opt?.numeric
+                    ?: a.custom?.let { txt ->
+                        ScopeGenerator.findExplicitDuration(txt)
+                            ?: Regex("""(\d+(?:\.\d+)?)""").find(txt)?.groupValues?.get(1)?.toDoubleOrNull()
+                    }
+                    ?: ScopeGenerator.findExplicitDuration(a.value)
+                    ?: Regex("""(\d+(?:\.\d+)?)""").find(a.value)?.groupValues?.get(1)?.toDoubleOrNull()
+                if (parsedDays != null && parsedDays > 0.0) {
+                    takeoff[TakeoffKeys.DURATION_DAYS] = parsedDays
+                }
             }
 
             if (q.id == "q_scope_include") {
@@ -936,14 +972,6 @@ object QuestionEngine {
                 if (a.value == "tool_rent" || a.custom?.contains("rent", ignoreCase = true) == true) {
                     flags["equipment_rental"] = true
                 }
-            }
-
-            if (q.id == "q_duration") {
-                val customDays = a.custom?.let { txt ->
-                    Regex("""(\d+(?:\.\d+)?)""").find(txt)?.groupValues?.get(1)?.toDoubleOrNull()
-                }
-                val days = opt?.numeric ?: customDays ?: 2.0
-                takeoff[TakeoffKeys.DURATION_DAYS] = days
             }
 
             if (q.id == "q_dimensions") {
@@ -1050,12 +1078,35 @@ object QuestionEngine {
                 }
             }
 
+            val isGenericSupplierQ = q.id == "q_material_supplier" ||
+                q.id.contains("supplier", ignoreCase = true) ||
+                q.prompt.contains("who supplies", ignoreCase = true)
+            if (isGenericSupplierQ && q.id != "q_fixtures_supply" && q.id != "q_shower_type") {
+                val ans = (a.custom ?: opt?.label ?: a.value).lowercase()
+                when {
+                    a.value == "mat_mixed" || ans.contains("mixed") -> {
+                        flags["mixed_material_supply"] = true
+                        flags["client_supplies_materials"] = false
+                    }
+                    a.value == "mat_client" || ans.contains("client") || ans.contains("customer") || ans.contains("homeowner") || ans.contains("owner") -> {
+                        flags["client_supplies_materials"] = true
+                        flags["mixed_material_supply"] = false
+                    }
+                    a.value == "mat_contractor" || ans.contains("contractor") -> {
+                        flags["contractor_supplies_materials"] = true
+                        flags["client_supplies_materials"] = false
+                        flags["mixed_material_supply"] = false
+                    }
+                }
+            }
+
             if (q.id == "q_fixtures_supply" || q.id == "q_shower_type") {
-                val ans = (a.custom ?: a.value).lowercase()
-                if (ans.contains("customer") || ans.contains("homeowner") || ans.contains("owner") ||
+                val ans = (a.custom ?: opt?.label ?: a.value).lowercase()
+                if (ans.contains("customer") || ans.contains("homeowner") || ans.contains("client") || ans.contains("owner") ||
                     a.value == "fix_customer_supplied" || a.value == "fix_customer" || a.value == "fix_install") {
                     flags["customer_supplied_fixtures"] = true
                     flags["homeowner_supplies_shower"] = true
+                    flags["client_supplies_fixtures"] = true
                 } else {
                     flags["contractor_supplies_shower"] = true
                 }
@@ -1096,9 +1147,9 @@ object QuestionEngine {
                 }
             }
 
-            if (q.id == "q_paint_after_drywall" || q.id == "q_paint" || q.id == "q_paint_trim") {
-                val ans = (a.custom ?: a.value).lowercase()
-                if (ans.contains("no") || a.value == "paint_no" || a.value == "paint_customer" || a.value == "trim_paint_no") {
+            if (q.id == "q_paint_after_drywall" || q.id == "q_paint" || q.id == "q_paint_trim" || q.id == "q_paint_included") {
+                val ans = (a.custom ?: opt?.label ?: a.value).lowercase()
+                if (ans.startsWith("no") || ans.contains("no paint") || ans.contains("excluded") || a.value == "paint_no" || a.value == "paint_customer" || a.value == "trim_paint_no") {
                     exclude += Phases.PAINT
                 } else {
                     force += Phases.PAINT
@@ -1113,6 +1164,13 @@ object QuestionEngine {
                     force += Phases.SITEPREP
                     flags["floor_protection"] = true
                 }
+            }
+        }
+
+        // Propagate per-item JobSpec suppliers into canonical trade flags
+        currentSpec?.items?.forEach { item ->
+            if (item.supplier == Supplier.CLIENT && item.trade.isNotBlank()) {
+                flags["client_supplies_${item.trade.lowercase()}"] = true
             }
         }
 

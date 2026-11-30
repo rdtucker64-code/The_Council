@@ -167,76 +167,12 @@ class CampfireLiteRtCleaner(private val context: Context) : LiteRtCleaner {
         const val DEFAULT_LLM_FILE = "gemma-4-E2B-it.litertlm"
     }
 
-    private var engine: Engine? = null
-
-    private fun resolveLlmFile(): File? {
-        val baseDirs = listOfNotNull(
-            context.getExternalFilesDir(null),
-            context.filesDir
-        )
-        val candidateNames = listOf(
-            DEFAULT_LLM_FILE,
-            "Qwen3-0.6B-Instruct.litertlm",
-            "gemma-4-E4B-it.litertlm"
-        )
-        for (baseDir in baseDirs) {
-            // Check models/llm/
-            val llmDir = File(baseDir, "models/llm")
-            if (llmDir.exists()) {
-                for (name in candidateNames) {
-                    val f = File(llmDir, name)
-                    if (f.exists() && f.length() > 0L) return f
-                }
-                val anyLlm = llmDir.listFiles { f -> f.isFile && f.name.endsWith(".litertlm") }?.firstOrNull()
-                if (anyLlm != null) return anyLlm
-            }
-            // Check root filesDir
-            for (name in candidateNames) {
-                val f = File(baseDir, name)
-                if (f.exists() && f.length() > 0L) return f
-            }
-        }
-        return null
-    }
-
-    private fun getOrCreateEngine(): Engine? {
-        if (engine != null) return engine
-        val modelFile = resolveLlmFile() ?: return null
-
-        var gpuEng: Engine? = null
-        try {
-            gpuEng = Engine(
-                EngineConfig(
-                    modelPath = modelFile.absolutePath,
-                    backend = Backend.GPU(),
-                    maxNumTokens = 2048,
-                    cacheDir = context.cacheDir.path
-                )
-            )
-            gpuEng.initialize()
-            engine = gpuEng
-            return gpuEng
+    private suspend fun getOrCreateEngine(): Engine? {
+        return try {
+            com.dmgallery.campfire.LlmEngineManager.ensureEngine(context)
         } catch (t: Throwable) {
-            try { gpuEng?.close() } catch (_: Throwable) {}
-            Log.w(TAG, "GPU Engine init failed, attempting CPU fallback: ${t.message}")
-            var cpuEng: Engine? = null
-            try {
-                cpuEng = Engine(
-                    EngineConfig(
-                        modelPath = modelFile.absolutePath,
-                        backend = Backend.CPU(),
-                        maxNumTokens = 2048,
-                        cacheDir = context.cacheDir.path
-                    )
-                )
-                cpuEng.initialize()
-                engine = cpuEng
-                return cpuEng
-            } catch (cpuEx: Throwable) {
-                try { cpuEng?.close() } catch (_: Throwable) {}
-                Log.e(TAG, "Could not initialize LiteRT Engine for cleaner: ${cpuEx.message}")
-                return null
-            }
+            Log.e(TAG, "Could not obtain shared LiteRT Engine: ${t.message}")
+            null
         }
     }
 
@@ -293,9 +229,6 @@ class CampfireLiteRtCleaner(private val context: Context) : LiteRtCleaner {
     }
 
     fun close() {
-        try {
-            engine?.close()
-        } catch (_: Exception) {}
-        engine = null
+        // Shared engine managed by LlmEngineManager - do not close here
     }
 }

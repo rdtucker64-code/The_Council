@@ -99,12 +99,14 @@ class ScopeGeneratorTest {
 
         val sitePrep = parsed.phases[0]
         assertEquals(Phases.SITEPREP, sitePrep.id)
-        assertTrue(sitePrep.items.size >= 4)
+        assertTrue(sitePrep.items.isNotEmpty())
+        assertEquals(2, sitePrep.items.size)
         assertEquals("Lay floor protection runners", sitePrep.items[0].description)
 
         val plumbing = parsed.phases[1]
         assertEquals(Phases.PLUMBING, plumbing.id)
-        assertTrue(plumbing.items.size >= 4)
+        assertTrue(plumbing.items.isNotEmpty())
+        assertEquals(2, plumbing.items.size)
         assertEquals("Relocate shower drain rough-in 18 inches", plumbing.items[0].description)
         assertEquals("center on new pan", plumbing.items[0].notes)
     }
@@ -272,5 +274,150 @@ class ScopeGeneratorTest {
             Regex("""\bstall\b""", RegexOption.IGNORE_CASE).containsMatchIn(it.prompt)
         }
         assertTrue("Roof brief must NOT produce shower gap questions: found $showerGaps", showerGaps.isEmpty())
+    }
+
+    @Test
+    fun testFirstFloorWallsDoesNotTriggerFlooringMaterialsOrFormulas() {
+        assertFalse(Phases.isFinishFlooring(Phases.FRAMING, "Frame first floor exterior walls"))
+        assertFalse(Phases.isFinishFlooring("", "Framing and sheathing first floor walls"))
+        assertTrue(Phases.isFinishFlooring(Phases.FLOORING, "Install plank"))
+        assertTrue(Phases.isFinishFlooring("", "400sqft lvp click lock floor"))
+
+        val incidentals = TradeRelations.findIncidentalItems(
+            parentDesc = "Frame first floor exterior walls",
+            parentPhase = Phases.FRAMING,
+            parentQty = 400.0,
+            parentUnit = "sqft"
+        )
+        assertFalse(
+            "Framing first floor walls must NOT add flooring underlayment or transitions",
+            incidentals.any {
+                it.phase == Phases.FLOORING ||
+                    it.description.contains("underlayment", ignoreCase = true) ||
+                    it.description.contains("transition", ignoreCase = true)
+            }
+        )
+
+        val formulaLines = TradeFormulas.matchAndCompute(
+            description = "Frame 400 sq ft first floor exterior walls",
+            phase = Phases.FRAMING,
+            itemQty = 400.0,
+            itemUnit = "sqft"
+        )
+        assertFalse(
+            "Framing first floor walls must NOT trigger flooring formula",
+            formulaLines?.any { it.phase == Phases.FLOORING || it.description.contains("Flooring", ignoreCase = true) } == true
+        )
+
+        val mat = ScopeCostCalculator.resolveMaterialRequirement(
+            item = ScopeTaskItem(
+                phaseId = Phases.FRAMING,
+                description = "Frame first floor exterior walls",
+                trade = "framing",
+                qty = 400.0,
+                unit = "sqft"
+            ),
+            phaseId = Phases.FRAMING
+        )
+        assertFalse(
+            "Framing first floor walls must NOT resolve to LVP flooring cartons",
+            mat.name.contains("Vinyl Plank", ignoreCase = true) || mat.name.contains("LVP", ignoreCase = true)
+        )
+    }
+
+    @Test
+    fun testFramingAndSheathingNewConstructionHasNoHardcodedFlooringOrUnderlaymentQuestions() = runBlocking {
+        val brief = "framing and sheathing first floor and second floor walls on a new construction build"
+        val workflow = ScopeGenerator.generate(
+            projectId = "p_frame_new",
+            projectName = "New Construction Wall Framing",
+            brief = brief
+        )
+
+        assertNotNull(workflow)
+        assertTrue("Deterministic fallback must not inject hardcoded gap questions", workflow.gaps.isEmpty())
+        assertFalse(
+            "Framing & sheathing brief must NOT trigger a flooring phase",
+            workflow.phases.any { it.id == Phases.FLOORING }
+        )
+    }
+
+    @Test
+    fun testModelScopeUsesOnlyDynamicClarifyingQuestionsWithNoHardcodedInjections() = runBlocking {
+        val brief = "framing and sheathing walls on a new construction build"
+        val fakeSession = object : LlmSession {
+            override suspend fun generate(
+                system: String,
+                user: String,
+                maxTokens: Int,
+                temperature: Double,
+                imagePath: String?,
+                thinking: Boolean
+            ): String = """
+                PHASE: framing | Wall Framing & Sheathing
+                - Snap layout lines and frame exterior and interior stud walls [Trade: framing] [Qty: 180] [Unit: lf]
+                - Install structural wall sheathing and nail per schedule [Trade: framing] [Qty: 1440] [Unit: sqft]
+
+                CLARIFY: q_wall_lf | What is the total linear footage of walls to frame? | Determines stud, plate, and sheathing quantities | 120 lf, 180 lf, 250 lf | measurement
+                CLARIFY: q_sheathing_type | Which wall sheathing thickness is specified? | Structural sheathing thickness affects material cost | 7/16 in. OSB, 1/2 in. OSB, 1/2 in. CDX Plywood | choice
+            """.trimIndent()
+        }
+
+        val workflow = ScopeGenerator.generate(
+            projectId = "p_frame_model",
+            projectName = "New Construction Framing",
+            brief = brief,
+            session = fakeSession
+        )
+
+        assertNotNull(workflow)
+        val gapIds = workflow.gaps.map { it.id }
+        assertTrue(gapIds.contains("q_wall_lf"))
+        assertTrue(gapIds.contains("q_sheathing_type"))
+        // Deterministic clarifier adds missing duration & permit for structural framing, never irrelevant flooring/underlayment
+        assertTrue(gapIds.contains("q_duration"))
+        assertTrue(gapIds.contains("q_permit"))
+        assertFalse(gapIds.contains("q_floor_sqft"))
+        assertFalse(gapIds.contains("q_underlayment"))
+    }
+
+    @Test
+    fun testRequireLlmThrowsWhenSessionIsNull() = runBlocking {
+        var threw = false
+        try {
+            ScopeGenerator.generate(
+                projectId = "p_no_llm",
+                projectName = "No LLM Job",
+                brief = "framing and sheathing walls on a new construction build",
+                session = null,
+                allowDeterministicFallback = false
+            )
+        } catch (e: IllegalStateException) {
+            threw = true
+        }
+        assertTrue("Expected IllegalStateException when allowDeterministicFallback is false and session is null", threw)
+    }
+
+    @Test
+    fun testParseModelOutputToleratesMarkdownDecoratedHeaders() {
+        val raw = """
+            ### **PHASE: framing | Exterior Wall Framing**
+            - Frame 2x6 exterior stud walls 16 in. OC [Trade: framing] [Qty: 180] [Unit: lf]
+
+            **CLARIFY: q_wall_height | What is the wall height? | Affects stud length and sheathing sheets | 8 ft, 9 ft, 10 ft | choice**
+        """.trimIndent()
+
+        val parsed = ScopeGenerator.parseModelOutput(
+            projectId = "p_md",
+            projectName = "Markdown Test",
+            brief = "framing exterior walls",
+            raw = raw
+        )
+
+        assertNotNull(parsed)
+        assertEquals(1, parsed!!.phases.size)
+        assertEquals("framing", parsed.phases[0].id)
+        assertEquals(1, parsed.gaps.size)
+        assertEquals("q_wall_height", parsed.gaps[0].id)
     }
 }

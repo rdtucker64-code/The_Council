@@ -1,2 +1,4 @@
 -keep class org.kiwix.libzim.** { *; }
 -keep class org.kiwix.kiwixlib.** { *; }
+-keep class org.kiwix.libkiwix.** { *; }
+-keep class com.getkeepsafe.relinker.** { *; }

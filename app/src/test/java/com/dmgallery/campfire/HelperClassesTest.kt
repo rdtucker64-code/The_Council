@@ -63,61 +63,6 @@ class HelperClassesTest {
     }
 
     @Test
-    fun testAppOptionGeneratorGatingAndRepetition() {
-        val exits = listOf("P2" to "Library", "P3" to "Garden")
-        val npcs = listOf("N2" to "Butler Vance")
-
-        // Case A: No POIs and no eligible clues -> NO search roll should be offered
-        val optionsNoSearch = AppOptionGenerator.generateOptions(
-            currentLocationExits = exits,
-            unexaminedPois = emptyList(),
-            presentNpcs = npcs,
-            currentQuestStepGoal = "Find the missing key",
-            hasEligibleClueHere = false
-        )
-
-        assertEquals(3, optionsNoSearch.size)
-        assertFalse(
-            "Option list must NOT contain search roll when no POI or eligible clue exists",
-            optionsNoSearch.any { it.action is AppOptionAction.Examine || (it.action is AppOptionAction.SkillCheck && (it.action as AppOptionAction.SkillCheck).intent == "search_area") }
-        )
-
-        // Case B: Has eligible clue -> Search option IS offered
-        val optionsWithClue = AppOptionGenerator.generateOptions(
-            currentLocationExits = exits,
-            unexaminedPois = listOf("Desk Drawer"),
-            presentNpcs = npcs,
-            currentQuestStepGoal = "Find the missing key",
-            hasEligibleClueHere = true
-        )
-
-        assertEquals(3, optionsWithClue.size)
-        assertTrue(
-            "Option list MUST offer search option when POI/clue exists",
-            optionsWithClue.any { it.action is AppOptionAction.Examine }
-        )
-
-        // Case C: Avoid repeating previous options
-        val prevOptions = optionsWithClue
-        val newOptions = AppOptionGenerator.generateOptions(
-            currentLocationExits = exits,
-            unexaminedPois = listOf("Desk Drawer"),
-            presentNpcs = npcs,
-            currentQuestStepGoal = "Find the missing key",
-            hasEligibleClueHere = true,
-            previousTurnOptions = prevOptions
-        )
-
-        assertEquals(3, newOptions.size)
-        for (newOpt in newOptions) {
-            assertFalse(
-                "New option text '${newOpt.text}' should not repeat previous turn option",
-                prevOptions.any { it.text.equals(newOpt.text, ignoreCase = true) }
-            )
-        }
-    }
-
-    @Test
     fun testActionClassifierRules() = runBlocking {
         val classifier = ActionClassifier()
         val exits = listOf("P2" to "Courtyard")

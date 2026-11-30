@@ -64,14 +64,8 @@ class AcceptanceTestSuiteTest {
             sceneGoal = "Find the missing ledger"
         )
 
-        val options = listOf(
-            StructuredAppOption("Examine the bookshelf.", "Investigation", Difficulty.MEDIUM, AppOptionAction.Examine("Bookshelf")),
-            StructuredAppOption("Talk to Lord Vance.", null, null, AppOptionAction.Talk("N1", "Lord Vance")),
-            StructuredAppOption("Leave to Hallway.", null, null, AppOptionAction.Move("P2", "Hallway"))
-        )
-
         val sysPrompt = PromptAssembler.buildNarratorSystemPrompt("serious", CampaignSkin.defaultFantasy())
-        val turnPrompt = PromptAssembler.buildNarratorTurnPrompt(beat, options)
+        val turnPrompt = PromptAssembler.buildNarratorTurnPrompt(beat)
 
         val fullPrompt = "$sysPrompt\n$turnPrompt"
 
@@ -150,16 +144,11 @@ class AcceptanceTestSuiteTest {
         assertEquals("we must talk immediately!", clean2)
     }
 
-    // Acceptance Test 7: App-Generated Options & Action Classifier
+    // Acceptance Test 7: Action Classifier
     @Test
     fun acceptanceTest7_AppOptionsAndClassifier() = runBlocking {
         val exits = listOf("P2" to "Library")
         val npcs = listOf("N1" to "Lord Vance")
-
-        // No search option when no POI/eligible clue
-        val options1 = AppOptionGenerator.generateOptions(exits, emptyList(), npcs, "Explore", false)
-        assertEquals(3, options1.size)
-        assertFalse("No search roll option when no POI or eligible clue exists", options1.any { it.action is AppOptionAction.Examine })
 
         // Classifier test
         val classifier = ActionClassifier()
@@ -227,6 +216,10 @@ private class FakeStoryDao2 : StoryDao {
     override suspend fun saveClues(clues: List<ClueEntity>) {}
     override suspend fun getEvents(campaignId: String) = emptyList<StoryEventEntity>()
     override suspend fun saveEvent(event: StoryEventEntity) {}
+    override suspend fun getLocationEvents(campaignId: String, locationId: String) = emptyList<LocationEventEntity>()
+    override suspend fun getAllLocationEvents(campaignId: String) = emptyList<LocationEventEntity>()
+    override suspend fun saveLocationEvent(event: LocationEventEntity) {}
+    override suspend fun saveLocationEvents(events: List<LocationEventEntity>) {}
     override suspend fun getProposals(campaignId: String) = emptyList<ProposalEntity>()
     override fun observePendingProposals(campaignId: String) = TODO()
     override suspend fun saveProposal(proposal: ProposalEntity) {}
@@ -239,6 +232,7 @@ private class FakeStoryDao2 : StoryDao {
     override suspend fun deleteQuestStepsForCampaign(campaignId: String) {}
     override suspend fun deleteCluesForCampaign(campaignId: String) {}
     override suspend fun deleteEventsForCampaign(campaignId: String) {}
+    override suspend fun deleteLocationEventsForCampaign(campaignId: String) {}
     override suspend fun deleteProposalsForCampaign(campaignId: String) {}
 }
 

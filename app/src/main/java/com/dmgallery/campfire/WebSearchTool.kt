@@ -197,15 +197,22 @@ class WebSearchTool(
                 val doc = Jsoup.parse(html, url)
                 doc.select("script, style, nav, footer, header, aside, form, iframe, .cookie-banner, .cookie-consent, #cookie-banner, #cookie-consent").remove()
 
-                val rawText = doc.body()?.text().orEmpty()
-                // Strip injection delimiter strings from raw page content
-                val sanitizedText = sanitizeWebText(rawText)
+                // Extract structured block elements (headings, paragraphs, list items, table rows)
+                val blockElements = doc.select("h1, h2, h3, h4, p, li, tr")
+                val rawBlocks = if (blockElements.isNotEmpty()) {
+                    blockElements.map { it.text().trim() }.filter { it.isNotBlank() }
+                } else {
+                    doc.body()?.text().orEmpty().split("\n", "\r\n").map { it.trim() }.filter { it.isNotBlank() }
+                }
 
-                val paragraphs = sanitizedText.split("\n", "\r\n")
-                    .map { it.trim() }
-                    .filter { it.length >= 30 }
+                val paragraphs = rawBlocks
+                    .map { sanitizeWebText(it) }
+                    .filter { it.length >= 20 }
 
-                if (paragraphs.isEmpty()) return sanitizedText.take(1200)
+                if (paragraphs.isEmpty()) {
+                    val fallback = sanitizeWebText(doc.body()?.text().orEmpty())
+                    return if (fallback.length > 1500) fallback.take(1500) else fallback
+                }
 
                 val stopwords = setOf("the", "a", "an", "and", "or", "in", "on", "at", "of", "to", "is", "are", "was", "were", "it", "for", "with", "as", "by", "from", "that", "this", "what", "how", "why", "where", "who")
                 val queryTerms = query.lowercase(Locale.ROOT)
@@ -222,16 +229,19 @@ class WebSearchTool(
                     .filter { it.second > 0 }
                     .sortedByDescending { it.second }
                     .map { it.first }
-                    .take(6)
+                    .take(8)
 
                 val selected = if (topParagraphs.isNotEmpty()) {
                     paragraphs.filter { topParagraphs.contains(it) }
                 } else {
-                    paragraphs.take(4)
+                    paragraphs.take(5)
                 }
 
                 val resultStr = selected.joinToString("\n\n")
-                if (resultStr.length > 1200) resultStr.take(1200) else resultStr
+                if (resultStr.length > 1500) {
+                    val cutoff = resultStr.lastIndexOf('\n', 1500)
+                    if (cutoff > 800) resultStr.substring(0, cutoff) else resultStr.take(1500)
+                } else resultStr
             } catch (t: Throwable) {
                 Log.w("WebSearchTool", "extractAndScoreContent error: ${t.message}")
                 ""

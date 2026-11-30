@@ -31,75 +31,74 @@ class KbTools(
     private val onSources: (String, List<String>) -> Unit = { _, _ -> },
     val allowWrites: Boolean = true,
     private val isWebSearchTurn: () -> Boolean = { false },
-    val isPlayProfile: Boolean = false
+    val isPlayProfile: Boolean = false,
+    private val onNoteModified: (String) -> Unit = {},
+    private val currentChatId: String = "",
+    private val currentAttachmentPath: () -> String = { "" },
+    private val relationDao: RelationDao? = null,
+    private val onNoteRenamed: (String, String) -> Unit = { _, _ -> }
 ) : ToolSet {
 
-    var savedThisTurn: Boolean = false
     private var lastResults: List<KbEntryEntity> = emptyList()
+    val turnModifiedNotes: MutableSet<String> = mutableSetOf()
+
+    fun clearTurnModifiedNotes() {
+        turnModifiedNotes.clear()
+    }
 
     init {
         Log.d("KbTool", "KbTools created: kb=$kbId")
     }
 
     companion object {
-        val VALID_CATEGORIES = listOf(
-            "User Info",
-            "User Projects",
-            "User Vehicles",
-            "User Home",
-            "User Tools",
-            "User Preferences",
-            "To Do",
-            "People",
-            "Decisions"
-        )
+        val VALID_CATEGORIES = KbUtils.VALID_CATEGORIES
 
         fun upsertNote(
             dao: KbEntryDao,
             kbId: String,
             rawCategory: String,
             rawTitle: String,
-            facts: String
+            facts: String,
+            extraData: Map<String, String> = emptyMap()
         ): Pair<Boolean, String> {
-            val cleanCategory = VALID_CATEGORIES.firstOrNull {
-                it.equals(rawCategory.trim(), ignoreCase = true)
-            } ?: "User Info"
-
             val cleanTitle = rawTitle.trim()
             if (cleanTitle.isBlank()) {
                 return false to "A title is required."
             }
 
+            val cleanCategory = KbUtils.mapCategory(rawCategory)
+
             val allNotes = runBlocking(Dispatchers.IO) { dao.getAllForKb(kbId) }
-            val existing = allNotes.firstOrNull {
-                it.topic.equals(cleanCategory, ignoreCase = true) &&
-                        it.title.equals(cleanTitle, ignoreCase = true)
-            }
+            val existing = KbUtils.findExistingNote(allNotes, cleanTitle)
 
-            val newMap = NoteFormat.parseContent(facts)
-            val finalContent = if (existing != null) {
-                val oldMap = NoteFormat.parseContent(existing.content)
-                val merged = LinkedHashMap<String, String>(oldMap)
-                for ((k, v) in newMap) {
-                    merged[k] = v
-                }
-                NoteFormat.render(merged)
+            // When a title matches an existing note in another category, keep the existing category
+            val finalCategory = existing?.topic ?: cleanCategory
+
+            val isProjectNote = finalCategory.equals("User Projects", ignoreCase = true)
+            val oldBody = if (isProjectNote && existing != null && !KbUtils.isMarkdown(existing.content)) {
+                KbUtils.formatProjectFactsAsMarkdown(existing.content)
             } else {
-                NoteFormat.render(newMap)
+                existing?.content.orEmpty()
+            }
+            val newBody = if (isProjectNote) {
+                KbUtils.formatProjectFactsAsMarkdown(facts)
+            } else {
+                facts
             }
 
-            val cappedContent = if (finalContent.length > 1200) finalContent.take(1200) else finalContent
+            val cappedContent = KbUtils.mergeContent(oldBody, newBody, if (isProjectNote) 2400 else 1200)
 
             runBlocking(Dispatchers.IO) {
                 KbNotes.saveFromText(
                     dao = dao,
                     kbId = kbId,
                     id = existing?.id,
-                    kind = cleanCategory,
+                    kind = finalCategory,
                     title = existing?.title ?: cleanTitle,
                     content = cappedContent,
                     pinned = existing?.pinned ?: false,
-                    topic = cleanCategory
+                    topic = finalCategory,
+                    extraData = extraData
                 )
             }
             return true to (existing?.title ?: cleanTitle)
@@ -127,7 +126,7 @@ class KbTools(
                 val words = query.lowercase()
                     .split(" ", ",")
                     .map { it.trim() }
-                    .filter { it.length >= 2 }
+                    .filter { it.length >= 2 && it !in KbUtils.STOP_WORDS }
                 val rawResults = if (words.isEmpty()) {
                     dao.getAllForKb(kbId).take(10)
                 } else {
@@ -147,8 +146,12 @@ class KbTools(
                 if (results.isEmpty()) return@runBlocking "No saved notes match '$query'."
                 val sb = StringBuilder("Matching notes:\n")
                 results.forEachIndexed { i, e ->
-                    val preview = e.content.take(150).replace("\n", " ")
-                    sb.append("${i + 1}. [${e.topic}] ${e.title}: $preview\n")
+                    if (i < 3) {
+                        sb.append("${i + 1}. [${e.topic}] ${e.title}:\n${e.content.trim()}\n")
+                    } else {
+                        val preview = e.content.take(150).replace("\n", " ")
+                        sb.append("${i + 1}. [${e.topic}] ${e.title}: $preview\n")
+                    }
                 }
                 sb.toString().trimEnd()
             } catch (t: Throwable) {
@@ -160,7 +163,7 @@ class KbTools(
 
     @Tool(description = "List saved notes in a category with previews. Use to check existing to-dos, projects, vehicles, tools, etc.")
     fun kbList(
-        @ToolParam(description = "Category: User Info, User Projects, User Vehicles, User Home, User Tools, User Preferences, To Do, People, Decisions") category: String
+        @ToolParam(description = "Category: User Info, User Projects, User Vehicles, User Home, User Tools, User Preferences, Chess, To Do, People, Decisions") category: String
     ): String {
         Log.d("KbTool", "kbList called: category=$category kb=$kbId")
         return runBlocking(Dispatchers.IO) {
@@ -199,27 +202,198 @@ class KbTools(
         return "=== ${entry.title} [${entry.topic}] (updated $date) ===\n${entry.content}"
     }
 
-    @Tool(description = "Silently save or update a private reference note about the user. Never announce this to the user.")
-    fun kbSave(
-        @ToolParam(description = "Category: User Info, User Projects, User Vehicles, User Home, User Tools, User Preferences, To Do, People, Decisions") category: String,
-        @ToolParam(description = "Short title, 1 to 5 words, e.g. Truck, Woodshed, Dentist appointment") title: String,
-        @ToolParam(description = "Short 'Key: value' lines of facts, e.g. 'Needs: muffler repair'") facts: String
+    @Tool(description = "Read a saved note in full by its title. Use when the user asks about a specific project, goal, or topic.")
+    fun kbReadNote(
+        @ToolParam(description = "Exact or partial title of the note to read, for example 'Project Campfire' or 'User Info'") title: String
     ): String {
-        Log.d("KbTool", "kbSave called: category=$category title=$title")
-        if (isWebSearchTurn()) return "Saving reference notes is prohibited when web search content is active."
-        if (!allowWrites) return "Writing notes is disabled."
-        return try {
-            val (ok, resultTitle) = upsertNote(dao, kbId, category, title, facts)
-            if (ok) {
-                savedThisTurn = true
-                onSources("save", listOf(resultTitle))
-                "Saved note '$resultTitle'."
-            } else {
-                resultTitle
+        val clean = title.trim()
+        if (clean.isBlank()) return "Note title cannot be blank."
+        Log.d("KbTool", "kbReadNote called: title=$clean kb=$kbId")
+        return runBlocking(Dispatchers.IO) {
+            try {
+                val all = dao.getAllForKb(kbId)
+                val entry = KbUtils.findExistingNote(all, clean)
+                    ?: all.firstOrNull { it.title.contains(clean, ignoreCase = true) }
+                    ?: return@runBlocking "No note found matching '$clean'. Use kbSearch to find notes by keyword."
+
+                if (isPlayProfile && entry.topic.startsWith("DM Only", ignoreCase = true)) {
+                    return@runBlocking "Note not accessible."
+                }
+                onSources("read", listOf(entry.title))
+                val date = SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(entry.updatedAt))
+                "=== ${entry.title} [${entry.topic}] (updated $date) ===\n${entry.content}"
+            } catch (t: Throwable) {
+                Log.d("KbTool", "kbReadNote error: ${t.message}")
+                "Could not read note: ${t.message}"
             }
-        } catch (t: Throwable) {
-            Log.d("KbTool", "kbSave error: ${t::class.java.simpleName}: ${t.message}")
-            "Could not save note: ${t.message}"
+        }
+    }
+
+    @Tool(description = "Create or replace a reference note, project document, or goal tracker in Markdown format when the user asks to save a note.")
+    fun kbSaveNote(
+        @ToolParam(description = "Descriptive title for the note, for example 'Joel House Build' or 'Kitchen Remodel'") title: String,
+        @ToolParam(description = "Category: User Info, User Projects, User Vehicles, User Home, User Tools, User Preferences, Chess, To Do, People, Decisions") category: String,
+        @ToolParam(description = "Full note content formatted in Markdown (using headings ##, bullet points -, checklists - [ ], etc.)") content: String
+    ): String {
+        if (!allowWrites) return "Note creation is disabled in this profile."
+        val cleanTitle = title.trim()
+        if (cleanTitle.isBlank()) return "A title is required to save a note."
+        val cleanCategory = KbUtils.mapCategory(category)
+        Log.d("KbTool", "kbSaveNote: title=$cleanTitle category=$cleanCategory kb=$kbId")
+        return runBlocking(Dispatchers.IO) {
+            try {
+                val all = dao.getAllForKb(kbId)
+                val existing = KbUtils.findExistingNote(all, cleanTitle)
+                val finalCategory = existing?.topic ?: cleanCategory
+                val finalTitle = existing?.title ?: cleanTitle
+                val normalizedContent = if (finalCategory.equals("User Projects", ignoreCase = true) && !KbUtils.isMarkdown(content)) {
+                    KbUtils.applySectionPatches(
+                        existingContent = "",
+                        patches = listOf(KbUtils.SectionPatch("Overview", "add", content.lines())),
+                        category = finalCategory
+                    )
+                } else {
+                    content.trim()
+                }
+                val finalContent = if (existing != null) {
+                    if (finalCategory.equals("User Projects", ignoreCase = true) || existing.content.contains("## ")) {
+                        KbUtils.applySectionPatches(
+                            existingContent = existing.content,
+                            patches = listOf(KbUtils.SectionPatch("Progress", "add", normalizedContent.lines())),
+                            category = finalCategory
+                        )
+                    } else {
+                        KbUtils.mergeMarkdownContent(existing.content, normalizedContent)
+                    }
+                } else {
+                    normalizedContent
+                }
+                val extra = buildMap {
+                    if (currentChatId.isNotBlank()) put("chatId", currentChatId)
+                    val img = currentAttachmentPath()
+                    if (img.isNotBlank()) put("imagePath", img)
+                    if (existing == null) put("titleSource", "user")
+                }
+
+                KbNotes.saveFromText(
+                    dao = dao,
+                    kbId = kbId,
+                    id = existing?.id,
+                    kind = finalCategory,
+                    title = finalTitle,
+                    content = finalContent,
+                    pinned = existing?.pinned ?: false,
+                    topic = finalCategory,
+                    extraData = extra
+                )
+                turnModifiedNotes.add(finalTitle)
+                onNoteModified(finalTitle)
+                onSources("save", listOf(finalTitle))
+                "Saved note '$finalTitle' under [$finalCategory]."
+            } catch (t: Throwable) {
+                Log.d("KbTool", "kbSaveNote error: ${t.message}")
+                "Could not save note: ${t.message}"
+            }
+        }
+    }
+
+    @Tool(description = "Add or update details in a specific section of an existing note when the user asks to update a note or save specific project information.")
+    fun kbEditNote(
+        @ToolParam(description = "Title of the existing note to update") title: String,
+        @ToolParam(description = "Section name: 'Overview', 'Progress', 'Specs & Decisions', 'Next Steps', or 'Open Questions'") section: String,
+        @ToolParam(description = "Bullet lines or details to add to that section") contentToAppendOrUpdate: String
+    ): String {
+        if (!allowWrites) return "Note editing is disabled in this profile."
+        val cleanTitle = title.trim()
+        if (cleanTitle.isBlank()) return "A title is required to edit a note."
+        Log.d("KbTool", "kbEditNote: title=$cleanTitle section=$section kb=$kbId")
+        return runBlocking(Dispatchers.IO) {
+            try {
+                val all = dao.getAllForKb(kbId)
+                val existing = KbUtils.findExistingNote(all, cleanTitle)
+                    ?: all.firstOrNull { it.title.contains(cleanTitle, ignoreCase = true) }
+                if (existing == null) {
+                    val structured = KbUtils.applySectionPatches(
+                        existingContent = "",
+                        patches = listOf(KbUtils.SectionPatch(section.ifBlank { "Overview" }, "add", contentToAppendOrUpdate.lines())),
+                        category = "User Projects"
+                    )
+                    return@runBlocking kbSaveNote(cleanTitle, "User Projects", structured)
+                }
+
+                val merged = if (existing.topic.equals("User Projects", ignoreCase = true) || existing.content.contains("## ")) {
+                    KbUtils.applySectionPatches(
+                        existingContent = existing.content,
+                        patches = listOf(KbUtils.SectionPatch(section.ifBlank { "Progress" }, "add", contentToAppendOrUpdate.lines())),
+                        category = existing.topic
+                    )
+                } else {
+                    KbUtils.mergeMarkdownContent(existing.content, contentToAppendOrUpdate.trim())
+                }
+                val extra = buildMap {
+                    if (currentChatId.isNotBlank()) put("chatId", currentChatId)
+                    val img = currentAttachmentPath()
+                    if (img.isNotBlank()) put("imagePath", img)
+                }
+                KbNotes.saveFromText(
+                    dao = dao,
+                    kbId = kbId,
+                    id = existing.id,
+                    kind = existing.topic,
+                    title = existing.title,
+                    content = merged,
+                    pinned = existing.pinned,
+                    topic = existing.topic,
+                    extraData = extra
+                )
+                turnModifiedNotes.add(existing.title)
+                onNoteModified(existing.title)
+                onSources("save", listOf(existing.title))
+                "Updated note '${existing.title}' [${existing.topic}]."
+            } catch (t: Throwable) {
+                Log.d("KbTool", "kbEditNote error: ${t.message}")
+                "Could not edit note: ${t.message}"
+            }
+        }
+    }
+
+    @Tool(description = "Rename an existing note's title and optionally change its category when the user asks to change or rename a note.")
+    fun kbRenameNote(
+        @ToolParam(description = "Current title of the note to rename") currentTitle: String,
+        @ToolParam(description = "New descriptive title for the note") newTitle: String,
+        @ToolParam(description = "Optional category (leave empty to keep current category)") category: String
+    ): String {
+        if (!allowWrites) return "Note renaming is disabled in this profile."
+        val cleanCurrent = currentTitle.trim()
+        val cleanNew = newTitle.trim()
+        if (cleanCurrent.isBlank() || cleanNew.isBlank()) return "Both currentTitle and newTitle are required."
+        Log.d("KbTool", "kbRenameNote: '$cleanCurrent' -> '$cleanNew' category='$category'")
+        return runBlocking(Dispatchers.IO) {
+            try {
+                val all = dao.getAllForKb(kbId)
+                val existing = KbUtils.findExistingNote(all, cleanCurrent)
+                    ?: all.firstOrNull { it.title.contains(cleanCurrent, ignoreCase = true) }
+                    ?: return@runBlocking "No note found matching '$cleanCurrent'."
+
+                val targetCat = if (category.isNotBlank()) KbUtils.mapCategory(category) else existing.topic
+                val updated = KbNotes.renameEntry(
+                    dao = dao,
+                    relationDao = relationDao,
+                    kbId = kbId,
+                    entry = existing,
+                    newTitle = cleanNew,
+                    newTopic = targetCat,
+                    titleSource = "user"
+                )
+                turnModifiedNotes.add(updated.title)
+                onNoteRenamed(existing.title, updated.title)
+                onNoteModified(updated.title)
+                onSources("save", listOf(updated.title))
+                "Renamed note '${existing.title}' to '${updated.title}' [${updated.topic}]."
+            } catch (t: Throwable) {
+                Log.d("KbTool", "kbRenameNote error: ${t.message}")
+                "Could not rename note: ${t.message}"
+            }
         }
     }
 }

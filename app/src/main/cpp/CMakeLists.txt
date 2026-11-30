@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 
-# Optimization flags for Snapdragon 8 Elite (Oryon CPU / Adreno 830 GPU)
+# Optimization flags for Snapdragon 8 Elite (Oryon CPU / Adreno 830 GPU / Hexagon V79 NPU)
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O3 -ffast-math -fno-finite-math-only")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -ffast-math -fno-finite-math-only")
 
@@ -20,26 +20,70 @@ include(FetchContent)
 set(SD_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(SD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 
+# Configure dynamic OpenCL loader (opencl_dlopen) for Adreno GPU acceleration via ggml-opencl
+set(CAMPFIRE_OPENCL_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../.artifacts/local-dream-src/app/src/main/cpp/3rdparty/MNN/3rd_party/OpenCLHeaders" CACHE PATH "" FORCE)
+
+if (EXISTS "${CAMPFIRE_OPENCL_INCLUDE_DIR}/CL/cl.h")
+    message(STATUS "OpenCL headers found at ${CAMPFIRE_OPENCL_INCLUDE_DIR} - enabling Adreno OpenCL GPU acceleration (SD_OPENCL + GGML_OPENCL)")
+    add_library(opencl_dlopen STATIC opencl_dlopen.cpp)
+    target_include_directories(opencl_dlopen PUBLIC "${CAMPFIRE_OPENCL_INCLUDE_DIR}")
+    set_target_properties(opencl_dlopen PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(opencl_dlopen PUBLIC dl log)
+
+    list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+    set(SD_OPENCL ON CACHE BOOL "" FORCE)
+    set(GGML_OPENCL ON CACHE BOOL "" FORCE)
+    set(GGML_OPENCL_EMBED_KERNELS ON CACHE BOOL "" FORCE)
+    set(GGML_OPENCL_USE_ADRENO_KERNELS ON CACHE BOOL "" FORCE)
+    set(GGML_OPENCL_TARGET_VERSION "220" CACHE STRING "" FORCE)
+    add_compile_definitions(SD_USE_OPENCL=1 GGML_USE_OPENCL=1)
+else()
+    message(STATUS "OpenCL headers not found at ${CAMPFIRE_OPENCL_INCLUDE_DIR} - disabling OpenCL GPU backend")
+    set(SD_OPENCL OFF CACHE BOOL "" FORCE)
+    set(GGML_OPENCL OFF CACHE BOOL "" FORCE)
+endif()
+
 find_library(vulkan-lib vulkan)
 find_package(SPIRV-Headers CONFIG QUIET)
 
-# Enable Vulkan GPU acceleration when Vulkan SDK/SPIRV-Headers are found, otherwise fallback to OpenMP CPU & Hexagon NPU
+# Enable Vulkan GPU acceleration when Vulkan SDK/SPIRV-Headers are found
 if (vulkan-lib AND SPIRV-Headers_FOUND)
     message(STATUS "Vulkan library and SPIRV-Headers found - enabling SD_VULKAN and GGML_VULKAN GPU acceleration")
     set(SD_VULKAN ON CACHE BOOL "" FORCE)
     set(GGML_VULKAN ON CACHE BOOL "" FORCE)
     add_compile_definitions(SD_USE_VULKAN=1 GGML_USE_VULKAN=1)
 else()
-    message(STATUS "SPIRV-Headers or Vulkan host tools unavailable - defaulting to OpenMP CPU execution and Hexagon NPU backend")
     set(SD_VULKAN OFF CACHE BOOL "" FORCE)
     set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 endif()
 
-if (EXISTS "$ENV{QNN_SDK_ROOT}" OR EXISTS "${QNN_SDK_ROOT}")
-    message(STATUS "Qualcomm QNN SDK found at $ENV{QNN_SDK_ROOT} - enabling QNN NPU backend compilation")
+# Locate Qualcomm QNN SDK Root (environment variable or local installation)
+if (NOT QNN_SDK_ROOT AND DEFINED ENV{QNN_SDK_ROOT} AND EXISTS "$ENV{QNN_SDK_ROOT}")
+    set(QNN_SDK_ROOT "$ENV{QNN_SDK_ROOT}")
+elseif (NOT QNN_SDK_ROOT AND EXISTS "D:/Downloads/v2.51.0.260929/qairt/2.51.0.260929")
+    set(QNN_SDK_ROOT "D:/Downloads/v2.51.0.260929/qairt/2.51.0.260929")
+endif()
+
+set(CAMPFIRE_JNILIBS_ARM64_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/arm64-v8a")
+
+if (QNN_SDK_ROOT AND EXISTS "${QNN_SDK_ROOT}/include/QNN")
+    message(STATUS "Qualcomm QNN SDK found at ${QNN_SDK_ROOT} - enabling QNN HTP/GPU/CPU integration")
     add_compile_definitions(CAMPFIRE_HAS_QNN=1)
+
+    # Ensure companion Hexagon V79 DSP runtime and NetRun extensions are staged in jniLibs/arm64-v8a
+    if (EXISTS "${QNN_SDK_ROOT}/lib/hexagon-v79/unsigned/libQnnHtpV79.so" AND NOT EXISTS "${CAMPFIRE_JNILIBS_ARM64_DIR}/libQnnHtpV79.so")
+        file(COPY "${QNN_SDK_ROOT}/lib/hexagon-v79/unsigned/libQnnHtpV79.so" DESTINATION "${CAMPFIRE_JNILIBS_ARM64_DIR}")
+        message(STATUS "Staged companion DSP library libQnnHtpV79.so into ${CAMPFIRE_JNILIBS_ARM64_DIR}")
+    endif()
+    if (EXISTS "${QNN_SDK_ROOT}/lib/aarch64-android/libQnnHtpNetRunExtensions.so" AND NOT EXISTS "${CAMPFIRE_JNILIBS_ARM64_DIR}/libQnnHtpNetRunExtensions.so")
+        file(COPY "${QNN_SDK_ROOT}/lib/aarch64-android/libQnnHtpNetRunExtensions.so" DESTINATION "${CAMPFIRE_JNILIBS_ARM64_DIR}")
+        message(STATUS "Staged libQnnHtpNetRunExtensions.so into ${CAMPFIRE_JNILIBS_ARM64_DIR}")
+    endif()
+elseif (EXISTS "${CAMPFIRE_JNILIBS_ARM64_DIR}/libQnnHtp.so")
+    message(STATUS "Packaged QNN libraries detected in ${CAMPFIRE_JNILIBS_ARM64_DIR} - enabling QNN runtime loader")
+    add_compile_definitions(CAMPFIRE_HAS_QNN_LIBS=1)
 else()
-    message(STATUS "Qualcomm QNN SDK root ($ENV{QNN_SDK_ROOT}) not set. QNN NPU native core compilation skipped. See docs/QNN_SETUP.md.")
+    message(STATUS "Qualcomm QNN SDK root not set. QNN NPU native core compilation skipped.")
 endif()
 
 if (EXISTS "$ENV{HEXAGON_SDK_ROOT}" OR EXISTS "${HEXAGON_SDK_ROOT}")
@@ -47,7 +91,6 @@ if (EXISTS "$ENV{HEXAGON_SDK_ROOT}" OR EXISTS "${HEXAGON_SDK_ROOT}")
     set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
     add_compile_definitions(GGML_USE_HEXAGON=1)
 else()
-    message(STATUS "Hexagon SDK root not set - disabling GGML_HEXAGON NPU backend")
     set(GGML_HEXAGON OFF CACHE BOOL "" FORCE)
 endif()
 
@@ -81,6 +124,15 @@ add_library(
         stablediffusion_jni.cpp
 )
 
+if (QNN_SDK_ROOT AND EXISTS "${QNN_SDK_ROOT}/include/QNN")
+    target_include_directories(stablediffusion_jni PRIVATE "${QNN_SDK_ROOT}/include/QNN")
+    target_compile_definitions(stablediffusion_jni PRIVATE CAMPFIRE_HAS_QNN=1)
+endif()
+
+if (SD_OPENCL)
+    target_compile_definitions(stablediffusion_jni PRIVATE SD_USE_OPENCL=1 GGML_USE_OPENCL=1)
+endif()
+
 if (SD_VULKAN)
     target_compile_definitions(stablediffusion_jni PRIVATE SD_USE_VULKAN=1)
 endif()
@@ -95,9 +147,14 @@ target_link_libraries(
         ${log-lib}
         ${android-lib}
         ${jnigraphics-lib}
+        dl
         m
         atomic
 )
+
+if (SD_OPENCL)
+    target_link_libraries(stablediffusion_jni opencl_dlopen)
+endif()
 
 if (vulkan-lib AND SD_VULKAN)
     target_link_libraries(stablediffusion_jni ${vulkan-lib})

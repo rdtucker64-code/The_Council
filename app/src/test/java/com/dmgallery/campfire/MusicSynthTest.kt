@@ -70,7 +70,7 @@ class MusicSynthTest {
 
     @Test
     fun testExtended30SecondPresetDuration() {
-        val combatMml = MusicTools.getPresetMml("combat")
+        val combatMml = MusicComposer.getPresetMml("combat")
         val track = MusicNotationParser.parseMml("Combat 30s Loop", combatMml, isLooping = true)
 
         assertTrue("Track duration should be positive", track.totalDurationMs > 0L)
@@ -261,8 +261,8 @@ class MusicSynthTest {
         val leadChan = track.channels.first { it.role == ChannelRole.LEAD }
         val bassChan = track.channels.first { it.role == ChannelRole.BASS }
         assertTrue("Lead channel volume should be higher than Bass channel volume", leadChan.volume > bassChan.volume)
-        assertEquals(0.60f, leadChan.volume, 0.01f)
-        assertEquals(0.28f, bassChan.volume, 0.01f)
+        assertEquals(0.52f, leadChan.volume, 0.01f)
+        assertEquals(0.42f, bassChan.volume, 0.01f)
 
         // Synthesize single notes of electric guitar and steel guitar
         val synth = ChiptuneSynth()
@@ -278,6 +278,34 @@ class MusicSynthTest {
             }
         }
         assertTrue("Electric guitar and steel guitar must produce distinctly different waveforms", diffCount > sampleLen / 2)
+    }
+
+    @Test
+    fun testMixDirectiveAndDetuning() {
+        val mml = """
+            #mix drums=1.6 bass=1.2 lead=0.9 harm=0.7
+            A: t120 o4 l4 ~-25 c ~+15 d
+            C: t120 o2 l2 c
+            D: t120 l16 k s k s
+        """.trimIndent()
+        val track = MusicNotationParser.parseMml("Mix & Detune Test", mml)
+
+        val lead = track.channels.first { it.role == ChannelRole.LEAD }
+        val bass = track.channels.first { it.role == ChannelRole.BASS }
+        val drums = track.channels.first { it.role == ChannelRole.DRUMS }
+
+        assertEquals(0.9f, lead.volume, 0.01f)
+        assertEquals(1.2f, bass.volume, 0.01f)
+        assertEquals(1.6f, drums.volume, 0.01f)
+
+        // Verify detuning was parsed
+        assertEquals(-25.0, lead.notes[0].detuneCents, 0.01)
+        assertEquals(15.0, lead.notes[1].detuneCents, 0.01)
+
+        // Synthesize PCM
+        val synth = ChiptuneSynth()
+        val pcm = synth.synthesizeTrackPcm(track)
+        assertTrue(pcm.isNotEmpty())
     }
 
     @Test

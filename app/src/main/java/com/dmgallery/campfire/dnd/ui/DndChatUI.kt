@@ -328,7 +328,8 @@ fun LootCard(
             )
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("✨ +${loot.xp} XP", fontWeight = FontWeight.Bold)
-                Text("💰 +${loot.gold} Gold", fontWeight = FontWeight.Bold)
+                val lootCurrency = CampaignAliasResolver.getActiveSkin()?.formatCurrencyLong(loot.gold) ?: "${loot.gold} Gold"
+                Text("💰 +$lootCurrency", fontWeight = FontWeight.Bold)
                 if (loot.item != null) {
                     Text("📦 ${loot.item.name}", fontWeight = FontWeight.Bold)
                 }
@@ -614,24 +615,19 @@ fun RollCardView(
 fun DndActionDock(
     vm: ChatViewModel,
     parsedReply: DmParsedReply,
-    pendingRollRequest: String?,
-    pendingRollDifficulty: Difficulty,
-    showButtons: Boolean,
-    onSelectOption: (DmOption) -> Unit,
-    onEditOption: (DmOption) -> Unit,
-    onSelectQuickRoll: (skillName: String) -> Unit,
     onSelectRollChip: (skill: String, difficulty: Difficulty) -> Unit,
-    onSomethingElse: () -> Unit,
-    onOpenSheetTab: (tabIndex: Int) -> Unit = {},
     onRollDeathSave: () -> Unit = {},
     onRecover: () -> Unit = {},
     enabled: Boolean,
     forceCollapsed: Boolean = false
 ) {
-    var userCollapsed by remember(parsedReply) { mutableStateOf(false) }
-    val isCollapsed = userCollapsed || forceCollapsed || !enabled
     val isDowned = vm.sheet?.hp == 0
     val isCombatActiveWithEnemies = vm.combatState.active && vm.combatState.enemies.any { !it.isDown }
+    val hasActionableDockControl = isDowned || parsedReply.pendingRoll != null
+    if (!hasActionableDockControl) return
+
+    var userCollapsed by remember(parsedReply) { mutableStateOf(false) }
+    val isCollapsed = userCollapsed || forceCollapsed || !enabled
 
     Surface(
         modifier = Modifier
@@ -664,9 +660,6 @@ fun DndActionDock(
             }
 
             if (!isCollapsed) {
-
-
-                // Dock Content Container
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -712,141 +705,9 @@ fun DndActionDock(
                                 Text("🎲 Roll $capSkill (${difficulty.name.replace('_', ' ')})", fontWeight = FontWeight.Bold)
                             }
                         }
-                        vm.combatState.active -> {
-                            val combatOptions = remember(vm.combatState.active, vm.sheet?.attacks) {
-                                val sheetAttacks = vm.sheet?.attacks.orEmpty()
-                                if (sheetAttacks.isNotEmpty()) {
-                                    sheetAttacks.map { atk ->
-                                        DmOption("Attack with ${atk.name} (${signed(atk.bonus)})", null, null)
-                                    }
-                                } else {
-                                    listOf(DmOption("Basic Attack (+3)", null, null))
-                                }
-                            }
-                            DndOptionButtons(
-                                options = combatOptions,
-                                onSelectOption = { opt ->
-                                    userCollapsed = true
-                                    onSelectOption(opt)
-                                },
-                                onEditOption = onEditOption,
-                                onSomethingElse = onSomethingElse,
-                                enabled = enabled
-                            )
-                        }
-                        showButtons -> {
-                            val optionsToShow = if (parsedReply.options.isNotEmpty()) {
-                                parsedReply.options
-                            } else {
-                                listOf(
-                                    DmOption("Look around", null, null),
-                                    DmOption("Talk to someone here", null, null),
-                                    DmOption("Move on", null, null)
-                                )
-                            }
-                            DndOptionButtons(
-                                sheet = vm.sheet,
-                                options = optionsToShow,
-                                onSelectOption = { opt ->
-                                    userCollapsed = true
-                                    onSelectOption(opt)
-                                },
-                                onEditOption = onEditOption,
-                                onSomethingElse = onSomethingElse,
-                                enabled = enabled
-                            )
-                        }
                     }
                 }
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-fun DndOptionButtons(
-    sheet: CharacterSheet? = null,
-    options: List<DmOption>,
-    onSelectOption: (DmOption) -> Unit,
-    onEditOption: (DmOption) -> Unit,
-    onSomethingElse: () -> Unit,
-    enabled: Boolean
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        options.forEachIndexed { idx, opt ->
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .combinedClickable(
-                        enabled = enabled,
-                        onClick = { onSelectOption(opt) },
-                        onLongClick = { onEditOption(opt) }
-                    ),
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            "${idx + 1}.",
-                            fontWeight = FontWeight.ExtraBold,
-                            color = MaterialTheme.colorScheme.primary,
-                            style = MaterialTheme.typography.titleMedium
-                        )
-
-                        if (opt.skill != null) {
-                            val mod = if (sheet != null) RollEngine.modifierFor(sheet, opt.skill).modifier else 0
-                            val modStr = if (mod >= 0) "+$mod" else "$mod"
-                            val dc = opt.difficulty?.dc() ?: 13
-                            val diffName = opt.difficulty?.name?.replace('_', ' ') ?: "MEDIUM"
-
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer
-                            ) {
-                                Text(
-                                    "${opt.skill} ($modStr) • DC $dc ($diffName)",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    Text(
-                        text = opt.text,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-        }
-
-        OutlinedButton(
-            onClick = onSomethingElse,
-            enabled = enabled,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp)
-        ) {
-            Text("Something else...")
         }
     }
 }

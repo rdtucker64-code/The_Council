@@ -132,6 +132,41 @@ class KbToolsTest {
     }
 
     @Test
+    fun testKbRenameAndSectionEdit() {
+        val dao = FakeKbEntryDao()
+        val kbId = "test_kb"
+        val tools = KbTools(kbId, dao)
+
+        val saveRes = tools.kbSaveNote(
+            title = "Front wall framing progress",
+            category = "User Projects",
+            content = "## Progress\n- Framed front wall"
+        )
+        assertTrue(saveRes.contains("Saved note"))
+
+        val editRes = tools.kbEditNote(
+            title = "Front wall framing progress",
+            section = "Overview",
+            contentToAppendOrUpdate = "New house build for Joel"
+        )
+        assertTrue(editRes.contains("Updated note"))
+
+        val renameRes = tools.kbRenameNote(
+            currentTitle = "Front wall framing progress",
+            newTitle = "Joel's House – New Build",
+            category = ""
+        )
+        assertTrue(renameRes.contains("Renamed note"))
+
+        val note = runBlocking { dao.getAllForKb(kbId).first() }
+        assertEquals("Joel's House – New Build", note.title)
+        assertEquals("user", KbNotes.getTitleSource(note))
+        assertTrue(note.content.contains("## Overview"))
+        assertTrue(note.content.contains("- New house build for Joel"))
+        assertTrue(note.content.contains("## Progress"))
+    }
+
+    @Test
     fun testDateTimeFormat() {
         val dtTool = DateTimeTools()
         val dtStr = dtTool.getDateTime()

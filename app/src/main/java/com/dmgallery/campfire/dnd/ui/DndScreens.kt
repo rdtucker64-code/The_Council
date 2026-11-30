@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -26,9 +27,11 @@ fun DndListScreen(
     onNavigateHome: () -> Unit,
     onOpenCampaign: (String) -> Unit,
     onBuild: () -> Unit,
-    onOpenBuild: (String) -> Unit
+    onOpenBuild: (String) -> Unit,
+    onOpenSession0: (String) -> Unit = onOpenBuild
 ) {
     var creating by remember { mutableStateOf(false) }
+    var pickingDebugOneShot by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<CampaignEntity?>(null) }
 
     Scaffold(
@@ -60,6 +63,14 @@ fun DndListScreen(
                 text = "CREATE A CAMPAIGN",
                 onClick = onBuild
             )
+
+            OutlinedButton(
+                onClick = { pickingDebugOneShot = true },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !vm.busy
+            ) {
+                Text("🧪 Load Debug One-Shot")
+            }
 
             Text(
                 "Campaigns",
@@ -93,7 +104,11 @@ fun DndListScreen(
                 vm.campaigns.forEach { campaign ->
                     Card(
                         onClick = {
-                            if (campaign.buildIncomplete()) onOpenBuild(campaign.id) else onOpenCampaign(campaign.id)
+                            when {
+                                campaign.inSession0Draft() -> onOpenSession0(campaign.id)
+                                campaign.buildIncomplete() -> onOpenBuild(campaign.id)
+                                else -> onOpenCampaign(campaign.id)
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(0.dp),
@@ -113,7 +128,13 @@ fun DndListScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (campaign.buildIncomplete()) {
+                                if (campaign.inSession0Draft()) {
+                                    Text(
+                                        "Session 0 draft. Tap to continue brainstorming.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                } else if (campaign.buildIncomplete()) {
                                     Text(
                                         "Build unfinished. Tap to resume.",
                                         style = MaterialTheme.typography.labelSmall,
@@ -185,6 +206,46 @@ fun DndListScreen(
             }
         )
     }
+
+    if (pickingDebugOneShot) {
+        AlertDialog(
+            onDismissRequest = { pickingDebugOneShot = false },
+            title = { Text("Load Debug One-Shot") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DebugOneShotId.values().forEach { oneShot ->
+                        OutlinedCard(
+                            onClick = {
+                                if (oneShot.available) {
+                                    pickingDebugOneShot = false
+                                    vm.loadDebugOneShot(oneShot) { cid -> onOpenCampaign(cid) }
+                                }
+                            },
+                            enabled = oneShot.available,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(0.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = if (oneShot.available) oneShot.title else "${oneShot.title} (Next)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = oneShot.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pickingDebugOneShot = false }) { Text("Close") }
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -198,6 +259,12 @@ fun DndCampaignScreen(
 ) {
     val campaign = vm.campaigns.firstOrNull { it.id == vm.selectedCampaignId }
     var editing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(campaign?.id) {
+        if (campaign != null) {
+            vm.loadCampaignState(campaign.id)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -272,7 +339,7 @@ fun DndCampaignScreen(
                                 vm.openChat(existingPlaySession.id)
                                 onOpenSession(existingPlaySession.id)
                             } else {
-                                vm.startCampaignSession(campaign.id, DM_PROFILE_ID)
+                                vm.startBuiltCampaign(campaign.id)
                                 onStartSession()
                             }
                         }
@@ -301,6 +368,69 @@ fun DndCampaignScreen(
                     contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                     onClick = { onOpenNotes(campaign.id) }
                 )
+
+                // Discovered Settlements & Shops
+                if (vm.activeSettlements.isNotEmpty()) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                "🗺️ Discovered Settlements & Shops",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+
+                            vm.activeSettlements.forEach { settlement ->
+                                Card(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            "${settlement.name} (${settlement.type})",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            "Region: ${settlement.region} • Faction: ${settlement.controllingFaction}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Text(
+                                            settlement.description,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+
+                                        val localShops = vm.activeShops.filter { it.settlementId == settlement.id }
+                                        if (localShops.isNotEmpty()) {
+                                            Spacer(Modifier.height(4.dp))
+                                            Text("Shops & Taverns:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                            localShops.forEach { shop ->
+                                                Text(
+                                                    "• ${shop.name} (${shop.type}) — Keeper: ${shop.shopkeeperName}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 val helperChats = vm.campaignChats.filter { it.profileId == HELPER_PROFILE_ID }
                 if (helperChats.isNotEmpty()) {
@@ -384,18 +514,14 @@ fun CampaignDialog(
 fun DndBuilderScreen(
     vm: ChatViewModel,
     onBack: () -> Unit,
-    onStarted: () -> Unit
+    onStarted: () -> Unit,
+    onStartSession0: () -> Unit = onStarted
 ) {
     var name by rememberSaveable { mutableStateOf("") }
     var idea by rememberSaveable { mutableStateOf("") }
     var genres by remember { mutableStateOf(setOf<String>()) }
-    var length by remember { mutableStateOf("Short arc") }
-    var ownCharacter by remember { mutableStateOf(false) }
-    var charName by rememberSaveable { mutableStateOf("") }
-    var charRace by rememberSaveable { mutableStateOf("") }
-    var charClass by rememberSaveable { mutableStateOf("") }
-    var charHp by rememberSaveable { mutableStateOf("") }
-    var charNotes by rememberSaveable { mutableStateOf("") }
+    var length by remember { mutableStateOf("Open world") }
+    var ownCharacter by rememberSaveable { mutableStateOf(false) }
 
     val allGenres = listOf(
         "High fantasy", "Dark fantasy", "Murder mystery", "Cyberpunk", "Space opera",
@@ -418,13 +544,14 @@ fun DndBuilderScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
-                "Describe the game you want, as little or as much as you like. Gemma will build the world, factions, places, NPCs, " +
-                        "a story with secrets and clues, and your character. It takes a while, so plan on 10 to 20 minutes.",
+                "Describe the game you want, as little or as much as you like. Gemma will build the world, setting skin, places, NPCs, " +
+                        "and story first, then create your character and opening scene.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -462,7 +589,7 @@ fun DndBuilderScreen(
 
             Text("Length", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("One-shot", "Short arc", "Long campaign").forEach { l ->
+                listOf("Open world", "One-shot", "Short arc").forEach { l ->
                     FilterChip(
                         selected = length == l,
                         onClick = { length = l },
@@ -471,14 +598,25 @@ fun DndBuilderScreen(
                 }
             }
 
+            val levelHint = when (length) {
+                "One-shot" -> "Default character level: 5–10 (leveled encounters, skips lore/factions/religions)."
+                "Short arc" -> "Default character level: 3–6."
+                else -> "Default character level: 1."
+            }
+            Text(
+                levelHint,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+
             HorizontalDivider()
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("I'll create my character", fontWeight = FontWeight.Bold)
                     Text(
-                        if (ownCharacter) "Fill in what you want. Anything you leave blank, Gemma chooses."
-                        else "Off: Gemma creates a character that fits the story.",
+                        if (ownCharacter) "On: After the world and setting skin are generated, a card will pop up to customize your character before the opening scene."
+                        else "Off: Gemma randomly generates a level-appropriate character (race, class, background, and feats) fitted to the campaign skin.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -486,88 +624,450 @@ fun DndBuilderScreen(
                 Switch(checked = ownCharacter, onCheckedChange = { ownCharacter = it })
             }
 
-            if (ownCharacter) {
-                OutlinedTextField(
-                    value = charName,
-                    onValueChange = { charName = it },
-                    label = { Text("Character name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = charRace,
-                        onValueChange = { charRace = it },
-                        label = { Text("Race") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = charClass,
-                        onValueChange = { charClass = it },
-                        label = { Text("Class") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                OutlinedTextField(
-                    value = charHp,
-                    onValueChange = { charHp = it },
-                    label = { Text("HP") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = charNotes,
-                    onValueChange = { charNotes = it },
-                    label = { Text("Anything else about them (optional)") },
-                    minLines = 2,
-                    maxLines = 5,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-
             val buildPermContext = androidx.compose.ui.platform.LocalContext.current
             val buildPermLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
                 contract = androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
             ) { }
-            Button(
-                onClick = {
-                    // Android 13+ needs POST_NOTIFICATIONS before the dataSync foreground service
-                    // can show its build notification.
-                    if (android.os.Build.VERSION.SDK_INT >= 33 &&
-                        androidx.core.content.ContextCompat.checkSelfPermission(
-                            buildPermContext,
-                            android.Manifest.permission.POST_NOTIFICATIONS
-                        ) != android.content.pm.PackageManager.PERMISSION_GRANTED
-                    ) {
-                        buildPermLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-                    }
-                    vm.startCampaignBuild(
-                        BuildInput(
-                            name = name.trim(),
-                            idea = idea.trim(),
-                            genres = genres.toList(),
-                            length = length,
-                            ownCharacter = ownCharacter,
-                            charName = charName.trim(),
-                            charRace = charRace.trim(),
-                            charClass = charClass.trim(),
-                            charHp = charHp.trim(),
-                            charNotes = charNotes.trim()
+            val isOpenWorldLength = length.equals("Open world", ignoreCase = true)
+            if (isOpenWorldLength) {
+                Button(
+                    onClick = {
+                        vm.startSession0(
+                            BuildInput(
+                                name = name.trim(),
+                                idea = idea.trim(),
+                                genres = genres.toList(),
+                                length = length,
+                                ownCharacter = ownCharacter
+                            )
                         )
-                    )
-                    onStarted()
-                },
-                enabled = vm.ready && !vm.busy && !vm.buildRunning,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("Build campaign")
+                        onStartSession0()
+                    },
+                    enabled = vm.ready && !vm.busy && !vm.buildRunning && !vm.session0Busy,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Chat, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Start World-Building Chat")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                            androidx.core.content.ContextCompat.checkSelfPermission(
+                                buildPermContext,
+                                android.Manifest.permission.POST_NOTIFICATIONS
+                            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                        ) {
+                            buildPermLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                        vm.startCampaignBuild(
+                            BuildInput(
+                                name = name.trim(),
+                                idea = idea.trim(),
+                                genres = genres.toList(),
+                                length = length,
+                                ownCharacter = ownCharacter
+                            )
+                        )
+                        onStarted()
+                    },
+                    enabled = vm.ready && !vm.busy && !vm.buildRunning && !vm.session0Busy,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Skip chat & quick build")
+                }
+            } else {
+                Button(
+                    onClick = {
+                        // Android 13+ needs POST_NOTIFICATIONS before the dataSync foreground service
+                        // can show its build notification.
+                        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                            androidx.core.content.ContextCompat.checkSelfPermission(
+                                buildPermContext,
+                                android.Manifest.permission.POST_NOTIFICATIONS
+                            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                        ) {
+                            buildPermLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                        vm.startCampaignBuild(
+                            BuildInput(
+                                name = name.trim(),
+                                idea = idea.trim(),
+                                genres = genres.toList(),
+                                length = length,
+                                ownCharacter = ownCharacter
+                            )
+                        )
+                        onStarted()
+                    },
+                    enabled = vm.ready && !vm.busy && !vm.buildRunning,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Build campaign")
+                }
             }
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun CharacterCreationCardDialog(
+    skin: CampaignSkin,
+    plan: BuildPlan,
+    factions: List<String> = emptyList(),
+    religions: List<String> = emptyList(),
+    initialNotes: String = "",
+    onSubmit: (
+        name: String,
+        level: Int,
+        skinRace: String,
+        skinClass: String,
+        skinBackground: String,
+        feats: List<String>,
+        notes: String,
+        charFaction: String,
+        charFaith: String
+    ) -> Unit
+) {
+    val defaultRange = remember(plan.length) { plan.defaultLevelRange() }
+    val selectableLevels = remember(plan.length) {
+        when {
+            plan.isOneShot -> (5..10).toList()
+            plan.isShortArc -> (3..6).toList()
+            else -> listOf(1, 2, 3, 4, 5)
+        }
+    }
+
+    val classOptions = remember(skin) { skin.classOptionsWithBase() }
+    val raceOptions = remember(skin) { skin.raceOptionsWithBase() }
+    val bgOptions = remember(skin) { skin.backgroundOptionsWithBase() }
+    val factionOptions = remember(factions) { listOf("None (Unaffiliated)") + factions }
+    val religionOptions = remember(religions) { listOf("None (Unaffiliated)") + religions }
+
+    var charName by rememberSaveable { mutableStateOf("") }
+    var selectedLevel by rememberSaveable { mutableStateOf(defaultRange.random()) }
+    var selectedClassIdx by rememberSaveable { mutableStateOf((classOptions.indices).random()) }
+    var selectedRaceIdx by rememberSaveable { mutableStateOf((raceOptions.indices).random()) }
+    var selectedBgIdx by rememberSaveable { mutableStateOf((bgOptions.indices).random()) }
+    var selectedFaction by rememberSaveable { mutableStateOf("None (Unaffiliated)") }
+    var selectedFaith by rememberSaveable { mutableStateOf("None (Unaffiliated)") }
+    var charNotes by rememberSaveable(initialNotes) { mutableStateOf(initialNotes) }
+
+    var classDropdownExpanded by remember { mutableStateOf(false) }
+    var raceDropdownExpanded by remember { mutableStateOf(false) }
+    var bgDropdownExpanded by remember { mutableStateOf(false) }
+    var factionDropdownExpanded by remember { mutableStateOf(false) }
+    var faithDropdownExpanded by remember { mutableStateOf(false) }
+
+    val chosenClassTriple = classOptions.getOrElse(selectedClassIdx) { Triple("Fighter", "Fighter", "Fighter (Fighter)") }
+    val chosenRaceTriple = raceOptions.getOrElse(selectedRaceIdx) { Triple("Human", "Human", "Human (Human)") }
+    val chosenBgTriple = bgOptions.getOrElse(selectedBgIdx) { Triple("Outlander", "Outlander", "Outlander (Outlander)") }
+
+    val maxFeats = remember(chosenClassTriple.first, selectedLevel) {
+        DndData.featCountForClassAndLevel(chosenClassTriple.first, selectedLevel)
+    }
+    var selectedFeats by remember(chosenClassTriple.first, selectedLevel) {
+        mutableStateOf(
+            DndData.rollRandomFeatsForClass(chosenClassTriple.first, maxFeats).map { it.name }
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = { /* Keep modal open until character is created */ },
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Create Your Character",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = {
+                        selectedLevel = defaultRange.random()
+                        selectedClassIdx = (classOptions.indices).random()
+                        selectedRaceIdx = (raceOptions.indices).random()
+                        selectedBgIdx = (bgOptions.indices).random()
+                        val newBaseClass = classOptions[selectedClassIdx].first
+                        val newMaxFeats = DndData.featCountForClassAndLevel(newBaseClass, selectedLevel)
+                        selectedFeats = DndData.rollRandomFeatsForClass(newBaseClass, newMaxFeats).map { it.name }
+                    }
+                ) {
+                    Text("🎲 Randomize")
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    "Your campaign world and skin are ready! Choose your character's reskinned options below—then Gemma will craft the opening scene and start play.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = charName,
+                    onValueChange = { charName = it },
+                    label = { Text("Player character name") },
+                    placeholder = { Text("Leave blank to let Gemma name them") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text(
+                    "Level (${plan.length}: default ${defaultRange.first}–${defaultRange.last})",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    selectableLevels.forEach { lvl ->
+                        FilterChip(
+                            selected = selectedLevel == lvl,
+                            onClick = { selectedLevel = lvl },
+                            label = { Text("Lvl $lvl") }
+                        )
+                    }
+                }
+
+                // Class Selector: e.g. Class: Gunslinger (Ranger)
+                ExposedDropdownMenuBox(
+                    expanded = classDropdownExpanded,
+                    onExpandedChange = { classDropdownExpanded = !classDropdownExpanded }
+                ) {
+                    OutlinedTextField(
+                        value = chosenClassTriple.third,
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text("Class (Skin & Base 5e)") },
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = classDropdownExpanded) },
+                        modifier = Modifier
+                            .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
+                            .fillMaxWidth()
+                    )
+                    ExposedDropdownMenu(
+                        expanded = classDropdownExpanded,
+                        onDismissRequest = { classDropdownExpanded = false }
+                    ) {
+                        classOptions.forEachIndexed { idx, (_, _, label) ->
+                            DropdownMenuItem(
+                                text = { Text(label) },
+                                onClick = {
+                                    selectedClassIdx = idx
+                                    classDropdownExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Race Selector: e.g. Race: Voidborn (Elf)
+                ExposedDropdownMenuBox(
+                    expanded = raceDropdownExpanded,
+                    onExpandedChange = { raceDropdownExpanded = !raceDropdownExpanded }
+                ) {
+                    OutlinedTextField(
+                        value = chosenRaceTriple.third,
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text("Race / Species (Skin & Base 5e)") },
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = raceDropdownExpanded) },
+                        modifier = Modifier
+                            .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
+                            .fillMaxWidth()
+                    )
+                    ExposedDropdownMenu(
+                        expanded = raceDropdownExpanded,
+                        onDismissRequest = { raceDropdownExpanded = false }
+                    ) {
+                        raceOptions.forEachIndexed { idx, (_, _, label) ->
+                            DropdownMenuItem(
+                                text = { Text(label) },
+                                onClick = {
+                                    selectedRaceIdx = idx
+                                    raceDropdownExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Background Selector: e.g. Background: Bounty Hunter (Outlander)
+                ExposedDropdownMenuBox(
+                    expanded = bgDropdownExpanded,
+                    onExpandedChange = { bgDropdownExpanded = !bgDropdownExpanded }
+                ) {
+                    OutlinedTextField(
+                        value = chosenBgTriple.third,
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text("Background (Skin & Base 5e)") },
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = bgDropdownExpanded) },
+                        modifier = Modifier
+                            .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
+                            .fillMaxWidth()
+                    )
+                    ExposedDropdownMenu(
+                        expanded = bgDropdownExpanded,
+                        onDismissRequest = { bgDropdownExpanded = false }
+                    ) {
+                        bgOptions.forEachIndexed { idx, (baseBg, _, label) ->
+                            val bgSkills = DndData.findBackground(baseBg)?.skills?.joinToString(", ").orEmpty()
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(label, fontWeight = FontWeight.SemiBold)
+                                        if (bgSkills.isNotBlank()) {
+                                            Text("Skills: $bgSkills", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+                                        }
+                                    }
+                                },
+                                onClick = {
+                                    selectedBgIdx = idx
+                                    bgDropdownExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if (maxFeats > 0) {
+                    Text(
+                        "Level Feats (Choose up to $maxFeats from gaining levels)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        DndData.FEATS.forEach { feat ->
+                            val isSelected = feat.name in selectedFeats
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    selectedFeats = when {
+                                        isSelected -> selectedFeats - feat.name
+                                        selectedFeats.size < maxFeats -> selectedFeats + feat.name
+                                        else -> selectedFeats.drop(1) + feat.name
+                                    }
+                                },
+                                label = { Text(feat.name) }
+                            )
+                        }
+                    }
+                }
+
+                if (factions.isNotEmpty()) {
+                    ExposedDropdownMenuBox(
+                        expanded = factionDropdownExpanded,
+                        onExpandedChange = { factionDropdownExpanded = !factionDropdownExpanded }
+                    ) {
+                        OutlinedTextField(
+                            value = selectedFaction,
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("Faction (Optional)") },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = factionDropdownExpanded) },
+                            modifier = Modifier
+                                .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
+                                .fillMaxWidth()
+                        )
+                        ExposedDropdownMenu(
+                            expanded = factionDropdownExpanded,
+                            onDismissRequest = { factionDropdownExpanded = false }
+                        ) {
+                            factionOptions.forEach { option ->
+                                DropdownMenuItem(
+                                    text = { Text(option) },
+                                    onClick = {
+                                        selectedFaction = option
+                                        factionDropdownExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (religions.isNotEmpty()) {
+                    ExposedDropdownMenuBox(
+                        expanded = faithDropdownExpanded,
+                        onExpandedChange = { faithDropdownExpanded = !faithDropdownExpanded }
+                    ) {
+                        OutlinedTextField(
+                            value = selectedFaith,
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("Faith / Religion (Optional)") },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = faithDropdownExpanded) },
+                            modifier = Modifier
+                                .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
+                                .fillMaxWidth()
+                        )
+                        ExposedDropdownMenu(
+                            expanded = faithDropdownExpanded,
+                            onDismissRequest = { faithDropdownExpanded = false }
+                        ) {
+                            religionOptions.forEach { option ->
+                                DropdownMenuItem(
+                                    text = { Text(option) },
+                                    onClick = {
+                                        selectedFaith = option
+                                        faithDropdownExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = charNotes,
+                    onValueChange = { charNotes = it },
+                    label = { Text("Backstory or personal goal (optional)") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSubmit(
+                        charName.trim().ifBlank { "Adventurer" },
+                        selectedLevel,
+                        chosenRaceTriple.second,
+                        chosenClassTriple.second,
+                        chosenBgTriple.second,
+                        selectedFeats,
+                        charNotes.trim(),
+                        if (selectedFaction.startsWith("None")) "" else selectedFaction,
+                        if (selectedFaith.startsWith("None")) "" else selectedFaith
+                    )
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.PlayArrow, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text("Create Character & Make Opening Scene")
+            }
+        }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -609,6 +1109,31 @@ fun DndBuildProgressScreen(
         }
     }
 
+    if (vm.buildAwaitingCharacter && !vm.buildRunning && id != null) {
+        CharacterCreationCardDialog(
+            skin = vm.buildActiveSkin,
+            plan = vm.buildActivePlan,
+            factions = vm.buildActiveFactions,
+            religions = vm.buildActiveReligions,
+            initialNotes = vm.buildActiveCanon.extractSuggestedHeroNotes(),
+            onSubmit = { name, level, race, cls, bg, feats, notes, faction, faith ->
+                vm.submitCustomCharacterAndStart(
+                    campaignId = id,
+                    charName = name,
+                    charLevel = level,
+                    charRace = race,
+                    charClass = cls,
+                    charBackground = bg,
+                    charFeats = feats,
+                    charNotes = notes,
+                    charFaction = faction,
+                    charFaith = faith,
+                    onReadyToPlay = onStartPlaying
+                )
+            }
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -639,6 +1164,7 @@ fun DndBuildProgressScreen(
             Text(
                 when {
                     vm.buildRunning -> "Building. Keep the app open and the screen on; progress is saved after every step."
+                    vm.buildAwaitingCharacter -> "World and skin complete! Create your character to generate the opening scene."
                     vm.buildFinished -> "Your campaign is ready."
                     else -> "The build is not finished."
                 },
@@ -676,14 +1202,15 @@ fun DndBuildProgressScreen(
                             1 -> CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                             2 -> Text("✓", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                             3 -> Text("✗", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                            4 -> Text("—", color = MaterialTheme.colorScheme.outline)
                             else -> Text("○", color = MaterialTheme.colorScheme.outline)
                         }
                     }
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        step.label,
+                        if (step.state == 4) "${step.label} (skipped)" else step.label,
                         fontWeight = if (step.state == 1) FontWeight.Bold else FontWeight.Normal,
-                        color = if (step.state == 0) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface
+                        color = if (step.state == 0 || step.state == 4) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
@@ -729,7 +1256,7 @@ fun DndBuildProgressScreen(
                 vm.buildFinished && id != null -> {
                     Button(
                         onClick = {
-                            vm.startCampaignSession(id, DM_PROFILE_ID)
+                            vm.startBuiltCampaign(id)
                             onStartPlaying()
                         },
                         modifier = Modifier.fillMaxWidth()

@@ -8,6 +8,8 @@ object BeatTextCleaner {
     private val REPEATED_WORD_DOTS_REGEX = Regex("(?i)\\b([a-z]+)\\s*(?:\\.{2,}|…)\\s*\\1\\b")
     private val BRACKETED_TAG_REGEX = Regex("\\[[^\\]]+\\]")
     private val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?])\\s+")
+    private val THE_PLAYER_POSSESSIVE_REGEX = Regex("(?i)\\bthe player's\\b")
+    private val THE_PLAYER_REGEX = Regex("(?i)\\bthe player\\b")
 
     fun clean(text: String): String {
         if (text.isBlank()) return ""
@@ -34,7 +36,13 @@ object BeatTextCleaner {
         // 4. Collapse repeated punctuation like "!!" -> "!"
         result = REPEATED_PUNCTUATION_REGEX.replace(result, "$1")
 
-        // 5. Clean spacing around punctuation
+        // 5. Clean spacing around punctuation & enforce second-person POV ("the player" -> "you")
+        result = THE_PLAYER_POSSESSIVE_REGEX.replace(result) { m ->
+            if (m.value.firstOrNull()?.isUpperCase() == true) "Your" else "your"
+        }
+        result = THE_PLAYER_REGEX.replace(result) { m ->
+            if (m.value.firstOrNull()?.isUpperCase() == true) "You" else "you"
+        }
         result = result.replace(Regex("\\s+\\."), ".").replace(Regex("\\s+,"), ",").replace(Regex("\\s+"), " ")
 
         // 6. Trim trailing incomplete sentence fragment if it lacks sentence-ending punctuation

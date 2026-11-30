@@ -34,13 +34,45 @@ object PhaseBreakdownEngine {
         answerEffects: AnswerEffects = AnswerEffects(),
         durationDays: Double? = null
     ): BreakdownResult {
+        // Single deterministic pricing engine: approved scope always produces identical totals
+        // regardless of whether an LLM session is loaded or unloaded.
         val lines = mutableListOf<EstimateLineEntity>()
         var sortOrder = 0
 
         val isMaterialOnly = answerEffects.flags["material_only"] == true
         val isLaborOnly = answerEffects.flags["labor_only"] == true
 
-        val activePhases = scope.phases.filter { it.isIncluded }.sortedBy { it.order }
+        val activePhases = scope.phases
+            .filter { it.isIncluded && it.items.any { item -> item.isIncluded } }
+            .sortedBy { it.order }
+
+        // Deterministic excluded-concept filter for user-removed phases, unchecked tasks, and deleted removedItems
+        val excludedDescriptions = scope.phases.flatMap { p ->
+            if (!p.isIncluded) listOf(p.name) + p.items.map { it.description }
+            else p.items.filter { !it.isIncluded }.map { it.description }
+        } + scope.removedItems
+        val activeScopeText = activePhases.joinToString(" ") { p ->
+            p.name + " " + p.items.filter { it.isIncluded }.joinToString(" ") { it.description }
+        }.lowercase()
+        val excludedText = excludedDescriptions.joinToString(" ").lowercase()
+        val trackedExcludedConcepts = listOf(
+            "trim", "corner trim", "jamb", "j-channel", "j channel", "fascia", "soffit",
+            "housewrap", "tyvek", "flashing", "gutter", "baseboard", "molding", "casing",
+            "underlayment", "transition", "threshold", "paint", "primer", "caulk", "putty", "sanding"
+        )
+        val strictlyExcludedConcepts = if (excludedText.isBlank()) emptyList() else {
+            trackedExcludedConcepts.filter { concept ->
+                val regex = Regex("""\b${Regex.escape(concept)}s?\b""")
+                regex.containsMatchIn(excludedText) && !regex.containsMatchIn(activeScopeText)
+            }
+        }
+        fun isExcludedByUser(desc: String): Boolean {
+            if (strictlyExcludedConcepts.isEmpty()) return false
+            val d = desc.lowercase()
+            return strictlyExcludedConcepts.any { concept ->
+                Regex("""\b${Regex.escape(concept)}s?\b""").containsMatchIn(d)
+            }
+        }
 
         // Compute baseline task labor hours per phase
         val phaseTaskHours = activePhases.associate { phase ->
@@ -51,10 +83,11 @@ object PhaseBreakdownEngine {
         }
         val totalTaskHours = phaseTaskHours.values.sum()
 
-        // 1. Single-Man Labor Allocation
+        // 1. Single-Man Labor Allocation (durationDays * 8 is truth when supplied; remainder goes to last phase)
+        val hasConfirmedDuration = durationDays != null && durationDays > 0.0
         val allocatedHours = mutableMapOf<String, Double>()
-        if (durationDays != null && durationDays > 0.0) {
-            val totalLaborHours = Money.round(durationDays * 8.0) // 1-person crew baseline: D days * 8 hours
+        if (hasConfirmedDuration) {
+            val totalLaborHours = Money.round(durationDays!! * 8.0) // 1-person crew baseline: D days * 8 hours
             val phaseWeights = computePhaseLaborWeights(activePhases)
             var remainingHours = totalLaborHours
 
@@ -66,17 +99,17 @@ object PhaseBreakdownEngine {
                 }
 
                 val hours = if (index == activePhases.size - 1) {
-                    Money.round(Math.max(0.5, remainingHours)) // Ensure all remaining hours are allocated to match total duration
+                    Money.round(Math.max(0.5, remainingHours)) // Exact remainder so sum == durationDays * 8
                 } else {
                     val h = Money.round(totalLaborHours * weight)
-                    val cappedH = h.coerceIn(0.5, Math.max(0.5, remainingHours - 0.5 * (activePhases.size - 1 - index)))
-                    remainingHours -= cappedH
-                    Money.round(cappedH)
+                    val cappedH = Money.round(h.coerceIn(0.5, Math.max(0.5, remainingHours - 0.5 * (activePhases.size - 1 - index))))
+                    remainingHours = Money.round(remainingHours - cappedH)
+                    cappedH
                 }
                 allocatedHours[phase.id] = hours
             }
         } else {
-            // No explicit user duration specified; use bottom-up single-man task labor hours
+            // Days unknown: bottom-up single-man task labor hours, explicitly labeled
             for (phase in activePhases) {
                 val taskHours = phaseTaskHours[phase.id] ?: 0.0
                 allocatedHours[phase.id] = if (taskHours > 0.0) Money.round(taskHours) else 4.0
@@ -96,18 +129,7 @@ object PhaseBreakdownEngine {
                 val laborHours = Money.round(phaseHoursTotal).coerceAtLeast(0.5)
                 val laborTotal = Money.round(laborHours * tradeRate)
 
-                val hoursFmt = if (laborHours == laborHours.toLong().toDouble()) "${laborHours.toLong()}" else "$laborHours"
-                val tasksSummary = activeItems.joinToString(", ") { it.description }.take(90)
-                val laborDesc = if (activeItems.size == 1) {
-                    val singleDesc = activeItems[0].description
-                    if (singleDesc.lowercase().startsWith("labor")) {
-                        "$singleDesc ($hoursFmt hrs single-man crew)"
-                    } else {
-                        "Labor: $singleDesc ($hoursFmt hrs single-man crew)"
-                    }
-                } else {
-                    "Labor: ${phase.name} ($tasksSummary) ($hoursFmt hrs single-man crew)"
-                }
+                val laborDesc = if (hasConfirmedDuration) "Labor" else "Labor - est. from tasks, days not set"
 
                 lines.add(
                     EstimateLineEntity(
@@ -149,10 +171,36 @@ object PhaseBreakdownEngine {
                         descLower.contains("client is supplying") ||
                         descLower.contains("client-supplied")
 
+                    val isFullClientSupplied = (itemIsClientSupplied ||
+                        answerEffects.flags["client_supplies_materials"] == true ||
+                        answerEffects.flags["client_supplies_${phase.id.lowercase()}"] == true) &&
+                        answerEffects.flags["mixed_material_supply"] != true
+                    val isMixedSupply = answerEffects.flags["mixed_material_supply"] == true
+
                     // 1. Check exact dimensional formulas (e.g., 100 lnft framing, 400 sqft drywall)
-                    val formulaLines = TradeFormulas.matchAndCompute(item.description, phase.id, answerEffects)
+                    val formulaLines = TradeFormulas.matchAndCompute(
+                        description = item.description,
+                        phase = phase.id,
+                        answerEffects = answerEffects,
+                        itemQty = item.qty,
+                        itemUnit = item.unit
+                    )
                     if (formulaLines != null && formulaLines.isNotEmpty()) {
-                        phaseCalcLines.addAll(formulaLines)
+                        val adjustedFormulaLines = formulaLines.map { fl ->
+                            val flIsPrimary = isPrimaryBulkMaterialKey(primaryMaterialCategoryKey(fl.description, phase.id))
+                            when {
+                                isFullClientSupplied -> fl.copy(
+                                    description = if (fl.description.contains("client supplied", ignoreCase = true)) fl.description else "${fl.description} - Client Supplied",
+                                    materialUnitCost = 0.0
+                                )
+                                isMixedSupply && flIsPrimary -> fl.copy(
+                                    description = if (fl.description.contains("client supplied", ignoreCase = true)) fl.description else "${fl.description} - Client Supplied",
+                                    materialUnitCost = 0.0
+                                )
+                                else -> fl
+                            }
+                        }
+                        phaseCalcLines.addAll(adjustedFormulaLines)
                     } else {
                         // 2. Standard resolution from ScopeCostCalculator catalog
                         val (matName, matUnit, matQty, defaultPrice) = ScopeCostCalculator.resolveMaterialRequirement(
@@ -162,14 +210,14 @@ object PhaseBreakdownEngine {
                             isPhaseSalvaged = isBaseboardSalvagedInPhase
                         )
 
-                        val isPrimaryClientSupplied = itemIsClientSupplied || answerEffects.flags["client_supplies_materials"] == true
+                        val isPrimaryClientSupplied = isFullClientSupplied || isMixedSupply
 
                         if (matName.isNotBlank() && matQty > 0.0) {
                             phaseCalcLines.add(
                                 CalcLine(
                                     phase = phase.id,
                                     trade = trade,
-                                    description = if (isPrimaryClientSupplied) "$matName (client supplied)" else matName,
+                                    description = if (isPrimaryClientSupplied) "$matName - Client Supplied" else matName,
                                     qty = matQty,
                                     unit = matUnit,
                                     materialUnitCost = if (isPrimaryClientSupplied) 0.0 else defaultPrice,
@@ -183,15 +231,29 @@ object PhaseBreakdownEngine {
 
                         // 3. Attach incidentals, fasteners, and consumables via TradeRelations
                         val incidentalTrigger = if (matName.isNotBlank()) {
-                            matName
+                            "$matName ${item.description}".trim()
                         } else if (descLower.contains("baseboard") || descLower.contains("trim") || descLower.contains("molding")) {
-                            "baseboard trim"
+                            "baseboard trim ${item.description}".trim()
                         } else ""
 
                         if (incidentalTrigger.isNotBlank()) {
                             val triggerQty = if (matQty > 0.0) matQty else if (item.unit == "lf") item.qty else 80.0
                             val triggerUnit = if (matUnit.isNotBlank()) matUnit else if (item.unit.isNotBlank()) item.unit else "lf"
-                            val incidentals = TradeRelations.findIncidentalItems(incidentalTrigger, phase.id, triggerQty, triggerUnit, answerEffects)
+                            val isNoPaintBrief = Regex("""\bno\s+paint(?:ing)?\b""").containsMatchIn(scope.brief.lowercase())
+                            val relationEffects = if (isNoPaintBrief && Phases.PAINT !in answerEffects.excludePhases) {
+                                answerEffects.copy(excludePhases = answerEffects.excludePhases + Phases.PAINT)
+                            } else {
+                                answerEffects
+                            }
+                            val incidentals = TradeRelations.findIncidentalItems(incidentalTrigger, phase.id, triggerQty, triggerUnit, relationEffects)
+                                .map { inc ->
+                                    if (isFullClientSupplied) {
+                                        inc.copy(
+                                            description = if (inc.description.contains("client supplied", ignoreCase = true)) inc.description else "${inc.description} - Client Supplied",
+                                            materialUnitCost = 0.0
+                                        )
+                                    } else inc
+                                }
                             phaseCalcLines.addAll(incidentals)
                         }
                     }
@@ -199,16 +261,27 @@ object PhaseBreakdownEngine {
 
                 // Consolidated Primary Material Deduplication before pricing against CostBookDao
                 val distinctLines = consolidatePhaseMaterialLines(phaseCalcLines, phase.id)
+                    .filterNot { isExcludedByUser(it.description) }
                 for (calcLine in distinctLines) {
                     val isPrimaryBulk = isPrimaryBulkMaterialKey(primaryMaterialCategoryKey(calcLine.description, phase.id))
+                    val primarySuppliedByClient = answerEffects.flags["client_supplies_materials"] == true ||
+                        answerEffects.flags["mixed_material_supply"] == true ||
+                        answerEffects.flags["client_supplies_${phase.id.lowercase()}"] == true
                     val isClientSupplied = calcLine.description.contains("client supplied", ignoreCase = true) ||
-                        (isPrimaryBulk && answerEffects.flags["client_supplies_materials"] == true)
+                        (isPrimaryBulk && primarySuppliedByClient)
 
-                    val displayDesc = if (isClientSupplied && !calcLine.description.contains("client supplied", ignoreCase = true)) {
-                        "${calcLine.description} (client supplied)"
+                    val rawDisplay = if (isClientSupplied && !calcLine.description.contains("client supplied", ignoreCase = true)) {
+                        "${calcLine.description} - Client Supplied"
                     } else {
                         calcLine.description
                     }
+                    val displayDesc = LineNamer.clean(rawDisplay)
+                    val incidentalKey = LineNamer.canonicalIncidentalKey(displayDesc)
+
+                    val ownsDropCloths = answerEffects.flags["owns_drop_cloths"] == true ||
+                        answerEffects.flags["contractor_owns_tools"] == true
+                    val isOwnedLine = calcLine.owned || (incidentalKey == "incidental_drop_cloth" && ownsDropCloths)
+                    val isExcludedLine = calcLine.excludeFromTotal || isOwnedLine
 
                     val unitCost = if (isClientSupplied || calcLine.materialUnitCost == 0.0) {
                         0.0
@@ -223,7 +296,7 @@ object PhaseBreakdownEngine {
                         calcLine.source
                     }
 
-                    val total = Money.round(calcLine.qty * unitCost * (1.0 + calcLine.wastePct))
+                    val total = if (isExcludedLine) 0.0 else Money.round(calcLine.qty * unitCost * (1.0 + calcLine.wastePct))
 
                     // Strict protection: brad nails never belong in Paint
                     if ((phase.id == Phases.PAINT || phase.id.contains("paint")) &&
@@ -232,11 +305,23 @@ object PhaseBreakdownEngine {
                         continue
                     }
 
-                    // Whole-project deduplication: contractor trash bags appear at most once across the job
-                    if (displayDesc.contains("trash bag", ignoreCase = true) &&
-                        lines.any { it.description.contains("trash bag", ignoreCase = true) }
+                    // Whole-project canonical incidental deduplication: drop cloths, trash bags, painter's tape, sanding blocks appear at most once
+                    if (incidentalKey in setOf("incidental_drop_cloth", "incidental_trash_bags", "incidental_painters_tape", "incidental_sanding") &&
+                        lines.any { LineNamer.canonicalIncidentalKey(it.description) == incidentalKey }
                     ) {
                         continue
+                    }
+
+                    val isUnknownZeroPrice = !isClientSupplied && !isExcludedLine && unitCost <= 0.0
+                    val finalDesc = if (isUnknownZeroPrice && !displayDesc.contains("price needed", ignoreCase = true)) {
+                        "$displayDesc - Price needed"
+                    } else {
+                        displayDesc
+                    }
+                    val finalConfidence = when {
+                        isUnknownZeroPrice -> 0.20
+                        source == LineSource.COST_BOOK -> 0.90
+                        else -> calcLine.confidence
                     }
 
                     lines.add(
@@ -245,7 +330,7 @@ object PhaseBreakdownEngine {
                             estimateId = estimateId,
                             phase = if (calcLine.phase.isNotBlank() && calcLine.phase == Phases.FINISH_CARPENTRY && phase.id.startsWith("demo")) Phases.FINISH_CARPENTRY else phase.id,
                             trade = calcLine.trade.ifBlank { trade },
-                            description = displayDesc,
+                            description = finalDesc,
                             qty = calcLine.qty,
                             unit = calcLine.unit,
                             materialUnitCost = unitCost,
@@ -254,24 +339,54 @@ object PhaseBreakdownEngine {
                             materialTotal = total,
                             laborTotal = 0.0,
                             source = source,
-                            confidence = if (source == LineSource.COST_BOOK) 0.90 else calcLine.confidence,
-                            sortOrder = sortOrder++
+                            confidence = finalConfidence,
+                            sortOrder = sortOrder++,
+                            owned = isOwnedLine,
+                            excludeFromTotal = isExcludedLine
                         )
                     )
                 }
             }
         }
 
-        // 3. Fees: Permit flat fee + Markup + Tax
-        // Only charge permit fee if explicitly confirmed required. Default is $0.
+        // 3. Fees: Markup + Permit + Contingency + Tax
+        return BreakdownResult(lines, buildFees(estimateId, answerEffects))
+    }
+
+    /** Flags any non-client-supplied, non-owned $0 material line so it surfaces as "Price needed" instead of silently $0. */
+    fun flagUnknownZeroPriceLine(line: EstimateLineEntity): EstimateLineEntity {
+        val isLabor = line.unit.equals("HRS", ignoreCase = true) || (line.laborTotal > 0.0 && line.materialTotal == 0.0)
+        val isClientSupplied = line.description.contains("client supplied", ignoreCase = true) ||
+            line.description.contains("client-supplied", ignoreCase = true)
+        if (isLabor || isClientSupplied || line.owned || line.excludeFromTotal || line.materialUnitCost > 0.0) {
+            return line
+        }
+        val flaggedDesc = if (line.description.contains("price needed", ignoreCase = true)) {
+            line.description
+        } else {
+            "${line.description} - Price needed"
+        }
+        return line.copy(description = flaggedDesc, confidence = 0.20)
+    }
+
+    private fun buildFees(estimateId: String, answerEffects: AnswerEffects): List<EstimateFeeEntity> {
+        // Only charge permit fee if explicitly confirmed required (never on unsure/unknown).
         val permitFlat = if (answerEffects.flags["permit"] == true) 425.0 else 0.0
-        val fees = listOf(
+        val markupRate = answerEffects.takeoff[TakeoffKeys.MARKUP_PCT]?.takeIf { it > 0.0 } ?: 0.0
+        val taxRate = answerEffects.takeoff[TakeoffKeys.TAX_PCT]?.takeIf { it > 0.0 } ?: 0.0
+        val contingencyRate = answerEffects.takeoff[TakeoffKeys.CONTINGENCY_PCT]?.takeIf { it > 0.0 }
+            ?: answerEffects.flags.entries
+                .firstOrNull { (k, v) -> v && k.startsWith("contingency_pct_") }
+                ?.key?.removePrefix("contingency_pct_")?.toDoubleOrNull()?.let { it / 100.0 }
+            ?: 0.0
+
+        val fees = mutableListOf(
             EstimateFeeEntity(
                 id = UUID.randomUUID().toString(),
                 estimateId = estimateId,
                 kind = FeeKinds.MARKUP,
                 label = "Markup",
-                ratePct = 0.0,
+                ratePct = markupRate,
                 appliesTo = "subtotal",
                 hiddenFromCustomer = false,
                 sortOrder = 10
@@ -286,21 +401,39 @@ object PhaseBreakdownEngine {
                 appliesTo = "subtotal",
                 hiddenFromCustomer = false,
                 sortOrder = 20
-            ),
+            )
+        )
+
+        if (contingencyRate > 0.0) {
+            fees.add(
+                EstimateFeeEntity(
+                    id = UUID.randomUUID().toString(),
+                    estimateId = estimateId,
+                    kind = FeeKinds.CONTINGENCY,
+                    label = "Contingency (${(contingencyRate * 100).toInt()}%)",
+                    ratePct = contingencyRate,
+                    flatAmount = 0.0,
+                    appliesTo = "subtotal",
+                    hiddenFromCustomer = false,
+                    sortOrder = 25
+                )
+            )
+        }
+
+        fees.add(
             EstimateFeeEntity(
                 id = UUID.randomUUID().toString(),
                 estimateId = estimateId,
                 kind = FeeKinds.TAX,
                 label = "Sales Tax",
-                ratePct = 0.0,
+                ratePct = taxRate,
                 flatAmount = 0.0,
                 appliesTo = "materials",
                 hiddenFromCustomer = false,
                 sortOrder = 30
             )
         )
-
-        return BreakdownResult(lines, fees)
+        return fees
     }
 
     /**
@@ -342,20 +475,47 @@ object PhaseBreakdownEngine {
         val grouped = mutableMapOf<String, CalcLine>()
 
         for (line in rawLines) {
-            val key = primaryMaterialCategoryKey(line.description, phaseId)
+            val cleanDesc = LineNamer.clean(line.description)
+            val lk = LineNamer.parseLumberKey(cleanDesc)
+            val incKey = if (lk == null) LineNamer.canonicalIncidentalKey(cleanDesc) else null
+
+            val key = when {
+                lk != null -> lk.mergeKey
+                incKey != null -> incKey
+                else -> primaryMaterialCategoryKey(cleanDesc, phaseId)
+            }
+
             val existing = grouped[key]
             if (existing == null) {
-                grouped[key] = line
+                val canonicalDesc = if (lk != null) lk.canonicalName else cleanDesc
+                grouped[key] = line.copy(description = canonicalDesc)
             } else {
-                if (isPrimaryBulkMaterialKey(key)) {
+                if (lk != null) {
+                    // Exact same lumber dimension & length: lump together by summing quantities
+                    grouped[key] = existing.copy(
+                        qty = existing.qty + line.qty,
+                        description = lk.canonicalName
+                    )
+                } else if (incKey != null) {
+                    // Same canonical incidental (e.g. drop cloth, painter's tape, sanding block): keep one line with max qty
+                    grouped[key] = existing.copy(
+                        qty = Math.max(existing.qty, line.qty),
+                        owned = existing.owned || line.owned,
+                        excludeFromTotal = existing.excludeFromTotal || line.excludeFromTotal
+                    )
+                } else if (isPrimaryBulkMaterialKey(key)) {
                     if (line.confidence > existing.confidence || line.qty > existing.qty) {
-                        grouped[key] = line
+                        grouped[key] = line.copy(description = cleanDesc)
                     }
                 } else {
-                    if (line.description.equals(existing.description, ignoreCase = true)) {
-                        grouped[key] = existing.copy(qty = Math.max(existing.qty, line.qty))
+                    if (cleanDesc.equals(existing.description, ignoreCase = true)) {
+                        // Same exact material: take max / deduplicate
+                        grouped[key] = existing.copy(
+                            qty = Math.max(existing.qty, line.qty),
+                            description = cleanDesc
+                        )
                     } else {
-                        grouped["${key}_${line.description.hashCode()}"] = line
+                        grouped["${key}_${cleanDesc.hashCode()}"] = line.copy(description = cleanDesc)
                     }
                 }
             }
@@ -372,18 +532,361 @@ object PhaseBreakdownEngine {
             p.contains("drywall") && (d.contains("drywall panel") || d.contains("sheetrock") || d.contains("backer board") || d.contains("cement board")) -> "primary_drywall_bulk"
             p.contains("paint") && (d.contains("wall paint") || d.contains("latex") || d.contains("finish coat")) -> "primary_paint_bulk"
             p.contains("roof") && d.contains("shingle") -> "primary_roofing_bulk"
-            p.contains("siding") && (d.contains("siding") || d.contains("clapboard") || d.contains("hardie")) -> "primary_siding_bulk"
+            p.contains("siding") && (d.contains("siding") || d.contains("clapboard") || d.contains("hardie")) &&
+                !d.contains("fastener") && !d.contains("nail") && !d.contains("screw") && !d.contains("staple") && !d.contains("caulk") -> "primary_siding_bulk"
             d.contains("sheathing") || d.contains("osb") || d.contains("plywood") -> "framing_sheathing"
-            d.contains("ledger") -> "framing_ledger"
-            d.contains("beam") -> "framing_beam"
-            d.contains("rafter") -> "framing_rafter"
-            d.contains("joist") -> "framing_joist"
-            d.contains("stud") -> "framing_stud"
             else -> d.replace(Regex("""[^a-z0-9]"""), "_").trim('_')
         }
     }
 
     private fun isPrimaryBulkMaterialKey(key: String): Boolean {
         return key.endsWith("_bulk")
+    }
+
+    /**
+     * LLM-First Cost & Material Breakdown:
+     * The LLM parses the actual job brief, clarified answers, and approved Scope of Work FIRST,
+     * deciding realistic labor hours, which phases actually need materials (or NO_MATERIALS),
+     * and which TradeFormulas calculators / TradeRelations edge graphs genuinely apply.
+     * Prices are then resolved against the contractor's CostBookDao.
+     */
+    private suspend fun breakdownWithLlm(
+        estimateId: String,
+        scope: ScopeWorkflow,
+        costBookDao: CostBookDao,
+        session: LlmSession,
+        answerEffects: AnswerEffects,
+        durationDays: Double?
+    ): BreakdownResult {
+        val activePhases = scope.phases.filter { it.isIncluded }.sortedBy { it.order }
+        val excludedPhases = scope.phases.filter { !it.isIncluded }
+        val excludedTaskDescriptions = scope.phases.flatMap { p ->
+            if (!p.isIncluded) {
+                listOf(p.name) + p.items.map { it.description }
+            } else {
+                p.items.filter { !it.isIncluded }.map { it.description }
+            }
+        } + scope.removedItems
+        val isMaterialOnly = answerEffects.flags["material_only"] == true
+        val isLaborOnly = answerEffects.flags["labor_only"] == true
+
+        val systemPrompt = """
+            You are a senior general contractor and maintenance estimator.
+            Parse the user's job description, clarified details, and approved Scope of Work FIRST, then output ONLY the labor hours, materials, and trade calculators that genuinely apply to THIS specific job.
+
+            CRITICAL RULES:
+            1. STRICT SCOPE ADHERENCE: Output labor and materials ONLY for phases and tasks listed under APPROVED SCOPE OF WORK. NEVER output materials for anything listed under EXCLUDED FROM SCOPE or removed by the user (e.g., if trim, corner trim, jambs, fascia, or soffit were removed, do NOT output them).
+            2. Never invent materials, wood boards, trash bags, or dump fees that are not genuinely needed for this job.
+            3. OWNER/CLIENT-SUPPLIED MATERIALS: If the brief states the owner/client supplies a material (e.g., owner supplies siding, contractor supplies fasteners), either set client_supplied=true (cost 0) for the owner-supplied material or omit it, and price ONLY the contractor-supplied materials (e.g., siding nails/fasteners) in realistic quantities for the job area.
+            4. REALISTIC EXTERIOR SIDING SIZING & LABOR: For siding a building given footprint dimensions (L x W), compute perimeter = 2*(L+W), multiply by wall height (typically 9 ft per story, plus gables for pitched roofs, minus ~10-15% for openings) to get net siding sq ft (1 square = 100 sq ft). Typical single-man installation labor is ~4-6 hours per square for vinyl siding and ~6-8 hours per square for fiber cement/wood siding.
+            5. If debris or grass clippings are dumped/left on site, do NOT output dump fees, disposal fees, or trash bags.
+            6. If a phase is pure labor (such as mowing a lawn, trimming bushes, raking/blowing clippings on site, inspection, or maintenance using existing tools), output:
+               NO_MATERIALS: <phase_id>
+            7. Strictly respect any user-stated project duration (for example: half day = 4.0 hours, 1 day = 8.0 hours, 2 days = 16.0 hours).
+            8. Only emit CALCULATE when an actual construction dimensional formula applies (framing_wall, drywall, painting, flooring).
+            9. INCIDENTALS DOMAIN: Only set incidentals_domain on a MATERIAL line to a construction trade (framing, drywall, paint, flooring, plumbing, electrical, finish_carpentry) when that trade's fasteners/consumables are genuinely needed for that item; otherwise set it to none. Use finish_carpentry ONLY for INTERIOR wood baseboards, moldings, or casings — NEVER for exterior siding, corner trim, J-channel, fascia, or soffit (use none for those).
+            10. Output plain text lines only (no markdown bold, no code fences, no prose).
+
+            OUTPUT FORMAT:
+            DURATION_HOURS: <total single-man labor hours for the whole job>
+            PHASE_HOURS: <phase_id> | <hours for this phase>
+            CALCULATE: <phase_id> | <framing_wall|drywall|painting|flooring> | <qty> | <unit>
+            MATERIAL: <phase_id> | <specific item description> | <qty> | <unit> | <est_unit_cost_usd> | <client_supplied: true|false> | <incidentals_domain: framing|drywall|paint|flooring|plumbing|electrical|finish_carpentry|none>
+            NO_MATERIALS: <phase_id>
+        """.trimIndent()
+
+        val userPrompt = buildString {
+            appendLine("PROJECT NAME: ${scope.projectName}")
+            appendLine("BRIEF: ${scope.brief}")
+            if (durationDays != null && durationDays > 0.0) {
+                appendLine("USER-SPECIFIED DURATION: $durationDays days (${Money.round(durationDays * 8.0)} total single-man hours — MUST be honored)")
+            }
+            if (answerEffects.notes.isNotEmpty()) {
+                appendLine("CLARIFIED DETAILS:")
+                answerEffects.notes.forEach { appendLine("  - $it") }
+            }
+            if (answerEffects.flags.isNotEmpty()) {
+                appendLine("FLAGS:")
+                answerEffects.flags.forEach { (k, v) -> appendLine("  $k = $v") }
+            }
+            appendLine()
+            appendLine("APPROVED SCOPE OF WORK:")
+            for (phase in activePhases) {
+                appendLine("PHASE: ${phase.id} | ${phase.name}")
+                for (item in phase.items.filter { it.isIncluded }) {
+                    appendLine("  - ${item.description} [Trade: ${item.trade}] [Qty: ${item.qty}] [Unit: ${item.unit}]")
+                }
+            }
+            if (excludedTaskDescriptions.isNotEmpty()) {
+                appendLine()
+                appendLine("EXCLUDED FROM SCOPE (USER REMOVED — DO NOT INCLUDE OR PRICE ANY OF THESE):")
+                excludedTaskDescriptions.distinct().forEach { appendLine("  - $it") }
+            }
+        }
+
+        val raw = session.generate(
+            system = systemPrompt,
+            user = userPrompt,
+            maxTokens = 1400,
+            temperature = 0.15,
+            thinking = false
+        )
+
+        var llmDurationHours: Double? = null
+        val llmPhaseHours = mutableMapOf<String, Double>()
+        val phaseCalcMap = mutableMapOf<String, MutableList<CalcLine>>()
+        val validPhaseIds = activePhases.map { it.id }.toSet()
+        val excludedPhaseIds = excludedPhases.map { it.id.lowercase() }.toSet()
+        val excludedPhaseNames = excludedPhases.map { it.name.lowercase() }.toSet()
+
+        // Build deterministic excluded-concept filter for concepts the user removed and that do NOT appear in active tasks
+        val activeScopeText = activePhases.joinToString(" ") { p ->
+            p.name + " " + p.items.filter { it.isIncluded }.joinToString(" ") { it.description }
+        }.lowercase()
+        val excludedText = excludedTaskDescriptions.joinToString(" ").lowercase()
+        val trackedConcepts = listOf(
+            "trim", "corner trim", "jamb", "j-channel", "j channel", "fascia", "soffit",
+            "housewrap", "tyvek", "flashing", "gutter", "baseboard", "molding", "casing",
+            "underlayment", "transition", "threshold", "paint", "primer", "caulk", "putty", "sanding"
+        )
+        val strictlyExcludedConcepts = trackedConcepts.filter { concept ->
+            val regex = Regex("""\b${Regex.escape(concept)}s?\b""")
+            regex.containsMatchIn(excludedText) && !regex.containsMatchIn(activeScopeText)
+        }
+        val isExteriorSidingProject = activePhases.any {
+            it.id.equals(Phases.SIDING, ignoreCase = true) || it.id.contains("siding", ignoreCase = true)
+        } || scope.brief.lowercase().contains("siding")
+
+        fun isMaterialExcludedByUser(desc: String): Boolean {
+            if (strictlyExcludedConcepts.isEmpty()) return false
+            val d = desc.lowercase()
+            return strictlyExcludedConcepts.any { concept ->
+                Regex("""\b${Regex.escape(concept)}s?\b""").containsMatchIn(d)
+            }
+        }
+
+        fun resolvePhaseId(rawId: String): String? {
+            val cleaned = rawId.trim().lowercase().replace(" ", "_")
+            if (cleaned in excludedPhaseIds || rawId.trim().lowercase() in excludedPhaseNames) return null
+            if (cleaned in validPhaseIds) return cleaned
+            return activePhases.firstOrNull {
+                it.id.equals(cleaned, ignoreCase = true) ||
+                    it.name.equals(rawId.trim(), ignoreCase = true) ||
+                    (cleaned.length >= 3 && (it.id.contains(cleaned, ignoreCase = true) || cleaned.contains(it.id, ignoreCase = true)))
+            }?.id
+        }
+
+        raw.lines().forEach { rawLine ->
+            val tagLine = rawLine.trim()
+                .replace(Regex("""^[#*_`\s]+"""), "")
+                .replace(Regex("""[*_`]+$"""), "")
+                .trim()
+            if (tagLine.isBlank()) return@forEach
+
+            when {
+                tagLine.startsWith("DURATION_HOURS:", ignoreCase = true) -> {
+                    val v = Regex("""\d+(?:\.\d+)?""").find(tagLine.substringAfter(":"))?.value?.toDoubleOrNull()
+                    if (v != null && v > 0.0) llmDurationHours = v
+                }
+                tagLine.startsWith("PHASE_HOURS:", ignoreCase = true) -> {
+                    val parts = tagLine.substringAfter(":").split("|").map { it.trim() }
+                    if (parts.size >= 2) {
+                        val pid = resolvePhaseId(parts[0]) ?: return@forEach
+                        val hrs = Regex("""\d+(?:\.\d+)?""").find(parts[1])?.value?.toDoubleOrNull()
+                        if (hrs != null && hrs > 0.0) {
+                            llmPhaseHours[pid] = hrs
+                        }
+                    }
+                }
+                tagLine.startsWith("CALCULATE:", ignoreCase = true) -> {
+                    val parts = tagLine.substringAfter(":").split("|").map { it.trim() }
+                    if (parts.size >= 3) {
+                        val pid = resolvePhaseId(parts[0]) ?: return@forEach
+                        val formula = parts[1].lowercase()
+                        val qty = Regex("""\d+(?:\.\d+)?""").find(parts[2])?.value?.toDoubleOrNull() ?: 0.0
+                        if (qty > 0.0) {
+                            val computed = when {
+                                formula.contains("framing") -> TradeFormulas.computeFramingWall(qty)
+                                formula.contains("drywall") -> TradeFormulas.computeDrywall(qty)
+                                formula.contains("paint") -> TradeFormulas.computePainting(qty)
+                                formula.contains("floor") -> TradeFormulas.computeFlooring(qty)
+                                else -> emptyList()
+                            }
+                            if (computed.isNotEmpty()) {
+                                phaseCalcMap.getOrPut(pid) { mutableListOf() }.addAll(
+                                    computed.map { it.copy(phase = pid) }
+                                )
+                            }
+                        }
+                    }
+                }
+                tagLine.startsWith("MATERIAL:", ignoreCase = true) -> {
+                    val parts = tagLine.substringAfter(":").split("|").map { it.trim() }
+                    if (parts.size >= 5) {
+                        val pid = resolvePhaseId(parts[0]) ?: return@forEach
+                        val desc = parts[1]
+                        if (isMaterialExcludedByUser(desc)) return@forEach
+                        val qty = Regex("""\d+(?:\.\d+)?""").find(parts[2])?.value?.toDoubleOrNull() ?: 1.0
+                        val unit = parts[3].ifBlank { "ea" }
+                        val unitCost = Regex("""\d+(?:\.\d+)?""").find(parts[4])?.value?.toDoubleOrNull() ?: 0.0
+                        val clientSupplied = parts.getOrNull(5)?.lowercase() == "true" ||
+                            desc.contains("client supplied", ignoreCase = true) ||
+                            desc.contains("client-supplied", ignoreCase = true)
+                        val rawDomain = parts.getOrNull(6)?.trim()?.lowercase() ?: "none"
+                        val domain = if (rawDomain == Phases.FINISH_CARPENTRY && (isExteriorSidingProject || pid.contains("siding") || pid.contains("exterior"))) {
+                            "none"
+                        } else {
+                            rawDomain
+                        }
+
+                        if (desc.isNotBlank() && qty > 0.0 && !desc.equals("none", ignoreCase = true)) {
+                            val phaseTrade = activePhases.firstOrNull { it.id == pid }
+                                ?.items?.firstOrNull { it.isIncluded && it.trade.isNotBlank() }?.trade ?: pid
+                            val list = phaseCalcMap.getOrPut(pid) { mutableListOf() }
+                            list.add(
+                                CalcLine(
+                                    phase = pid,
+                                    trade = phaseTrade,
+                                    description = if (clientSupplied && !desc.contains("client", ignoreCase = true)) "$desc - Client Supplied" else desc,
+                                    qty = qty,
+                                    unit = unit,
+                                    materialUnitCost = if (clientSupplied) 0.0 else unitCost,
+                                    laborUnitCost = 0.0,
+                                    wastePct = 0.0,
+                                    confidence = 0.85,
+                                    source = LineSource.MODEL
+                                )
+                            )
+                            if (domain != "none" && domain.isNotBlank()) {
+                                val incidentals = TradeRelations.findIncidentalItems(desc, domain, qty, unit, answerEffects)
+                                    .filterNot { isMaterialExcludedByUser(it.description) }
+                                list.addAll(incidentals.map { it.copy(phase = pid) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val lines = mutableListOf<EstimateLineEntity>()
+        var sortOrder = 0
+
+        // 1. Labor hours: explicit user duration > LLM DURATION_HOURS > sum(LLM PHASE_HOURS) > bottom-up task hours
+        val targetTotalHours: Double? = when {
+            durationDays != null && durationDays > 0.0 -> Money.round(durationDays * 8.0)
+            llmDurationHours != null && llmDurationHours!! > 0.0 -> Money.round(llmDurationHours!!)
+            llmPhaseHours.isNotEmpty() -> Money.round(llmPhaseHours.values.sum())
+            else -> null
+        }
+
+        val allocatedHours = mutableMapOf<String, Double>()
+        if (targetTotalHours != null && activePhases.isNotEmpty()) {
+            val llmSum = activePhases.sumOf { llmPhaseHours[it.id] ?: 0.0 }
+            val fallbackWeights = computePhaseLaborWeights(activePhases)
+            var remainingHours = targetTotalHours
+            activePhases.forEachIndexed { index, phase ->
+                val weight = if (llmSum > 0.0 && (llmPhaseHours[phase.id] ?: 0.0) > 0.0) {
+                    (llmPhaseHours[phase.id] ?: 0.0) / llmSum
+                } else {
+                    fallbackWeights[phase.id] ?: (1.0 / activePhases.size)
+                }
+                val hours = if (index == activePhases.size - 1) {
+                    Money.round(Math.max(0.5, remainingHours))
+                } else {
+                    val h = Money.round(targetTotalHours * weight)
+                    val capped = h.coerceIn(0.5, Math.max(0.5, remainingHours - 0.5 * (activePhases.size - 1 - index)))
+                    remainingHours -= capped
+                    Money.round(capped)
+                }
+                allocatedHours[phase.id] = hours
+            }
+        } else {
+            for (phase in activePhases) {
+                val hrs = phase.items.filter { it.isIncluded }.sumOf {
+                    ScopeCostCalculator.estimateLaborHours(it, phase.id)
+                }
+                allocatedHours[phase.id] = if (hrs > 0.0) Money.round(hrs) else 1.0
+            }
+        }
+
+        // 2. Emit Labor + LLM-parsed Materials (priced against CostBookDao) per active phase
+        for (phase in activePhases) {
+            val activeItems = phase.items.filter { it.isIncluded }
+            if (activeItems.isEmpty()) continue
+            val trade = activeItems.firstOrNull { it.trade.isNotBlank() }?.trade ?: phase.id
+            val tradeRate = TaskLibrary.rateForTrade(trade, answerEffects)
+
+            if (!isMaterialOnly) {
+                val laborHours = Money.round(allocatedHours[phase.id] ?: 1.0).coerceAtLeast(0.5)
+                val laborTotal = Money.round(laborHours * tradeRate)
+                lines.add(
+                    EstimateLineEntity(
+                        id = UUID.randomUUID().toString(),
+                        estimateId = estimateId,
+                        phase = phase.id,
+                        trade = trade,
+                        description = "Labor",
+                        qty = laborHours,
+                        unit = "HRS",
+                        materialUnitCost = 0.0,
+                        laborUnitCost = tradeRate,
+                        wastePct = 0.0,
+                        materialTotal = 0.0,
+                        laborTotal = laborTotal,
+                        source = LineSource.MODEL,
+                        confidence = 0.90,
+                        sortOrder = sortOrder++
+                    )
+                )
+            }
+
+            if (!isLaborOnly) {
+                val phaseCalcLines = phaseCalcMap[phase.id].orEmpty()
+                val distinctLines = consolidatePhaseMaterialLines(phaseCalcLines, phase.id)
+                for (calcLine in distinctLines) {
+                    val isPrimaryBulk = isPrimaryBulkMaterialKey(primaryMaterialCategoryKey(calcLine.description, phase.id))
+                    val primarySuppliedByClient = answerEffects.flags["client_supplies_materials"] == true ||
+                        answerEffects.flags["mixed_material_supply"] == true ||
+                        answerEffects.flags["client_supplies_${phase.id.lowercase()}"] == true
+                    val isClientSupplied = calcLine.description.contains("client supplied", ignoreCase = true) ||
+                        calcLine.description.contains("client-supplied", ignoreCase = true) ||
+                        (isPrimaryBulk && primarySuppliedByClient)
+                    val displayDesc = LineNamer.clean(calcLine.description)
+                    val unitCost = if (isClientSupplied || calcLine.materialUnitCost == 0.0) {
+                        0.0
+                    } else {
+                        ScopeCostCalculator.lookupCostBookPrice(displayDesc, calcLine.unit, costBookDao, calcLine.materialUnitCost)
+                            ?: calcLine.materialUnitCost
+                    }
+                    val source = if (unitCost > 0.0 && ScopeCostCalculator.isCostBookMatch(displayDesc, calcLine.unit, costBookDao, calcLine.materialUnitCost)) {
+                        LineSource.COST_BOOK
+                    } else {
+                        calcLine.source
+                    }
+                    val total = Money.round(calcLine.qty * unitCost * (1.0 + calcLine.wastePct))
+                    lines.add(
+                        EstimateLineEntity(
+                            id = UUID.randomUUID().toString(),
+                            estimateId = estimateId,
+                            phase = phase.id,
+                            trade = calcLine.trade.ifBlank { trade },
+                            description = displayDesc,
+                            qty = calcLine.qty,
+                            unit = calcLine.unit,
+                            materialUnitCost = unitCost,
+                            laborUnitCost = 0.0,
+                            wastePct = calcLine.wastePct,
+                            materialTotal = total,
+                            laborTotal = 0.0,
+                            source = source,
+                            confidence = if (source == LineSource.COST_BOOK) 0.90 else calcLine.confidence,
+                            sortOrder = sortOrder++
+                        )
+                    )
+                }
+            }
+        }
+
+        return BreakdownResult(lines = lines, fees = buildFees(estimateId, answerEffects))
     }
 }

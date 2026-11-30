@@ -248,23 +248,6 @@ class RollEngineTest {
         val progress = ClueTracker.renderClueProgress(afterFound)
         assertTrue(progress.contains("Fuse Key"))
 
-        // Filter out search/examine rolls when no unrevealed clue exists at location
-        val dmOptions = listOf(
-            DmOption("Examine the scratch on the wall", "Investigation", Difficulty.MEDIUM),
-            DmOption("Scan the empty corner", "Perception", Difficulty.HARD),
-            DmOption("Climb the stairwell", "Athletics", Difficulty.MEDIUM)
-        )
-        val filtered = ClueTracker.filterOptionsForLocation(
-            options = dmOptions,
-            hasUnrevealedClueHere = false,
-            connectedLocations = listOf("Mezzanine"),
-            presentNpcs = listOf("Pavel")
-        )
-        assertNull("First search roll should be replaced with non-roll move option", filtered[0].skill)
-        assertTrue(filtered[0].text.contains("Mezzanine"))
-        assertNull("Second search roll should have its roll bracket stripped", filtered[1].skill)
-        assertEquals("Athletics", filtered[2].skill)
-
         // Escape clock counts turns and triggers wave on stage change
         val initialFields = mapOf(
             "Clock" to "Stage 1 (Turn 0): Breach; Stage 2 (Turn 3): Wave 1 [WAVE]; Stage 3 (Turn 6): Wave 2 [WAVE]",
@@ -329,5 +312,72 @@ class RollEngineTest {
 
         assertTrue(msg.startsWith("[ROLL] Stealth (+4): d20"))
         assertTrue(msg.contains("vs DC 13:"))
+    }
+
+    @Test
+    fun testSocialRollFailuresNeverDealDamageOrTriggerWaves() {
+        val socialSkills = listOf("Persuasion", "Deception", "Intimidation", "Insight", "Performance")
+        val themes = listOf("escape_siege", "stealth_infiltration", "investigation_heist", "standard")
+
+        for (skill in socialSkills) {
+            for (theme in themes) {
+                for (seed in 1..20) {
+                    val rnd = Random(seed)
+                    val consequence = RollConsequenceMenu.pick(theme, RollOutcomeTier.FAIL, skill, rnd)
+                    assertNotNull(consequence)
+                    assertEquals("Social skill $skill must never deal HP damage", 0, consequence!!.hpDelta)
+                    assertEquals("Social skill $skill must never advance threat clock", 0, consequence.clockTicks)
+                    assertFalse("Social skill $skill must never trigger wave breach check", consequence.triggersWaveCheck)
+                    assertTrue("Social skill $skill should produce social/narrative consequence", consequence.narrative.isNotBlank())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun testKnowledgeRollFailuresNeverDealHpDamage() {
+        val knowledgeSkills = listOf("Investigation", "Arcana", "History", "Nature", "Religion")
+        val themes = listOf("escape_siege", "investigation_heist", "standard")
+
+        for (skill in knowledgeSkills) {
+            for (theme in themes) {
+                for (seed in 1..10) {
+                    val rnd = Random(seed)
+                    val consequence = RollConsequenceMenu.pick(theme, RollOutcomeTier.FAIL, skill, rnd)
+                    assertNotNull(consequence)
+                    assertEquals("Knowledge skill $skill must never deal HP damage", 0, consequence!!.hpDelta)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun testPhysicalCheckCanInflictMinorScrapesOnFailure() {
+        val rnd = Random(1)
+        val consequence = RollConsequenceMenu.pick("escape_siege", RollOutcomeTier.FAIL, "Athletics", rnd)
+        assertNotNull(consequence)
+        assertTrue(consequence!!.hpDelta in -2..0)
+    }
+
+    @Test
+    fun testJobEntityDefaultsAndDayTracking() {
+        val job = JobEntity(
+            id = "job-1",
+            campaignId = "camp-1",
+            settlementId = "settle-1",
+            title = "Caravan Guard",
+            jobType = "Escort",
+            issuer = "Trader Hal",
+            description = "Protect shipment through Scorchlands",
+            rewardGp = 50,
+            rewardXp = 100,
+            status = "AVAILABLE",
+            postedDay = 3,
+            expiresDay = 8
+        )
+        assertEquals("camp-1", job.campaignId)
+        assertEquals("AVAILABLE", job.status)
+        assertEquals(3, job.postedDay)
+        assertEquals(8, job.expiresDay)
     }
 }

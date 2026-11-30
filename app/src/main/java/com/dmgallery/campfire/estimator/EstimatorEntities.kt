@@ -127,6 +127,35 @@ object Phases {
     }
 
     fun index(p: String): Int = ORDER.indexOf(p).let { if (it < 0) 999 else it }
+
+    private val FINISH_FLOORING_PHRASE = Regex(
+        """\b(?:tile|wood|vinyl|plank|laminate|hardwood|lvp|carpet|finish|kitchen|bath(?:room)?|living\s+room|bedroom|basement)\s+floor(?:s|ing)?\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val NON_FLOORING_PHASES = setOf(
+        FOUNDATION, FRAMING, ROOFING, SIDING, WINDOWS_DOORS,
+        ELECTRICAL, PLUMBING, HVAC, INSULATION, PAINT, SITEPREP, CLEANUP
+    )
+
+    /**
+     * Returns true only for finish-flooring scope (not structural/level references
+     * like "first floor walls", "second floor framing", or "floor joists").
+     */
+    fun isFinishFlooring(phaseId: String, text: String = ""): Boolean {
+        val p = phaseId.lowercase()
+        if (p == FLOORING || p == "finish_flooring") return true
+        if (p in NON_FLOORING_PHASES) return false
+        val lower = text.lowercase()
+        if (lower.contains("flooring") || lower.contains("lvp") ||
+            lower.contains("vinyl plank") || lower.contains("laminate") ||
+            lower.contains("hardwood") || lower.contains("click lock") ||
+            lower.contains("click-lock")
+        ) {
+            return true
+        }
+        return FINISH_FLOORING_PHRASE.containsMatchIn(lower)
+    }
 }
 
 object FeeKinds {
@@ -320,11 +349,15 @@ data class EstimateLineEntity(
     val confidence: Double = 0.8,
     val sortOrder: Int = 0,
     /** Which recursive pass produced this line, for the audit trail. */
-    val generationRunId: String? = null
+    val generationRunId: String? = null,
+    /** Contractor already owns this tool/consumable; listed for clarity but contributes $0 to total. */
+    val owned: Boolean = false,
+    /** Explicitly excluded from totals (e.g. owned tool, optional/suggested item). */
+    val excludeFromTotal: Boolean = false
 ) {
     /** @Ignore is required — Room would otherwise reject a computed property in an @Entity. */
     @get:Ignore
-    val lineTotal: Double get() = Money.round(materialTotal + laborTotal)
+    val lineTotal: Double get() = if (owned || excludeFromTotal) 0.0 else Money.round(materialTotal + laborTotal)
 }
 
 @Dao

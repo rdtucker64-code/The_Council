@@ -30,7 +30,8 @@ data class SynthNote(
     val instrument: Int = 0,
     val filterCutoffHz: Double = 18000.0,
     val lfoRateHz: Double = 0.0,
-    val slideSemitones: Double = 0.0
+    val slideSemitones: Double = 0.0,
+    val detuneCents: Double = 0.0
 ) {
     val isRest: Boolean get() = frequencyHz <= 0.0 && chordFrequencies.isEmpty() && drums.isEmpty()
     val allFrequencies: List<Double> get() = if (chordFrequencies.isNotEmpty()) chordFrequencies else if (frequencyHz > 0.0) listOf(frequencyHz) else emptyList()
@@ -140,25 +141,25 @@ object MusicStore {
             SavedSongItem(
                 id = "preset_combat",
                 title = "Combat Preset",
-                mmlCode = MusicTools.getPresetMml("combat"),
+                mmlCode = MusicComposer.getPresetMml("combat"),
                 source = "Preset"
             ),
             SavedSongItem(
                 id = "preset_tavern",
                 title = "Tavern Preset",
-                mmlCode = MusicTools.getPresetMml("tavern"),
+                mmlCode = MusicComposer.getPresetMml("tavern"),
                 source = "Preset"
             ),
             SavedSongItem(
                 id = "preset_boss",
                 title = "Boss Preset",
-                mmlCode = MusicTools.getPresetMml("boss"),
+                mmlCode = MusicComposer.getPresetMml("boss"),
                 source = "Preset"
             ),
             SavedSongItem(
                 id = "preset_victory",
                 title = "Victory Preset",
-                mmlCode = MusicTools.getPresetMml("victory"),
+                mmlCode = MusicComposer.getPresetMml("victory"),
                 source = "Preset"
             )
         )

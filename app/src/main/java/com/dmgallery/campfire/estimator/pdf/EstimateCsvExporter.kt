@@ -27,7 +27,7 @@ object EstimateCsvExporter {
 
         for (line in sortedLines) {
             val category = Phases.displayCategory(line.phase)
-            val desc = line.description
+            val desc = LineNamer.clean(line.description)
             val qty = if (line.qty == line.qty.toLong().toDouble()) line.qty.toLong().toString() else line.qty.toString()
             val unit = formatUnit(line.unit)
             val unitPrice = if (line.unit.equals("HRS", ignoreCase = true)) line.laborUnitCost else line.materialUnitCost

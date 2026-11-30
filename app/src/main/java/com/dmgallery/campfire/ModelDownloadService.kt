@@ -610,24 +610,19 @@ class ModelDownloadService : Service() {
 
         try {
             val canonicalTempDirPath = tempDir.canonicalPath
-            ZipInputStream(zipFile.inputStream()).use { zis ->
+            ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
-                    val newFile = File(tempDir, entry.name)
-                    val canonicalDestPath = newFile.canonicalPath
-                    if (!canonicalDestPath.startsWith(canonicalTempDirPath + File.separator) && canonicalDestPath != canonicalTempDirPath) {
-                        throw IOException("Zip slip security vulnerability detected in entry: ${entry.name}")
-                    }
-
-                    if (entry.isDirectory) {
-                        newFile.mkdirs()
-                    } else {
-                        newFile.parentFile?.mkdirs()
-                        FileOutputStream(newFile).use { fos ->
-                            val buffer = ByteArray(65536)
-                            var len: Int
-                            while (zis.read(buffer).also { len = it } > 0) {
-                                fos.write(buffer, 0, len)
+                    if (!entry.isDirectory) {
+                        val fileName = entry.name.substringAfterLast('/')
+                        if (fileName.isNotEmpty() && !fileName.startsWith(".") && !fileName.startsWith("__MACOSX")) {
+                            val newFile = File(tempDir, fileName)
+                            val canonicalDestPath = newFile.canonicalPath
+                            if (!canonicalDestPath.startsWith(canonicalTempDirPath + File.separator) && canonicalDestPath != canonicalTempDirPath) {
+                                throw IOException("Zip slip security vulnerability detected in entry: ${entry.name}")
+                            }
+                            FileOutputStream(newFile).buffered().use { fos ->
+                                zis.copyTo(fos)
                             }
                         }
                     }

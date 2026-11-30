@@ -44,6 +44,29 @@ private fun piperVoice(locale: String, name: String, quality: String = "medium")
 }
 
 object ModelCatalog {
+    fun getChipsetSuffix(soc: String = android.os.Build.SOC_MODEL): String {
+        val cleanSoc = soc.uppercase().trim()
+        val chipsetMap = mapOf(
+            "SM8475" to "8gen1",
+            "SM8450" to "8gen1",
+            "SM8550" to "8gen2",
+            "SM8550P" to "8gen2",
+            "QCS8550" to "8gen2",
+            "QCM8550" to "8gen2",
+            "SM8650" to "8gen2",
+            "SM8650P" to "8gen2",
+            "SM8750" to "8gen2",
+            "SM8750P" to "8gen2",
+            "SM8850" to "8gen2",
+            "SM8850P" to "8gen2",
+            "SM8735" to "8gen2",
+            "SM8845" to "8gen2",
+            "SM8950" to "8gen2",
+            "SM8975" to "8gen2",
+        )
+        return chipsetMap[cleanSoc] ?: if (cleanSoc.startsWith("SM8") || cleanSoc.startsWith("SM7")) "8gen2" else "min"
+    }
+
     val entries = mutableStateListOf<ModelCatalogEntry>(
         ModelCatalogEntry(
             id = "gemma_4_e2b",
@@ -91,8 +114,143 @@ object ModelCatalog {
             relativeSubDir = ""
         ),
         ModelCatalogEntry(
+            id = "cyber_realistic_v10_dmd2",
+            displayName = "CyberRealistic v10 DMD2 (SDXL QNN NPU)",
+            kind = ModelKind.IMAGE,
+            files = listOf(
+                ModelFileSpec(
+                    url = "https://huggingface.co/xororz/sdxl-qnn/resolve/main/cyber_realistic_v10_dmd2_qnn2.28_8gen3.zip",
+                    fileName = "cyber_realistic_v10_dmd2_qnn2.28_8gen3.zip",
+                    expectedSize = 4200000000L
+                )
+            ),
+            unzip = true,
+            creditText = "CyberRealistic v10 with DMD2 distillation for 1024x1024 generation on Qualcomm Hexagon NPU (Snapdragon 8 Gen 3 / 8 Elite). 4 steps ultra fast.",
+            relativeSubDir = "models/image/cyber_realistic_v10_dmd2"
+        ),
+        ModelCatalogEntry(
+            id = "cyber_realistic_v10",
+            displayName = "CyberRealistic v10 (SDXL QNN NPU)",
+            kind = ModelKind.IMAGE,
+            files = listOf(
+                ModelFileSpec(
+                    url = "https://huggingface.co/xororz/sdxl-qnn/resolve/main/cyber_realistic_v10_qnn2.28_8gen3.zip",
+                    fileName = "cyber_realistic_v10_qnn2.28_8gen3.zip",
+                    expectedSize = 4200000000L
+                )
+            ),
+            unzip = true,
+            creditText = "CyberRealistic v10 standard SDXL on Qualcomm Hexagon NPU (1024x1024).",
+            relativeSubDir = "models/image/cyber_realistic_v10"
+        ),
+        ModelCatalogEntry(
+            id = "illustrious_v16_dmd2",
+            displayName = "Illustrious v16 DMD2 (SDXL QNN NPU)",
+            kind = ModelKind.IMAGE,
+            files = listOf(
+                ModelFileSpec(
+                    url = "https://huggingface.co/xororz/sdxl-qnn/resolve/main/illustrious_v16_dmd2_qnn2.28_8gen3.zip",
+                    fileName = "illustrious_v16_dmd2_qnn2.28_8gen3.zip",
+                    expectedSize = 4200000000L
+                )
+            ),
+            unzip = true,
+            creditText = "Illustrious v16 anime style with DMD2 distillation for 1024x1024 generation on Qualcomm Hexagon NPU.",
+            relativeSubDir = "models/image/illustrious_v16_dmd2"
+        ),
+        ModelCatalogEntry(
+            id = "illustrious_v16",
+            displayName = "Illustrious v16 (SDXL QNN NPU)",
+            kind = ModelKind.IMAGE,
+            files = listOf(
+                ModelFileSpec(
+                    url = "https://huggingface.co/xororz/sdxl-qnn/resolve/main/illustrious_v16_qnn2.28_8gen3.zip",
+                    fileName = "illustrious_v16_qnn2.28_8gen3.zip",
+                    expectedSize = 4200000000L
+                )
+            ),
+            unzip = true,
+            creditText = "Illustrious v16 standard SDXL on Qualcomm Hexagon NPU (1024x1024).",
+            relativeSubDir = "models/image/illustrious_v16"
+        ),
+        ModelCatalogEntry(
+            id = "absolute_reality_qnn_npu",
+            displayName = "Absolute Reality v1.8.1 (Qualcomm QNN Hexagon NPU)",
+            kind = ModelKind.IMAGE,
+            files = listOf(
+                ModelFileSpec(
+                    url = "https://huggingface.co/xororz/sd-qnn/resolve/main/AbsoluteReality_qnn2.28_8gen2.zip",
+                    fileName = "AbsoluteReality_qnn2.28_8gen2.zip",
+                    expectedSize = 1100000000L
+                )
+            ),
+            unzip = true,
+            creditText = "Pre-compiled Qualcomm QNN HTP context binaries (UNet, VAE) + MNN CLIP text encoder for Snapdragon NPU acceleration. 10-second fast generation.",
+            relativeSubDir = "models/image/absolute_reality_qnn"
+        ),
+        ModelCatalogEntry(
+            id = "anythingv5_qnn_npu",
+            displayName = "Anything V5.0 (Qualcomm QNN Hexagon NPU)",
+            kind = ModelKind.IMAGE,
+            files = listOf(
+                ModelFileSpec(
+                    url = "https://huggingface.co/xororz/sd-qnn/resolve/main/AnythingV5_qnn2.28_8gen2.zip",
+                    fileName = "AnythingV5_qnn2.28_8gen2.zip",
+                    expectedSize = 1100000000L
+                )
+            ),
+            unzip = true,
+            creditText = "Anime style pre-compiled Qualcomm QNN HTP context binaries for Snapdragon NPU acceleration.",
+            relativeSubDir = "models/image/anythingv5_qnn"
+        ),
+        ModelCatalogEntry(
+            id = "qteamix_qnn_npu",
+            displayName = "QteaMix (Qualcomm QNN Hexagon NPU)",
+            kind = ModelKind.IMAGE,
+            files = listOf(
+                ModelFileSpec(
+                    url = "https://huggingface.co/xororz/sd-qnn/resolve/main/QteaMix_qnn2.28_8gen2.zip",
+                    fileName = "QteaMix_qnn2.28_8gen2.zip",
+                    expectedSize = 1100000000L
+                )
+            ),
+            unzip = true,
+            creditText = "Chibi/cute style pre-compiled Qualcomm QNN HTP context binaries for Snapdragon NPU acceleration.",
+            relativeSubDir = "models/image/qteamix_qnn"
+        ),
+        ModelCatalogEntry(
+            id = "chilloutmix_qnn_npu",
+            displayName = "ChilloutMix (Qualcomm QNN Hexagon NPU)",
+            kind = ModelKind.IMAGE,
+            files = listOf(
+                ModelFileSpec(
+                    url = "https://huggingface.co/xororz/sd-qnn/resolve/main/ChilloutMix_qnn2.28_8gen2.zip",
+                    fileName = "ChilloutMix_qnn2.28_8gen2.zip",
+                    expectedSize = 1100000000L
+                )
+            ),
+            unzip = true,
+            creditText = "Realistic portrait pre-compiled Qualcomm QNN HTP context binaries for Snapdragon NPU acceleration.",
+            relativeSubDir = "models/image/chilloutmix_qnn"
+        ),
+        ModelCatalogEntry(
+            id = "cuteyukimix_qnn_npu",
+            displayName = "CuteYukiMix (Qualcomm QNN Hexagon NPU)",
+            kind = ModelKind.IMAGE,
+            files = listOf(
+                ModelFileSpec(
+                    url = "https://huggingface.co/xororz/sd-qnn/resolve/main/CuteYukiMix_qnn2.28_8gen2.zip",
+                    fileName = "CuteYukiMix_qnn2.28_8gen2.zip",
+                    expectedSize = 1100000000L
+                )
+            ),
+            unzip = true,
+            creditText = "Cute anime style pre-compiled Qualcomm QNN HTP context binaries for Snapdragon NPU acceleration.",
+            relativeSubDir = "models/image/cuteyukimix_qnn"
+        ),
+        ModelCatalogEntry(
             id = "absolute_reality",
-            displayName = "Absolute Reality v1.8.1 (SD 1.5)",
+            displayName = "Absolute Reality v1.8.1 (SD 1.5 - GPU/CPU Fallback)",
             kind = ModelKind.IMAGE,
             files = listOf(
                 ModelFileSpec(
@@ -102,7 +260,7 @@ object ModelCatalog {
                 )
             ),
             unzip = false,
-            creditText = "Absolute Reality by Lykon. Photorealistic fine-tune of Stable Diffusion 1.5. Runs with GPU (Vulkan), NPU, or multi-threaded CPU acceleration. Licensed under CreativeML Open RAIL-M.",
+            creditText = "Absolute Reality by Lykon. Photorealistic fine-tune of Stable Diffusion 1.5. Runs with Adreno OpenCL GPU or multi-threaded CPU fallback via ggml. Note: does not run on QNN NPU.",
             relativeSubDir = "models/image/absolute_reality"
         ),
         ModelCatalogEntry(
@@ -178,6 +336,36 @@ object ModelCatalog {
             ),
             unzip = false,
             creditText = "Maia Chess by CSSLab / University of Toronto. Trained on millions of human games to predict human moves at 1900 Elo.",
+            relativeSubDir = "models/chess"
+        ),
+        ModelCatalogEntry(
+            id = "fsf_antichess_nnue",
+            displayName = "Fairy-Stockfish Antichess NNUE",
+            kind = ModelKind.CHESS,
+            files = listOf(
+                ModelFileSpec(
+                    url = "https://fairy-stockfish.github.io/nnue/antichess-dd3cbe53cd4e.nnue",
+                    fileName = "antichess-dd3cbe53cd4e.nnue",
+                    expectedSize = 0L
+                )
+            ),
+            unzip = false,
+            creditText = "Official Fairy-Stockfish NNUE evaluation network for Antichess / Giveaway chess. Optional — Fairy-Stockfish also plays Antichess using built-in evaluation.",
+            relativeSubDir = "models/chess"
+        ),
+        ModelCatalogEntry(
+            id = "fsf_atomic_nnue",
+            displayName = "Fairy-Stockfish Atomic NNUE",
+            kind = ModelKind.CHESS,
+            files = listOf(
+                ModelFileSpec(
+                    url = "https://fairy-stockfish.github.io/nnue/atomic-a6a063783556.nnue",
+                    fileName = "atomic-a6a063783556.nnue",
+                    expectedSize = 0L
+                )
+            ),
+            unzip = false,
+            creditText = "Official Fairy-Stockfish NNUE evaluation network for Nuclear / Atomic chess. Optional — Fairy-Stockfish also plays Atomic using built-in evaluation.",
             relativeSubDir = "models/chess"
         ),
         ModelCatalogEntry(

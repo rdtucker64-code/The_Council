@@ -127,11 +127,116 @@ object RollConsequenceMenu {
         val isSocial = skill.equals("Persuasion", ignoreCase = true) ||
                 skill.equals("Deception", ignoreCase = true) ||
                 skill.equals("Intimidation", ignoreCase = true) ||
-                skill.equals("Insight", ignoreCase = true)
+                skill.equals("Insight", ignoreCase = true) ||
+                skill.equals("Performance", ignoreCase = true)
+
+        val isKnowledgeOrPerception = skill.equals("Investigation", ignoreCase = true) ||
+                skill.equals("Perception", ignoreCase = true) ||
+                skill.equals("Arcana", ignoreCase = true) ||
+                skill.equals("History", ignoreCase = true) ||
+                skill.equals("Nature", ignoreCase = true) ||
+                skill.equals("Religion", ignoreCase = true) ||
+                skill.equals("Medicine", ignoreCase = true) ||
+                skill.equals("Survival", ignoreCase = true)
 
         val minionName = minionNameOverride?.takeIf { it.isNotBlank() }
             ?: CampaignAliasResolver.defaultMinionName()
 
+        // 1. Social skills: NEVER damage HP, NEVER advance threat clock, NEVER trigger wave checks
+        if (isSocial) {
+            return when (tier) {
+                RollOutcomeTier.NEAR_MISS -> {
+                    val menu = listOf(
+                        RollConsequence(
+                            genre = "social",
+                            label = "Suspect turns guarded",
+                            narrative = "Your pointed approach makes the person turn guarded (Attitude -1).",
+                            attitudeDelta = -1
+                        ),
+                        RollConsequence(
+                            genre = "social",
+                            label = "Hesitation costs time",
+                            narrative = "The conversation hesitates uncomfortably, costing valuable time.",
+                            timeAdvance = "later"
+                        )
+                    )
+                    menu[random.nextInt(menu.size)]
+                }
+                RollOutcomeTier.NAT_1 -> {
+                    RollConsequence(
+                        genre = "social",
+                        label = "Offense taken & discussions stall",
+                        narrative = "Your words cause clear offense: the person turns sharply hostile (Attitude -2) and shuts down this line of conversation.",
+                        attitudeDelta = -2,
+                        timeAdvance = "later"
+                    )
+                }
+                else -> { // RollOutcomeTier.FAIL
+                    val menu = listOf(
+                        RollConsequence(
+                            genre = "social",
+                            label = "Request declined",
+                            narrative = "The request is firmly declined and the person grows guarded against this approach (Attitude -1).",
+                            attitudeDelta = -1
+                        ),
+                        RollConsequence(
+                            genre = "social",
+                            label = "Suspect grows wary",
+                            narrative = "Your pitch falls flat; the person grows wary and uncooperative (Attitude -1).",
+                            attitudeDelta = -1
+                        ),
+                        RollConsequence(
+                            genre = "social",
+                            label = "Conversation stalls",
+                            narrative = "The negotiation stalls without progress while time slips away.",
+                            timeAdvance = "later"
+                        )
+                    )
+                    menu[random.nextInt(menu.size)]
+                }
+            }
+        }
+
+        // 2. Knowledge / Perception skills: NEVER damage HP, focus on time or obscured traces
+        if (isKnowledgeOrPerception) {
+            return when (tier) {
+                RollOutcomeTier.NEAR_MISS -> {
+                    RollConsequence(
+                        genre = "knowledge",
+                        label = "Time passes",
+                        narrative = "Uncovering the detail takes longer than expected and time advances.",
+                        timeAdvance = "later"
+                    )
+                }
+                RollOutcomeTier.NAT_1 -> {
+                    RollConsequence(
+                        genre = "knowledge",
+                        label = "Search delayed & evidence disturbed",
+                        narrative = "A clumsy inspection yields no answers, disturbs surface traces, and costs significant time.",
+                        timeAdvance = "much later"
+                    )
+                }
+                else -> { // RollOutcomeTier.FAIL
+                    val menu = listOf(
+                        RollConsequence(
+                            genre = "knowledge",
+                            label = "Time passes",
+                            narrative = "Time slips by while this angle yields nothing concrete.",
+                            timeAdvance = "later"
+                        ),
+                        RollConsequence(
+                            genre = "knowledge",
+                            label = "Traces obscured",
+                            narrative = "The surface trace is smudged or inconclusive, closing off this specific check.",
+                            timeAdvance = "later"
+                        )
+                    )
+                    menu[random.nextInt(menu.size)]
+                }
+            }
+        }
+
+        // 3. Physical, stealth, and hazard skills
         if (tier == RollOutcomeTier.NEAR_MISS) {
             return when {
                 isThreatClock -> {
@@ -159,31 +264,22 @@ object RollConsequenceMenu {
                     menu[random.nextInt(menu.size)]
                 }
                 isHiddenAnswer -> {
-                    if (isSocial) {
+                    val menu = listOf(
                         RollConsequence(
                             genre = "hidden answer",
-                            label = "Suspect turns guarded",
-                            narrative = "Your pointed questioning makes the witness turn guarded (Attitude -1).",
-                            attitudeDelta = -1
+                            label = "Time passes",
+                            narrative = "Uncovering the detail takes longer than expected and time advances.",
+                            clockTicks = 1,
+                            timeAdvance = "later"
+                        ),
+                        RollConsequence(
+                            genre = "hidden answer",
+                            label = "Lost supply",
+                            narrative = "You use up a piece of gear or supply to force the attempt.",
+                            lostSupply = true
                         )
-                    } else {
-                        val menu = listOf(
-                            RollConsequence(
-                                genre = "hidden answer",
-                                label = "Time passes",
-                                narrative = "Uncovering the detail takes longer than expected and time advances.",
-                                clockTicks = 1,
-                                timeAdvance = "later"
-                            ),
-                            RollConsequence(
-                                genre = "hidden answer",
-                                label = "Suspect turns guarded",
-                                narrative = "Someone nearby notices your snooping and grows wary (Attitude -1).",
-                                attitudeDelta = -1
-                            )
-                        )
-                        menu[random.nextInt(menu.size)]
-                    }
+                    )
+                    menu[random.nextInt(menu.size)]
                 }
                 else -> {
                     val menu = listOf(
@@ -203,7 +299,6 @@ object RollConsequenceMenu {
                             genre = genre.ifBlank { "adventure" },
                             label = "Time passes",
                             narrative = "Pulling it off costs valuable time.",
-                            clockTicks = 1,
                             timeAdvance = "later"
                         )
                     )
@@ -224,10 +319,9 @@ object RollConsequenceMenu {
                 )
                 isHiddenAnswer -> RollConsequence(
                     genre = "hidden answer",
-                    label = "Suspect turns hostile and time slips away",
-                    narrative = "Your misstep tips your hand: the witness grows sharply distrustful (Attitude -2), evidence here is disturbed, and time advances.",
-                    attitudeDelta = -2,
-                    clockTicks = 2,
+                    label = "Heavy setback & evidence damaged",
+                    narrative = "The attempt backfires, disturbing vital clues and advancing time.",
+                    clockTicks = 1,
                     timeAdvance = "much later"
                 )
                 else -> RollConsequence(
@@ -235,7 +329,7 @@ object RollConsequenceMenu {
                     label = "Heavy setback",
                     narrative = "The attempt backfires painfully, dealing 3 damage and alerting nearby $minionName as time advances.",
                     hpDelta = -3,
-                    clockTicks = 2,
+                    clockTicks = 1,
                     timeAdvance = "much later"
                 )
             }
@@ -271,12 +365,6 @@ object RollConsequenceMenu {
                 val menu = listOf(
                     RollConsequence(
                         genre = "hidden answer",
-                        label = "Suspect turns guarded",
-                        narrative = "The suspect becomes guarded against this line of inquiry (Attitude -1).",
-                        attitudeDelta = -1
-                    ),
-                    RollConsequence(
-                        genre = "hidden answer",
                         label = "Time passes",
                         narrative = "Time slips by while this angle yields nothing.",
                         clockTicks = 1,
@@ -286,11 +374,10 @@ object RollConsequenceMenu {
                         genre = "hidden answer",
                         label = "Evidence damaged",
                         narrative = "The surface trace is smudged or disturbed, closing off this specific check.",
-                        attitudeDelta = -1,
                         timeAdvance = "later"
                     )
                 )
-                if (isSocial) menu[0] else menu[random.nextInt(menu.size)]
+                menu[random.nextInt(menu.size)]
             }
             else -> {
                 val menu = listOf(
@@ -308,9 +395,8 @@ object RollConsequenceMenu {
                     ),
                     RollConsequence(
                         genre = genre.ifBlank { "adventure" },
-                        label = "Noise draws $minionName closer",
-                        narrative = "Noise draws $minionName closer and valuable time passes.",
-                        clockTicks = 1,
+                        label = "Valuable time lost",
+                        narrative = "The physical effort fails and valuable time slips away.",
                         timeAdvance = "later"
                     )
                 )
@@ -582,13 +668,6 @@ object ClueTracker {
         return SEARCH_EXAMINE_KEYWORDS.containsMatchIn(actionContext)
     }
 
-    fun isSearchOrExamineOption(option: DmOption): Boolean {
-        val skill = option.skill.orEmpty().trim()
-        val isSearchSkill = skill.equals("Investigation", ignoreCase = true) || skill.equals("Perception", ignoreCase = true)
-        val hasSearchWords = SEARCH_EXAMINE_KEYWORDS.containsMatchIn(option.text)
-        return (isSearchSkill && hasSearchWords) || (isSearchSkill && option.text.length < 80)
-    }
-
     fun preferredRouteForSkill(skill: String, actionContext: String): String {
         val s = skill.lowercase()
         val a = actionContext.lowercase()
@@ -685,53 +764,6 @@ object ClueTracker {
                 } else {
                     "Use an item or examine another angle in $locName"
                 }
-            }
-        }
-    }
-
-    /**
-     * Enforces: "Never offer a roll with nothing behind it. A search or examine option appears only
-     * if an unrevealed clue or item exists at that location. Otherwise the DM just describes it, with no roll."
-     */
-    fun filterOptionsForLocation(
-        options: List<DmOption>,
-        hasUnrevealedClueHere: Boolean,
-        connectedLocations: List<String> = emptyList(),
-        presentNpcs: List<String> = emptyList(),
-        lastRolledSkill: String? = null,
-        pointsOfInterestHere: List<String> = emptyList()
-    ): List<DmOption> {
-        if (options.isEmpty()) return options
-        val nextLoc = connectedLocations.firstOrNull()
-        val npc = presentNpcs.firstOrNull { !it.equals("Player", ignoreCase = true) }
-        val hasUsefulPoi = pointsOfInterestHere.any { poi ->
-            val low = poi.lowercase().trim()
-            low.isNotEmpty() && !low.endsWith("nothing") && !low.contains("leads to nothing")
-        }
-        val canSearchHere = hasUnrevealedClueHere || hasUsefulPoi
-        var replacedSearchCount = 0
-
-        return options.map { opt ->
-            val isRepeatedRollSkill = !lastRolledSkill.isNullOrBlank() &&
-                    opt.skill != null &&
-                    opt.skill.equals(lastRolledSkill, ignoreCase = true)
-
-            if (!canSearchHere && isSearchOrExamineOption(opt)) {
-                replacedSearchCount++
-                when {
-                    replacedSearchCount == 1 && nextLoc != null ->
-                        DmOption("Move on toward $nextLoc", null, null)
-                    replacedSearchCount == 1 && npc != null ->
-                        DmOption("Talk with $npc about the next move", null, null)
-                    else ->
-                        // Strip the pointless roll bracket so the DM simply describes without a roll
-                        DmOption(opt.text, null, null)
-                }
-            } else if (isRepeatedRollSkill) {
-                // Never repeat the exact same check that was just rolled
-                DmOption(opt.text, null, null)
-            } else {
-                opt
             }
         }
     }
@@ -957,10 +989,11 @@ object RollEngine {
         resolved: ResolvedRoll,
         difficulty: Difficulty = Difficulty.MEDIUM,
         mode: RollMode = RollMode.NORMAL,
-        random: Random = Random.Default
+        random: Random = Random.Default,
+        dcOverride: Int? = null
     ): RollResult {
         val d20 = DiceRoller.rollD20(resolved.modifier, mode, random)
-        val dc = difficulty.dc()
+        val dc = dcOverride ?: difficulty.dc()
         val total = d20.kept + resolved.modifier
         val eval = evaluateRoll(d20.kept, total, dc)
         return RollResult(resolved, d20, difficulty, dc, eval.success, eval.degree, eval.tier)
@@ -1155,22 +1188,5 @@ object AttackDetector {
             t.contains("skeleton") -> 13 to 8
             else -> (10 + playerLevel * 3) to (11 + playerLevel / 2)
         }
-    }
-}
-
-object DmOptionMatcher {
-    private fun normalize(text: String): String =
-        text.lowercase().replace(Regex("[^a-z0-9]"), " ").replace(Regex("\\s+"), " ").trim()
-
-    fun isRepeated(currentOptions: List<DmOption>, previousOptions: List<DmOption>): Boolean {
-        if (currentOptions.size < 2 || previousOptions.size < 2) return false
-        var matches = 0
-        for (curr in currentOptions) {
-            val cNorm = normalize(curr.text)
-            if (previousOptions.any { normalize(it.text) == cNorm || normalize(it.text).contains(cNorm) || cNorm.contains(normalize(it.text)) }) {
-                matches++
-            }
-        }
-        return matches >= 2
     }
 }

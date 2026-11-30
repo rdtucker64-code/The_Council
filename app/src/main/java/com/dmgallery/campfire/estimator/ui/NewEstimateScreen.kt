@@ -11,12 +11,14 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dmgallery.campfire.estimator.Phases
 import com.dmgallery.campfire.estimator.TakeoffKeys
+import com.dmgallery.campfire.estimator.pdf.ContractorProfile
 
 /**
  * Create-estimate screen.
@@ -29,6 +31,7 @@ import com.dmgallery.campfire.estimator.TakeoffKeys
 @Composable
 fun NewEstimateScreen(
     isModelReady: Boolean,
+    errorBanner: String? = null,
     onPhotosSelected: () -> Unit,
     photoCount: Int,
     onGenerate: (
@@ -40,11 +43,40 @@ fun NewEstimateScreen(
     ) -> Unit,
     onBack: () -> Unit
 ) {
-    var name by rememberSaveable { mutableStateOf("") }
+    val context = LocalContext.current
+    val initialProfileRate = remember {
+        val r = ContractorProfile.load(context).defaultHourlyRate
+        if (r > 0.0) (if (r % 1.0 == 0.0) r.toInt().toString() else r.toString()) else ""
+    }
     var brief by rememberSaveable { mutableStateOf("") }
     var useVision by rememberSaveable { mutableStateOf(true) }
+    var sqftInput by rememberSaveable { mutableStateOf("") }
+    var lengthFtInput by rememberSaveable { mutableStateOf("") }
+    var widthFtInput by rememberSaveable { mutableStateOf("") }
+    var daysInput by rememberSaveable { mutableStateOf("") }
+    var rateInput by rememberSaveable { mutableStateOf(initialProfileRate) }
 
-    val canGenerate = name.isNotBlank() && brief.isNotBlank() && isModelReady
+    val canGenerate = brief.isNotBlank() && isModelReady
+
+    fun buildInitialTakeoff(): Map<String, Double> {
+        val map = mutableMapOf<String, Double>()
+        val sqft = sqftInput.trim().toDoubleOrNull()?.takeIf { it > 0.0 }
+        val len = lengthFtInput.trim().toDoubleOrNull()?.takeIf { it > 0.0 }
+        val wid = widthFtInput.trim().toDoubleOrNull()?.takeIf { it > 0.0 }
+        val days = daysInput.trim().toDoubleOrNull()?.takeIf { it > 0.0 }
+        val rate = rateInput.trim().toDoubleOrNull()?.takeIf { it > 0.0 }
+
+        if (len != null) map[TakeoffKeys.ROOM_LENGTH_FT] = len
+        if (wid != null) map[TakeoffKeys.ROOM_WIDTH_FT] = wid
+        if (sqft != null) {
+            map[TakeoffKeys.PROJECT_SQFT] = sqft
+        } else if (len != null && wid != null) {
+            map[TakeoffKeys.PROJECT_SQFT] = len * wid
+        }
+        if (days != null) map[TakeoffKeys.DURATION_DAYS] = days
+        if (rate != null) map[TakeoffKeys.LABOR_RATE] = rate
+        return map
+    }
 
     Scaffold(
         topBar = {
@@ -68,12 +100,14 @@ fun NewEstimateScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .imePadding()
                         .padding(16.dp)
                 ) {
                     Button(
                         onClick = {
                             onGenerate(
-                                name.trim(), brief.trim(), emptyMap(), useVision,
+                                "", brief.trim(), buildInitialTakeoff(), useVision,
                                 false
                             )
                         },
@@ -94,20 +128,30 @@ fun NewEstimateScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             StepBrief(
-                name = name,
-                onNameChange = { name = it },
                 brief = brief,
                 onBriefChange = { brief = it },
+                sqftInput = sqftInput,
+                onSqftChange = { sqftInput = it },
+                lengthFtInput = lengthFtInput,
+                onLengthFtChange = { lengthFtInput = it },
+                widthFtInput = widthFtInput,
+                onWidthFtChange = { widthFtInput = it },
+                daysInput = daysInput,
+                onDaysChange = { daysInput = it },
+                rateInput = rateInput,
+                onRateChange = { rateInput = it },
                 photoCount = photoCount,
                 onPhotosSelected = onPhotosSelected,
                 useVision = useVision,
                 onUseVisionChange = { useVision = it },
-                isModelReady = isModelReady
+                isModelReady = isModelReady,
+                errorBanner = errorBanner
             )
         }
     }
@@ -115,15 +159,24 @@ fun NewEstimateScreen(
 
 @Composable
 private fun StepBrief(
-    name: String,
-    onNameChange: (String) -> Unit,
     brief: String,
     onBriefChange: (String) -> Unit,
+    sqftInput: String,
+    onSqftChange: (String) -> Unit,
+    lengthFtInput: String,
+    onLengthFtChange: (String) -> Unit,
+    widthFtInput: String,
+    onWidthFtChange: (String) -> Unit,
+    daysInput: String,
+    onDaysChange: (String) -> Unit,
+    rateInput: String,
+    onRateChange: (String) -> Unit,
     photoCount: Int,
     onPhotosSelected: () -> Unit,
     useVision: Boolean,
     onUseVisionChange: (Boolean) -> Unit,
-    isModelReady: Boolean
+    isModelReady: Boolean,
+    errorBanner: String? = null
 ) {
     if (!isModelReady) {
         Card(colors = CardDefaults.cardColors(
@@ -136,16 +189,18 @@ private fun StepBrief(
                 color = MaterialTheme.colorScheme.onErrorContainer
             )
         }
+    } else if (!errorBanner.isNullOrBlank()) {
+        Card(colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer
+        )) {
+            Text(
+                errorBanner,
+                modifier = Modifier.padding(12.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+        }
     }
-
-    OutlinedTextField(
-        value = name,
-        onValueChange = onNameChange,
-        label = { Text("Project name") },
-        placeholder = { Text("e.g. Ramsey — basement finish") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth()
-    )
 
     OutlinedTextField(
         value = brief,
@@ -160,6 +215,65 @@ private fun StepBrief(
         minLines = 6,
         modifier = Modifier.fillMaxWidth()
     )
+
+    HorizontalDivider(Modifier.padding(vertical = 4.dp))
+
+    Text("Measurements & Timeline (optional)", fontWeight = FontWeight.Bold)
+    Text(
+        "Fill in any known numbers up front — leave blank to be asked during clarification.",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        OutlinedTextField(
+            value = sqftInput,
+            onValueChange = onSqftChange,
+            label = { Text("Area (sq ft)") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.weight(1f)
+        )
+        OutlinedTextField(
+            value = daysInput,
+            onValueChange = onDaysChange,
+            label = { Text("Days") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.weight(1f)
+        )
+        OutlinedTextField(
+            value = rateInput,
+            onValueChange = onRateChange,
+            label = { Text("Rate ($/hr)") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.weight(1f)
+        )
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        OutlinedTextField(
+            value = lengthFtInput,
+            onValueChange = onLengthFtChange,
+            label = { Text("Length (ft)") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.weight(1f)
+        )
+        OutlinedTextField(
+            value = widthFtInput,
+            onValueChange = onWidthFtChange,
+            label = { Text("Width (ft)") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.weight(1f)
+        )
+    }
 
     HorizontalDivider(Modifier.padding(vertical = 4.dp))
 

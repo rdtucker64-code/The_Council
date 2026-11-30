@@ -291,7 +291,7 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
             return
         }
 
-        stopListening()
+        cancelListening()
         speechError = null
 
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
@@ -324,6 +324,8 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
                     }
                     speechError = errorMsg
                     onError(errorMsg)
+                    try { speechRecognizer?.destroy() } catch (_: Exception) {}
+                    speechRecognizer = null
                 }
 
                 override fun onResults(results: Bundle?) {
@@ -333,6 +335,8 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
                     if (text.isNotBlank()) {
                         onResult(text)
                     }
+                    try { speechRecognizer?.destroy() } catch (_: Exception) {}
+                    speechRecognizer = null
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
@@ -361,6 +365,13 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
     fun stopListening() {
         try {
             speechRecognizer?.stopListening()
+        } catch (_: Exception) {}
+        isListening = false
+    }
+
+    fun cancelListening() {
+        try {
+            speechRecognizer?.cancel()
             speechRecognizer?.destroy()
         } catch (_: Exception) {}
         speechRecognizer = null
@@ -369,7 +380,7 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
 
     fun release() {
         stopSpeaking()
-        stopListening()
+        cancelListening()
         coroutineScope.cancel()
         piperEngine.release()
         try {

@@ -68,7 +68,8 @@ data class TurnState(
     val economy: TurnEconomy = TurnEconomy(),
     val allies: List<Enemy> = emptyList(),      // companions (reuses the Enemy stat block)
     val log: List<String> = emptyList(),        // shown in the panel (with numbers)
-    val dmPieces: List<String> = emptyList()    // fed to the DM narration (no numbers)
+    val dmPieces: List<String> = emptyList(),   // fed to the DM narration (no numbers)
+    val helpedAllyId: String = ""               // single-use Help target ally id (matches Enemy.id in allies)
 ) {
     fun note(ui: String, dm: String = ""): TurnState =
         copy(log = log + ui, dmPieces = if (dm.isBlank()) dmPieces else dmPieces + dm)
@@ -78,6 +79,7 @@ data class TurnState(
         put("allies", org.json.JSONArray(allies.map { it.toJson() }))
         put("log", org.json.JSONArray(log.takeLast(20)))
         put("dmPieces", org.json.JSONArray(dmPieces.takeLast(20)))
+        if (helpedAllyId.isNotBlank()) put("helpedAllyId", helpedAllyId)
     }
 
     companion object {
@@ -98,7 +100,8 @@ data class TurnState(
                 economy = econ,
                 allies = alliesList,
                 log = logList,
-                dmPieces = dmPiecesList
+                dmPieces = dmPiecesList,
+                helpedAllyId = o.optString("helpedAllyId", "")
             )
         }
     }
@@ -129,7 +132,8 @@ object CombatTurns {
         var turn: TurnState,
         var sheet: CharacterSheet,
         var round: Int,
-        val enemyDecisions: Map<String, EnemyTurnDecision> = emptyMap()
+        val enemyDecisions: Map<String, EnemyTurnDecision> = emptyMap(),
+        val canSparePlayer: Boolean = false
     ) {
         val hits = mutableListOf<AttackResolution>()
     }
@@ -481,16 +485,16 @@ object CombatTurns {
     /** Dodge, Dash, Disengage, Hide, Help (or any label, treated as a plain action). */
     fun takeAction(
         combat: CombatState, turn: TurnState, sheet: CharacterSheet,
-        kind: String, random: Random = Random.Default
+        kind: String, random: Random = Random.Default, targetAllyId: String? = null
     ): TurnOutcome {
         if (sheet.hp <= 0) return fail(combat, turn, sheet, "You are down and can't act.")
         val e = spendAction(turn.economy) ?: return fail(combat, turn, sheet, "No action left this turn.")
-        return applyStandard(kind, e, combat, turn, sheet, random)
+        return applyStandard(kind, e, combat, turn, sheet, random, targetAllyId)
     }
 
     private fun applyStandard(
         kind: String, e: TurnEconomy, combat: CombatState, turn: TurnState,
-        sheet: CharacterSheet, random: Random
+        sheet: CharacterSheet, random: Random, targetAllyId: String? = null
     ): TurnOutcome {
         var t = turn.copy(economy = e)
         var s = sheet
@@ -514,7 +518,27 @@ object CombatTurns {
                 if (ok) s = s.withCondition("hidden")
                 t = t.note("🫥 $msg", if (ok) "You slip out of sight." else "You try to hide, but they still see you.")
             }
-            "Help" -> t = t.note("🤝 You Help an ally (they get advantage).", "You help an ally.")
+            "Help" -> {
+                val livingAllies = turn.allies.filter { !it.isDown }
+                val targetAlly = if (!targetAllyId.isNullOrBlank()) {
+                    livingAllies.firstOrNull { it.id == targetAllyId || it.label.equals(targetAllyId, ignoreCase = true) }
+                } else {
+                    livingAllies.firstOrNull()
+                }
+                when {
+                    targetAlly == null -> {
+                        // Help requires presence & availability, and still costs the action on a fail
+                        t = t.note("⚠️ You try to Help, but no living ally is available here.", "You look for an opening to assist, but no ally is in position.")
+                    }
+                    t.helpedAllyId == targetAlly.id -> {
+                        t = t.note("⚠️ ${targetAlly.label} already has Help this round (no stacking).", "You press to assist ${targetAlly.label}, though they already have an opening.")
+                    }
+                    else -> {
+                        t = t.copy(helpedAllyId = targetAlly.id)
+                            .note("🤝 You Help ${targetAlly.label} (their next attack has advantage).", "You create an opening for ${targetAlly.label}.")
+                    }
+                }
+            }
             else -> t = t.note("🎬 You use your action: $kind.", "You ${kind.lowercase()}.")
         }
         return done(combat, t, s)
@@ -834,22 +858,50 @@ object CombatTurns {
     }
 
     // ------------------------------------------------------------- companions
-    fun addCompanion(turn: TurnState, name: String, template: String = name, random: Random = Random.Default): TurnState {
+    fun addCompanion(
+        turn: TurnState,
+        name: String,
+        template: String = name,
+        random: Random = Random.Default,
+        level: Int = 1,
+        statsText: String = ""
+    ): TurnState {
+        val cleanName = name.trim().ifBlank { template.trim().ifBlank { "Companion" } }
+        if (turn.allies.any { it.label.equals(cleanName, ignoreCase = true) }) {
+            return turn
+        }
         val t = EnemyTemplates.find(template)
+        val scaled = if (level > 1 || statsText.isNotBlank()) {
+            CombatEngine.parseNpcStats(statsText, template.ifBlank { t.name }, level)
+        } else null
+
+        val hpMax = scaled?.hpMax ?: t.hp
+        val ac = scaled?.ac ?: t.ac
+        val atkName = scaled?.attackName ?: t.attackName
+        val atkBonus = scaled?.attackBonus ?: t.attackBonus
+        val dmgExpr = scaled?.damageExpr ?: t.damageExpr
+        val initMod = scaled?.initMod ?: t.initMod
+        val rAtkName = scaled?.rangedAttackName ?: t.rangedAttackName
+        val rAtkBonus = scaled?.rangedAttackBonus ?: t.rangedAttackBonus
+        val rDmgExpr = scaled?.rangedDamageExpr ?: t.rangedDamageExpr
+        val rRange = scaled?.rangedRangeSpaces ?: t.rangedRangeSpaces
+        val speedSpaces = scaled?.speedSpaces ?: t.speedSpaces
+        val bonusAction = scaled?.bonusActionName ?: t.bonusActionName
+
         val ally = Enemy(
             id = UUID.randomUUID().toString(), baseName = t.name,
-            label = name.trim().ifBlank { t.name },
-            hpMax = t.hp, hp = t.hp, ac = t.ac,
-            attackName = t.attackName, attackBonus = t.attackBonus, damageExpr = t.damageExpr,
-            initMod = t.initMod, initiative = random.nextInt(1, 21) + t.initMod,
+            label = cleanName,
+            hpMax = hpMax, hp = hpMax, ac = ac,
+            attackName = atkName, attackBonus = atkBonus, damageExpr = dmgExpr,
+            initMod = initMod, initiative = random.nextInt(1, 21) + initMod,
             x = (BattleMap.DEFAULT_PLAYER_X - 1).coerceAtLeast(1),
             y = BattleMap.DEFAULT_PLAYER_Y,
-            rangedAttackName = t.rangedAttackName,
-            rangedAttackBonus = t.rangedAttackBonus,
-            rangedDamageExpr = t.rangedDamageExpr,
-            rangedRangeSpaces = t.rangedRangeSpaces,
-            speedSpaces = t.speedSpaces,
-            bonusActionName = t.bonusActionName
+            rangedAttackName = rAtkName,
+            rangedAttackBonus = rAtkBonus,
+            rangedDamageExpr = rDmgExpr,
+            rangedRangeSpaces = rRange,
+            speedSpaces = speedSpaces,
+            bonusActionName = bonusAction
         )
         return turn.copy(allies = turn.allies + ally)
     }
@@ -860,11 +912,12 @@ object CombatTurns {
         turn: TurnState,
         sheet: CharacterSheet,
         random: Random = Random.Default,
-        enemyDecisions: Map<String, EnemyTurnDecision> = emptyMap()
+        enemyDecisions: Map<String, EnemyTurnDecision> = emptyMap(),
+        canSparePlayer: Boolean = false
     ): EndTurnOutcome {
         var base = turn
         if (base.dmPieces.isEmpty()) base = base.note("⏭️ You end your turn.", "You hold your ground.")
-        val c = Ctx(combat, base, sheet, combat.round, enemyDecisions)
+        val c = Ctx(combat, base, sheet, combat.round, enemyDecisions, canSparePlayer)
         if (!combat.enemies.all { it.isDown }) {
             val order = orderOf(combat, base, sheet.mod(1))
             runActors(c, order.indexOf("player"), true, random)
@@ -875,7 +928,8 @@ object CombatTurns {
     /** Roll a death save as your turn, then enemies act. */
     fun deathSaveTurn(
         combat: CombatState, turn: TurnState, sheet: CharacterSheet,
-        mode: RollMode = RollMode.NORMAL, random: Random = Random.Default
+        mode: RollMode = RollMode.NORMAL, random: Random = Random.Default,
+        canSparePlayer: Boolean = false
     ): EndTurnOutcome {
         var s = sheet
         var t = turn
@@ -901,12 +955,102 @@ object CombatTurns {
                 t = t.note("💔 Death save failure ($f/3)", if (f >= 3) "You succumb to your injuries." else "You slip closer to death.")
             }
         }
-        return endTurn(combat, t, s, random)
+        return endTurn(combat, t, s, random, canSparePlayer = canSparePlayer)
+    }
+
+    fun fleeCombat(
+        combat: CombatState,
+        turn: TurnState,
+        sheet: CharacterSheet,
+        random: Random = Random.Default
+    ): EndTurnOutcome {
+        if (sheet.hp <= 0 || sheet.conditions.any { it.equals("unconscious", ignoreCase = true) }) {
+            val blockedTurn = turn.note("⚠️ You are unconscious and cannot flee!")
+            return EndTurnOutcome(
+                TurnOutcome(combat, blockedTurn, sheet),
+                CombatRoundResult(
+                    playerAttack = null,
+                    enemyAttacks = emptyList(),
+                    updatedCombatState = combat,
+                    updatedSheet = sheet,
+                    combatEnded = false,
+                    victory = false,
+                    defeat = false,
+                    fled = false,
+                    dmCombatMessage = "[COMBAT] You are unconscious and cannot flee.",
+                    logSummary = "Cannot flee while unconscious."
+                )
+            )
+        }
+        val econ = spendAction(turn.economy)
+        if (econ == null) {
+            val failedTurn = turn.note("⚠️ You need an Action to attempt to flee!")
+            return EndTurnOutcome(
+                TurnOutcome(combat, failedTurn, sheet),
+                CombatRoundResult(
+                    playerAttack = null,
+                    enemyAttacks = emptyList(),
+                    updatedCombatState = combat,
+                    updatedSheet = sheet,
+                    combatEnded = false,
+                    victory = false,
+                    defeat = false,
+                    fled = false,
+                    dmCombatMessage = "[COMBAT] You have no Action left to flee this turn.",
+                    logSummary = "No action left to flee."
+                )
+            )
+        }
+
+        // Contested check: Acrobatics (DEX) or Athletics (STR)
+        val dexMod = sheet.mod(1)
+        val strMod = sheet.mod(0)
+        val bonus = maxOf(dexMod, strMod)
+        val skillName = if (dexMod >= strMod) "Acrobatics" else "Athletics"
+
+        // Disengage grants advantage
+        val d1 = random.nextInt(20) + 1
+        val roll = if (turn.economy.disengaged) {
+            val d2 = random.nextInt(20) + 1
+            maxOf(d1, d2)
+        } else d1
+        val total = roll + bonus
+
+        // DC: 10 + 2 per adjacent conscious enemy
+        val consciousEnemies = combat.enemies.filter { !it.isDown }
+        val adjacentCount = consciousEnemies.count {
+            kotlin.math.abs(it.x - combat.playerX) <= 1 && kotlin.math.abs(it.y - combat.playerY) <= 1
+        }
+        val dc = 10 + (adjacentCount * 2)
+        val success = total >= dc
+
+        var updatedTurn = turn.copy(economy = econ)
+        if (success) {
+            updatedTurn = updatedTurn.note("💨 You successfully flee from combat! ($skillName check $total vs DC $dc)", "You break away from the battle and retreat to safety.")
+            val result = CombatRoundResult(
+                playerAttack = null,
+                enemyAttacks = emptyList(),
+                updatedCombatState = CombatState.EMPTY,
+                updatedSheet = sheet,
+                combatEnded = true,
+                victory = false,
+                defeat = false,
+                fled = true,
+                dmCombatMessage = "[COMBAT END] You successfully broke away and fled to safety.",
+                logSummary = updatedTurn.log.joinToString("\n")
+            )
+            val outcome = TurnOutcome(CombatState.EMPTY, updatedTurn, sheet)
+            return EndTurnOutcome(outcome, result)
+        } else {
+            updatedTurn = updatedTurn.note("⚠️ Failed to flee! ($skillName check $total vs DC $dc) - Enemies cut off your escape!", "You attempt to flee, but your enemies cut off your retreat.")
+            return endTurn(combat, updatedTurn, sheet, random)
+        }
     }
 
     private fun finish(c: Ctx, random: Random): EndTurnOutcome {
         val victory = c.combat.enemies.all { it.isDown }
-        val defeat = c.sheet.deathSaveFailures >= 3
+        val stabilizedCaptive = c.sheet.hp <= 0 && c.sheet.deathSaveSuccesses >= 3 && c.canSparePlayer && c.turn.allies.none { !it.isDown }
+        val defeat = c.sheet.deathSaveFailures >= 3 || stabilizedCaptive
         val ended = victory || defeat
         val loot = if (victory) DndRules.rollLoot(c.combat.enemies, c.sheet.level, random) else null
         val newCombat = if (ended) CombatState.EMPTY
@@ -955,7 +1099,7 @@ object CombatTurns {
             return
         }
         val s = c.sheet
-        val playerTargetable = s.deathSaveFailures < 3 && !(s.hp == 0 && s.deathSaveSuccesses >= 3)
+        val playerTargetable = s.deathSaveFailures < 3 && !(s.hp == 0 && s.deathSaveSuccesses >= 3) && !(s.hp == 0 && c.canSparePlayer)
         val livingAllies = c.turn.allies.filter { !it.isDown }
         if (!playerTargetable && livingAllies.isEmpty()) return
 
@@ -1118,7 +1262,9 @@ object CombatTurns {
         }
 
         if (s.hp == 0) {
-            val fails = s.deathSaveFailures + (if (r.isCrit) 2 else 1)
+            // Strict 5e melee execution: any melee hit while unconscious at 0 HP is an automatic critical hit (2 failed death saves).
+            val failsAdded = if (!isRanged || r.isCrit) 2 else 1
+            val fails = s.deathSaveFailures + failsAdded
             c.sheet = s.copy(deathSaveFailures = fails)
             if (fails >= 3) c.say("💀 ${foe.label} hit you while down with $weapon. You died.", "${foe.label} strikes you while you are down. You succumb to your injuries.")
             else c.say("💥 ${foe.label} hit you while down with $weapon ($fails/3 failed saves)", "${foe.label} hits you while you are down.")
@@ -1179,7 +1325,13 @@ object CombatTurns {
         val weapon = if (useRanged) ally.rangedAttackName else ally.attackName
         val bonus = if (useRanged) ally.rangedAttackBonus else ally.attackBonus
         val dmgExpr = if (useRanged) ally.rangedDamageExpr else ally.damageExpr
-        val r = CombatEngine.resolveAttack(ally.label, target.label, bonus, target.ac, dmgExpr, target.hp, target.hpMax, RollMode.NORMAL, random)
+        val hasHelpAdvantage = c.turn.helpedAllyId.isNotBlank() &&
+            (c.turn.helpedAllyId == ally.id || c.turn.helpedAllyId.equals(ally.label, ignoreCase = true))
+        val attackMode = if (hasHelpAdvantage) RollMode.ADVANTAGE else RollMode.NORMAL
+        if (hasHelpAdvantage) {
+            c.turn = c.turn.copy(helpedAllyId = "")
+        }
+        val r = CombatEngine.resolveAttack(ally.label, target.label, bonus, target.ac, dmgExpr, target.hp, target.hpMax, attackMode, random)
         if (!r.isHit) {
             c.say("🛡️ ${ally.label} missed ${target.label} with $weapon", "${ally.label} misses ${target.label}.")
             return

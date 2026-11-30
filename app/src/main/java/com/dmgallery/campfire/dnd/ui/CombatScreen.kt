@@ -1,5 +1,6 @@
 package com.dmgallery.campfire.dnd.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -20,17 +21,51 @@ import com.dmgallery.campfire.BeatTextCleaner
 import com.dmgallery.campfire.ChatViewModel
 import com.dmgallery.campfire.CombatTurnPanel
 import com.dmgallery.campfire.DmReplyParser
+import com.dmgallery.campfire.performFlee
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CombatScreen(
     vm: ChatViewModel,
     modifier: Modifier = Modifier,
-    onReturnToChat: () -> Unit
+    onReturnToChat: () -> Unit = {}
 ) {
     val combatState = vm.combatState
     val sheet = vm.sheet
-    if (!combatState.active || sheet == null) return
+    if (!combatState.active || sheet == null) {
+        LaunchedEffect(Unit) {
+            onReturnToChat()
+        }
+        return
+    }
+
+    var showFleeDialog by remember { mutableStateOf(false) }
+    BackHandler(enabled = combatState.active) {
+        showFleeDialog = true
+    }
+
+    if (showFleeDialog) {
+        AlertDialog(
+            onDismissRequest = { showFleeDialog = false },
+            title = { Text("Combat in Progress") },
+            text = { Text("You cannot leave combat until it is resolved. You must either defeat all enemies, successfully flee from the fight, or conclude the encounter.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showFleeDialog = false
+                        vm.performFlee()
+                    }
+                ) {
+                    Text("Attempt Flee")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showFleeDialog = false }) {
+                    Text("Resume Fight")
+                }
+            }
+        )
+    }
 
     // Find the latest DM combat message in chat messages
     val lastDmMessage = remember(vm.messages.size, vm.messages.lastOrNull()?.text, vm.busy) {
@@ -62,14 +97,13 @@ fun CombatScreen(
                         }
                     }
                 },
-                navigationIcon = {
-                    IconButton(onClick = onReturnToChat) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Return to Chat")
-                    }
-                },
                 actions = {
-                    TextButton(onClick = onReturnToChat) {
-                        Text("Story Chat", fontWeight = FontWeight.Bold)
+                    val isDown = (vm.sheet?.hp ?: 1) <= 0
+                    FilledTonalButton(
+                        onClick = { vm.performFlee() },
+                        enabled = !vm.busy && !isDown
+                    ) {
+                        Text("💨 Flee")
                     }
                 }
             )

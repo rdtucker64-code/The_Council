@@ -18,41 +18,9 @@ data class ZimHit(
 )
 
 object HtmlStripper {
-    private val STYLE_REGEX = Regex("(?i)<style.*?>.*?</style>", RegexOption.DOT_MATCHES_ALL)
-    private val SCRIPT_REGEX = Regex("(?i)<script.*?>.*?</script>", RegexOption.DOT_MATCHES_ALL)
-    private val NAV_REGEX = Regex("(?i)<(nav|header|footer|table|form).*?>.*?</(nav|header|footer|table|form)>", RegexOption.DOT_MATCHES_ALL)
-    private val TAG_REGEX = Regex("<[^>]*>")
-
     fun stripHtml(rawHtml: String): String {
         if (rawHtml.isBlank()) return ""
-
-        var clean = rawHtml
-        clean = STYLE_REGEX.replace(clean, "")
-        clean = SCRIPT_REGEX.replace(clean, "")
-        clean = NAV_REGEX.replace(clean, "")
-
-        val plainText = try {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
-                android.text.Html.fromHtml(clean, android.text.Html.FROM_HTML_MODE_LEGACY).toString()
-            } else {
-                @Suppress("DEPRECATION")
-                android.text.Html.fromHtml(clean).toString()
-            }
-        } catch (_: Exception) {
-            TAG_REGEX.replace(clean, "")
-                .replace("&quot;", "\"")
-                .replace("&#39;", "'")
-                .replace("&amp;", "&")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&nbsp;", " ")
-        }
-
-        return plainText
-            .lines()
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-            .joinToString("\n")
+        return CodeBookHtmlFormatter.formatHtmlToPlainText(rawHtml)
     }
 }
 
@@ -76,52 +44,27 @@ class KiwixTools(
         Log.d("KiwixTool", "called: query=$query allowed=$allowedCategories")
         return runBlocking(Dispatchers.IO) {
             try {
-                val archives = ZimArchiveManager.getArchivesForCategories(context, allowedCategories, bookDao)
-                    .ifEmpty { ZimArchiveManager.getAllArchives(context) }
+                ZimArchiveManager.initNative(context)
+                val allCategoryFiles = ZimArchiveManager.getFilesForCategories(context, allowedCategories, bookDao)
+                    .ifEmpty { ZimArchiveManager.findAllZimFiles(context) }
 
-                if (archives.isEmpty()) return@runBlocking "No ZIM archives available on device."
+                // Separate general Kiwix reference lookup from the dedicated IRC Code Book search
+                val files = allCategoryFiles.filterNot { CodeBookIndex.isCodeBookZim(it) }
+                    .ifEmpty { allCategoryFiles }
+
+                if (files.isEmpty()) return@runBlocking "No ZIM archives available on device."
 
                 val hits = mutableListOf<ZimHit>()
-                val cleanQuery = query.trim().replace(Regex("[\"'`]+"), "")
-
-                // 1. Try exact query first
-                val searchTerms = mutableListOf(cleanQuery)
-
-                // 2. Add keyword fallbacks (strip stop words)
-                val stopWords = setOf("the", "of", "and", "to", "a", "in", "for", "on", "with", "as", "by", "timeline", "history")
-                val coreWords = cleanQuery.split(Regex("\\s+")).filter { it.lowercase() !in stopWords && it.length > 2 }
-                if (coreWords.isNotEmpty()) {
-                    searchTerms.add(coreWords.joinToString(" "))
-                    searchTerms.addAll(coreWords)
-                }
-
-                for (archive in archives) {
-                    try {
-                        var foundForArchive = 0
-                        for (term in searchTerms.distinct()) {
-                            if (foundForArchive >= 5 || term.isBlank()) continue
-                            val iter = archive.findByTitle(term)
-                            var count = 0
-                            while (iter.hasNext() && count < 5 && foundForArchive < 5) {
-                                val entry = iter.next()
-                                val title = entry.title
-                                val path = entry.path
-                                if (title.isNotBlank() && path.isNotBlank()) {
-                                    val hit = ZimHit(title, path, "", archive.filename, File(archive.filename).name)
-                                    if (hits.none { it.path == path && it.archivePath == hit.archivePath }) {
-                                        hits.add(hit)
-                                        foundForArchive++
-                                        count++
-                                    }
-                                }
-                            }
+                for (file in files) {
+                    val fileHits = ZimArchiveManager.searchArchive(file, query, maxHits = 6)
+                    for (h in fileHits) {
+                        if (hits.none { it.path == h.path && it.archivePath == h.archivePath }) {
+                            hits.add(h)
                         }
-                    } catch (t: Throwable) {
-                        Log.e("KiwixTool", "Error searching archive ${archive.filename}:${t.message}")
                     }
                 }
 
-                val distinctHits = hits.distinctBy { "${it.archivePath}:${it.path}" }.take(8)
+                val distinctHits = hits.take(8)
                 lastHits = distinctHits
 
                 onSources(query, distinctHits.map { "${it.title} (${it.archiveFilename})" })
@@ -134,7 +77,7 @@ class KiwixTools(
                 sb.append("\nCall readKiwixArticle with the article number (1..${distinctHits.size}) to read its full text.")
                 sb.toString()
             } catch (e: Exception) {
-                Log.e("KiwixTool", "search error: ${e.message}")
+                Log.e("KiwixTool", "search error: ${e.message}", e)
                 "Kiwix search error: ${e.message}"
             }
         }
@@ -150,27 +93,34 @@ class KiwixTools(
         onSources("read", listOf("${hit.title} (${hit.archiveFilename})"))
         return runBlocking(Dispatchers.IO) {
             try {
-                val archive = ZimArchiveManager.getOrOpenArchive(hit.archivePath)
-                    ?: return@runBlocking "Could not open ZIM archive."
-                var entry = archive.getEntryByPath(hit.path)
-                var hops = 0
-                while (entry.isRedirect && hops < 5) {
-                    entry = entry.redirectEntry
-                    hops++
-                }
-                val rawHtml = try {
-                    val item = entry.getItem(true)
-                    val rawBytes = item.data.data
-                    String(rawBytes, Charsets.UTF_8)
-                } catch (t: Throwable) {
-                    return@runBlocking "Could not read article: ${t.message}"
+                val rawHtml = ZimArchiveManager.readArticleHtml(hit.archivePath, hit.path, context)
+                if (rawHtml.isNullOrBlank()) {
+                    return@runBlocking "Could not read article '${hit.title}' from ${hit.archiveFilename}."
                 }
                 val cleanText = HtmlStripper.stripHtml(rawHtml).take(2500)
-
                 "=== ${hit.title} (${hit.archiveFilename}) ===\n$cleanText"
             } catch (t: Throwable) {
+                Log.e("KiwixTool", "read error: ${t.message}", t)
                 "Could not read article: ${t.message}"
             }
         }
+    }
+}
+
+/**
+ * Single-method wrapper exposing only readKiwixArticle when the user explicitly asks
+ * to read a numbered result from a prior offline library search.
+ */
+class KiwixArticleReaderTool(
+    private val kiwixTools: KiwixTools,
+    private val onResult: (String) -> Unit = {}
+) : ToolSet {
+    @Tool(description = "Read the full text of one article from the most recent offline library search results, by its number in the list.")
+    fun readKiwixArticle(
+        @ToolParam(description = "The article number from the candidate list, for example 1") number: Int
+    ): String {
+        val res = kiwixTools.readKiwixArticle(number)
+        onResult(res)
+        return res
     }
 }

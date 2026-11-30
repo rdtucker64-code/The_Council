@@ -45,7 +45,7 @@ fun KiwixLibraryScreen(
     vm: ChatViewModel,
     onNavigateHome: () -> Unit,
     onNavigateToDownloader: () -> Unit,
-    onNavigateToReader: () -> Unit
+    onNavigateToReader: (String?) -> Unit
 ) {
     val context = LocalContext.current
     val downloadStates by DownloadState.states.collectAsState()
@@ -206,7 +206,7 @@ fun KiwixLibraryScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
-                            onClick = onNavigateToReader,
+                            onClick = { onNavigateToReader(null) },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(0.dp),
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
@@ -437,7 +437,7 @@ fun KiwixLibraryScreen(
                                             }
 
                                             Button(
-                                                onClick = onNavigateToReader,
+                                                onClick = { onNavigateToReader("https://campfire.zim/${android.net.Uri.encode(zimBook.name)}/__main__") },
                                                 shape = RoundedCornerShape(0.dp)
                                             ) {
                                                 Icon(Icons.Default.Book, contentDescription = null, modifier = Modifier.size(16.dp))

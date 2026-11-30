@@ -87,7 +87,7 @@ object BriefSpecParser {
 
     /** "N ply 2x8 beam" */
     private val BEAM_PLY = Regex(
-        """(\d+|one|two|three|four)\s*(?:-|\s)?ply\s*(?:of\s*)?(\d)\s*[xX×]\s*(\d+)""",
+        """(\d+|one|two|three|four|double|triple|quad)\s*(?:-|\s)?ply\s*(?:of\s*)?(\d)\s*[xX×]\s*(\d+)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -106,6 +106,12 @@ object BriefSpecParser {
     /** "(2) 4x4 posts", "two 4x4 posts", "4x4 posts" */
     private val POSTS = Regex(
         """(?:\(?\s*(\d+|one|two|three|four|five|six)\s*\)?\s*)?(\d)\s*[xX×]\s*(\d+)\s*(?:posts?|columns?|legs?)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** "2 deck blocks", "two footings", "2 posts", "3 pier blocks" */
+    private val FOOTING_COUNT = Regex(
+        """(\d+|one|two|three|four|five|six)\s*(?:deck\s*blocks?|pier\s*blocks?|post\s*bases?|footings?|piers?|posts?|columns?)""",
         RegexOption.IGNORE_CASE
     )
 
@@ -215,9 +221,8 @@ object BriefSpecParser {
             out = if (isLeanTo) 6.0 else if (isDeck) 10.0 else 8.0
         }
 
+        val beamPlies = PlyParser.pliesFor(text, "beam") ?: 2
         val beam = BEAM_PLY.find(text)
-        val beamPlies = beam?.let { num(it.groupValues[1]) }?.toInt()
-            ?: if (text.contains("3 ply", true) || text.contains("3-ply", true)) 3 else 3
         val beamSize = beam?.let { "${it.groupValues[2]}x${it.groupValues[3]}" }
             ?: BEAM_PLAIN.find(text)?.let { "${it.groupValues[1]}x${it.groupValues[2]}" }
             ?: "2x8"
@@ -225,7 +230,10 @@ object BriefSpecParser {
         val rafterSize = RAFTER.find(text)?.let { "${it.groupValues[1]}x${it.groupValues[2]}" } ?: beamSize
 
         val postMatch = POSTS.find(text)
-        val postCount = num(postMatch?.groupValues?.get(1))?.toInt() ?: if (width >= 10.0) 3 else 2
+        val footingMatch = FOOTING_COUNT.find(text)
+        val postCount = num(postMatch?.groupValues?.get(1))?.toInt()
+            ?: num(footingMatch?.groupValues?.get(1))?.toInt()
+            ?: if (width >= 10.0) 3 else 2
         val postSize = postMatch?.let { "${it.groupValues[2]}x${it.groupValues[3]}" } ?: "4x4"
 
         val spacing = SPACING.find(text)?.groupValues?.get(1)?.toDoubleOrNull() ?: 16.0

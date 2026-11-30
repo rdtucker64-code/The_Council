@@ -3,6 +3,7 @@ plugins {
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
     alias(libs.plugins.androidx.room3)
+    alias(libs.plugins.chaquopy)
 }
 
 android {
@@ -31,7 +32,7 @@ android {
             }
         }
         ndk {
-            abiFilters += setOf("arm64-v8a", "x86_64")
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -80,10 +81,14 @@ abstract class VerifyQnnPackagingTask : DefaultTask() {
     fun verify() {
         val dir = jniDir.get().asFile
         val requiredFiles = listOf(
-            "libstable_diffusion_core.so",
             "libQnnHtp.so",
+            "libQnnHtpV79Stub.so",
+            "libQnnHtpV79Skel.so",
+            "libQnnHtpPrepare.so",
             "libQnnSystem.so",
-            "libQnnHtpV79Stub.so"
+            "libQnnGpu.so",
+            "libQnnCpu.so",
+            "libstable_diffusion_core.so"
         )
 
         val missing = requiredFiles.filter { !File(dir, it).exists() }
@@ -91,7 +96,7 @@ abstract class VerifyQnnPackagingTask : DefaultTask() {
             println("WARNING [QNN Packaging]: Missing required QNN binaries in ${dir.absolutePath}: $missing")
             println("Follow docs/QNN_SETUP.md and run ./scripts/prepare_qnn_libs.sh to prepare QNN SDK libraries.")
         } else {
-            println("SUCCESS [QNN Packaging]: All QNN binaries verified in ${dir.absolutePath}")
+            println("SUCCESS [QNN Packaging]: All QNN NPU/GPU/CPU binaries verified in ${dir.absolutePath}")
         }
     }
 }
@@ -104,6 +109,12 @@ tasks.register<VerifyQnnPackagingTask>("verifyQnnPackaging") {
 
 room3 {
     schemaDirectory("$projectDir/schemas")
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.12"
+    }
 }
 
 dependencies {
@@ -126,6 +137,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("io.coil-kt:coil-compose:2.6.0")
     implementation("org.kiwix.kiwixlib:kiwixlib:11.0.0")
+    implementation("com.getkeepsafe.relinker:relinker:1.4.5")
     implementation(libs.androidx.room3.runtime)
     ksp(libs.androidx.room3.compiler)
     implementation(libs.androidx.sqlite.framework)
@@ -133,4 +145,5 @@ dependencies {
     implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.18.0")
     implementation("org.jsoup:jsoup:1.18.1")
+    implementation(libs.androidx.work.runtime.ktx)
 }

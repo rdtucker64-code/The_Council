@@ -556,14 +556,15 @@ object ChessRulesEngine {
         val movingPiece = state.pieceAt(move.from) ?: return move.uci
         val isCapture = state.pieceAt(move.to) != null || move.isEnPassant
 
-        if (move.isCastling) {
-            return if (move.to.file == 6) "O-O" else "O-O-O"
-        }
-
         val nextState = applyMove(state, move)
         val isCheck = isInCheck(nextState, nextState.sideToMove)
         val isMate = isCheckmate(nextState)
         val suffix = if (isMate) "#" else if (isCheck) "+" else ""
+
+        if (move.isCastling) {
+            val castlingSan = if (move.to.file == 6) "O-O" else "O-O-O"
+            return "$castlingSan$suffix"
+        }
 
         if (movingPiece.type == PieceType.PAWN) {
             val capturePrefix = if (isCapture) "${('a' + move.from.file)}x" else ""

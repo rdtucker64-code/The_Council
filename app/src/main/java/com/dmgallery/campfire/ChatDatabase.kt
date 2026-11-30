@@ -14,6 +14,7 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
 import kotlinx.coroutines.flow.Flow
 import com.dmgallery.campfire.estimator.*
+import com.dmgallery.campfire.nudge.*
 
 @Entity(tableName = "profiles")
 data class ProfileEntity(
@@ -32,7 +33,14 @@ data class ProfileEntity(
     val webSearchEnabled: Boolean = false,
     val kiwixEnabled: Boolean = false,
     val kiwixCategories: String = "",
-    val kbEnabled: Boolean = false
+    val kbEnabled: Boolean = false,
+    // webSearchEnabled doubles as the "Web Access" toggle; kiwixEnabled mirrors smartSearchEnabled.
+    val smartSearchEnabled: Boolean = false,
+    val contactsEnabled: Boolean = false,
+    val phoneToolsEnabled: Boolean = false,
+    val imageGenEnabled: Boolean = false,
+    val musicGenEnabled: Boolean = false,
+    val sessionNotesEnabled: Boolean = true
 )
 
 @Entity(tableName = "chats")
@@ -44,7 +52,8 @@ data class ChatEntity(
     val updatedAt: Long,
     val campaignId: String? = null,
     val summary: String = "",
-    val summarizedUpTo: Long = 0
+    val summarizedUpTo: Long = 0,
+    val sessionNotes: String = ""
 )
 
 @Entity(tableName = "messages")
@@ -167,9 +176,21 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         QuestStepEntity::class,
         ClueEntity::class,
         StoryEventEntity::class,
-        ProposalEntity::class
+        LocationEventEntity::class,
+        ProposalEntity::class,
+        PlayerStateEntity::class,
+        SettlementEntity::class,
+        ShopEntity::class,
+        JobEntity::class,
+        // ── nudges & brief (v27) ──
+        PersonalProjectEntity::class,
+        TodoItemEntity::class,
+        NudgeStateEntity::class,
+        NudgeLogEntity::class,
+        BriefFeedEntity::class,
+        BriefEntity::class
     ],
-    version = 23
+    version = 30
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao
@@ -184,6 +205,10 @@ abstract class ChatDatabase : RoomDatabase() {
     abstract fun characterDao(): CharacterDao
     abstract fun chessDao(): ChessDao
     abstract fun storyDao(): StoryDao
+    abstract fun playerStateDao(): PlayerStateDao
+    abstract fun settlementDao(): SettlementDao
+    abstract fun shopDao(): ShopDao
+    abstract fun jobDao(): JobDao
 
     // ── estimator ──
     abstract fun projectDao(): ProjectDao
@@ -199,6 +224,14 @@ abstract class ChatDatabase : RoomDatabase() {
     abstract fun takeoffInputDao(): TakeoffInputDao
     abstract fun generationRunDao(): GenerationRunDao
     abstract fun yearArchiveDao(): YearArchiveDao
+
+    // ── nudges & brief ──
+    abstract fun personalProjectDao(): PersonalProjectDao
+    abstract fun todoItemDao(): TodoItemDao
+    abstract fun nudgeStateDao(): NudgeStateDao
+    abstract fun nudgeLogDao(): NudgeLogDao
+    abstract fun briefFeedDao(): BriefFeedDao
+    abstract fun briefDao(): BriefDao
 }
 
 val MIGRATION_13_14 = object : Migration(13, 14) {
@@ -481,6 +514,45 @@ interface CharacterDao {
     suspend fun deleteForCampaign(campaignId: String)
 }
 
+val MIGRATION_23_24 = object : Migration(23, 24) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("CREATE TABLE IF NOT EXISTS `player_states` (`campaignId` TEXT NOT NULL, `name` TEXT NOT NULL, `race` TEXT NOT NULL, `className` TEXT NOT NULL, `level` INTEGER NOT NULL, `xp` INTEGER NOT NULL, `hpCurrent` INTEGER NOT NULL, `hpMax` INTEGER NOT NULL, `armorClass` INTEGER NOT NULL, `str` INTEGER NOT NULL, `dex` INTEGER NOT NULL, `con` INTEGER NOT NULL, `intScore` INTEGER NOT NULL, `wis` INTEGER NOT NULL, `cha` INTEGER NOT NULL, `goldGp` INTEGER NOT NULL, `inventoryJson` TEXT NOT NULL, PRIMARY KEY(`campaignId`))")
+        connection.execSQL("CREATE TABLE IF NOT EXISTS `settlements` (`id` TEXT NOT NULL, `campaignId` TEXT NOT NULL, `name` TEXT NOT NULL, `type` TEXT NOT NULL, `region` TEXT NOT NULL, `controllingFaction` TEXT NOT NULL, `description` TEXT NOT NULL, PRIMARY KEY(`id`))")
+        connection.execSQL("CREATE TABLE IF NOT EXISTS `shops` (`id` TEXT NOT NULL, `campaignId` TEXT NOT NULL, `settlementId` TEXT NOT NULL, `name` TEXT NOT NULL, `type` TEXT NOT NULL, `shopkeeperName` TEXT NOT NULL, `inventoryJson` TEXT NOT NULL, PRIMARY KEY(`id`))")
+        connection.execSQL("CREATE TABLE IF NOT EXISTS `jobs` (`id` TEXT NOT NULL, `campaignId` TEXT NOT NULL, `settlementId` TEXT NOT NULL, `title` TEXT NOT NULL, `jobType` TEXT NOT NULL, `issuer` TEXT NOT NULL, `description` TEXT NOT NULL, `rewardGp` INTEGER NOT NULL, `rewardXp` INTEGER NOT NULL, `status` TEXT NOT NULL, PRIMARY KEY(`id`))")
+        connection.execSQL("ALTER TABLE `npc` ADD COLUMN `role` TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE `npc` ADD COLUMN `settlementId` TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE `npc` ADD COLUMN `personality` TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE `npc` ADD COLUMN `motivation` TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE `faction` ADD COLUMN `ideology` TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE `faction` ADD COLUMN `influence` TEXT NOT NULL DEFAULT 'Moderate'")
+        connection.execSQL("ALTER TABLE `faction` ADD COLUMN `goals` TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE `faction` ADD COLUMN `rivals` TEXT NOT NULL DEFAULT ''")
+    }
+}
+
+val MIGRATION_24_25 = object : Migration(24, 25) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE `jobs` ADD COLUMN `postedDay` INTEGER NOT NULL DEFAULT 1")
+        connection.execSQL("ALTER TABLE `jobs` ADD COLUMN `expiresDay` INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+val MIGRATION_25_26 = object : Migration(25, 26) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE profiles ADD COLUMN smartSearchEnabled INTEGER NOT NULL DEFAULT 0")
+        connection.execSQL("ALTER TABLE profiles ADD COLUMN contactsEnabled INTEGER NOT NULL DEFAULT 0")
+        connection.execSQL("ALTER TABLE profiles ADD COLUMN phoneToolsEnabled INTEGER NOT NULL DEFAULT 0")
+        connection.execSQL("ALTER TABLE profiles ADD COLUMN imageGenEnabled INTEGER NOT NULL DEFAULT 0")
+        connection.execSQL("ALTER TABLE profiles ADD COLUMN musicGenEnabled INTEGER NOT NULL DEFAULT 0")
+        // Carry existing behaviour over to the new granular toggles.
+        connection.execSQL("UPDATE profiles SET smartSearchEnabled = CASE WHEN kiwixEnabled = 1 OR webSearchEnabled = 1 THEN 1 ELSE 0 END")
+        connection.execSQL("UPDATE profiles SET contactsEnabled = toolsEnabled, phoneToolsEnabled = toolsEnabled")
+        // Core tools (KB, clarifications, date/time, math) are always on now.
+        connection.execSQL("UPDATE profiles SET toolsEnabled = 1")
+    }
+}
+
 val MIGRATION_11_12 = object : Migration(11, 12) {
     override suspend fun migrate(connection: SQLiteConnection) {
         connection.execSQL(
@@ -489,5 +561,83 @@ val MIGRATION_11_12 = object : Migration(11, 12) {
                     "json TEXT NOT NULL, " +
                     "updatedAt INTEGER NOT NULL)"
         )
+    }
+}
+
+val MIGRATION_27_28 = object : Migration(27, 28) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE chats ADD COLUMN sessionNotes TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE profiles ADD COLUMN sessionNotesEnabled INTEGER NOT NULL DEFAULT 1")
+    }
+}
+
+val MIGRATION_28_29 = object : Migration(28, 29) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        // 1. Add baseDescription and layoutNotes to location; copy existing region text into baseDescription
+        connection.execSQL("ALTER TABLE `location` ADD COLUMN `baseDescription` TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE `location` ADD COLUMN `layoutNotes` TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("UPDATE `location` SET `baseDescription` = `region` WHERE `baseDescription` = '' AND `region` != ''")
+
+        // 2. Recreate clue table with status as single source of truth (dropping found) + trigger/active fields
+        connection.execSQL(
+            "CREATE TABLE IF NOT EXISTS `clue_new` (" +
+                "`id` TEXT NOT NULL, " +
+                "`campaignId` TEXT NOT NULL, " +
+                "`rosterId` TEXT NOT NULL, " +
+                "`questId` TEXT, " +
+                "`title` TEXT NOT NULL, " +
+                "`text` TEXT NOT NULL, " +
+                "`locationId` TEXT NOT NULL, " +
+                "`npcId` TEXT NOT NULL, " +
+                "`route` TEXT NOT NULL, " +
+                "`pointsTo` TEXT NOT NULL, " +
+                "`foundDay` INTEGER NOT NULL, " +
+                "`recordType` TEXT NOT NULL, " +
+                "`status` TEXT NOT NULL, " +
+                "`triggerSkill` TEXT NOT NULL, " +
+                "`triggerDc` INTEGER NOT NULL, " +
+                "`plainSight` INTEGER NOT NULL, " +
+                "`active` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`id`))"
+        )
+        connection.execSQL(
+            "INSERT INTO `clue_new` (" +
+                "`id`, `campaignId`, `rosterId`, `questId`, `title`, `text`, " +
+                "`locationId`, `npcId`, `route`, `pointsTo`, `foundDay`, " +
+                "`recordType`, `status`, `triggerSkill`, `triggerDc`, `plainSight`, `active`" +
+                ") SELECT " +
+                "`id`, `campaignId`, `rosterId`, `questId`, `title`, `text`, " +
+                "`locationId`, `npcId`, `route`, `pointsTo`, `foundDay`, " +
+                "'CLUE', " +
+                "CASE WHEN `found` != 0 THEN 'FOUND' ELSE 'HIDDEN' END, " +
+                "'', 0, 0, 1 " +
+                "FROM `clue`"
+        )
+        connection.execSQL("DROP TABLE `clue`")
+        connection.execSQL("ALTER TABLE `clue_new` RENAME TO `clue`")
+        connection.execSQL("CREATE INDEX IF NOT EXISTS `index_clue_campaignId` ON `clue` (`campaignId`)")
+
+        // 3. Create per-location event log table
+        connection.execSQL(
+            "CREATE TABLE IF NOT EXISTS `location_event` (" +
+                "`id` TEXT NOT NULL, " +
+                "`campaignId` TEXT NOT NULL, " +
+                "`locationId` TEXT NOT NULL, " +
+                "`turnNumber` INTEGER NOT NULL, " +
+                "`day` INTEGER NOT NULL, " +
+                "`minute` INTEGER NOT NULL, " +
+                "`text` TEXT NOT NULL, " +
+                "`source` TEXT NOT NULL, " +
+                "PRIMARY KEY(`id`))"
+        )
+        connection.execSQL("CREATE INDEX IF NOT EXISTS `index_location_event_campaignId` ON `location_event` (`campaignId`)")
+        connection.execSQL("CREATE INDEX IF NOT EXISTS `index_location_event_locationId` ON `location_event` (`locationId`)")
+    }
+}
+
+val MIGRATION_29_30 = object : Migration(29, 30) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE `estimate_lines` ADD COLUMN `owned` INTEGER NOT NULL DEFAULT 0")
+        connection.execSQL("ALTER TABLE `estimate_lines` ADD COLUMN `excludeFromTotal` INTEGER NOT NULL DEFAULT 0")
     }
 }

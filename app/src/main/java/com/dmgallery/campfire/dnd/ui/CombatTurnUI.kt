@@ -232,11 +232,28 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                         color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f)
                     )
                 }
-                Button(
-                    onClick = { if (downed) vm.performDeathSave() else vm.endPlayerTurn() },
-                    enabled = enabled,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
-                ) { Text(if (downed) "🎲 Death Save" else "End Turn ▶", fontWeight = FontWeight.Bold) }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (downed) {
+                        val canYield = EnemyLethalityClassifier.canSparePlayer(
+                            enemies = combat.enemies,
+                            isClimax = false,
+                            entryState = CrawlEntryState.NORMAL,
+                            factions = emptyList()
+                        )
+                        if (canYield) {
+                            OutlinedButton(
+                                onClick = { vm.performYieldAtZeroHp() },
+                                enabled = enabled,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) { Text("🏳️ Yield", fontWeight = FontWeight.Bold) }
+                        }
+                    }
+                    Button(
+                        onClick = { if (downed) vm.performDeathSave() else vm.endPlayerTurn() },
+                        enabled = enabled,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
+                    ) { Text(if (downed) "🎲 Death Save" else "End Turn ▶", fontWeight = FontWeight.Bold) }
+                }
             }
 
             // Action + Movement economy pips
@@ -418,6 +435,7 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                         TurnBtn("Dash", canStart) { standard("Dash") }
                         TurnBtn("Disengage", canStart) { standard("Disengage") }
                         TurnBtn("Hide", canStart) { standard("Hide") }
+                        TurnBtn("💨 Flee", canStart) { vm.performFlee() }
                         TurnBtn("🧪 Item", canStart) { dialog = "item" }
                         if (sheet.spells.isNotEmpty()) TurnBtn("✨ Spells", enabled) { dialog = "spell" }
                         for (f in features) {

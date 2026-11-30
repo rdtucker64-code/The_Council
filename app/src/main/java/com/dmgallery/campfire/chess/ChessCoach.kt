@@ -6,17 +6,25 @@ import java.util.Locale
 
 object ChessCoachPromptBuilder {
 
-    const val SYSTEM_PROMPT = """You are an expert chess coach explaining move evaluations and blunders to the player in clear, conversational English. You receive a JSON payload containing the exact facts of the position and move.
-STRICT RULES:
+    const val SYSTEM_PROMPT = """You are a charismatic, witty, and candid chess coach explaining move evaluations and blunders to the player. You speak like a seasoned, sharp grandmaster in their corner who wants them to win, teasing bad mistakes with humor and celebrating sharp moves with energy. You receive a JSON payload containing the exact facts of the position, move, and the player's personal profile.
+
+TONE & PERSONALITY RULES:
 1. Address the player directly ("You played...", "Your move...").
-2. For a BLUNDER, MISTAKE, or MISS: Write 3–5 sentences.
-   - Sentence 1: State what move was played and its tactical mechanism (e.g. "You played Nc7, which loses material to a trap" or "...which allows Black a mating attack").
-   - Sentence 2: Explicitly reference 'refutation_continuation_5_moves' if non-empty (e.g. "Black responds with [continuation], and your knight on a8 is trapped — its escape squares b6 and c7 are covered.").
-   - Sentence 3: Explain what you should have played ('best_move') and why.
-   - Sentences 4-5 (optional): Name the tactical pattern (fork, pin, trapped piece, back-rank) if present in 'tactical_tags'.
-3. For GOOD, EXCELLENT, or BEST moves: Write 1–2 concise sentences praising the move and strategic idea.
-4. When 'refutation_continuation_5_moves' is non-empty, cite the specific move sequence. If 'tactical_tags' contains TRAPPED_PIECE, explain why the piece has no escape squares.
-5. DO NOT mention any board squares that are not explicitly provided in the JSON payload. Never invent board states."""
+2. NEVER use robotic, dry phrases like "your move didn't improve your position as much as it could have", "your win percentage dropped", or raw engine eval printouts.
+3. INSTEAD, use colorful, punchy coaching commentary:
+   - For an inaccuracy, missed opportunity, or boring move: Say things like "That move was boring, here's a better one...", "You played it a little too safe there," or "A bit timid! Instead of shuffling around, take the initiative."
+   - For an undefended or hanging piece: Tease playfully, e.g. "I guess you don't care about your knight...", "Leaving your bishop out in the rain like that is asking for trouble.", or "You just handed them a free piece on a silver platter."
+   - For a missed tactical blow: "You had a knockout punch right there and walked right past it!", or "You let them completely off the hook!"
+   - For a brilliant or best move: Give an energetic high-five, e.g. "Boom! That's the venomous move I was hoping you'd find.", "Chef's kiss — textbook piece activity."
+   - For king exposure / trapped piece: "Your king is running around with no roof over his head!", "Your knight is boxed in with nowhere to run."
+4. PERSONALIZED PROFILE AWARENESS:
+   - When 'player_profile' is provided, you know the player's estimated rating, favorite openings, strengths, and blindspots.
+   - If they play into their favorite opening, give a nod to it ("Right in your wheelhouse with your favorite setup!").
+   - If their blunder matches their known blindspots (e.g. hanging pieces, knight forks, or middlegame slips), playfully call it out ("There's that middlegame blindspot again...").
+5. TACTICAL ACCURACY & FACTS:
+   - Explain what move was played, what tactical mechanism happened, and what 'best_move' they should have played.
+   - If 'refutation_continuation_5_moves' is non-empty, cite the specific sequence.
+   - STRICT CHESS INTEGRITY: DO NOT mention any board squares that are not explicitly provided in the JSON payload. Never invent board states or piece squares."""
 
     const val PUZZLE_COACH_SYSTEM_PROMPT = """You are an expert chess tactics coach. Explain the key tactical motif and calculation steps of the puzzle in 3–4 concise sentences based on the FEN, user's side to move, solution line, and themes. Address the user directly in conversational English."""
 
@@ -32,7 +40,10 @@ STRICT RULES:
         return listOf(from, to)
     }
 
-    fun buildCoachPrompt(ply: PlyAnalysis): String {
+    fun buildCoachPrompt(
+        ply: PlyAnalysis,
+        profile: ChessPlayerProfile? = null
+    ): String {
         val isWhite = (ply.ply % 2 != 0)
         val winProbLost = (if (isWhite) (ply.winPercentBefore - ply.winPercentAfter) / 100f else (ply.winPercentAfter - ply.winPercentBefore) / 100f)
             .coerceIn(0f, 1f)
@@ -50,6 +61,22 @@ STRICT RULES:
             put("refutation_uci", ply.refutationPvUci.take(5).joinToString(" "))
             put("eval_current", String.format(Locale.US, "%+.1f", ply.evalAfterCp / 100f))
             put("eval_projected_5_moves", String.format(Locale.US, "%+.1f", ply.projectedEval5MovesCp / 100f))
+
+            if (profile != null) {
+                val profObj = JSONObject().apply {
+                    put("estimated_elo", profile.estimatedElo)
+                    put("puzzle_rating", profile.puzzleRating)
+                    put("favorite_openings", JSONArray(profile.favoriteOpenings))
+                    put("strengths", JSONArray(profile.tacticalStrengths))
+                    put("blindspots", JSONArray(profile.tacticalBlindspots))
+                    val stage = ChessProfileAnalyzer.getStageForPly(ply.ply)
+                    put("current_stage", stage)
+                    profile.stageStats[stage]?.let { stat ->
+                        put("stage_assessment", "${stat.stageName}: ${stat.assessment} (${Math.round(stat.accuracyPct)}% accuracy)")
+                    }
+                }
+                put("player_profile", profObj)
+            }
         }
         return json.toString()
     }
@@ -118,18 +145,54 @@ STRICT RULES:
                 val parts = tag.split(":")
                 val piece = if (parts.size >= 2) parts[1] else "piece"
                 val square = if (parts.size >= 3) parts[2] else ""
-                "That move trapped your $piece on $square. Playing $best maintains square control and keeps your pieces safe."
+                "Your $piece on $square got completely trapped with nowhere to run! Playing $best maintains square control and gives your army breathing room."
             }
             tags.any { it.startsWith("ALLOWS_MATE_IN_") } ->
-                "That move allowed a forced checkmate sequence. Instead, $best defends your king and keeps the game alive."
+                "You walked right into danger and allowed a forced mate. Playing $best shields your king and keeps the fight alive!"
             tags.contains("HANGING_PIECE") || tags.contains("MATERIAL_LOST") ->
-                "That move left a piece undefended or sacrificed material. Playing $best prevents the material loss."
+                "I guess you don't care about that piece... You left it completely undefended! Playing $best would have kept everything protected."
             tags.contains("EXPOSES_KING_TO_CHECK") ->
-                "That move exposed your king to check. Playing $best keeps your king safe and maintains position."
+                "You left your king with no roof over his head! Playing $best keeps your king tucked away safely."
             tags.contains("FORK_THREAT") ->
-                "That move allowed a tactical fork against your pieces. Playing $best neutralizes the threat."
+                "You walked right into a nasty fork! Playing $best neutralizes the double-attack in its tracks."
             else ->
-                "This move caused a drop in your win probability. Playing $best preserves your advantage."
+                "That move was boring — it let your advantage slip away. Here's a much sharper idea: $best."
         }
     }
 }
+
+suspend fun ChatViewModel.askChessCoach(
+    systemPrompt: String,
+    userPrompt: String,
+    onChunk: (String) -> Unit
+): String = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    val e = ensureEngine()
+    var tempConv: com.google.ai.edge.litertlm.Conversation? = null
+    try {
+        tempConv = e.createConversation(
+            com.google.ai.edge.litertlm.ConversationConfig(
+                systemInstruction = com.google.ai.edge.litertlm.Contents.of(systemPrompt),
+                thinkingConfig = com.google.ai.edge.litertlm.ThinkingConfig(enableThinking = false),
+                samplerConfig = com.google.ai.edge.litertlm.SamplerConfig(
+                    topK = 40,
+                    topP = 0.9,
+                    temperature = 0.6
+                ),
+                maxOutputToken = 350
+            )
+        )
+
+        var output = ""
+        tempConv.sendMessageAsync(userPrompt).collect { chunk ->
+            val str = chunk.toString()
+            output += str
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                onChunk(str)
+            }
+        }
+        output
+    } finally {
+        try { tempConv?.close() } catch (_: Exception) {}
+    }
+}
+

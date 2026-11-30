@@ -160,4 +160,156 @@ class CombatEngineTest {
         assertTrue(roundRes.victory)
         assertFalse(roundRes.updatedCombatState.active)
     }
+
+    @Test
+    fun testFleeCombatSuccess() {
+        val sheet = CharacterSheet(
+            name = "Ranger",
+            level = 1,
+            abilities = listOf(10, 16, 12, 10, 14, 10) // DEX +3
+        )
+        val enemy = Enemy(
+            id = "e1",
+            baseName = "Goblin",
+            label = "Goblin",
+            hpMax = 7,
+            hp = 7,
+            ac = 12,
+            x = 5,
+            y = 5
+        )
+        val combat = CombatState(
+            active = true,
+            round = 1,
+            enemies = listOf(enemy),
+            turnOrder = listOf("Ranger", "Goblin"),
+            turnIndex = 0,
+            playerInitiative = 15,
+            playerX = 4,
+            playerY = 4,
+            grid = BattleGrid(10, 10)
+        )
+        val turn = TurnState(economy = TurnEconomy(actionUsed = false))
+
+        // Fixed random returning 14 -> 14 + 1 = 15; + 3 DEX mod = 18 >= DC 12
+        val fixedRandom = object : Random() {
+            override fun nextBits(bitCount: Int): Int = 0
+            override fun nextInt(until: Int): Int = 14
+        }
+
+        val outcome = CombatTurns.fleeCombat(combat, turn, sheet, fixedRandom)
+        assertTrue("Combat round result should report fled = true", outcome.round.fled)
+        assertTrue("Combat round result should report combatEnded = true", outcome.round.combatEnded)
+        assertEquals("Updated combat state should be EMPTY", CombatState.EMPTY, outcome.round.updatedCombatState)
+        assertTrue("Turn log should state successful flee", outcome.outcome.turn.log.any { it.contains("successfully flee") })
+    }
+
+    @Test
+    fun testFleeCombatRequiresAction() {
+        val sheet = CharacterSheet(name = "Fighter")
+        val combat = CombatState(
+            active = true,
+            round = 1,
+            enemies = emptyList(),
+            turnOrder = emptyList(),
+            turnIndex = 0,
+            playerInitiative = null
+        )
+        val turn = TurnState(economy = TurnEconomy(actionUsed = true))
+
+        val outcome = CombatTurns.fleeCombat(combat, turn, sheet)
+        assertFalse("Cannot flee if action is already spent", outcome.round.fled)
+        assertFalse("Combat should not end without action", outcome.round.combatEnded)
+        assertTrue("Turn log should warn action needed", outcome.outcome.turn.log.any { it.contains("need an Action") })
+    }
+
+    @Test
+    fun testFleeCombatFailureTriggersEnemyTurn() {
+        val sheet = CharacterSheet(
+            name = "Fighter",
+            hp = 12,
+            hpMax = 12,
+            ac = 10,
+            abilities = listOf(10, 10, 10, 10, 10, 10)
+        )
+        val enemy = Enemy(
+            id = "e1",
+            baseName = "Bandit",
+            label = "Bandit",
+            hpMax = 11,
+            hp = 11,
+            ac = 12,
+            attackBonus = 20, // guarantee hit
+            damageExpr = "4",
+            x = 4,
+            y = 5
+        )
+        val combat = CombatState(
+            active = true,
+            round = 1,
+            enemies = listOf(enemy),
+            turnOrder = listOf("Fighter", "Bandit"),
+            turnIndex = 0,
+            playerInitiative = 12,
+            playerX = 4,
+            playerY = 4,
+            grid = BattleGrid(10, 10)
+        )
+        val turn = TurnState(economy = TurnEconomy(actionUsed = false))
+
+        // First roll for flee -> 1 (fails DC 12), subsequent roll for enemy attack -> 19 (hits AC 10)
+        var callCount = 0
+        val fleeFailRandom = object : Random() {
+            override fun nextBits(bitCount: Int): Int = 0
+            override fun nextInt(until: Int): Int {
+                callCount++
+                return if (callCount == 1) 0 else 18
+            }
+            override fun nextInt(from: Int, until: Int): Int {
+                callCount++
+                return if (callCount == 1) from else (until - 2)
+            }
+        }
+
+        val outcome = CombatTurns.fleeCombat(combat, turn, sheet, fleeFailRandom)
+        assertFalse("Flee should fail on low roll", outcome.round.fled)
+        assertFalse("Combat should remain active on failed flee", outcome.round.combatEnded)
+        assertTrue("Log summary should state flee attempt failed", outcome.round.logSummary.contains("Failed to flee"))
+        // Enemy should take turn and hit player
+        assertTrue("Sheet HP should decrease from enemy attack", outcome.outcome.sheet.hp < 12)
+    }
+
+    @Test
+    fun testFleeWithDisengageGrantsAdvantage() {
+        val sheet = CharacterSheet(
+            name = "Rogue",
+            abilities = listOf(10, 14, 10, 10, 10, 10) // DEX +2
+        )
+        val enemy = Enemy(id = "e1", baseName = "Guard", label = "Guard", hpMax = 10, hp = 10, ac = 12, x = 1, y = 1)
+        val combat = CombatState(
+            active = true,
+            round = 1,
+            enemies = listOf(enemy),
+            turnOrder = listOf("Rogue", "Guard"),
+            turnIndex = 0,
+            playerInitiative = 10,
+            playerX = 1,
+            playerY = 2
+        )
+        val turnWithDisengage = TurnState(economy = TurnEconomy(actionUsed = false, disengaged = true))
+
+        var rollCounter = 0
+        val sequenceRandom = object : Random() {
+            override fun nextBits(bitCount: Int): Int = 0
+            override fun nextInt(until: Int): Int {
+                rollCounter++
+                return if (rollCounter == 1) 2 else 17 // 3 then 18
+            }
+        }
+
+        val outcome = CombatTurns.fleeCombat(combat, turnWithDisengage, sheet, sequenceRandom)
+        // Disengage should pick the higher roll (18 + 2 = 20 vs DC 12)
+        assertTrue(outcome.round.fled)
+        assertEquals(2, rollCounter) // two dice were rolled
+    }
 }

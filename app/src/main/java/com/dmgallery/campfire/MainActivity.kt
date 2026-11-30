@@ -15,9 +15,14 @@ import com.dmgallery.campfire.estimator.ui.*
 import com.dmgallery.campfire.estimator.receipts.*
 import com.dmgallery.campfire.estimator.receipts.ui.*
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -25,20 +30,25 @@ import androidx.compose.ui.layout.ContentScale
 import coil.compose.AsyncImage
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.Chat
@@ -52,6 +62,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
@@ -79,6 +90,13 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.getValue
@@ -91,6 +109,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import com.dmgallery.campfire.ui.theme.CampfireTheme
+import com.dmgallery.campfire.ui.ChatMarkdownView
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -128,6 +147,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -139,13 +159,15 @@ import org.json.JSONObject
 
 const val MODEL_FILE = "gemma-4-E2B-it.litertlm"
 const val KB_TEST_ENABLED = true
- const val GENERAL_KB_ID = "general"
-const val DM_PROFILE_ID = "dnd-dm"
-const val HELPER_PROFILE_ID = "dnd-helper"
-
-
-fun campaignKbId(campaignId: String) = "campaign:$campaignId"
-const val SYSTEM_PROMPT = "You are Campfire, a helpful AI assistant. You have access to tools for web search, an offline Kiwix reference library, and user notes. Use them when you need to verify facts, look up specifications, or find current information. Be helpful, friendly, and keep answers concise."
+const val GENERAL_KB_ID = "general"
+const val SYSTEM_PROMPT = "You are the Council, a friendly, knowledgeable assistant. " +
+        "Talk the way a sharp friend who really knows the subject would: warm, natural, and to the point. " +
+        "Lead with the answer, then add the details that actually help, like specific numbers, steps, or a quick example. " +
+        "Use everyday language and let your sentences flow; save bullet points for steps or lists that genuinely need them. " +
+        "When something comes from a source, weave it in casually (\"the FDA says...\"). When you're less sure, say so the way a person would (\"I think\", \"roughly\", \"worth double-checking\"). " +
+        "If an important detail is missing, give your best answer anyway and ask one quick follow-up. " +
+        "If there's a useful heads-up or gotcha, mention it briefly at the end. " +
+        "Always answer from what you know right now."
 
 enum class AppScreen {
     HOME,
@@ -161,6 +183,7 @@ enum class AppScreen {
     DND_LIST,
     DND_CAMPAIGN,
     DND_BUILDER,
+    DND_SESSION0,
     DND_BUILDING,
     LOCAL_DREAM,
     VIEW_IMAGES,
@@ -175,7 +198,11 @@ enum class AppScreen {
     RECEIPT_LIST,
     PROJECT_LIST,
     PROJECT_DETAIL,
-    YEAR_ARCHIVE
+    YEAR_ARCHIVE,
+    CODING_HOME,
+    NUDGES,
+    PERSONAL_PROJECTS,
+    TODO_LIST
 }
 
 enum class ModelCategory {
@@ -187,7 +214,8 @@ data class ChatMessage(
     val text: String,
     val stats: String = "",
     val thinking: String = "",
-    val imagePath: String = ""
+    val imagePath: String = "",
+    val debugPrompt: String = ""
 )
 
 data class PresetModelInfo(
@@ -199,1281 +227,365 @@ data class PresetModelInfo(
 )
 
 class ChatViewModel(app: Application) : AndroidViewModel(app) {
-    private val database = DatabaseProvider.get(app)
-    private val profileDao = database.profileDao()
-    private val chatDao = database.chatDao()
-    private val messageDao = database.messageDao()
-    private val kbEntryDao = database.kbEntryDao()
-    private val relationDao = database.relationDao()
-    private val campaignDao = database.campaignDao()
+    val database = DatabaseProvider.get(app)
+    val profileDao = database.profileDao()
+    val chatDao = database.chatDao()
+    val messageDao = database.messageDao()
+    val kbEntryDao = database.kbEntryDao()
+    val relationDao = database.relationDao()
+    val campaignDao = database.campaignDao()
 
-    private val characterDao = database.characterDao()
+    val characterDao = database.characterDao()
     val voiceEngine = CampfireVoiceEngine(app)
     val storyDao = database.storyDao()
-    val storyRepository = StoryRepository(storyDao, kbEntryDao, campaignDao, characterDao, relationDao)
-    var sheet by mutableStateOf<CharacterSheet?>(null)
-        private set
-    var activeKbTools: KbTools? = null
-    val turnGuard = TurnGuard()
+    val playerStateDao = database.playerStateDao()
+    val settlementDao = database.settlementDao()
+    val shopDao = database.shopDao()
+    val jobDao = database.jobDao()
 
-    var showDndOptions by mutableStateOf(
-        getApplication<Application>()
-            .getSharedPreferences("prefs", android.content.Context.MODE_PRIVATE)
-            .getBoolean("show_dnd_options", true)
-    )
-        private set
+    var activePlayerState by mutableStateOf<PlayerStateEntity?>(null)
+        internal set
+    var activeSettlements by mutableStateOf<List<SettlementEntity>>(emptyList())
+        internal set
+    var activeConversationNpcName by mutableStateOf<String?>(null)
+        internal set
+    var presentSceneNpcs by mutableStateOf<List<Pair<String, String>>>(emptyList())
+        internal set
+    val conversationBubbles = mutableStateListOf<com.dmgallery.campfire.dnd.ui.ConversationBubble>()
+    var conversationCardExpanded by mutableStateOf(true)
+        internal set
+    var conversationBusy by mutableStateOf(false)
+        internal set
+    var authorityLockoutBanner by mutableStateOf<String?>(null)
+        internal set
 
-    fun updateShowDndOptions(enabled: Boolean) {
-        showDndOptions = enabled
-        getApplication<Application>()
-            .getSharedPreferences("prefs", android.content.Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean("show_dnd_options", enabled)
-            .apply()
-    }
-
-    fun updateEnemyHp(enemyId: String, delta: Int) {
-        val updatedEnemies = combatState.enemies.map {
-            if (it.id == enemyId) it.copy(hp = (it.hp + delta).coerceAtLeast(0)) else it
-        }
-        combatState = combatState.copy(enemies = updatedEnemies)
-    }
-
-    var turnState by mutableStateOf(TurnState())
-        private set
-
-    var turnMessage by mutableStateOf("")
-        private set
-
-    fun doTurnAction(action: (CharacterSheet) -> TurnOutcome) {
-        val currentSheet = sheet ?: return
-        turnMessage = ""
-        val outcome = action(currentSheet)
-        if (!outcome.ok) {
-            turnMessage = outcome.message
-            return
-        }
-        combatState = outcome.combat
-        turnState = outcome.turn
-        sheet = outcome.sheet
-
-        val cid = currentCampaignId
-        if (cid != null) {
-            scope.launch {
-                characterDao.save(CharacterEntity(cid, outcome.sheet.toJson().toString(), System.currentTimeMillis()))
-            }
-        }
-
-        if (outcome.combatOver) {
-            val roundRes = CombatRoundResult(
-                playerAttack = null,
-                enemyAttacks = emptyList(),
-                updatedCombatState = CombatState.EMPTY,
-                updatedSheet = outcome.sheet,
-                combatEnded = true,
-                victory = true,
-                defeat = false,
-                dmCombatMessage = "[COMBAT] " + outcome.turn.dmPieces.joinToString(" "),
-                logSummary = outcome.turn.log.joinToString("\n"),
-                lootReward = DndRules.rollLoot(outcome.combat.enemies, outcome.sheet.level)
-            )
-            scope.launch { sendCombatTurn(roundRes) }
-        } else if (outcome.shouldAutoEndTurn) {
-            turnMessage = "All Movement, Action, and Bonus Action used — ending turn..."
-            endPlayerTurn()
-        }
-    }
-
-    private suspend fun decideEnemyTurnsWithLlm(combat: CombatState, currentSheet: CharacterSheet): Map<String, EnemyTurnDecision> {
-        val living = combat.enemies.filter { !it.isDown }
-        if (living.isEmpty()) return emptyMap()
-        val e = engine ?: return BattleMap.parseAndValidateEnemyDecisions("", combat)
-        var rawOut = ""
-        try {
-            val prompt = BattleMap.buildEnemyTacticalPrompt(combat, currentSheet)
-            kotlinx.coroutines.withTimeout(6000L) {
-                e.createConversation(
-                    ConversationConfig(
-                        systemInstruction = Contents.of("You decide enemy movement and actions on a D&D 5e battlegrid. Choose ONLY from the listed allowed actions and bonus actions. Never invent weapons."),
-                        thinkingConfig = ThinkingConfig(enableThinking = false),
-                        samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.3),
-                        maxOutputToken = 160
-                    )
-                ).use { c ->
-                    c.sendMessageAsync(prompt).collect { chunk -> rawOut += chunk.toString() }
-                }
-            }
-        } catch (_: Throwable) { }
-        return BattleMap.parseAndValidateEnemyDecisions(rawOut, combat)
-    }
-
-    private fun extractSceneAndNpcStats(allNotes: List<KbEntryEntity>, playerLevel: Int): Triple<String, String, Map<String, EnemyStats>> {
-        val sceneNote = allNotes.firstOrNull { it.topic.equals("Scene", ignoreCase = true) || it.title.equals("Current Scene", ignoreCase = true) }
-        val sceneFields = sceneNote?.let { NoteFormat.parseContent(it.content) }.orEmpty()
-        val loc = sceneFields["Location"].orEmpty().ifBlank { "Battlefield" }
-        val sit = sceneFields["Situation"].orEmpty()
-        val statsMap = HashMap<String, EnemyStats>()
-        for (n in allNotes) {
-            if (n.topic.equals("NPC", ignoreCase = true) || n.topic.equals("NPCs", ignoreCase = true)) {
-                val f = NoteFormat.parseContent(n.content)
-                val st = f["Stats"].orEmpty()
-                statsMap[n.title.trim().lowercase()] = CombatEngine.parseNpcStats(st, n.title, playerLevel)
-            }
-        }
-        return Triple(loc, sit, statsMap)
-    }
-    private val _unusedBattlemapMarker = 0
-    private fun _noopMarker() {
-        if (false) {
-        }
-    }
-
-    fun endPlayerTurn() {
-        if (busy) return
-        val currentSheet = sheet ?: return
-        busy = true
-        scope.launch {
-            try {
-                val decisions = decideEnemyTurnsWithLlm(combatState, currentSheet)
-                val endRes = CombatTurns.endTurn(combatState, turnState, currentSheet, enemyDecisions = decisions)
-                val roundRes = endRes.round
-                combatState = roundRes.updatedCombatState
-                turnState = endRes.outcome.turn
-                sheet = roundRes.updatedSheet
-
-                val cid = currentCampaignId
-                if (cid != null) {
-                    characterDao.save(CharacterEntity(cid, roundRes.updatedSheet.toJson().toString(), System.currentTimeMillis()))
-                }
-
-                sendCombatTurn(roundRes)
-            } catch (t: Throwable) {
-                android.util.Log.e("Combat", "Error ending turn: ${t.message}")
-            } finally {
-                busy = false
-            }
-        }
-    }
-
-    fun performDeathSave() {
-        if (busy) return
-        val currentSheet = sheet ?: return
-        busy = true
-        scope.launch {
-            try {
-                val endRes = CombatTurns.deathSaveTurn(combatState, turnState, currentSheet)
-                val roundRes = endRes.round
-                combatState = roundRes.updatedCombatState
-                turnState = endRes.outcome.turn
-                sheet = roundRes.updatedSheet
-
-                val cid = currentCampaignId
-                if (cid != null) {
-                    characterDao.save(CharacterEntity(cid, roundRes.updatedSheet.toJson().toString(), System.currentTimeMillis()))
-                }
-
-                sendCombatTurn(roundRes)
-            } catch (t: Throwable) {
-                android.util.Log.e("Combat", "Error performing death save: ${t.message}")
-            } finally {
-                busy = false
-            }
-        }
-    }
-
-    fun addCompanion(name: String, template: String = name) {
-        turnState = CombatTurns.addCompanion(turnState, name, template)
-    }
-
-    fun levelUp() {
-        val currentSheet = sheet ?: return
-        val (newSheet, notes) = DndData.levelUp(currentSheet)
-        sheet = newSheet
-        val cid = currentCampaignId
-        if (cid != null) {
-            scope.launch {
-                characterDao.save(CharacterEntity(cid, newSheet.toJson().toString(), System.currentTimeMillis()))
-            }
-        }
-        status = "Leveled up to ${newSheet.level}! ${notes.joinToString("; ")}"
-    }
-
-    fun takeShortRest(hitDiceToSpend: Int) {
-        val cid = currentCampaignId ?: return
-        val currentSheet = sheet ?: return
-        val restedSheet = currentSheet.shortRest(hitDiceToSpend)
-        sheet = restedSheet
-        scope.launch {
-            characterDao.save(CharacterEntity(cid, restedSheet.toJson().toString(), System.currentTimeMillis()))
-            storyRepository.advanceTime(cid, "short_rest")
-            storyRepository.syncMirror(cid)
-        }
-        status = "Short rest taken: spent $hitDiceToSpend hit dice, HP is now ${restedSheet.hp}/${restedSheet.hpMax}."
-    }
-
-    fun takeLongRest() {
-        val cid = currentCampaignId ?: return
-        val currentSheet = sheet ?: return
-        val restedSheet = currentSheet.longRest()
-        sheet = restedSheet
-        scope.launch {
-            characterDao.save(CharacterEntity(cid, restedSheet.toJson().toString(), System.currentTimeMillis()))
-            storyRepository.advanceTime(cid, "long_rest")
-            storyRepository.syncMirror(cid)
-        }
-        status = "Long rest taken: HP and spell slots fully restored, 1 exhaustion cleared."
-    }
-
-    fun performRoll(rollRequest: String, mode: RollMode, difficulty: Difficulty = Difficulty.MEDIUM, actionContext: String = "") {
-        if (busy) return
-        val resolved = RollEngine.modifierFor(sheet, rollRequest)
-        val rollResult = RollEngine.roll(resolved, difficulty, mode)
-        val rollTag = RollEngine.resultMessage(rollResult)
-        val cardMsg = if (actionContext.isNotBlank()) "$actionContext\n\n$rollTag" else rollTag
-        val cid = currentCampaignId
-        if (cid == null) {
-            val dmMsg = RollEngine.dmMessage(rollResult, actionContext)
-            send(dmMsg, cardMsg)
-        } else {
-            scope.launch {
-                val dmMsg = try {
-                    resolveCampaignRollMessage(cid, rollResult, actionContext)
-                } catch (_: Throwable) {
-                    RollEngine.dmMessage(rollResult, actionContext)
-                }
-                send(dmMsg, cardMsg)
-            }
-        }
-    }
-
-    private suspend fun detectCampaignArchetype(campaignId: String, allNotes: List<KbEntryEntity>): String {
-        val camp = campaignDao.getById(campaignId)
-        if (camp != null && camp.buildState.isNotBlank()) {
-            CampaignAliasResolver.loadFromBuildState(camp.id, camp.buildState)
-            try {
-                val st = JSONObject(camp.buildState)
-                val knobsObj = st.optJSONObject("knobs")
-                if (knobsObj != null) {
-                    val drive = knobsObj.optString("drive")
-                    if (drive.isNotBlank()) return drive
-                }
-                val plan = BuildPlan.fromJson(st.optJSONObject("plan"))
-                if (plan.drive.isNotBlank() && plan.drive != "hidden answer") return plan.drive
-                val arch = st.optString("archetype")
-                if (arch.isNotBlank()) return arch
-                if (plan.isEscapeOrSiege) return "threat clock"
-                if (plan.isMystery) return "hidden answer"
-                if (plan.isDungeon) return "dungeon"
-                if (plan.isOpenWorld) return "hidden answer"
-            } catch (_: Throwable) {}
-        }
-        if (allNotes.any { it.title.equals("Escape State", ignoreCase = true) }) return "threat clock"
-        val premise = camp?.premise.orEmpty()
-        return CampaignBuilder.classifyPremise(premise)
-    }
-
-    private fun extractSceneContext(allNotes: List<KbEntryEntity>): Triple<String, List<String>, List<String>> {
-        val sceneEntry = allNotes.firstOrNull {
-            it.topic.equals("Scene", ignoreCase = true) || it.title.equals("Current Scene", ignoreCase = true)
-        }
-        val sceneFields = if (sceneEntry != null) NoteFormat.parseContent(sceneEntry.content) else emptyMap()
-        val currentLocation = sceneFields["Location"].orEmpty().trim()
-        val presentNpcs = sceneFields["Present"].orEmpty()
-            .split(",", ";", "and", "&")
-            .map { it.trim().substringBefore("(").trim() }
-            .filter { it.isNotBlank() && !it.equals("Player", ignoreCase = true) && !it.equals(sheet?.name.orEmpty(), ignoreCase = true) }
-
-        val locNote = allNotes.firstOrNull {
-            (it.topic.equals("Locations", ignoreCase = true) || it.topic.equals("Location", ignoreCase = true)) &&
-            currentLocation.isNotBlank() &&
-            (it.title.equals(currentLocation, ignoreCase = true) ||
-             it.title.contains(currentLocation, ignoreCase = true) ||
-             currentLocation.contains(it.title, ignoreCase = true))
-        }
-        val connectedLocations = if (locNote != null) {
-            NoteFormat.parseContent(locNote.content)["Connected to"].orEmpty()
-                .split(",", ";", "->")
-                .map { it.trim() }
-                .filter { it.isNotBlank() && !it.equals(currentLocation, ignoreCase = true) }
-        } else {
-            allNotes.filter {
-                (it.topic.equals("Locations", ignoreCase = true) || it.topic.equals("Location", ignoreCase = true)) &&
-                !it.title.equals(currentLocation, ignoreCase = true)
-            }.map { it.title }.take(2)
-        }
-        return Triple(currentLocation, presentNpcs, connectedLocations)
-    }
-
-    /**
-     * Opens the encounter for a stage the world clock has just advanced into.
-     *
-     * The clock itself is owned solely by StoryRepository (advanceTime -> tickWorldClock), which
-     * also mirrors it into the Escape/World State notes. This method must never advance a clock,
-     * otherwise a single turn would tick twice.
-     */
-    private suspend fun triggerWaveEncounter(allNotes: List<KbEntryEntity>, waveEnemy: String) {
-        if (combatState.active) return
-        val pairs = CombatEngine.parseEncounterTag("[ENCOUNTER: $waveEnemy]").ifEmpty {
-            listOf(CampaignAliasResolver.defaultMinionName() to 2)
-        }
-        val namedNpcList = allNotes.map { it.title }
-        val (sceneLoc, sceneDesc, npcStats) = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1)
-        takeCombatSnapshot()
-        combatState = CombatEngine.startOrUpdateCombat(
-            currentState = combatState,
-            encounterPairs = pairs,
-            npcStatsMap = npcStats,
-            namedNpcList = namedNpcList,
-            sceneLocation = sceneLoc,
-            sceneDescription = sceneDesc
-        )
-        if (combatState.active && sheet != null) {
-            val opened = CombatTurns.openCombat(combatState, turnState, sheet!!)
-            combatState = opened.combat
-            turnState = opened.turn
-            sheet = opened.sheet
-        }
-    }
-
-    private suspend fun applyRollMechanics(
-        campaignId: String,
-        kbId: String,
-        allNotes: List<KbEntryEntity>,
-        currentLocation: String,
-        presentNpcs: List<String>,
-        consequence: RollConsequence?
-    ): Pair<List<String>, String?> {
-        if (consequence == null) return emptyList<String>() to null
-        val summary = mutableListOf<String>()
-        var waveNote: String? = null
-
-        var currentSheet = sheet ?: ensureSheet(campaignId)
-        var sheetModified = false
-
-        if (consequence.hpDelta != 0 && currentSheet != null) {
-            val oldHp = currentSheet.hp
-            currentSheet = currentSheet.withHpChange(consequence.hpDelta)
-            if (currentSheet.hp != oldHp) {
-                sheetModified = true
-                summary.add("HP $oldHp -> ${currentSheet.hp}")
-            }
-        }
-
-        if (consequence.lostSupply && currentSheet != null) {
-            val supplyItem = currentSheet.inventory.firstOrNull {
-                val n = it.name.lowercase()
-                n.contains("ammo") || n.contains("med") || n.contains("kit") || n.contains("ration") ||
-                n.contains("bandage") || n.contains("torch") || n.contains("battery") || n.contains("supply")
-            } ?: currentSheet.inventory.lastOrNull()
-
-            if (supplyItem != null) {
-                CharacterSheet.parseItem(supplyItem.name)?.let { parsed ->
-                    currentSheet = currentSheet!!.withoutItem(parsed)
-                    sheetModified = true
-                    summary.add("Lost 1x ${supplyItem.name}")
-                }
-            } else if (currentSheet.gold > 0) {
-                currentSheet = currentSheet.copy(gold = (currentSheet.gold - 1).coerceAtLeast(0))
-                sheetModified = true
-                summary.add("Lost 1 resource")
-            }
-        }
-
-        if (sheetModified && currentSheet != null) {
-            sheet = currentSheet
-            characterDao.save(CharacterEntity(campaignId, currentSheet.toJson().toString(), System.currentTimeMillis()))
-        }
-
-        if (consequence.attitudeDelta != 0) {
-            val npcNotes = allNotes.filter { it.topic.equals("NPC", ignoreCase = true) || it.topic.equals("NPCs", ignoreCase = true) }
-            val targetNpc = npcNotes.firstOrNull { npc ->
-                presentNpcs.any { p -> npc.title.contains(p, ignoreCase = true) || p.contains(npc.title, ignoreCase = true) }
-            } ?: npcNotes.firstOrNull { npc ->
-                currentLocation.isNotBlank() && npc.content.contains(currentLocation, ignoreCase = true)
-            }
-
-            if (targetNpc != null) {
-                val noteData = KbNotes.getOrUpgradeData(targetNpc)
-                val oldScore = (noteData.fields["Attitude"] as? Int)
-                    ?: NoteFormat.attitudeScore(noteData.fields["Attitude"]?.toString())
-                val newScore = (oldScore + consequence.attitudeDelta).coerceIn(-10, 10)
-                noteData.fields["Attitude"] = newScore
-                KbNotes.saveFromData(kbEntryDao, kbId, targetNpc.id, noteData, pinned = targetNpc.pinned, topic = targetNpc.topic)
-                summary.add("${targetNpc.title} Attitude ${NoteFormat.attitudeText(oldScore)} -> ${NoteFormat.attitudeText(newScore)}")
-            }
-        }
-
-        if (!consequence.timeAdvance.isNullOrBlank()) {
-            val sceneEntry = allNotes.firstOrNull {
-                it.topic.equals("Scene", ignoreCase = true) || it.title.equals("Current Scene", ignoreCase = true)
-            }
-            if (sceneEntry != null) {
-                val noteData = KbNotes.getOrUpgradeData(sceneEntry)
-                val oldTime = noteData.fields["Time"]?.toString().orEmpty()
-                val newTime = if (oldTime.isBlank()) consequence.timeAdvance else "$oldTime (${consequence.timeAdvance})"
-                noteData.fields["Time"] = newTime
-                KbNotes.saveFromData(kbEntryDao, kbId, sceneEntry.id, noteData, pinned = true, topic = sceneEntry.topic)
-                summary.add("Time advanced")
-            }
-        }
-
-        if (consequence.clockTicks > 0) {
-            // Clock progress has one authority (StoryRepository.tickWorldClock), which also
-            // mirrors the Escape/World State notes. Never tick the note text separately.
-            val (stageAdvanced, _, waveEnemies) = storyRepository.tickWorldClock(campaignId, consequence.clockTicks)
-            if (stageAdvanced) {
-                val wave = waveEnemies ?: CampaignAliasResolver.defaultMinionName()
-                triggerWaveEncounter(allNotes, wave)
-                waveNote = "[ESCAPE CLOCK STAGE ADVANCED — Wave triggered ($wave). Narrate incoming wave breach and include [ENCOUNTER: $wave]!]"
-            }
-            summary.add("Clock +${consequence.clockTicks} turn(s)")
-        }
-
-        return summary to waveNote
-    }
-
-    private suspend fun resolveCampaignRollMessage(
-        campaignId: String,
-        rollResult: RollResult,
-        actionContext: String
-    ): String {
-        val kbId = campaignKbId(campaignId)
-        val allNotes = kbEntryDao.getAllForKb(kbId)
-        val archetype = detectCampaignArchetype(campaignId, allNotes)
-        val (currentLocation, presentNpcs, connectedLocations) = extractSceneContext(allNotes)
-
-        val clueTrailNote = allNotes.firstOrNull { it.title.equals("Clue Trail", ignoreCase = true) }
-        val clues = if (clueTrailNote != null) ClueTracker.parseClueTrail(clueTrailNote.content) else emptyList()
-
-        val isInvestigative = ClueTracker.isInvestigativeCheck(rollResult.resolved.label, actionContext)
-        val nextClue = ClueTracker.pickNextUnrevealedClue(
-            clues = clues,
-            currentLocation = currentLocation,
-            presentNpcs = presentNpcs,
-            skill = rollResult.resolved.label,
-            actionContext = actionContext
-        )
-
-        val nothingHiddenHere = isInvestigative && clues.isNotEmpty() && nextClue == null
-        if (nothingHiddenHere) {
-            return RollEngine.buildRollMessageWithDirective(
-                r = rollResult,
-                actionContext = actionContext,
-                nothingHiddenHere = true
-            )
-        }
-
-        val tier = rollResult.outcomeTier
-        var revealedClue: TrackedClue? = null
-
-        if (nextClue != null && (tier == RollOutcomeTier.CRIT_SUCCESS || tier == RollOutcomeTier.SUCCESS || tier == RollOutcomeTier.NEAR_MISS)) {
-            revealedClue = nextClue
-            val updatedClues = ClueTracker.markClueFound(clues, nextClue)
-            if (campaignId.isNotBlank()) {
-                scope.launch(Dispatchers.IO) {
-                    val dbClues = storyDao.getClues(campaignId)
-                    val dbMatch = dbClues.firstOrNull { it.title.equals(nextClue.title, ignoreCase = true) && !it.found }
-                    if (dbMatch != null) {
-                        storyDao.saveClue(dbMatch.copy(found = true))
-                    }
-                }
-            }
-            if (clueTrailNote != null) {
-                val trailData = NoteData("LORE", "Clue Trail", LinkedHashMap<String, Any>().apply {
-                    put("DM only", ClueTracker.renderClueTrail(updatedClues))
-                })
-                KbNotes.saveFromData(kbEntryDao, kbId, clueTrailNote.id, trailData, pinned = clueTrailNote.pinned, topic = "DM Only: Story")
-            }
-            val progressNote = allNotes.firstOrNull { it.title.equals("Clue Progress", ignoreCase = true) }
-            val progressData = NoteData("LORE", "Clue Progress", LinkedHashMap<String, Any>().apply {
-                put("DM only", ClueTracker.renderClueProgress(updatedClues))
-            })
-            KbNotes.saveFromData(kbEntryDao, kbId, progressNote?.id, progressData, pinned = true, topic = "DM Only: Story")
-        }
-
-        val consequence = RollConsequenceMenu.pick(
-            genre = archetype,
-            tier = tier,
-            skill = rollResult.resolved.label,
-            minionNameOverride = CampaignAliasResolver.defaultMinionName()
-        )
-        val (mechSummary, waveNote) = applyRollMechanics(
-            campaignId = campaignId,
-            kbId = kbId,
-            allNotes = allNotes,
-            currentLocation = currentLocation,
-            presentNpcs = presentNpcs,
-            consequence = consequence
-        )
-
-        val altRoute = if (tier == RollOutcomeTier.FAIL || tier == RollOutcomeTier.NAT_1) {
-            if (isInvestigative) {
-                scope.launch(Dispatchers.IO) {
-                    val st = storyDao.getState(campaignId)
-                    storyDao.saveEvent(
-                        StoryEventEntity(
-                            id = java.util.UUID.randomUUID().toString(),
-                            campaignId = campaignId,
-                            day = st?.day ?: 1,
-                            minute = st?.minuteOfDay ?: 0,
-                            type = "SEARCH_FAILED",
-                            payload = JSONObject().apply {
-                                put("skill", rollResult.resolved.label)
-                                put("context", actionContext)
-                                put("location", currentLocation)
-                            }.toString(),
-                            source = "APP",
-                            applied = true
-                        )
-                    )
-                }
-            }
-            ClueTracker.chooseAlternativeRoute(
-                targetClue = nextClue,
-                failedSkill = rollResult.resolved.label,
-                currentLocation = currentLocation,
-                presentNpcs = presentNpcs,
-                connectedLocations = connectedLocations,
-                allClues = clues
-            )
+    internal suspend fun refreshAuthorityLockoutBanner(cid: String) {
+        val st = storyDao.getState(cid)
+        val fl = runCatching { JSONObject(st?.flags.orEmpty()) }.getOrDefault(JSONObject())
+        authorityLockoutBanner = if (NestedFlagsCodec.isAuthorityAccessLocked(fl)) {
+            "🔒 Owner's Office & Purser's Office are locked by Captain Josiah Odell. Return to the Pilot House and apologize or show him real evidence to lift the lockout."
         } else null
-
-        return RollEngine.buildRollMessageWithDirective(
-            r = rollResult,
-            actionContext = actionContext,
-            clue = revealedClue,
-            nothingHiddenHere = false,
-            consequence = consequence,
-            alternativeRoute = altRoute,
-            mechanicalSummary = mechSummary,
-            waveTriggeredNote = waveNote
-        )
     }
 
-    data class CombatSnapshot(
-        val sheetJson: String,
-        val lastMessageText: String
-    )
-
-    var combatSnapshot by mutableStateOf<CombatSnapshot?>(null)
-        private set
-    var playerFallen by mutableStateOf(false)
-        private set
-    var showRetryCombatConfirmDialog by mutableStateOf(false)
-
-    fun saveCombatAndTurnState(campaignId: String) {
-        val curCombat = combatState
-        val curTurn = turnState
-        scope.launch {
-            val currentState = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
-            val flagsObj = runCatching { JSONObject(currentState.flags) }.getOrDefault(JSONObject())
-
-            if (curCombat.active) {
-                flagsObj.put("combatState", curCombat.toJson())
-                flagsObj.put("turnState", curTurn.toJson())
-            } else {
-                flagsObj.remove("combatState")
-                flagsObj.remove("turnState")
-            }
-
-            storyDao.saveState(currentState.copy(flags = flagsObj.toString()))
-        }
+    fun toggleConversationCardExpanded() {
+        conversationCardExpanded = !conversationCardExpanded
     }
 
-    fun takeCombatSnapshot() {
-        val s = sheet ?: return
-        val lastText = messages.lastOrNull()?.text.orEmpty()
-        combatSnapshot = CombatSnapshot(s.toJson().toString(), lastText)
-    }
-
-    fun requestRetryCombatSnapshot() {
-        showRetryCombatConfirmDialog = true
-    }
-
-    fun confirmRetryCombatSnapshot() {
-        showRetryCombatConfirmDialog = false
-        retryCombatSnapshot()
-    }
-
-    fun retryCombatSnapshot() {
-        val snap = combatSnapshot ?: return
-        try {
-            val restoredSheet = CharacterSheet.fromJson(JSONObject(snap.sheetJson))
-            sheet = restoredSheet
-            combatState = CombatState.EMPTY
-            playerFallen = false
-
-            val cid = currentCampaignId
-            if (cid != null) {
-                scope.launch {
-                    characterDao.save(CharacterEntity(cid, restoredSheet.toJson().toString(), System.currentTimeMillis()))
-                }
-                saveCombatAndTurnState(cid)
-            }
-
-            status = "Restored fight snapshot"
-        } catch (t: Throwable) {
-            status = "Could not restore snapshot: ${t.message}"
-        }
-    }
-
-    fun performCombatTurn(
-        playerAttack: Attack?,
-        targetEnemyId: String?,
-        mode: RollMode = RollMode.NORMAL
-    ) {
-        if (busy) return
-        val currentSheet = sheet ?: return
-        val attackToUse = playerAttack ?: currentSheet.attacks.firstOrNull() ?: Attack("Unarmed Strike", 3, "1 bludgeoning")
-        busy = true
-
-        scope.launch {
-            try {
-                if (!combatState.active) {
-                    val opened = CombatTurns.openCombat(combatState, turnState, currentSheet)
-                    combatState = opened.combat
-                    turnState = opened.turn
-                    sheet = opened.sheet
-                }
-
-                val curCombat = combatState
-                val curTurn = turnState
-                val curSheet = sheet ?: currentSheet
-
-                val attackOutcome = CombatTurns.playerAttack(
-                    combat = curCombat,
-                    turn = curTurn,
-                    sheet = curSheet,
-                    attack = attackToUse,
-                    targetId = targetEnemyId,
-                    mode = mode
+    internal fun restoreConversationBubbles(convState: ConversationModeState) {
+        conversationBubbles.clear()
+        if (convState.mode != ChatInteractionMode.CONVERSATION || convState.activeNpcName.isNullOrBlank()) return
+        val npcName = convState.activeNpcName
+        for (line in convState.transcript) {
+            when {
+                line.startsWith("You:") -> conversationBubbles.add(
+                    com.dmgallery.campfire.dnd.ui.ConversationBubble(true, "You", line.removePrefix("You:").trim())
                 )
-
-                if (!attackOutcome.ok) {
-                    messages.add(ChatMessage(false, "⚠️ ${attackOutcome.message}"))
-                    return@launch
-                }
-
-                var updatedCombat = attackOutcome.combat
-                var updatedTurn = attackOutcome.turn
-                var updatedSheet = attackOutcome.sheet
-
-                if (updatedTurn.economy.actionUsed && updatedTurn.economy.attacksLeft <= 0) {
-                    val endRes = CombatTurns.endTurn(
-                        combat = updatedCombat,
-                        turn = updatedTurn,
-                        sheet = updatedSheet
+                line.contains(":") -> {
+                    val sp = line.substringBefore(":").trim()
+                    val body = line.substringAfter(":").trim()
+                    conversationBubbles.add(
+                        com.dmgallery.campfire.dnd.ui.ConversationBubble(false, sp.ifBlank { npcName }, body)
                     )
-                    updatedCombat = endRes.outcome.combat
-                    updatedTurn = endRes.outcome.turn
-                    updatedSheet = endRes.outcome.sheet
                 }
-
-                combatState = updatedCombat
-                turnState = updatedTurn
-                sheet = updatedSheet
-
-                val cid = currentCampaignId
-                if (cid != null) {
-                    characterDao.save(CharacterEntity(cid, updatedSheet.toJson().toString(), System.currentTimeMillis()))
-                }
-
-                val userMessageId = java.util.UUID.randomUUID().toString()
-                val assistantMessageId = java.util.UUID.randomUUID().toString()
-                val chatId = currentChatId
-                val now = System.currentTimeMillis()
-
-                val dmText = updatedTurn.dmPieces.joinToString(" ")
-                val logStats = updatedTurn.log.joinToString("\n")
-
-                messages.add(ChatMessage(true, "Attacked with ${attackToUse.name}", stats = attackOutcome.message))
-                messages.add(ChatMessage(false, if (dmText.isNotBlank()) dmText else "Combat round resolved.", stats = logStats))
-
-                messageDao.save(
-                    MessageEntity(id = userMessageId, chatId = chatId, fromUser = true, text = "Attacked with ${attackToUse.name}", stats = attackOutcome.message, createdAt = now)
+                else -> conversationBubbles.add(
+                    com.dmgallery.campfire.dnd.ui.ConversationBubble(false, npcName, line)
                 )
-                messageDao.save(
-                    MessageEntity(id = assistantMessageId, chatId = chatId, fromUser = false, text = if (dmText.isNotBlank()) dmText else "Combat round resolved.", stats = logStats, createdAt = now + 1)
-                )
-            } catch (t: Throwable) {
-                android.util.Log.e("Combat", "Error during combat turn: ${t.message}")
-            } finally {
-                busy = false
             }
         }
     }
 
-    private suspend fun sendCombatTurn(roundRes: CombatRoundResult) {
-        val userMessageId = java.util.UUID.randomUUID().toString()
-        val assistantMessageId = java.util.UUID.randomUUID().toString()
-        val chatId = currentChatId
+    private suspend fun archiveConversationCardToMainChat(
+        npcName: String,
+        summary: String,
+        lines: List<com.dmgallery.campfire.dnd.ui.ConversationBubble>
+    ) {
+        val chatId = currentChatId ?: return
+        val cleanSummary = summary.trim().ifBlank { "You finished talking with $npcName." }
+        val payloadJson = com.dmgallery.campfire.dnd.ui.ArchivedConversationPayload(
+            npcName = npcName,
+            summary = cleanSummary,
+            lines = lines.filter { it.text.isNotBlank() && it.text != "..." }
+        ).toJsonString()
+        val msgId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
-
-        val dmText = roundRes.dmCombatMessage
-        val logStats = roundRes.logSummary
-
-        messages.add(ChatMessage(true, dmText, stats = logStats))
-        messages.add(ChatMessage(false, ""))
-
-        val replyIdx = messages.lastIndex
-
+        messages.add(ChatMessage(fromUser = false, text = payloadJson, stats = "ConversationCard"))
         messageDao.save(
             MessageEntity(
-                id = userMessageId,
+                id = msgId,
                 chatId = chatId,
-                fromUser = true,
-                text = dmText,
-                stats = logStats,
+                fromUser = false,
+                text = payloadJson,
+                stats = "ConversationCard",
                 createdAt = now
             )
         )
+    }
 
-        val campId = currentCampaignId
-        if (campId != null) {
-            val currentState = storyDao.getState(campId)
-            if (currentState != null) {
-                val flagsObj = runCatching { JSONObject(currentState.flags) }.getOrNull() ?: JSONObject()
-                flagsObj.put("combatState", combatState.toJson())
-                storyDao.saveState(currentState.copy(flags = flagsObj.toString()))
-            }
-        }
-
-        messageDao.save(
-            MessageEntity(
-                id = assistantMessageId,
-                chatId = chatId,
-                fromUser = false,
-                text = "",
-                createdAt = now + 1
-            )
-        )
-
-        try {
-            val e = ensureEngine()
-            val conv = conversation ?: newConversation(e, messageDao.observeForChat(chatId).first())
-
-            val combatPrompt = "$dmText\n\n[Narrate this turn in 2 to 3 sentences. Something in the scene must change. Do not mention numbers, AC, HP or dice. Do not output options or tags.]"
-
-            val t0 = System.currentTimeMillis()
-            var first = -1L
-            var reply = ""
-            var thought = ""
-
-            try {
-                kotlinx.coroutines.withTimeout(DndConfig.DM_TIMEOUT_MS) {
-                    conv.sendMessageAsync(combatPrompt).collect { chunk ->
-                        if (first < 0) first = System.currentTimeMillis() - t0
-                        val chunkText = chunk.toString()
-                        reply += chunkText
-                        val t = chunk.channels["thought"].orEmpty()
-                        if (t.isNotEmpty()) {
-                            thought = if (thought.isNotEmpty() && t.startsWith(thought)) t else thought + t
-                        }
-
-                        val displayReply = reply
-                            .replace(Regex("<\\|tool_call\\>.*?(<\\|\\>|$)", RegexOption.DOT_MATCHES_ALL), "")
-                            .replace("<|tool_call>", "")
-                            .replace("<|observation>", "")
-                            .replace("<|>", "")
-                            .trim()
-
-                        messages[replyIdx] = messages[replyIdx].copy(text = displayReply, thinking = thought)
+    private suspend fun runShortSummaryLlm(sysPrompt: String, userPrompt: String): String {
+        return try {
+            var out = ""
+            LlmEngineQueue.runExclusive {
+                val e = ensureEngine()
+                conversation?.close()
+                conversation = null
+                kotlinx.coroutines.withTimeout(30000L) {
+                    e.createConversation(
+                        ConversationConfig(
+                            systemInstruction = Contents.of(sysPrompt),
+                            thinkingConfig = ThinkingConfig(enableThinking = false),
+                            samplerConfig = SamplerConfig(topK = 20, topP = 0.8, temperature = 0.3),
+                            maxOutputToken = 64
+                        )
+                    ).use { conv ->
+                        conv.sendMessageAsync(userPrompt).collect { chunk -> out += chunk.toString() }
                     }
                 }
-            } catch (t: Throwable) {
-                reply = RepetitionGuard.trimToLastSentence(reply)
             }
-
-            val cleanReply = reply
-                .replace(Regex("<\\|tool_call\\>.*?<\\|\\>", RegexOption.DOT_MATCHES_ALL), "")
-                .replace("<|tool_call>", "")
-                .replace("<|observation>", "")
-                .replace("<|>", "")
-                .trim()
-
-            val total = System.currentTimeMillis() - t0
-            val stats = "first text ${if (first >= 0) first else total} ms, total $total ms"
-
-            messages[replyIdx] = messages[replyIdx].copy(text = cleanReply, stats = stats)
-
-            messageDao.save(
-                MessageEntity(
-                    id = assistantMessageId,
-                    chatId = chatId,
-                    fromUser = false,
-                    text = cleanReply,
-                    stats = stats,
-                    createdAt = now + 1,
-                    thinking = thought
-                )
-            )
-
-            // Scribe Timing: Run scribe ONCE when combat ends over the whole fight!
-            if (roundRes.combatEnded) {
-                currentCampaignId?.let { cid -> storyRepository.advanceTime(cid, "combat") }
-                val fightMessages = messageDao.observeForChat(chatId).first().takeLast(12)
-                val fullFightText = fightMessages.filter { !it.fromUser }.joinToString("\n") { it.text }
-                runScribe(chatId, "Combat finished", fullFightText)
-            }
-
-            rebuildContext(chatId)
-        } catch (t: Throwable) {
-            status = "Combat narration error: ${t.message}"
+            out
+        } catch (_: Throwable) {
+            ""
         }
     }
-    private var sheetJob: Job? = null
-    private var watchedCampaign: String? = "-"
+
+    fun startConversationWithNpc(npcId: String, npcName: String) {
+        val cid = currentCampaignId ?: return
+        scope.launch {
+            val res = NpcConversationEngine.enterConversation(
+                repo = storyRepository,
+                campaignId = cid,
+                npcId = npcId,
+                sheet = sheet
+            )
+            if (res.entered) {
+                conversationBubbles.clear()
+                activeConversationNpcName = res.npcName ?: npcName
+                conversationCardExpanded = true
+            }
+        }
+    }
+
+    fun sendConversationMessage(playerText: String) {
+        val cid = currentCampaignId ?: return
+        val npcName = activeConversationNpcName ?: return
+        val trimmed = playerText.trim()
+        if (trimmed.isBlank() || conversationBusy) return
+
+        conversationBusy = true
+        conversationCardExpanded = true
+        conversationBubbles.add(com.dmgallery.campfire.dnd.ui.ConversationBubble(true, "You", trimmed))
+        val replyIdx = conversationBubbles.size
+        conversationBubbles.add(com.dmgallery.campfire.dnd.ui.ConversationBubble(false, npcName, "..."))
+
+        scope.launch {
+            try {
+                val convRes = NpcConversationEngine.handleConversationTurn(
+                    repo = storyRepository,
+                    campaignId = cid,
+                    playerInput = trimmed,
+                    sheet = sheet,
+                    llmGenerate = { sysPrompt, turnPrompt ->
+                        var rawOut = ""
+                        LlmEngineQueue.runExclusive {
+                            val e = ensureEngine()
+                            conversation?.close()
+                            conversation = null
+                            kotlinx.coroutines.withTimeout(DndConfig.DM_TIMEOUT_MS) {
+                                e.createConversation(
+                                    ConversationConfig(
+                                        systemInstruction = Contents.of(sysPrompt),
+                                        thinkingConfig = ThinkingConfig(enableThinking = false),
+                                        samplerConfig = SamplerConfig(
+                                            topK = DndConfig.NPC_CHAT.topK,
+                                            topP = DndConfig.NPC_CHAT.topP.toDouble(),
+                                            temperature = DndConfig.NPC_CHAT.temperature.toDouble()
+                                        ),
+                                        maxOutputToken = DndConfig.NPC_CHAT.maxTokens
+                                    )
+                                ).use { conv ->
+                                    conv.sendMessageAsync(turnPrompt).collect { chunk ->
+                                        rawOut += chunk.toString()
+                                        val partial = NpcConversationEngine.sanitizeNpcDialogue(rawOut)
+                                        if (replyIdx < conversationBubbles.size) {
+                                            conversationBubbles[replyIdx] = com.dmgallery.campfire.dnd.ui.ConversationBubble(
+                                                fromUser = false,
+                                                speakerName = npcName,
+                                                text = partial.ifBlank { "..." }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        rawOut
+                    },
+                    llmSummarize = { sys, user -> runShortSummaryLlm(sys, user) }
+                )
+
+                if (replyIdx < conversationBubbles.size) {
+                    val displayLine = if (!convRes.endNotice.isNullOrBlank()) {
+                        "${convRes.replyText}\n\n${convRes.endNotice}"
+                    } else {
+                        convRes.replyText
+                    }
+                    conversationBubbles[replyIdx] = com.dmgallery.campfire.dnd.ui.ConversationBubble(
+                        fromUser = false,
+                        speakerName = convRes.speakerName ?: npcName,
+                        text = displayLine,
+                        debugPrompt = convRes.debugPrompt
+                    )
+                }
+
+                storyRepository.getCharacterSheet(cid)?.let { sheet = it }
+                refreshAuthorityLockoutBanner(cid)
+
+                if (convRes.endedConversation) {
+                    val snapshotLines = conversationBubbles.toList()
+                    activeConversationNpcName = null
+                    conversationBubbles.clear()
+                    archiveConversationCardToMainChat(
+                        npcName = npcName,
+                        summary = convRes.summaryForDm.ifBlank { convRes.endNotice.orEmpty() },
+                        lines = snapshotLines
+                    )
+                    presentSceneNpcs = storyRepository.getPresentNpcsAtCurrentLocation(cid)
+                }
+            } catch (t: Throwable) {
+                android.util.Log.e("ConversationCard", "Error: ${t.message}", t)
+                if (replyIdx < conversationBubbles.size) {
+                    conversationBubbles[replyIdx] = com.dmgallery.campfire.dnd.ui.ConversationBubble(
+                        fromUser = false,
+                        speakerName = npcName,
+                        text = "Sorry, I lost my train of thought. Try asking again."
+                    )
+                }
+            } finally {
+                conversationBusy = false
+            }
+        }
+    }
+
+    fun exitActiveConversation() {
+        val cid = currentCampaignId ?: return
+        val wasNpc = activeConversationNpcName
+        val snapshotLines = conversationBubbles.toList()
+        activeConversationNpcName = null
+        conversationBubbles.clear()
+        scope.launch {
+            val summary = storyRepository.clearActiveConversation(cid) { sys, user ->
+                runShortSummaryLlm(sys, user)
+            }
+            if (!wasNpc.isNullOrBlank()) {
+                archiveConversationCardToMainChat(
+                    npcName = wasNpc,
+                    summary = summary.ifBlank { "You finished talking with $wasNpc." },
+                    lines = snapshotLines
+                )
+            }
+            presentSceneNpcs = storyRepository.getPresentNpcsAtCurrentLocation(cid)
+        }
+    }
+    var activeJobs by mutableStateOf<List<JobEntity>>(emptyList())
+        internal set
+    var activeShops by mutableStateOf<List<ShopEntity>>(emptyList())
+        internal set
+
+    val storyRepository = StoryRepository(storyDao, kbEntryDao, campaignDao, characterDao, relationDao)
+    var sheet by mutableStateOf<CharacterSheet?>(null)
+        internal set
+    val turnGuard = TurnGuard()
+
+    var turnState by mutableStateOf(TurnState())
+        internal set
+
+    var turnMessage by mutableStateOf("")
+        internal set
+
+
+
+
+
+    var combatSnapshot by mutableStateOf<CombatSnapshot?>(null)
+        internal set
+    var playerFallen by mutableStateOf(false)
+        internal set
+    var showRetryCombatConfirmDialog by mutableStateOf(false)
+
+
+
+    internal var sheetJob: Job? = null
+    internal var watchedCampaign: String? = "-"
     var combatState by mutableStateOf(CombatState.EMPTY)
-        private set
+        internal set
 
     var profiles by mutableStateOf<List<ProfileEntity>>(emptyList())
         private set
     var kbEntries by mutableStateOf<List<KbEntryEntity>>(emptyList())
         private set
     var campaigns by mutableStateOf<List<CampaignEntity>>(emptyList())
-        private set
+        internal set
     var selectedCampaignId by mutableStateOf<String?>(null)
-        private set
+        internal set
     var activeKbId by mutableStateOf(GENERAL_KB_ID)
         private set
     private var kbJob: Job? = null
+    val turnModifiedNotes: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     var pendingKbProposal by mutableStateOf<KbProposal?>(null)
         private set
     private var proposalDeferred: CompletableDeferred<KbDecision>? = null
     var buildSteps by mutableStateOf<List<BuildStep>>(emptyList())
-        private set
+        internal set
     var buildLive by mutableStateOf("")
-        private set
+        internal set
     var buildError by mutableStateOf<String?>(null)
-        private set
+        internal set
     var buildRunning by mutableStateOf(false)
-        private set
+        internal set
     var buildFinished by mutableStateOf(false)
-        private set
+        internal set
+    var buildAwaitingCharacter by mutableStateOf(false)
+        internal set
+    var buildActiveSkin by mutableStateOf(CampaignSkin.defaultFantasy())
+        internal set
+    var buildActivePlan by mutableStateOf(BuildPlan())
+        internal set
+    var buildActiveCanon by mutableStateOf(CampaignCanon())
+        internal set
+    var buildActiveFactions by mutableStateOf<List<String>>(emptyList())
+        internal set
+    var buildActiveReligions by mutableStateOf<List<String>>(emptyList())
+        internal set
     var buildCampaignId by mutableStateOf<String?>(null)
-        private set
+        internal set
     var buildReviewKnobs by mutableStateOf(CampaignKnobs())
-        private set
+        internal set
     var buildReviewSkinText by mutableStateOf("")
-    private var buildJob: Job? = null
+    internal var buildJob: Job? = null
 
-    private suspend fun loadBuildReviewState(campaignId: String) {
-        val c = campaignDao.getById(campaignId) ?: return
-        CampaignAliasResolver.loadFromBuildState(c.id, c.buildState)
-        buildReviewKnobs = CampaignAliasResolver.getActiveKnobs()
-        val skin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
-        buildReviewSkinText = skin.toLabeledLines()
-    }
+    // Open-world Session 0 conversational world-building state
+    var session0CampaignId by mutableStateOf<String?>(null)
+        internal set
+    var session0Input by mutableStateOf(BuildInput())
+        internal set
+    var session0Messages by mutableStateOf<List<Session0Message>>(emptyList())
+        internal set
+    var session0Streaming by mutableStateOf("")
+        internal set
+    var session0Busy by mutableStateOf(false)
+        internal set
+    var session0Error by mutableStateOf<String?>(null)
+        internal set
+    var session0Canon by mutableStateOf(CampaignCanon())
+        internal set
+    var session0Distilling by mutableStateOf(false)
+        internal set
+    var session0ReviewingCanon by mutableStateOf(false)
+        internal set
+    internal var session0Job: Job? = null
 
-    fun saveEditedSkin(campaignId: String, rawSkinText: String = buildReviewSkinText) {
-        scope.launch {
-            val c = campaignDao.getById(campaignId) ?: return@launch
-            val updatedState = applyEditedSkinToBuildState(campaignId, c.buildState, rawSkinText)
-            campaignDao.save(c.copy(buildState = updatedState, updatedAt = System.currentTimeMillis()))
-            val skin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
-            buildReviewSkinText = skin.toLabeledLines()
-        }
-    }
 
-    fun rebuildCampaign(campaignId: String) {
-        if (!ready || busy || buildRunning) return
-        scope.launch {
-            val c = campaignDao.getById(campaignId) ?: return@launch
-            val oldState = try { JSONObject(c.buildState.ifBlank { "{}" }) } catch (_: Throwable) { JSONObject() }
-            val inputObj = oldState.optJSONObject("input") ?: JSONObject()
-            val resetState = JSONObject().put("input", inputObj).put("done", JSONArray()).toString()
-            campaignDao.save(c.copy(buildState = resetState, updatedAt = System.currentTimeMillis()))
-            kbEntryDao.deleteAllForKb(campaignKbId(campaignId))
-            // A rebuilt campaign must not inherit stale story rows or import caches.
-            storyRepository.clearStoryData(campaignId)
-            characterDao.deleteForCampaign(campaignId)
-            resumeCampaignBuild(campaignId)
-        }
-    }
 
-    private fun stepsFromState(state: String): List<BuildStep> {
-        val done = HashSet<String>()
-        try {
-            JSONObject(state.ifBlank { "{}" }).optJSONArray("done")?.let {
-                for (i in 0 until it.length()) done.add(it.getString(i))
-            }
-        } catch (t: Throwable) { }
-        return ROUNDS.map { BuildStep(it.id, it.label, if (it.id in done) 2 else 0) }
-    }
 
-    private suspend fun ensureSheet(campaignId: String): CharacterSheet? {
-        characterDao.getForCampaign(campaignId)?.let { return CharacterSheet.fromJson(JSONObject(it.json)) }
-        val hero = kbEntryDao.getAllForKb(campaignKbId(campaignId)).firstOrNull { it.topic == "Player" } ?: return null
-        val made = CharacterSheet.fromNote(hero.title, hero.content)
-        characterDao.save(CharacterEntity(campaignId, made.toJson().toString(), System.currentTimeMillis()))
-        return made
-    }
-
-    fun watchSheet(campaignId: String?) {
-        if (campaignId == watchedCampaign) return
-        watchedCampaign = campaignId
-        sheetJob?.cancel()
-        sheet = null
-        if (campaignId == null) return
-        sheetJob = scope.launch {
-            ensureSheet(campaignId)
-            characterDao.observeForCampaign(campaignId).collect { row ->
-                sheet = row?.let { try { CharacterSheet.fromJson(JSONObject(it.json)) } catch (t: Throwable) { null } }
-            }
-        }
-    }
-
-    fun updateSheet(change: (CharacterSheet) -> CharacterSheet) {
-        val cid = currentCampaignId ?: return
-        scope.launch {
-            val row = characterDao.getForCampaign(cid) ?: return@launch
-            val updated = change(CharacterSheet.fromJson(JSONObject(row.json)))
-            characterDao.save(CharacterEntity(cid, updated.toJson().toString(), System.currentTimeMillis()))
-        }
-    }
-
-    fun createBlankSheet() {
-        val cid = currentCampaignId ?: return
-        scope.launch {
-            if (characterDao.getForCampaign(cid) == null) {
-                characterDao.save(CharacterEntity(cid, CharacterSheet().toJson().toString(), System.currentTimeMillis()))
-            }
-        }
-    }
-
-    private suspend fun applyPlayerBlocks(campaignId: String, blocks: List<ScribeBlock>): List<String> {
-        // Mechanical stats (HP, Gold, Items, Spell Slots) are owned exclusively by Room entities and deterministic rules engines.
-        // Scribe is prohibited from directly mutating character sheet state from unstructured narrative text.
-        return emptyList()
-    }
-
-    private suspend fun builderCall(e: Engine, system: String, input: String, s: GenSettings): String {
-        var out = ""
-        buildLive = ""
-        e.createConversation(
-            ConversationConfig(
-                systemInstruction = Contents.of(system),
-                thinkingConfig = ThinkingConfig(enableThinking = s.thinking),
-                samplerConfig = SamplerConfig(
-                    topK = s.topK,
-                    topP = s.topP.toDouble(),
-                    temperature = s.temperature.toDouble()
-                ),
-                maxOutputToken = s.maxTokens
-            )
-        ).use { c ->
-            c.sendMessageAsync(input).collect { chunk ->
-                out += chunk.toString()
-                buildLive = out.takeLast(500)
-            }
-        }
-        android.util.Log.d("Builder", "round output: ${out.take(600)}")
-        return out.trim()
-    }
-
-    private suspend fun runBuild(id: String) {
-        try {
-            conversation?.close()
-            conversation = null
-            val e = reloadEngine(DndConfig.CONTEXT_WINDOW)
-            val builder = CampaignBuilder(
-                dao = kbEntryDao,
-                campaignDao = campaignDao,
-                characterDao = characterDao,
-                relationDao = relationDao,
-                call = { system, input, s -> builderCall(e, system, input, s) },
-                onStep = { stepId, st ->
-                    buildSteps = buildSteps.map { if (it.id == stepId) it.copy(state = st) else it }
-                }
-            )
-            builder.run(id)
-            loadBuildReviewState(id)
-            buildFinished = true
-        } catch (c: CancellationException) {
-            buildError = "Stopped. Your progress is saved. Tap Resume to continue."
-        } catch (t: Throwable) {
-            buildError = t.message ?: t::class.simpleName
-        } finally {
-            stopBuildService()
-            engine?.let { eng ->
-                try { conversation = newConversation(eng) } catch (t: Throwable) { }
-            }
-            buildRunning = false
-            busy = false
-            buildLive = ""
-        }
-    }
-
-    private fun startBuildService() {
-        try {
-            val context = getApplication<Application>()
-            val intent = Intent(context, CampaignBuildService::class.java)
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-        } catch (_: Throwable) {}
-    }
-
-    private fun stopBuildService() {
-        try {
-            val context = getApplication<Application>()
-            context.stopService(Intent(context, CampaignBuildService::class.java))
-        } catch (_: Throwable) {}
-    }
-
-    fun startCampaignBuild(input: BuildInput) {
-        if (!ready || busy || buildRunning) return
-        startBuildService()
-        val id = java.util.UUID.randomUUID().toString()
-        val now = System.currentTimeMillis()
-        val state = JSONObject().put("input", input.toJson()).put("done", JSONArray()).toString()
-        buildCampaignId = id
-        buildSteps = stepsFromState(state)
-        buildError = null
-        buildFinished = false
-        buildLive = ""
-        buildRunning = true
-        busy = true
-        buildJob = scope.launch {
-            try {
-                campaignDao.save(
-                    CampaignEntity(
-                        id = id,
-                        name = input.name.ifBlank { "New campaign" },
-                        premise = input.idea.take(300),
-                        createdAt = now,
-                        updatedAt = now,
-                        buildState = state
-                    )
-                )
-            } catch (t: Throwable) {
-                buildError = "Could not start: ${t.message}"
-                buildRunning = false
-                busy = false
-                stopBuildService()
-                return@launch
-            }
-            runBuild(id)
-        }
-    }
-
-    fun resumeCampaignBuild(id: String) {
-        if (!ready || busy || buildRunning) return
-        startBuildService()
-        buildCampaignId = id
-        buildError = null
-        buildFinished = false
-        buildLive = ""
-        buildRunning = true
-        busy = true
-        buildJob = scope.launch {
-            buildSteps = stepsFromState(campaignDao.getById(id)?.buildState.orEmpty())
-            runBuild(id)
-        }
-    }
-
-    fun openBuildProgress(id: String) {
-        if (buildRunning) return
-        buildCampaignId = id
-        buildError = null
-        buildLive = ""
-        scope.launch {
-            val c = campaignDao.getById(id)
-            buildSteps = stepsFromState(c?.buildState.orEmpty())
-            val finished = c != null && !c.buildIncomplete()
-            if (c != null) loadBuildReviewState(id)
-            buildFinished = finished
-        }
-    }
-
-    fun cancelBuild() {
-        buildJob?.cancel()
-    }
-
-    fun splitOpeningScene(raw: String): Pair<String, String> {
-        val clean = raw.trim()
-        if (clean.isEmpty()) return "" to ""
-
-        if (clean.contains("SCENE:", ignoreCase = true) && clean.contains("NARRATION:", ignoreCase = true)) {
-            val scenePart = clean.substringAfter("SCENE:", "").substringBefore("NARRATION:", "").trim()
-            val narrationPart = clean.substringAfter("NARRATION:", "").trim()
-            return scenePart to narrationPart
-        } else if (clean.contains("NARRATION:", ignoreCase = true)) {
-            val scenePart = clean.substringBefore("NARRATION:", "").replace("SCENE:", "", ignoreCase = true).trim()
-            val narrationPart = clean.substringAfter("NARRATION:", "").trim()
-            return scenePart to narrationPart
-        } else if (clean.contains("SCENE:", ignoreCase = true)) {
-            val scenePart = clean.substringAfter("SCENE:", "").trim()
-            return scenePart to ""
-        }
-
-        return "" to clean
-    }
-
-    private suspend fun repairStuckCampaign(campaignId: String, chatId: String) {
-        val msgs = messageDao.observeForChat(chatId).first()
-        val firstDmMsg = msgs.firstOrNull { !it.fromUser }
-        if (firstDmMsg != null && (firstDmMsg.text.trim() == "The story begins." || firstDmMsg.text.trim() == "The story begins")) {
-            val kbId = campaignKbId(campaignId)
-            val allNotes = kbEntryDao.getAllForKb(kbId)
-            val openingNote = allNotes.firstOrNull { it.topic == "DM Only: Story" && it.title.equals("Opening Scene", ignoreCase = true) }
-            var rawOpening = openingNote?.content.orEmpty()
-            if (rawOpening.isBlank()) {
-                val camp = campaignDao.getById(campaignId)
-                if (camp != null) {
-                    rawOpening = try {
-                        JSONObject(camp.buildState.ifBlank { "{}" }).optString("opening")
-                    } catch (_: Throwable) { "" }
-                }
-            }
-            if (rawOpening.isNotBlank()) {
-                val (scenePart, narrationPart) = splitOpeningScene(rawOpening)
-                val realNarration = narrationPart.ifBlank { rawOpening }
-                if (realNarration.isNotBlank()) {
-                    messageDao.save(firstDmMsg.copy(text = realNarration))
-                }
-                if (scenePart.isNotBlank()) {
-                    val now = System.currentTimeMillis()
-                    val existingScene = allNotes.firstOrNull { it.topic.equals("Scene", ignoreCase = true) || it.title.equals("Current Scene", ignoreCase = true) }
-                    val sceneNote = (existingScene ?: KbEntryEntity(
-                        id = java.util.UUID.randomUUID().toString(),
-                        kbId = kbId,
-                        topic = "Scene",
-                        title = "Current Scene",
-                        content = scenePart,
-                        pinned = true,
-                        createdAt = now,
-                        updatedAt = now
-                    )).copy(content = scenePart, topic = "Scene", pinned = true, updatedAt = now)
-                    kbEntryDao.save(sceneNote)
-                    try {
-                        val sceneFields = NoteFormat.parseContent(scenePart)
-                        WorldMap.recordVisit(kbEntryDao, kbId, sceneFields["Location"], null, sceneFields["Situation"])
-                        val presentStr = sceneFields["Present"].orEmpty()
-                        if (presentStr.isNotBlank()) {
-                            val npcNames = presentStr.split(",", ";", "and", "&").map { it.trim().split("(", " - ").first().trim() }.filter { it.isNotBlank() && !it.equals("Player", ignoreCase = true) }
-                            for (n in npcNames) {
-                                val match = allNotes.firstOrNull { (it.topic.equals("NPC", ignoreCase = true) || it.topic.equals("NPCs", ignoreCase = true)) && (it.title.equals(n, ignoreCase = true) || it.title.startsWith(n, ignoreCase = true)) }
-                                if (match != null) {
-                                    val d = KbNotes.getOrUpgradeData(match)
-                                    if (d.fields["Met"] != "yes") {
-                                        d.fields["Met"] = "yes"
-                                        KbNotes.saveFromData(kbEntryDao, kbId, match.id, d, pinned = match.pinned, topic = match.topic)
-                                    }
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        if (e is kotlinx.coroutines.CancellationException) throw e
-                        android.util.Log.e("WorldMap", "Could not record the opening location", e)
-                    }
-                }
-            }
-        }
-    }
-
-    fun startBuiltCampaign(campaignId: String) {
-        if (busy || buildRunning) return
-        scope.launch {
-            try {
-                val camp = campaignDao.getById(campaignId) ?: return@launch
-                val kbId = campaignKbId(campaignId)
-                val allNotes = kbEntryDao.getAllForKb(kbId)
-                val openingNote = allNotes.firstOrNull { it.topic == "DM Only: Story" && it.title.equals("Opening Scene", ignoreCase = true) }
-                var rawOpening = openingNote?.content.orEmpty()
-                if (rawOpening.isBlank()) {
-                    rawOpening = try {
-                        JSONObject(camp.buildState.ifBlank { "{}" }).optString("opening")
-                    } catch (_: Throwable) { "" }
-                }
-
-                val (scenePart, narrationPart) = splitOpeningScene(rawOpening)
-                val firstNarration = narrationPart.ifBlank { rawOpening }
-
-                val now = System.currentTimeMillis()
-                val chatId = java.util.UUID.randomUUID().toString()
-
-                if (scenePart.isNotBlank()) {
-                    val existingScene = allNotes.firstOrNull { it.topic.equals("Scene", ignoreCase = true) || it.title.equals("Current Scene", ignoreCase = true) }
-                    val sceneNote = (existingScene ?: KbEntryEntity(
-                        id = java.util.UUID.randomUUID().toString(),
-                        kbId = kbId,
-                        topic = "Scene",
-                        title = "Current Scene",
-                        content = scenePart,
-                        pinned = true,
-                        createdAt = now,
-                        updatedAt = now
-                    )).copy(content = scenePart, topic = "Scene", pinned = true, updatedAt = now)
-                    kbEntryDao.save(sceneNote)
-                    try {
-                        val sceneFields = NoteFormat.parseContent(scenePart)
-                        WorldMap.recordVisit(kbEntryDao, kbId, sceneFields["Location"], null, sceneFields["Situation"])
-                        val presentStr = sceneFields["Present"].orEmpty()
-                        if (presentStr.isNotBlank()) {
-                            val npcNames = presentStr.split(",", ";", "and", "&").map { it.trim().split("(", " - ").first().trim() }.filter { it.isNotBlank() && !it.equals("Player", ignoreCase = true) }
-                            for (n in npcNames) {
-                                val match = allNotes.firstOrNull { (it.topic.equals("NPC", ignoreCase = true) || it.topic.equals("NPCs", ignoreCase = true)) && (it.title.equals(n, ignoreCase = true) || it.title.startsWith(n, ignoreCase = true)) }
-                                if (match != null) {
-                                    val d = KbNotes.getOrUpgradeData(match)
-                                    if (d.fields["Met"] != "yes") {
-                                        d.fields["Met"] = "yes"
-                                        KbNotes.saveFromData(kbEntryDao, kbId, match.id, d, pinned = match.pinned, topic = match.topic)
-                                    }
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        if (e is kotlinx.coroutines.CancellationException) throw e
-                        android.util.Log.e("WorldMap", "Could not record the opening location", e)
-                    }
-                }
-
-                chatDao.save(
-                    ChatEntity(
-                        id = chatId,
-                        title = "Session 1",
-                        profileId = DM_PROFILE_ID,
-                        createdAt = now,
-                        updatedAt = now,
-                        campaignId = campaignId
-                    )
-                )
-
-                if (firstNarration.isNotBlank()) {
-                    messageDao.save(
-                        MessageEntity(
-                            id = java.util.UUID.randomUUID().toString(),
-                            chatId = chatId,
-                            fromUser = true,
-                            text = "Begin the campaign.",
-                            createdAt = now
-                        )
-                    )
-                    messageDao.save(
-                        MessageEntity(
-                            id = java.util.UUID.randomUUID().toString(),
-                            chatId = chatId,
-                            fromUser = false,
-                            text = firstNarration,
-                            createdAt = now + 1
-                        )
-                    )
-                    selectCampaign(campaignId)
-                    openChat(chatId)
-                } else {
-                    selectCampaign(campaignId)
-                    openChat(chatId)
-                    send("Begin the campaign.")
-                }
-            } catch (t: Throwable) {
-                status = "Could not start the campaign: ${t.message}"
-            }
-        }
-    }
 
 
     val kiwixCategoryDao = database.kiwixCategoryDao()
@@ -1548,6 +660,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun setProfileWebSearchEnabled(enabled: Boolean) { profileWebSearchEnabledDraft = enabled }
     fun setProfileKbEnabled(enabled: Boolean) { profileKbEnabledDraft = enabled }
 
+    // Granular tool toggles. Smart Search reuses profileKiwixEnabledDraft; Web Access reuses profileWebSearchEnabledDraft.
+    var profileContactsDraft by mutableStateOf(false)
+        private set
+    var profilePhoneToolsDraft by mutableStateOf(false)
+        private set
+    var profileImageGenDraft by mutableStateOf(false)
+        private set
+    var profileMusicGenDraft by mutableStateOf(false)
+        private set
+    var profileSessionNotesEnabledDraft by mutableStateOf(true)
+        private set
+    fun setProfileContacts(enabled: Boolean) { profileContactsDraft = enabled }
+    fun setProfilePhoneTools(enabled: Boolean) { profilePhoneToolsDraft = enabled }
+    fun setProfileImageGen(enabled: Boolean) { profileImageGenDraft = enabled }
+    fun setProfileMusicGen(enabled: Boolean) { profileMusicGenDraft = enabled }
+    fun setProfileSessionNotesEnabled(enabled: Boolean) { profileSessionNotesEnabledDraft = enabled }
+
     fun setProfileKiwixEnabled(enabled: Boolean) {
         profileKiwixEnabledDraft = enabled
         if (enabled && profileKiwixCategoriesDraft.isBlank()) {
@@ -1599,11 +728,28 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         voiceEngine.speak("Greetings! Im campfire your assistant. This is a preview of my voice", voiceId, profileVoiceSpeedDraft)
     }
 
-    fun speakMessage(text: String, voiceId: String? = null) {
-        val voice = voiceId ?: getVoiceForProfile(currentProfileId)
+    var activeChatPromptOverride by mutableStateOf<String?>(null)
+    var activeChatProfileOverride by mutableStateOf<ProfileEntity?>(null)
+    var activeChatVoiceOverride by mutableStateOf<String?>(null)
+    var activeChatVoiceSpeedOverride by mutableStateOf<Float?>(null)
+    var activeChatAutoSpeakOverride by mutableStateOf<Boolean?>(null)
+
+    fun speakMessage(text: String, voiceId: String? = null, speakerName: String? = null) {
+        val cid = currentCampaignId
+        if (voiceId == null && !speakerName.isNullOrBlank() && cid != null) {
+            scope.launch {
+                val assignedVoice = storyRepository.getNpcAssignedVoiceByName(cid, speakerName)
+                val voice = assignedVoice ?: activeChatVoiceOverride ?: getVoiceForProfile(currentProfileId)
+                val activeVoice = if (voice != "disabled") voice else "system_voice_en-us-x-tpf-local"
+                val speed = activeChatVoiceSpeedOverride ?: getSpeedForProfile(currentProfileId)
+                voiceEngine.speak(text, activeVoice, speed)
+            }
+            return
+        }
+        val voice = voiceId ?: activeChatVoiceOverride ?: getVoiceForProfile(currentProfileId)
         val activeVoice = if (voice != "disabled") voice else "system_voice_en-us-x-tpf-local"
-        // last line of speakMessage:
-        voiceEngine.speak(text, activeVoice, getSpeedForProfile(currentProfileId))
+        val speed = activeChatVoiceSpeedOverride ?: getSpeedForProfile(currentProfileId)
+        voiceEngine.speak(text, activeVoice, speed)
     }
 
     var profileVoiceSpeedDraft by mutableStateOf(1.0f)
@@ -1649,151 +795,398 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     var downloadStatus by mutableStateOf("")
         private set
     var activeLoadedModelName by mutableStateOf(
-        getApplication<Application>()
-            .getSharedPreferences("prefs", android.content.Context.MODE_PRIVATE)
-            .getString("active_loaded_model_name", MODEL_FILE)
-            ?.ifBlank { MODEL_FILE } ?: MODEL_FILE
+        run {
+            val app = getApplication<Application>()
+            if (LlmEngineManager.isAutoLoadSuppressed(app)) {
+                ""
+            } else {
+                app.getSharedPreferences("prefs", android.content.Context.MODE_PRIVATE)
+                    .getString("active_loaded_model_name", MODEL_FILE)
+                    ?.ifBlank { MODEL_FILE } ?: MODEL_FILE
+            }
+        }
+    )
+        private set
+
+    /** Non-null when the previous launch crashed while loading a model and it was auto-unloaded. */
+    var crashedModelName by mutableStateOf(
+        LlmEngineManager.getLastCrashedModelName(getApplication())
     )
         private set
 
     var currentProfileId by mutableStateOf("general")
-        private set
+        internal set
     var currentCampaignId by mutableStateOf<String?>(null)
-        private set
+        internal set
     var campaignChats by mutableStateOf<List<ChatEntity>>(emptyList())
-        private set
-    private var campaignChatsJob: Job? = null
+        internal set
+    internal var campaignChatsJob: Job? = null
     var chats by mutableStateOf<List<ChatEntity>>(emptyList())
         private set
     var currentChatId: String = java.util.UUID.randomUUID().toString()
-        private set
+        internal set
 
     val messages = mutableStateListOf<ChatMessage>()
     var status by mutableStateOf("Loading model...")
     var ready by mutableStateOf(false)
+        internal set
+    /** True once the first startup model load has finished (success, missing model, or error). */
+    var initialLoadDone by mutableStateOf(false)
+        internal set
+    /** True when a local LLM model file was detected on disk at startup and is being loaded. */
+    var startupModelFound by mutableStateOf(
+        runCatching {
+            val app = getApplication<Application>()
+            if (LlmEngineManager.isAutoLoadSuppressed(app)) {
+                false
+            } else {
+                val f = resolveModelFile()
+                f.exists() && f.length() > 0L
+            }
+        }.getOrDefault(false)
+    )
+        internal set
+
+    // --- The Council: the user's name drives "The Council of <Name>s" ---
+    var ownerName by mutableStateOf(
+        getApplication<Application>()
+            .getSharedPreferences("prefs", android.content.Context.MODE_PRIVATE)
+            .getString("owner_name", "")
+            .orEmpty()
+    )
         private set
+    val councilName: String get() = CouncilNaming.councilName(ownerName)
+
+    fun updateOwnerName(name: String) {
+        val clean = CouncilNaming.normalizeName(name)
+        if (clean.isBlank()) return
+        getApplication<Application>()
+            .getSharedPreferences("prefs", android.content.Context.MODE_PRIVATE)
+            .edit().putString("owner_name", clean).apply()
+        ownerName = clean
+        // Rebuild the live conversation so the system prompt picks up the new name.
+        val e = engine
+        if (e != null && ready && !busy) {
+            scope.launch {
+                try {
+                    val saved = messageDao.observeForChat(currentChatId).first()
+                    conversation?.close()
+                    conversation = newConversation(e, saved, currentProfileId)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
     var busy by mutableStateOf(false)
-        private set
+        internal set
+
+    // Unified Agent Tools & Interaction state
+    val codingApprovalGate = com.dmgallery.campfire.coding.CodingApprovalGate()
+    /** Chat id for which document/OCR tools have been switched on (set when a file is attached). */
+    var docToolsChatId: String? = null
+    var pendingClarifyRequest by mutableStateOf<ChatClarifyRequest?>(null)
+    var pendingToolSuggestion by mutableStateOf<ToolSuggestion?>(null)
+    var pendingImageGenPrompt by mutableStateOf<Pair<String, String>?>(null)
+    var ocrViewerAttachment by mutableStateOf<com.dmgallery.campfire.files.AttachedFileInfo?>(null)
+
+    internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     var pendingAttachmentPath by mutableStateOf<String?>(null)
+    var pendingAttachmentInfo by mutableStateOf<com.dmgallery.campfire.files.AttachedFileInfo?>(null)
+    internal var lastTurnAttachmentPath: String = ""
+    internal var lastTurnUserPrompt: String = ""
 
     fun clearPendingAttachment() {
         pendingAttachmentPath = null
+        pendingAttachmentInfo = null
+    }
+
+    // --- Per-Chat Session Facts & Dynamic Retrieval State ---
+    var currentSessionNotes by mutableStateOf("")
+        internal set
+    var showSessionFactsDialog by mutableStateOf(false)
+    internal val turnToolOutcomes: MutableList<ToolOutcome> =
+        java.util.Collections.synchronizedList(mutableListOf())
+    internal var lastTurnKiwixTools: KiwixTools? = null
+
+    private data class ScribeQueueItem(
+        val chatId: String,
+        val userMessageId: String,
+        val userText: String
+    )
+
+    // Single-slot-per-chat queue: a newer job replaces an older unstarted one
+    private val pendingScribeQueue = java.util.concurrent.ConcurrentHashMap<String, ScribeQueueItem>()
+    private var idleScribeJob: Job? = null
+
+    private fun recordToolSource(toolName: String, text: String) {
+        synchronized(kiwixSources) { kiwixSources.add(text) }
+        turnToolOutcomes.add(ChatReplyGuard.classifyToolResult(toolName, text))
+    }
+
+    internal fun cancelScribeForSend() {
+        idleScribeJob?.cancel()
+        idleScribeJob = null
+    }
+
+    /**
+     * Enqueues a user-message-only Session Facts extraction job.
+     * Gated by SessionFactsScribe.shouldRun() (0 ms skip for small talk / factless questions).
+     * Runs ONLY when the engine is idle (!busy && engineMutex.tryLock()) after a 1.5s debounce,
+     * and never blocks sending the next message.
+     */
+    internal fun enqueueSessionFactsScribe(chatId: String, userMessageId: String, userText: String) {
+        if (!SessionFactsScribe.shouldRun(userText)) return
+        pendingScribeQueue[chatId] = ScribeQueueItem(chatId, userMessageId, userText)
+        scheduleIdleSessionFactsScribe()
+    }
+
+    private fun scheduleIdleSessionFactsScribe() {
+        if (pendingScribeQueue.isEmpty()) return
+        idleScribeJob?.cancel()
+        idleScribeJob = scope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(1500L)
+            if (busy || engineMutex.isLocked) {
+                return@launch
+            }
+            val nextEntry = pendingScribeQueue.entries.firstOrNull() ?: return@launch
+            val item = pendingScribeQueue.remove(nextEntry.key) ?: return@launch
+
+            if (busy || !engineMutex.tryLock()) {
+                // Re-queue if engine became busy; never suspend waiting on engineMutex
+                pendingScribeQueue.putIfAbsent(item.chatId, item)
+                return@launch
+            }
+
+            var cancelledMidFlight = false
+            try {
+                val e = LlmEngineManager.getEngineOrNull()
+                val chatRow = if (e != null) chatDao.getById(item.chatId) else null
+                if (e != null && chatRow != null) {
+                    val existingFacts = chatRow.sessionNotes
+                    val extractionPrompt = SessionFactsScribe.buildExtractionPrompt(
+                        userMessage = item.userText,
+                        existingFacts = existingFacts
+                    )
+                    var rawOut = ""
+                    e.createConversation(
+                        ConversationConfig(
+                            systemInstruction = Contents.of(SessionFactsScribe.SCRIBE_SYSTEM_PROMPT),
+                            thinkingConfig = ThinkingConfig(enableThinking = false),
+                            samplerConfig = SamplerConfig(20, 0.9, 0.1),
+                            maxOutputToken = 120
+                        )
+                    ).use { scribeConv ->
+                        kotlinx.coroutines.withTimeout(12000L) {
+                            scribeConv.sendMessageAsync(extractionPrompt).collect { chunk ->
+                                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                                rawOut += chunk.toString()
+                            }
+                        }
+                    }
+
+                    val newBullets = SessionFactsScribe.processScribeOutput(rawOut, item.userText)
+                    if (newBullets.isNotEmpty()) {
+                        val latestRow = chatDao.getById(item.chatId) ?: chatRow
+                        val merged = SessionFactsScribe.mergeFacts(latestRow.sessionNotes, newBullets)
+                        if (merged != latestRow.sessionNotes) {
+                            chatDao.save(latestRow.copy(sessionNotes = merged))
+                            if (currentChatId == item.chatId) {
+                                withContext(Dispatchers.Main) {
+                                    currentSessionNotes = merged
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                cancelledMidFlight = true
+                // Put back in queue so it retries when idle after the next turn
+                pendingScribeQueue.putIfAbsent(item.chatId, item)
+                throw ce
+            } catch (t: Throwable) {
+                android.util.Log.d("SessionFactsScribe", "Idle scribe skipped/failed: ${t.message}")
+            } finally {
+                engineMutex.unlock()
+                if (!cancelledMidFlight && pendingScribeQueue.isNotEmpty() && !busy) {
+                    scheduleIdleSessionFactsScribe()
+                }
+            }
+        }
+    }
+
+    fun updateSessionNotes(newNotes: String) {
+        val trimmed = newNotes.lines().map { it.trim() }.filter { it.isNotBlank() }.joinToString("\n")
+        currentSessionNotes = trimmed
+        val targetChatId = currentChatId
+        scope.launch(Dispatchers.IO) {
+            chatDao.getById(targetChatId)?.let { chat ->
+                chatDao.save(chat.copy(sessionNotes = trimmed))
+            }
+        }
+    }
+
+    fun toggleSessionFactOverride(lineIndex: Int) {
+        val updated = SessionFactsScribe.toggleOverrideOnLine(currentSessionNotes, lineIndex)
+        updateSessionNotes(updated)
+    }
+
+    fun deleteSessionFactLine(lineIndex: Int) {
+        val lines = currentSessionNotes.lines().map { it.trim() }.filter { it.isNotBlank() }.toMutableList()
+        if (lineIndex in lines.indices) {
+            lines.removeAt(lineIndex)
+            updateSessionNotes(lines.joinToString("\n"))
+        }
+    }
+
+    fun addManualSessionFact(factText: String, asOverride: Boolean = false) {
+        val clean = factText.trim()
+        if (clean.isBlank()) return
+        val updated = if (asOverride) {
+            SessionFactsScribe.addManualOverride(currentSessionNotes, clean)
+        } else {
+            SessionFactsScribe.mergeFacts(currentSessionNotes, listOf("- ${SessionFactsScribe.stripOverrideTag(clean)}"))
+        }
+        updateSessionNotes(updated)
+    }
+
+    private fun isDeviceOnline(): Boolean {
+        return try {
+            val cm = getApplication<Application>()
+                .getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            val network = cm?.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private suspend fun runDynamicRetrieval(
+        e: Engine,
+        userMessage: String,
+        sessionNotes: String,
+        activeProfile: ProfileEntity?
+    ): RetrievalResult {
+        val app = getApplication<Application>()
+        val smartSearchOn = activeProfile?.smartSearchEnabled == true || activeProfile?.kiwixEnabled == true
+        val webAccess = activeProfile?.webSearchEnabled == true
+        val allowedCategories = activeProfile?.kiwixCategories.orEmpty()
+            .split(",").map { it.trim() }.filter { it.isNotBlank() }
+
+        val codeBookTool = CodeBookTool(
+            context = app,
+            bookDao = kiwixBookDao,
+            currentUserPrompt = { userMessage }
+        )
+        val hasCodeBook = codeBookTool.hasCodeBookInstalled()
+        val webTool = if (webAccess) WebSearchTool(turnGuard = turnGuard) else null
+        val kiwixTool = if (smartSearchOn) {
+            KiwixTools(
+                context = app,
+                allowedCategories = allowedCategories,
+                bookDao = kiwixBookDao
+            ).also { lastTurnKiwixTools = it }
+        } else null
+
+        return DynamicRetriever.retrieve(
+            userMessage = userMessage,
+            sessionNotes = sessionNotes,
+            smartSearchEnabled = smartSearchOn,
+            webAccessEnabled = webAccess,
+            isOnline = isDeviceOnline(),
+            hasCodeBookInstalled = hasCodeBook,
+            codeBookSearch = { q ->
+                val zimFiles = CodeBookIndex.findCodeBookZimFiles(app, kiwixBookDao)
+                if (zimFiles.isEmpty()) null
+                else {
+                    val (cleaned, results) = CodeBookIndex.search(
+                        zimFiles = zimFiles,
+                        rawQuery = q,
+                        fallbackUserPrompt = userMessage,
+                        context = app,
+                        maxResults = 5
+                    )
+                    if (results.isEmpty()) {
+                        CodeBookLookupOutcome("", 0, "")
+                    } else {
+                        val formatted = codeBookTool.formatSearchResults(cleaned, results)
+                        val label = "IRC Code Book \"${cleaned.cleanedQueryString.ifBlank { q.take(40) }}\": " +
+                                results.take(3).joinToString("; ") { it.title }
+                        CodeBookLookupOutcome(formatted, results.size, label)
+                    }
+                }
+            },
+            rewriteWithLlm = { rewriterPrompt ->
+                try {
+                    var out = ""
+                    e.createConversation(
+                        ConversationConfig(
+                            systemInstruction = Contents.of(DynamicRetriever.REWRITER_SYSTEM_PROMPT),
+                            thinkingConfig = ThinkingConfig(enableThinking = false),
+                            samplerConfig = SamplerConfig(20, 0.9, 0.1),
+                            maxOutputToken = 96
+                        )
+                    ).use { rwConv ->
+                        kotlinx.coroutines.withTimeout(3500L) {
+                            rwConv.sendMessageAsync(rewriterPrompt).collect { chunk ->
+                                out += chunk.toString()
+                            }
+                        }
+                    }
+                    out.trim()
+                } catch (t: Throwable) {
+                    android.util.Log.w("DynamicRetriever", "Query rewriter failed: ${t.message}")
+                    null
+                }
+            },
+            webSearch = { q ->
+                withContext(Dispatchers.IO) {
+                    webTool?.webSearch(q)
+                }
+            },
+            kiwixSearch = { q ->
+                withContext(Dispatchers.IO) {
+                    val kt = kiwixTool ?: return@withContext null
+                    val candidates = kt.searchKiwixLibrary(q)
+                    if (candidates.startsWith("Candidate articles:", ignoreCase = true)) {
+                        val firstArticle = kt.readKiwixArticle(1)
+                        "$candidates\n\n$firstArticle"
+                    } else {
+                        null
+                    }
+                }
+            }
+        )
     }
 
     fun setPendingAttachment(uri: Uri) {
         val context = getApplication<Application>()
         scope.launch(Dispatchers.IO) {
             try {
-                var orientation = ExifInterface.ORIENTATION_UNDEFINED
-                try {
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        val exif = ExifInterface(stream)
-                        orientation = exif.getAttributeInt(
-                            ExifInterface.TAG_ORIENTATION,
-                            ExifInterface.ORIENTATION_UNDEFINED
-                        )
-                    }
-                } catch (e: Exception) {
-                    android.util.Log.w("ChatViewModel", "Could not read EXIF orientation: ${e.message}")
-                }
-
-                val options = BitmapFactory.Options().apply {
-                    inJustDecodeBounds = true
-                }
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, options)
-                }
-
-                val origWidth = options.outWidth
-                val origHeight = options.outHeight
-                if (origWidth <= 0 || origHeight <= 0) {
-                    android.util.Log.e("ChatViewModel", "Invalid image dimensions")
-                    return@launch
-                }
-
-                val maxDimension = 1024
-                var sampleSize = 1
-                var w = origWidth
-                var h = origHeight
-                while (w > maxDimension * 2 || h > maxDimension * 2) {
-                    w /= 2
-                    h /= 2
-                    sampleSize *= 2
-                }
-
-                val decodeOptions = BitmapFactory.Options().apply {
-                    inSampleSize = sampleSize
-                }
-                val rawBitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, decodeOptions)
-                } ?: return@launch
-
-                val longestEdge = Math.max(rawBitmap.width, rawBitmap.height)
-                val scale = if (longestEdge > maxDimension) {
-                    maxDimension.toFloat() / longestEdge.toFloat()
-                } else {
-                    1.0f
-                }
-
-                val matrix = Matrix()
-                if (scale < 1.0f) {
-                    matrix.postScale(scale, scale)
-                }
-
-                when (orientation) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-                    ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-                    ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
-                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
-                    ExifInterface.ORIENTATION_TRANSPOSE -> {
-                        matrix.postRotate(90f)
-                        matrix.postScale(-1f, 1f)
-                    }
-                    ExifInterface.ORIENTATION_TRANSVERSE -> {
-                        matrix.postRotate(270f)
-                        matrix.postScale(-1f, 1f)
-                    }
-                }
-
-                val finalBitmap = if (!matrix.isIdentity) {
-                    val transformed = Bitmap.createBitmap(
-                        rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, matrix, true
-                    )
-                    if (transformed != rawBitmap) {
-                        rawBitmap.recycle()
-                    }
-                    transformed
-                } else {
-                    rawBitmap
-                }
-
-                val attachDir = File(context.filesDir, "chat_attachments")
-                if (!attachDir.exists()) {
-                    attachDir.mkdirs()
-                }
-                val outFile = File(attachDir, "img_${UUID.randomUUID()}.jpg")
-                outFile.outputStream().use { fos ->
-                    finalBitmap.compress(Bitmap.CompressFormat.JPEG, 90, fos)
-                }
-                finalBitmap.recycle()
-
                 withContext(Dispatchers.Main) {
-                    pendingAttachmentPath = outFile.absolutePath
+                    status = "Processing attachment..."
+                }
+                val info = com.dmgallery.campfire.files.FileProcessor.processAttachment(context, uri)
+                withContext(Dispatchers.Main) {
+                    pendingAttachmentInfo = info
+                    pendingAttachmentPath = info.path
+                    // Only switch on PDF/Document tools for actual documents or images with OCR text
+                    if (!info.isImage || info.extractedText.isNotBlank()) {
+                        docToolsChatId = currentChatId
+                    }
+                    status = "Attached ${info.originalName}"
                 }
             } catch (t: Throwable) {
-                android.util.Log.e("ChatViewModel", "Failed to process attached image: ${t.message}", t)
+                android.util.Log.e("ChatViewModel", "Failed to process attachment: ${t.message}", t)
                 withContext(Dispatchers.Main) {
-                    status = "Failed to attach image: ${t.localizedMessage ?: t.message}"
+                    status = "Failed to attach: ${t.localizedMessage ?: t.message}"
                 }
             }
         }
     }
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var engine: Engine? = null
-    private var conversation: Conversation? = null
+    internal var engine: Engine? = null
+    internal var conversation: Conversation? = null
     private val kiwixSources = mutableListOf<String>()
     private var lastBudgetChars = 8000
 
@@ -2205,15 +1598,12 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         scope.launch(Dispatchers.IO) {
             try {
                 conversation?.close()
-                engine?.close()
-
+                conversation = null
                 val context = getApplication<Application>()
-                val activeProf = profiles.firstOrNull { it.id == currentProfileId }
-                val ctxSize = activeProf?.contextWindowSize ?: 4096
-                engineCtx = ctxSize
-                val e = createEngineWithVisionFallback(file.absolutePath, ctxSize)
+                val e = LlmEngineManager.loadModel(context, file)
                 engine = e
-                setActiveModelName(file.name)
+                activeLoadedModelName = file.name
+                crashedModelName = null
                 val savedMessages = messageDao.observeForChat(currentChatId).first()
                 conversation = newConversation(e, savedMessages)
                 status = "Ready"
@@ -2254,58 +1644,94 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             }
         }
     }
-    private suspend fun newConversation(
+    internal suspend fun newConversation(
         e: Engine,
         history: List<MessageEntity> = emptyList(),
         profileId: String = currentProfileId,
-        genSettingsOverride: GenSettings? = null
+        genSettingsOverride: GenSettings? = null,
+        promptOverride: String? = null,
+        profileOverride: ProfileEntity? = null,
+        extraSystemContext: String = "",
+        gatedTools: Set<GatedTool> = emptySet()
     ): Conversation {
-        val selectedProfile = (if (profileId.isNotBlank()) profiles.firstOrNull { it.id == profileId } ?: profileDao.getById(profileId) else null) ?: profileDao.getById("general")
+        val selectedProfile = profileOverride ?: (if (profileId.isNotBlank()) profiles.firstOrNull { it.id == profileId } ?: profileDao.getById(profileId) else null) ?: profileDao.getById("general")
         val campaign = currentCampaignId?.let { campaignDao.getById(it) }
         if (campaign != null) {
             CampaignAliasResolver.loadFromBuildState(campaign.id, campaign.buildState)
         }
         val toolKbId = campaign?.let { campaignKbId(it.id) } ?: GENERAL_KB_ID
         var prompt = when {
+            promptOverride != null -> promptOverride
             campaign != null && profileId == HELPER_PROFILE_ID -> DndConfig.HELPER_PROMPT
-            campaign != null -> DndConfig.DM_PROMPT
+            campaign != null -> {
+                val knobs = CampaignAliasResolver.getActiveKnobs()
+                val skin = CampaignAliasResolver.getActiveSkin()
+                DndConfig.dmPrompt(knobs, skin)
+            }
             else -> selectedProfile?.systemPrompt ?: SYSTEM_PROMPT
         }
-        val kiwixEnabled = selectedProfile?.kiwixEnabled == true
-        val toolsEnabled = selectedProfile?.toolsEnabled == true
-        val webSearchEnabled = selectedProfile?.webSearchEnabled == true
-        android.util.Log.d("KiwixTool", "newConversation: profile=${selectedProfile?.name} kiwixEnabled=$kiwixEnabled historySize=${history.size}")
-        val allowedCategories = selectedProfile?.kiwixCategories.orEmpty()
-            .split(",").map { it.trim() }.filter { it.isNotBlank() }
+        val sessionNotesOn = selectedProfile?.sessionNotesEnabled != false
+        val effectiveGatedTools = if (campaign == null) gatedTools else emptySet()
+        android.util.Log.d("Tools", "newConversation: profile=${selectedProfile?.name} gatedTools=$effectiveGatedTools history=${history.size}")
 
+        if (campaign == null) {
+            val todayStr = try {
+                java.time.ZonedDateTime.now().format(
+                    java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy", java.util.Locale.ENGLISH)
+                )
+            } catch (_: Throwable) { "" }
+            val toolPrompt = buildString {
+                if (todayStr.isNotBlank()) {
+                    append("\n\nCurrent Date: $todayStr.\n")
+                } else {
+                    append("\n\n")
+                }
+                if (ownerName.isNotBlank()) {
+                    append("You're part of $councilName — $ownerName's personal council of alternate-self advisors. Talk with $ownerName naturally, using their name occasionally when it fits.\n")
+                }
+                append("Notes:\n")
+                append("- Session Facts marked [OVERRIDE] come from the user and take priority over general references.\n")
+                append("- Copy years, part numbers, codes, and quantities exactly.\n")
+                append("- Only when a follow-up question has clear multiple-choice options, you may end with a line using real topic-specific text (never placeholders), formatted like: CLARIFY: fuel_type | What type of fuel does it use? | Helps narrow down the steps | Electric, Natural gas, Propane | choice\n")
 
-
-        if (kiwixEnabled) {
-            prompt += "\n\nYou have two tools for an offline reference library, use them for all inquiries regarding facts but remain friendly and engaging to all conversations including jokes/creative writing/story telling. " +
-                    "Well-known stable facts, such as capitals, famous dates, and basic science, you may answer from your own knowledge without searching. " +
-                    "For anything specific, technical, or where a wrong answer could cause harm or cost money (repairs, building, electrical, plumbing, medical, measurements, specifications), " +
-                    "or whenever you are not sure, use the library: " +
-                    "first call searchKiwixLibrary with the formal name of the subject, such as 'World War II', without words like 'year' or 'start'. " +
-                    "It returns a numbered list of candidate articles. Pick the one or two whose titles and previews best match the question, " +
-                    "then call readKiwixArticle with their numbers. " +
-                    "If none of the candidates look relevant, search again with different keywords, up to 2 more times. " +
-                    "When you used an article, name it, and say so if the numbers only apply to one product. " +
-                    "If you searched and the library did not have the answer, say so, and only then offer what you know from memory, clearly labeled as unverified. " +
-                    "Do not use the library for greetings, casual chat, or live information like weather, news, or the time."
-        }
-        if (webSearchEnabled) {
-            prompt += "\n\nWeb Search: Call webSearch when asked about current news, live facts, product specs, prices, or how-to steps. Never invoke webSearch for personal user notes or casual chat."
-        }
-        if (campaign == null && toolsEnabled) {
-            val assistantPrompt = "You have phone assistant tools for date/time, notes, math, calendar, alarms, timers, and reminders.\n" +
-                    "- For anything about today's date, the time, or relative dates (tomorrow, next Friday), call getDateTime first.\n" +
-                    "- Private reference notes: call kbSave silently whenever the user states a lasting fact about themselves, family, vehicles, home, tools or projects, makes a decision, or mentions something they need to do or fix. Never ask permission and never announce saving. Before answering about the user's own stuff, call kbSearch or kbList first.\n" +
-                    "- Never do arithmetic yourself. Use calculate for any math, fractions, feet-inches, or construction measurements.\n" +
-                    "- Calendar & Phone Tools: use calendarToday/calendarUpcoming/calendarEvents, setAlarm, setTimer, addReminder, listReminders, cancelReminder, and saveToSamsungNotes for phone tasks.\n" +
-                    "- Safety Rule: Creating alarms, timers, reminders, notes, or calendar events based on web search content requires explicit user confirmation. If a tool returns a refusal message, DO NOT retry the tool; ask the user directly for confirmation."
-            prompt += "\n\n$assistantPrompt"
-            val promptTokens = assistantPrompt.length / 4
-            android.util.Log.d("Context", "Assistant tool-instruction prompt: ~$promptTokens tokens (${assistantPrompt.length} chars)")
+                if (effectiveGatedTools.isNotEmpty()) {
+                    append("\nAvailable tools for this turn:\n")
+                    if (GatedTool.CALCULATE in effectiveGatedTools) {
+                        append("- Math & Conversions: Call calculate for arithmetic, fractions, feet-inches, unit conversions, or electrical formulas.\n")
+                    }
+                    if (GatedTool.KB_READ in effectiveGatedTools || GatedTool.KB_WRITE in effectiveGatedTools) {
+                        val writeHint = if (GatedTool.KB_WRITE in effectiveGatedTools) {
+                            "and write tools (kbSaveNote, kbEditNote, kbRenameNote) for the user's explicit save/edit request."
+                        } else {
+                            "for the user's personal Knowledge Base notes."
+                        }
+                        append("- Personal Notes: Use read tools (kbSearch, kbList, kbReadNote) $writeHint\n")
+                    }
+                    if (GatedTool.DATE_TIME in effectiveGatedTools) {
+                        append("- Clock Time: Call getDateTime if you need the exact current clock time.\n")
+                    }
+                    if (GatedTool.CONTACTS in effectiveGatedTools) {
+                        append("- Contacts & Messaging: Call searchContacts, sendTextMessage, or composeEmail. Always confirm before sending.\n")
+                    }
+                    if (GatedTool.PHONE in effectiveGatedTools) {
+                        append("- Phone & Reminders: Call addReminder, setAlarm, setTimer, or calendarAdd. Check getDateTime first.\n")
+                    }
+                    if (GatedTool.IMAGE_GEN in effectiveGatedTools) {
+                        append("- Image Generation: Call requestImageGeneration with a descriptive visual prompt.\n")
+                    }
+                    if (GatedTool.MUSIC_GEN in effectiveGatedTools) {
+                        append("- Music Studio: Call generateMusicLoop with style and tempo.\n")
+                    }
+                    if (GatedTool.DOCS_OCR in effectiveGatedTools) {
+                        append("- Attached Documents & OCR: Call readDocument, searchDocumentText, or extractTextFromImage.\n")
+                    }
+                    if (GatedTool.KIWIX_READ_ARTICLE in effectiveGatedTools) {
+                        append("- Offline Library Reader: Call readKiwixArticle(number) to read the requested article.\n")
+                    }
+                }
+            }
+            prompt += toolPrompt
+            android.util.Log.d("Context", "Tool prompt: ~${toolPrompt.length / 4} tokens (${toolPrompt.length} chars)")
         }
         var rulesChars = 0
         var premiseChars = 0
@@ -2313,105 +1739,31 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         var storyBlockChars = 0
         var notesChars = 0
         var notesIndexChars = 0
-
         if (campaign != null) {
-            rulesChars = when (profileId) {
-                HELPER_PROFILE_ID -> DndConfig.HELPER_PROMPT.length
-                else -> DndConfig.DM_PROMPT.length
+            rulesChars = prompt.length
+            premiseChars = campaign.premise.length.coerceAtMost(300)
+            prompt += "\n\n=== CAMPAIGN: ${campaign.name} ===\n${campaign.premise.take(300)}"
+            val hero = playerStateDao.getForCampaign(campaign.id)
+            val st = storyDao.getState(campaign.id)
+            val locs = storyDao.getLocations(campaign.id)
+            val curLoc = locs.firstOrNull { it.id == st?.currentLocationId } ?: locs.firstOrNull()
+            val activeQuest = storyDao.getQuests(campaign.id).firstOrNull { it.status == "ACTIVE" }
+
+            val capsule = buildString {
+                append("\n\n=== CAMPAIGN CONTEXT ===")
+                if (curLoc != null) {
+                    append("\nSTARTING REGION/LOCATION: ${curLoc.name} (${curLoc.region.ifBlank { "Local area" }})")
+                }
+                if (activeQuest != null) {
+                    append("\nACTIVE QUEST: ${activeQuest.title}")
+                }
+                if (hero != null) {
+                    val skin = CampaignAliasResolver.getActiveSkin()
+                    val curr = skin?.currencyPlural ?: "gold"
+                    append("\nHERO: ${hero.name} (Level ${hero.level} ${hero.race} ${hero.className}) | HP: ${hero.hpCurrent}/${hero.hpMax} | AC: ${hero.armorClass} | Currency: ${hero.goldGp} $curr")
+                }
             }
-            premiseChars = campaign.premise.length
-            prompt += "\n\n=== CAMPAIGN: ${campaign.name} ===\n${campaign.premise}"
-            val charSheet = ensureSheet(campaign.id)
-            if (charSheet != null) {
-                val sheetText = charSheet.promptText()
-                sheetChars = sheetText.length
-                prompt += "\n\n=== PLAYER CHARACTER SHEET (current and authoritative) ===\n$sheetText"
-            }
-
-            val storyState = storyDao.getState(campaign.id) ?: run {
-                storyRepository.ensureImported(campaign.id)
-                storyDao.getState(campaign.id)
-            }
-            val useStoryBlock = storyState != null && !storyState.legacyMode
-
-            if (useStoryBlock) {
-                val storyBlock = storyRepository.buildStoryBlock(campaign.id)
-                storyBlockChars = storyBlock.length
-                if (storyBlock.isNotBlank()) {
-                    prompt += "\n\n=== STORY STATE (current and authoritative) ===\n$storyBlock"
-                }
-
-                val isStoryDmView = (currentProfileId == DM_PROFILE_ID || currentProfileId == HELPER_PROFILE_ID)
-                if (isStoryDmView) {
-                    val allKbNotes = kbEntryDao.getAllForKb(toolKbId)
-                    val storyArcNote = allKbNotes.firstOrNull { it.title.equals("Story Arc", ignoreCase = true) || it.topic.equals("DM Only: Story", ignoreCase = true) }
-                    val worldNote = allKbNotes.firstOrNull { it.title.contains("World", ignoreCase = true) || it.topic.contains("World", ignoreCase = true) }
-
-                    val storyArcText = listOfNotNull(storyArcNote, worldNote)
-                        .distinctBy { it.id }
-                        .joinToString("\n\n") { "## ${it.title} [DM ONLY SECRET]\n${it.content}" }
-
-                    if (storyArcText.isNotBlank()) {
-                        prompt += "\n\n=== STORY ARC & WORLD BACKGROUND (DM ONLY SECRETS) ===\n$storyArcText"
-                    }
-                }
-
-                // The notes of NPCs present right now (capped at 2)
-                val curLocId = storyState?.currentLocationId.orEmpty()
-                val presentNpcEntries = if (curLocId.isNotBlank()) {
-                    val npcs = storyDao.getNpcs(campaign.id).filter {
-                        it.status == "ALIVE" &&
-                            (it.lastSeenLocationId == curLocId || (it.lastSeenLocationId.isBlank() && it.homeLocationId == curLocId)) &&
-                            it.metState == "MET"
-                    }.take(2)
-                    npcs.mapNotNull { npc ->
-                        kbEntryDao.getAllForKb(toolKbId).firstOrNull { it.id == npc.kbEntryId || it.title.equals(npc.name, ignoreCase = true) }
-                    }
-                } else emptyList()
-
-                if (presentNpcEntries.isNotEmpty()) {
-                    val npcNotesText = presentNpcEntries.joinToString("\n\n") { "## ${it.title}\n${it.content.take(600)}" }
-                    notesChars = npcNotesText.length
-                    prompt += "\n\n=== PRESENT CHARACTERS ===\n$npcNotesText"
-                }
-
-                prompt += "\n\nWhenever a person, place, or faction appears in a scene, use its name and details exactly as written, " +
-                        "and never rename it or invent a different version. Introduce NPCs by the name the notes give as soon as the scene allows."
-            } else {
-                // Legacy Mode pinned notes dump
-                val allKbNotes = kbEntryDao.getAllForKb(toolKbId)
-                val sceneNote = allKbNotes.firstOrNull { it.topic.equals("Scene", ignoreCase = true) || it.title.equals("Current Scene", ignoreCase = true) }
-                val clueProgressNote = allKbNotes.firstOrNull { it.title.equals("Clue Progress", ignoreCase = true) }
-                val stateNote = allKbNotes.firstOrNull { it.title.equals("Escape State", ignoreCase = true) || it.title.equals("World State", ignoreCase = true) || it.title.equals("Story Arc", ignoreCase = true) }
-                val questNotes = allKbNotes.filter { it.topic.startsWith("Quest", ignoreCase = true) }
-                val npcNotes = allKbNotes.filter { it.topic.startsWith("NPC", ignoreCase = true) }
-                val prioritySet = (listOfNotNull(sceneNote, clueProgressNote, stateNote) + questNotes + npcNotes).distinctBy { it.id }
-                val otherNotes = allKbNotes.filter { n -> prioritySet.none { p -> p.id == n.id } && n.topic != "Player" }
-
-                val orderedNotes = prioritySet + otherNotes
-                val sb = StringBuilder()
-                for (e in orderedNotes) {
-                    val secretHeader = if (e.topic.startsWith("DM Only", ignoreCase = true)) " [DM ONLY SECRET: DO NOT STATE OUTRIGHT]" else ""
-                    val entryText = "## ${e.title}$secretHeader\n${e.content}\n\n"
-                    if (sb.length + entryText.length > 3500 && sb.isNotEmpty()) break
-                    sb.append(entryText)
-                }
-                val formattedNotes = sb.toString().trim()
-                notesChars = formattedNotes.length
-                if (formattedNotes.isNotBlank()) {
-                    prompt += "\n\n=== CAMPAIGN NOTES (always true) ===\n$formattedNotes"
-                }
-
-                val unformattedOthers = allKbNotes.filter { !orderedNotes.contains(it) && it.topic != "Player" }
-                if (unformattedOthers.isNotEmpty()) {
-                    val indexText = unformattedOthers.joinToString("\n") { "- ${it.title} [${it.topic}]" }.take(1000)
-                    notesIndexChars = indexText.length
-                    prompt += "\n\n=== NOTES INDEX (titles only; the details arrive with each turn when relevant) ===\n$indexText"
-                }
-                prompt += "\n\nWhenever a person, place, or faction from the notes appears in a scene, use its name and details exactly as written, " +
-                        "and never rename it or invent a different version. Introduce NPCs by the name the notes give as soon as the scene allows. " +
-                        "For anything deeper, call kbSearch with 1 to 4 keywords, then kbRead."
-            }
+            prompt += capsule
         }
 
         val dnd = if (campaign != null) {
@@ -2429,22 +1781,38 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         if (summary.isNotBlank()) {
             prompt += "\n\n=== EARLIER IN THIS CONVERSATION (summary of messages no longer shown) ===\n$summary"
         }
-        val inputLimit = engineCtx - maxTokens - 200
-        val budgetTokens = inputLimit - (prompt.length / 4) - 900 - 1000
-        val budgetChars = (budgetTokens * 4).coerceAtLeast(600)
-        if (budgetTokens < 0) {
-            android.util.Log.w("Context", "System prompt is too big for this window: budgetTokens=$budgetTokens engineCtx=$engineCtx")
+        val activeSessionNotes = (chatRow?.sessionNotes?.ifBlank { currentSessionNotes } ?: currentSessionNotes).trim()
+        if (campaign == null && sessionNotesOn && activeSessionNotes.isNotBlank()) {
+            prompt += "\n\n=== SESSION FACTS (from the user; [OVERRIDE] beats generic references) ===\n$activeSessionNotes"
         }
+        val effectiveCtx = if (campaign != null && profileId != HELPER_PROFILE_ID) {
+            minOf(engineCtx, DndConfig.EFFECTIVE_PLAY_CONTEXT_CAP)
+        } else engineCtx
+        val inputLimit = (effectiveCtx - maxTokens - 200).coerceAtLeast(1024)
+        val promptTokens = SentencePieceTokenEstimator.countTokens(prompt)
+        val budgetTokens = (inputLimit - promptTokens - 200).coerceAtLeast(350)
+        val budgetChars = (budgetTokens * 3.5).toInt().coerceAtLeast(1000)
         lastBudgetChars = budgetChars
         val recentHistory = trimToBudget(
             history.filter { it.createdAt > (chatRow?.summarizedUpTo ?: 0L) },
             budgetChars
         )
         val strippedRecentHistory = if (campaign != null) DmHistoryStripper.prepareHistory(recentHistory, forSummarizer = false) else recentHistory
+        if (campaign == null && extraSystemContext.isNotBlank()) {
+            prompt += "\n\n$extraSystemContext"
+        }
+        if (campaign == null && strippedRecentHistory.isNotEmpty()) {
+            prompt += "\n\n[Conversation Continuity: This is an ongoing conversation with ${strippedRecentHistory.size} earlier messages. Do NOT greet the user, say hello/hey, or re-introduce yourself; continue naturally from the last message.]"
+        }
+        android.util.Log.d(
+            "ChatHistory",
+            "newConversation: history=${history.size} stripped=${strippedRecentHistory.size} firstRole=${strippedRecentHistory.firstOrNull()?.fromUser} lastRole=${strippedRecentHistory.lastOrNull()?.fromUser}"
+        )
+        val historyTokens = strippedRecentHistory.sumOf { SentencePieceTokenEstimator.countTokens(it.text) }
+        val estPromptTokens = SentencePieceTokenEstimator.countTokens(prompt) + historyTokens
+        val estRemainingOutputTokens = (effectiveCtx - estPromptTokens).coerceAtLeast(0)
         val historyChars = strippedRecentHistory.sumOf { it.text.length }
         val estPromptSize = prompt.length + historyChars
-        val estPromptTokens = estPromptSize / 4
-        val estRemainingOutputTokens = (DndConfig.CONTEXT_WINDOW - estPromptTokens).coerceAtLeast(0)
 
         android.util.Log.d(
             "Context",
@@ -2493,26 +1861,108 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             // Pass the ToolProvider created by tool(KiwixTools())
             tools = buildList {
                 if (selectedProfile != null) {
-                    if (webSearchEnabled) {
-                        safeTool { tool(WebSearchTool(
-                            turnGuard = turnGuard,
-                            onSources = { synchronized(kiwixSources) { kiwixSources.add(it) } }
-                        )) }?.let { add(it) }
+                    if (campaign == null && effectiveGatedTools.isNotEmpty()) {
+                        val app = getApplication<Application>()
+
+                        // Trigger-word gated tools ONLY (default: emptySet() -> zero tool schemas)
+                        if (GatedTool.KB_READ in effectiveGatedTools || GatedTool.KB_WRITE in effectiveGatedTools) {
+                            val kbTools = KbTools(
+                                kbId = toolKbId,
+                                dao = kbEntryDao,
+                                onSources = { q, titles ->
+                                    val msg = when (q) {
+                                        "read" -> "Read note: ${titles.joinToString("; ")}"
+                                        "save" -> "Saved note: ${titles.joinToString("; ")}"
+                                        "list" -> "Listed notes: ${titles.joinToString("; ")}"
+                                        else -> "Notes search \"$q\": " +
+                                                if (titles.isEmpty()) "no notes found" else titles.joinToString("; ")
+                                    }
+                                    recordToolSource("kb", msg)
+                                },
+                                allowWrites = GatedTool.KB_WRITE in effectiveGatedTools,
+                                isWebSearchTurn = { turnGuard.isWebSearchTurn },
+                                onNoteModified = { title -> turnModifiedNotes.add(title) },
+                                currentChatId = currentChatId,
+                                currentAttachmentPath = { lastTurnAttachmentPath },
+                                relationDao = relationDao,
+                                onNoteRenamed = { oldT, newT ->
+                                    scope.launch(Dispatchers.IO) { renamePersonalProject(oldT, newT) }
+                                }
+                            )
+                            safeTool { tool(kbTools) }?.let { add(it) }
+                        }
+
+                        if (GatedTool.DATE_TIME in effectiveGatedTools) {
+                            safeTool { tool(DateTimeTools(onSources = { recordToolSource("getDateTime", it) })) }?.let { add(it) }
+                        }
+
+                        if (GatedTool.CALCULATE in effectiveGatedTools) {
+                            safeTool { tool(CalculateTools(onSources = { recordToolSource("calculate", it) })) }?.let { add(it) }
+                        }
+
+                        if (GatedTool.KIWIX_READ_ARTICLE in effectiveGatedTools && lastTurnKiwixTools != null) {
+                            safeTool {
+                                tool(
+                                    KiwixArticleReaderTool(
+                                        kiwixTools = lastTurnKiwixTools!!,
+                                        onResult = { res -> recordToolSource("readKiwixArticle", res) }
+                                    )
+                                )
+                            }?.let { add(it) }
+                        }
+
+                        if (GatedTool.CONTACTS in effectiveGatedTools) {
+                            safeTool { tool(SmsTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("sms", it) })) }?.let { add(it) }
+                            safeTool { tool(GmailTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("gmail", it) })) }?.let { add(it) }
+                        }
+
+                        if (GatedTool.PHONE in effectiveGatedTools) {
+                            safeTool { tool(CalendarTools(context = app, onSources = { recordToolSource("calendar", it) })) }?.let { add(it) }
+                            safeTool { tool(AlarmTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("alarm", it) })) }?.let { add(it) }
+                            safeTool { tool(ReminderTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("reminder", it) })) }?.let { add(it) }
+                            safeTool { tool(SamsungNotesTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("notes", it) })) }?.let { add(it) }
+                        }
+
+                        if (GatedTool.IMAGE_GEN in effectiveGatedTools) {
+                            safeTool {
+                                tool(
+                                    ImageGenTool(
+                                        onImageRequested = { genPrompt, negPrompt -> pendingImageGenPrompt = genPrompt to negPrompt },
+                                        onSources = { recordToolSource("imageGen", it) }
+                                    )
+                                )
+                            }?.let { add(it) }
+                        }
+
+                        if (GatedTool.MUSIC_GEN in effectiveGatedTools) {
+                            safeTool { tool(com.dmgallery.campfire.music.MusicTools()) }?.let { add(it) }
+                        }
+
+                        if (GatedTool.DOCS_OCR in effectiveGatedTools) {
+                            safeTool { tool(DocumentTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("document", it) })) }?.let { add(it) }
+                            safeTool { tool(OcrTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("ocr", it) })) }?.let { add(it) }
+                        }
                     }
 
-                    if (kiwixEnabled) {
+                    if (campaign != null) {
                         safeTool {
                             tool(
-                                KiwixTools(
-                                    context = getApplication<Application>(),
-                                    allowedCategories = allowedCategories,
-                                    bookDao = kiwixBookDao,
-                                    onSources = { q, titles ->
-                                        synchronized(kiwixSources) {
-                                            kiwixSources.add(
-                                                "Searched \"$q\": " +
-                                                        if (titles.isEmpty()) "no articles found" else titles.joinToString("; ")
-                                            )
+                                DndTools(
+                                    campaignId = campaign.id,
+                                    playerStateDao = playerStateDao,
+                                    settlementDao = settlementDao,
+                                    shopDao = shopDao,
+                                    jobDao = jobDao,
+                                    storyDao = storyDao,
+                                    onAction = { _ ->
+                                        scope.launch {
+                                            activePlayerState = playerStateDao.getForCampaign(campaign.id)
+                                             activeSettlements = settlementDao.getAllForCampaign(campaign.id)
+                                            activeJobs = jobDao.getAllForCampaign(campaign.id)
+                                            activeShops = shopDao.getAllForCampaign(campaign.id)
+                                            activeConversationNpcName = storyRepository.getActiveConversationNpcName(campaign.id)
+                                            restoreConversationBubbles(storyRepository.getConversationState(campaign.id))
+                                            presentSceneNpcs = storyRepository.getPresentNpcsAtCurrentLocation(campaign.id)
                                         }
                                     }
                                 )
@@ -2520,62 +1970,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         }?.let { add(it) }
                     }
 
-                    if (campaign == null && toolsEnabled) {
-                        val kbTools = KbTools(
-                            kbId = toolKbId,
-                            dao = kbEntryDao,
-                            onSources = { q, titles ->
-                                synchronized(kiwixSources) {
-                                    kiwixSources.add(
-                                        when (q) {
-                                            "read" -> "Read note: ${titles.joinToString("; ")}"
-                                            "save" -> "Saved note: ${titles.joinToString("; ")}"
-                                            "list" -> "Listed notes: ${titles.joinToString("; ")}"
-                                            else -> "Notes search \"$q\": " +
-                                                    if (titles.isEmpty()) "no notes found" else titles.joinToString("; ")
-                                        }
-                                    )
-                                }
-                            },
-                            allowWrites = true,
-                            isWebSearchTurn = { turnGuard.isWebSearchTurn }
-                        )
-                        activeKbTools = kbTools
-                        safeTool { tool(kbTools) }?.let { add(it) }
 
-                        safeTool { tool(DateTimeTools(onSources = {
-                            synchronized(kiwixSources) { kiwixSources.add(it) }
-                        })) }?.let { add(it) }
-
-                        safeTool { tool(CalculateTools(onSources = {
-                            synchronized(kiwixSources) { kiwixSources.add(it) }
-                        })) }?.let { add(it) }
-
-                        safeTool { tool(CalendarTools(
-                            context = getApplication<Application>(),
-                            onSources = {
-                                synchronized(kiwixSources) { kiwixSources.add(it) }
-                            }
-                        )) }?.let { add(it) }
-
-                        safeTool { tool(AlarmTools(
-                            context = getApplication<Application>(),
-                            turnGuard = turnGuard,
-                            onSources = { synchronized(kiwixSources) { kiwixSources.add(it) } }
-                        )) }?.let { add(it) }
-
-                        safeTool { tool(ReminderTools(
-                            context = getApplication<Application>(),
-                            turnGuard = turnGuard,
-                            onSources = { synchronized(kiwixSources) { kiwixSources.add(it) } }
-                        )) }?.let { add(it) }
-
-                        safeTool { tool(SamsungNotesTools(
-                            context = getApplication<Application>(),
-                            turnGuard = turnGuard,
-                            onSources = { synchronized(kiwixSources) { kiwixSources.add(it) } }
-                        )) }?.let { add(it) }
-                    }
 
                     if (campaign != null && selectedProfile.kbEnabled) {
                         safeTool {
@@ -2596,7 +1991,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                             )
                                         }
                                     },
-                                    allowWrites = profileId == HELPER_PROFILE_ID
+                                    allowWrites = profileId == HELPER_PROFILE_ID,
+                                    onNoteModified = { title -> turnModifiedNotes.add(title) }
                                 )
                             )
                         }?.let { add(it) }
@@ -2613,127 +2009,292 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         }
     }
 
-    private suspend fun scribeCall(e: Engine, input: String, systemInstruction: String = DndConfig.SCRIBE_PROMPT): String {
-        val s = DndConfig.SCRIBE
-        var out = ""
-        e.createConversation(
-            ConversationConfig(
-                systemInstruction = Contents.of(systemInstruction),
-                thinkingConfig = ThinkingConfig(enableThinking = false),
-                samplerConfig = SamplerConfig(
-                    topK = s.topK,
-                    topP = s.topP.toDouble(),
-                    temperature = s.temperature.toDouble()
-                ),
-                maxOutputToken = s.maxTokens
-            )
-        ).use { c ->
-            c.sendMessageAsync(input).collect { out += it.toString() }
+
+
+    private suspend fun buildCampaignTurnPrompt(
+        campaignIdNow: String,
+        promptText: String,
+        userMessageId: String,
+        assistantMessageId: String
+    ): String {
+        val currentState = storyDao.getState(campaignIdNow)
+        val currentFlags = runCatching { JSONObject(currentState?.flags.orEmpty()) }.getOrNull()
+        val pendingTurn = currentFlags?.optJSONObject("pendingTurn")
+        val isPendingRecovery = pendingTurn != null &&
+                pendingTurn.optBoolean("mechanicsCommitted", false) &&
+                !pendingTurn.optBoolean("narrationCompleted", false)
+
+        val timeRes = if (!promptText.startsWith("[ROLL]") && !isPendingRecovery) {
+            val isOocTurn = DmReplyParser.isOoc(promptText)
+            val isSearch = promptText.contains("search", ignoreCase = true) || promptText.contains("examine", ignoreCase = true) || promptText.contains("investigate", ignoreCase = true)
+            val isTravel = promptText.contains("travel", ignoreCase = true) || promptText.contains("head to", ignoreCase = true) || promptText.contains("go to", ignoreCase = true)
+            val advanceReason = when {
+                isOocTurn -> "ooc"
+                isSearch -> "search"
+                isTravel -> "travel"
+                else -> "exploration"
+            }
+            storyRepository.advanceTime(campaignIdNow, advanceReason)
+        } else null
+
+        if (!isPendingRecovery && currentState != null) {
+            val pendingTurnJson = JSONObject().apply {
+                put("turnId", "${userMessageId}_${assistantMessageId}")
+                put("userMessageId", userMessageId)
+                put("assistantMessageId", assistantMessageId)
+                put("mechanicsCommitted", true)
+                put("narrationCompleted", false)
+            }
+            val latestState = storyDao.getState(campaignIdNow) ?: currentState
+            val latestFlags = runCatching { JSONObject(latestState.flags) }.getOrNull() ?: JSONObject()
+            latestFlags.put("pendingTurn", pendingTurnJson)
+            storyDao.saveState(latestState.copy(flags = latestFlags.toString()))
         }
-        return out.trim()
-    }
 
-    fun acceptStoryProposal(proposalId: String) {
-        val campId = currentCampaignId ?: return
-        scope.launch {
-            storyRepository.acceptProposal(campId, proposalId)
+        val waveNoteOnTurn = if (timeRes?.clockStageAdvanced == true) {
+            val st = storyDao.getState(campaignIdNow)
+            val flagsObj = runCatching { JSONObject(st?.flags.orEmpty()) }.getOrNull() ?: JSONObject()
+            val turnCount = flagsObj.optInt("turnCount", 0) + 1
+            flagsObj.put("turnCount", turnCount)
+            val lastWaveTurn = flagsObj.optInt("lastWaveTurn", -99)
+            val turnsSinceLastWave = turnCount - lastWaveTurn
+            val isThreatClock = (st?.clockUnit == "turns") || (flagsObj.optString("drive") == "threat clock")
+
+            val allNotes = kbEntryDao.getAllForKb(campaignKbId(campaignIdNow))
+            val curLocName = extractSceneContext(allNotes).first.lowercase()
+            val isCivilArea = curLocName.contains("tavern") || curLocName.contains("inn") ||
+                    curLocName.contains("shop") || curLocName.contains("exchange") ||
+                    curLocName.contains("market") || curLocName.contains("settlement") ||
+                    curLocName.contains("town") || curLocName.contains("dustfall")
+
+            if (isThreatClock && turnCount >= 4 && !isCivilArea && turnsSinceLastWave >= 6) {
+                flagsObj.put("lastWaveTurn", turnCount)
+                if (st != null) storyDao.saveState(st.copy(flags = flagsObj.toString()))
+                val waveEnemy = timeRes.waveEnemies ?: CampaignAliasResolver.defaultMinionName()
+                triggerWaveEncounter(allNotes, waveEnemy)
+                "[ESCAPE CLOCK STAGE ADVANCED — Wave triggered ($waveEnemy). Narrate incoming wave breach and include [ENCOUNTER: $waveEnemy]!]"
+            } else {
+                if (st != null) storyDao.saveState(st.copy(flags = flagsObj.toString()))
+                null
+            }
+        } else {
+            val st = storyDao.getState(campaignIdNow)
+            if (st != null) {
+                val flagsObj = runCatching { JSONObject(st.flags) }.getOrNull() ?: JSONObject()
+                val turnCount = flagsObj.optInt("turnCount", 0) + 1
+                flagsObj.put("turnCount", turnCount)
+                storyDao.saveState(st.copy(flags = flagsObj.toString()))
+            }
+            null
         }
-    }
+        val storyBlock = storyRepository.buildStoryBlock(campaignIdNow)
+        val allNotes = kbEntryDao.getAllForKb(campaignKbId(campaignIdNow))
+        val (curLocName, _, _) = extractSceneContext(allNotes)
+        val skin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
 
-    fun rejectStoryProposal(proposalId: String) {
-        val campId = currentCampaignId ?: return
-        scope.launch {
-            storyRepository.rejectProposal(campId, proposalId)
-        }
-    }
-
-    private suspend fun runScribe(chatId: String, playerText: String, dmReply: String): List<String> {
-        val e = engine ?: return emptyList()
-        val campaignId = currentCampaignId ?: return emptyList()
-        if (!DndConfig.SCRIBE_ENABLED || currentProfileId == HELPER_PROFILE_ID) return emptyList()
-        if (dmReply.isBlank() || dmReply.contains("[ERROR:")) return emptyList()
-        val kbId = campaignKbId(campaignId)
-
-        return try {
-            status = "Updating campaign notes..."
-            val all = kbEntryDao.getAllForKb(kbId)
-            val scene = all.firstOrNull { it.topic.equals("Scene", ignoreCase = true) || it.title.equals("Current Scene", ignoreCase = true) }
-            val others = all.filter { !it.topic.equals("Scene", ignoreCase = true) && it.topic != "Player" && !it.topic.startsWith("DM Only", ignoreCase = true) }
-            val names = others.take(40).joinToString(", ") { "${it.title} [${it.topic}]" }
-
-            val exchange = (playerText + " " + dmReply).lowercase()
-            val relevant = others.filter { e2 ->
-                val t = e2.title.lowercase()
-                val first = t.substringBefore(' ')
-                exchange.contains(t) || (first.length >= 4 && exchange.contains(first))
-            }.take(3)
-
-            val input = buildString {
-                append("CURRENT SCENE:\n").append(scene?.content?.take(600) ?: "(none yet)")
-                append("\n\nEXISTING NOTES: ").append(if (names.isBlank()) "(none yet)" else names)
-                if (relevant.isNotEmpty()) {
-                    append("\n\nRELEVANT NOTES:\n")
-                    relevant.forEach { append("## ${it.title}\n${it.content.take(600)}\n\n") }
+        var townContext = ""
+        if (com.dmgallery.campfire.dnd.DndTownService.isShoppingOrCommerceIntent(promptText)) {
+            val settlement = com.dmgallery.campfire.dnd.DndTownService.resolveOrCreateSettlement(campaignIdNow, curLocName, storyDao, settlementDao, skin)
+            val shopLlmCall: (suspend (String, String) -> String)? = engine?.let { eng ->
+                { sys, usr ->
+                    builderCall(eng, sys, usr, DndConfig.SUMMARY.copy(maxTokens = 260, temperature = 0.7f))
                 }
-                append("\nEXCHANGE:\nPLAYER: ").append(playerText.take(800))
-                append("\nDM: ").append(dmReply.take(3000))
-                append("\n\nOutput the JSON array now, or [] if nothing changed.")
             }
-
-            val rosterBlock = storyRepository.buildScribeRosterBlock(campaignId)
-            val scribePromptText = DndConfig.scribePrompt(rosterBlock = rosterBlock)
-
-            var out = scribeCall(e, input, systemInstruction = scribePromptText)
-            var blocks = NoteFormat.parsePatch(out)
-            val saidNone = out.trim('.', ' ', '\n', '[', ']').equals("NONE", ignoreCase = true) || out.trim() == "[]"
-            if (blocks.isEmpty() && out.isNotBlank() && !saidNone) {
-                out = scribeCall(
-                    e,
-                    input + "\n\nYour last answer was not in the required format. Output only the valid JSON array, or [].",
-                    systemInstruction = scribePromptText
-                )
-                blocks = NoteFormat.parsePatch(out)
-            }
-
-            val validationOutcome = storyRepository.validateAndApplyScribeJson(
-                campaignId = campaignId,
-                rawScribeJson = out,
-                playerAction = playerText,
-                dmReply = dmReply,
-                turnNumber = (messages.size / 2) + 1
+            val shops = com.dmgallery.campfire.dnd.DndTownService.ensureShopsForSettlement(
+                campaignIdNow, settlement, shopDao, storyDao, kbEntryDao, skin, llmCall = shopLlmCall
             )
-            if (validationOutcome.updatedSheet != null) {
-                sheet = validationOutcome.updatedSheet
+            if (shops.isNotEmpty()) {
+                townContext += "\nLOCAL SHOPS & MERCHANTS: " + shops.joinToString("; ") { "${it.name} (${it.type}, Proprietor: ${it.shopkeeperName})" }
+            }
+        }
+        if (com.dmgallery.campfire.dnd.DndTownService.isJobBoardIntent(promptText)) {
+            val settlement = com.dmgallery.campfire.dnd.DndTownService.resolveOrCreateSettlement(campaignIdNow, curLocName, storyDao, settlementDao, skin)
+            val jobs = com.dmgallery.campfire.dnd.DndTownService.ensureJobsForSettlement(campaignIdNow, settlement, jobDao, skin)
+            if (jobs.isNotEmpty()) {
+                townContext += "\nTOWN NOTICE BOARD JOBS: " + jobs.filter { it.status == "AVAILABLE" || it.status == "OPEN" }.joinToString("; ") { "${it.title}: ${it.description} (Reward: ${it.rewardGp} GP)" }
+            }
+        }
+
+        val waveBlock = if (waveNoteOnTurn != null) "\n$waveNoteOnTurn" else ""
+
+        return buildString {
+            if (storyBlock.isNotBlank()) {
+                append(storyBlock).append("\n")
+            }
+            if (townContext.isNotBlank()) {
+                append(townContext).append("\n")
+            }
+            if (waveBlock.isNotBlank()) {
+                append(waveBlock).append("\n")
+            }
+            append("\nPLAYER ACTION:\n").append(promptText)
+        }
+    }
+
+    private suspend fun generatePostToolFallback(
+        e: Engine,
+        chatId: String,
+        userMessageId: String,
+        assistantMessageId: String,
+        activeProfile: ProfileEntity?,
+        attachedPath: String,
+        isImageAttachment: Boolean,
+        finalPrompt: String,
+        replyIdx: Int,
+        thought: String,
+        t0: Long,
+        currentFirst: Long,
+        extraSystemContext: String = "",
+        sessionNotes: String = "",
+        okOutcomes: List<ToolOutcome> = emptyList()
+    ): Pair<String, Long> {
+        var firstMs = currentFirst
+        android.util.Log.d("ChatViewModel", "Running silent clean-history fallback (okTools=${okOutcomes.size}, tools=emptyList)")
+        return try {
+            // Drop failed turn completely: clear streamed bubble & close failed conversation
+            withContext(Dispatchers.Main) {
+                if (replyIdx in messages.indices) {
+                    messages[replyIdx] = messages[replyIdx].copy(text = "", thinking = "")
+                }
+            }
+            conversation?.close()
+            conversation = null
+
+            // Rebuild history from DB excluding the failed turn
+            val savedMsgs = messageDao.observeForChat(chatId).first()
+                .filter { it.id != userMessageId && it.id != assistantMessageId && it.text.isNotBlank() }
+            val recentHist = trimToBudget(savedMsgs, 4000)
+
+            val fallbackSys = buildString {
+                append(activeProfile?.systemPrompt ?: SYSTEM_PROMPT)
+                val todayStr = try {
+                    java.time.ZonedDateTime.now().format(
+                        java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy", java.util.Locale.ENGLISH)
+                    )
+                } catch (_: Throwable) { "" }
+                if (todayStr.isNotBlank()) append("\n\nCurrent Date: $todayStr.")
+                if (ownerName.isNotBlank()) {
+                    append("\nYou're part of $councilName — $ownerName's personal council of alternate-self advisors.")
+                }
+                if (sessionNotes.isNotBlank() && activeProfile?.sessionNotesEnabled != false) {
+                    append("\n\n=== SESSION FACTS (from the user; [OVERRIDE] beats generic references) ===\n")
+                    append(sessionNotes.trim())
+                }
+                if (extraSystemContext.isNotBlank()) {
+                    append("\n\n").append(extraSystemContext.trim())
+                }
+                if (recentHist.isNotEmpty()) {
+                    append("\n\n[Conversation Continuity: This is an ongoing conversation with ${recentHist.size} earlier messages. Pick up right where it left off, as if mid-conversation.]")
+                }
+                append(ChatReplyGuard.buildRecoveryDirective(okOutcomes))
             }
 
-            val validationSummary = mutableListOf<String>()
-            if (validationOutcome.appliedCount > 0) {
-                validationSummary.add("Applied ${validationOutcome.appliedCount} updates")
+            var followReply = ""
+            e.createConversation(
+                ConversationConfig(
+                    systemInstruction = Contents.of(fallbackSys),
+                    initialMessages = recentHist.map { saved ->
+                        if (saved.fromUser) com.google.ai.edge.litertlm.Message.user(saved.text)
+                        else com.google.ai.edge.litertlm.Message.model(saved.text)
+                    },
+                    thinkingConfig = ThinkingConfig(enableThinking = false),
+                    samplerConfig = SamplerConfig(
+                        topK = activeProfile?.topK ?: 40,
+                        topP = (activeProfile?.topP ?: 0.95f).toDouble(),
+                        temperature = (activeProfile?.temperature ?: 0.7f).toDouble()
+                    ),
+                    maxOutputToken = activeProfile?.maxTokens ?: 1024,
+                    tools = emptyList()
+                )
+            ).use { fallbackConv ->
+                val isImg = attachedPath.isNotBlank() && File(attachedPath).exists() && isImageAttachment
+                val followFlow = if (isImg) {
+                    fallbackConv.sendMessageAsync(Contents.of(Content.ImageFile(attachedPath), Content.Text(finalPrompt)))
+                } else {
+                    fallbackConv.sendMessageAsync(finalPrompt)
+                }
+                followFlow.collect { chunk ->
+                    if (firstMs < 0) firstMs = System.currentTimeMillis() - t0
+                    followReply += chunk.toString()
+                    messages[replyIdx] = messages[replyIdx].copy(text = followReply.trim(), thinking = thought)
+                }
             }
-            if (validationOutcome.newlyVisitedLocation != null) {
-                validationSummary.add("Visited ${validationOutcome.newlyVisitedLocation!!.name}")
-            }
-            for (npc in validationOutcome.newlyMetNpcs) {
-                validationSummary.add("Met ${npc.name}")
-            }
-            if (validationOutcome.shownProposal != null) {
-                val pObj = runCatching { org.json.JSONObject(validationOutcome.shownProposal!!.payload) }.getOrNull()
-                val pName = pObj?.optString("name") ?: "New entity"
-                validationSummary.add("Proposed ${validationOutcome.shownProposal!!.kind}: $pName")
-            }
+            followReply.trim() to firstMs
+        } catch (fe: Throwable) {
+            android.util.Log.w("ChatViewModel", "Post-tool fallback generation failed: ${fe.message}")
+            "" to firstMs
+        }
+    }
 
-            val legacyChanges = if (blocks.isNotEmpty()) {
-                ScribeApplier(kbEntryDao, relationDao).apply(kbId, blocks) + applyPlayerBlocks(campaignId, blocks)
-            } else emptyList()
-
-            val combined = (validationSummary + legacyChanges).distinct()
-            android.util.Log.d("Scribe", "raw=${out.take(500)} changes=$combined rejected=${validationOutcome.rejectedReasons}")
-            combined
+    private suspend fun syncProjectNoteToPersonalProjects(title: String, content: String) {
+        try {
+            val cleanName = title.trim()
+            if (cleanName.isBlank()) return
+            val ppDao = database.personalProjectDao()
+            val active = ppDao.getAllActive()
+            val existing = active.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+            val shortSummary = content.lines()
+                .map { it.trim().removePrefix("- ").removePrefix("* ").replace("**", "") }
+                .filter { it.isNotBlank() && !it.startsWith("#") }
+                .takeLast(2)
+                .joinToString(" • ")
+                .take(180)
+            if (existing != null) {
+                ppDao.upsert(existing.copy(note = shortSummary.ifBlank { existing.note }))
+            } else {
+                ppDao.upsert(
+                    com.dmgallery.campfire.nudge.PersonalProjectEntity(
+                        id = java.util.UUID.randomUUID().toString(),
+                        name = cleanName,
+                        note = shortSummary,
+                        scheduleDow = 6,
+                        scheduleMinute = 18 * 60,
+                        repeats = true,
+                        scheduleEnabled = false,
+                        createdAt = System.currentTimeMillis()
+                    )
+                )
+            }
         } catch (t: Throwable) {
-            android.util.Log.d("Scribe", "failed: ${t.message}")
-            emptyList()
-        } finally {
-            if (status.startsWith("Updating campaign notes")) status = "Ready"
+            android.util.Log.d("BackupScribe", "syncProjectNoteToPersonalProjects error: ${t.message}")
+        }
+    }
+
+    private suspend fun renamePersonalProject(oldTitle: String, newTitle: String) {
+        try {
+            val cleanOld = oldTitle.trim()
+            val cleanNew = newTitle.trim()
+            if (cleanOld.isBlank() || cleanNew.isBlank() || cleanOld.equals(cleanNew, ignoreCase = true)) return
+            val ppDao = database.personalProjectDao()
+            val existing = ppDao.getAllActive().firstOrNull { it.name.equals(cleanOld, ignoreCase = true) }
+            if (existing != null) {
+                ppDao.upsert(existing.copy(name = cleanNew))
+            }
+        } catch (t: Throwable) {
+            android.util.Log.d("BackupScribe", "renamePersonalProject error: ${t.message}")
+        }
+    }
+
+    private suspend fun injectContextForChat(promptText: String, hasImageAttachment: Boolean = false): String {
+        return try {
+            val allNotes = kbEntryDao.getAllForKb(GENERAL_KB_ID)
+            val baseBlock = KbUtils.buildInjectionBlock(allNotes, promptText)
+            val activeChatProject = allNotes.firstOrNull {
+                it.topic.equals("User Projects", ignoreCase = true) &&
+                        currentChatId.isNotBlank() &&
+                        it.data.contains(currentChatId)
+            }
+
+            val extraGuidance = buildString {
+                if (activeChatProject != null) {
+                    append("\n[Active Project Note for this Chat — \"${activeChatProject.title}\" [User Projects]:\n")
+                    append(activeChatProject.content.take(700).trim()).append("\n]")
+                }
+            }
+            (baseBlock + extraGuidance).trim()
+        } catch (t: Throwable) {
+            android.util.Log.d("Context", "injectContextForChat error: ${t.message}")
+            ""
         }
     }
 
@@ -2744,81 +2305,382 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         cleanReply: String,
         currentStats: String,
         thought: String,
-        replyIdx: Int
+        replyIdx: Int,
+        attachedImagePath: String = "",
+        chatTitle: String = ""
     ) {
-        val e = engine ?: return
         try {
+            val allNotes = kbEntryDao.getAllForKb(GENERAL_KB_ID)
+
+            // If the assistant already created/updated a note via KbTools during this turn,
+            // sync any User Projects note to PersonalProjects and skip a redundant LLM call.
+            if (turnModifiedNotes.isNotEmpty()) {
+                for (modTitle in turnModifiedNotes.toList()) {
+                    val note = allNotes.firstOrNull { it.title.equals(modTitle, ignoreCase = true) }
+                    if (note != null && note.topic.equals("User Projects", ignoreCase = true)) {
+                        syncProjectNoteToPersonalProjects(note.title, note.content)
+                    }
+                }
+                return
+            }
+
+            val activeChatProject = allNotes.firstOrNull {
+                it.topic.equals("User Projects", ignoreCase = true) &&
+                        chatId.isNotBlank() &&
+                        it.data.contains(chatId)
+            }
+
+            val existingTitlesStr = allNotes
+                .sortedByDescending { it.updatedAt }
+                .take(30)
+                .joinToString(", ") { "${it.title} [${it.topic}]" }
+
+            val categoriesList = KbTools.VALID_CATEGORIES.joinToString(", ")
+            val activeProjectHint = if (activeChatProject != null) {
+                val titleSrc = KbNotes.getTitleSource(activeChatProject)
+                val canRetitle = titleSrc == "auto" && KbUtils.isGenericTitle(activeChatProject.title)
+                val retitleHint = if (canRetitle) {
+                    " Its current title is generic and auto-generated — if the user reveals who it's for, the address, or the build type, use action \"retitle\" with \"newTitle\" (e.g. \"Joel's House – New Build\")."
+                } else ""
+                "\nActive project note for this conversation: \"${activeChatProject.title}\" [User Projects].$retitleHint\nCurrent note content:\n${activeChatProject.content.take(800)}\n"
+            } else if (chatTitle.isNotBlank() && !chatTitle.equals("New chat", ignoreCase = true)) {
+                "\nCurrent conversation topic/title: \"$chatTitle\".\n"
+            } else ""
+            val titlesContext = if (existingTitlesStr.isNotBlank()) {
+                "\nExisting notes (ONLY reuse an existing title if the user's message is clearly about that exact same topic/project): $existingTitlesStr\n"
+            } else ""
+
             val scribeSysPrompt = """
-                Extract lasting personal facts or to-dos about the user from their message into private reference notes.
-                Categories allowed: User Info, User Projects, User Vehicles, User Home, User Tools, User Preferences, To Do, People, Decisions.
-                Output ONLY a JSON array of objects with keys "category", "title", "facts".
-                "facts" must be short "Key: value" lines.
-                If there are no lasting facts, to-dos, or decisions to save, output [].
-                Never invent facts. Do not save questions, small talk, or greetings.
-                Output JSON only.
+                You are a selective Note Curator for the user's personal Knowledge Base.
+                Categories allowed: $categoriesList.
+                $activeProjectHint$titlesContext
+                IMPORTANCE RUBRIC — What to SAVE:
+                - Lasting personal facts, project/jobsite details, client/owner names, locations, scope, completed progress, measurements of the user's own build, dates, materials bought, next steps, and decisions the USER stated.
+                What to NEVER SAVE (output []):
+                - General reference material, building code tables, span charts, standard window/lumber sizes, or answers to general questions.
+                - Project-specific answers or calculations unless the user explicitly asked to save them.
+                - Greetings, small talk, or note-management commands ("change the title", "rename the note").
+
+                Output ONLY a JSON array of objects. Each object has:
+                - "action": "create" | "patch" | "retitle" | "delete"
+                - "category": one of the allowed categories (use "User Projects" for any jobsite, build, or project).
+                - "title": existing note title (for patch/retitle/delete) or new descriptive title (2-5 words, for create).
+                - optional "newTitle": new specific title when action is "retitle".
+                - optional "patches": array of {"section": "Overview"|"Progress"|"Specs & Decisions"|"Next Steps"|"Open Questions", "op": "add"|"replace"|"remove", "lines": ["..."]}
+                - optional "status": "done"
+                If nothing meets the importance rubric, output []. Output JSON only.
             """.trimIndent()
 
             var rawOut = ""
-            e.createConversation(
-                ConversationConfig(
-                    systemInstruction = Contents.of(scribeSysPrompt),
-                    thinkingConfig = ThinkingConfig(enableThinking = false),
-                    samplerConfig = SamplerConfig(
-                        topK = 20,
-                        topP = 0.9,
-                        temperature = 0.3
-                    ),
-                    maxOutputToken = 300
-                )
-            ).use { c ->
-                c.sendMessageAsync(userText).collect { rawOut += it.toString() }
+            val e = engine
+            if (e != null) {
+                val scribeInput = buildString {
+                    if (attachedImagePath.isNotBlank()) {
+                        append("[User attached a photo: ${File(attachedImagePath).name}]\n")
+                    }
+                    append("User message: $userText\n")
+                    if (cleanReply.isNotBlank()) {
+                        append("Assistant reply context: ${cleanReply.take(250)}")
+                    }
+                }
+                engineMutex.withLock {
+                    conversation?.close()
+                    conversation = null
+                    e.createConversation(
+                        ConversationConfig(
+                            systemInstruction = Contents.of(scribeSysPrompt),
+                            thinkingConfig = ThinkingConfig(enableThinking = false),
+                            samplerConfig = SamplerConfig(
+                                topK = 20,
+                                topP = 0.9,
+                                temperature = 0.3
+                            ),
+                            maxOutputToken = 420
+                        )
+                    ).use { c ->
+                        c.sendMessageAsync(scribeInput).collect { rawOut += it.toString() }
+                    }
+                }
             }
 
-            android.util.Log.d("BackupScribe", "Extraction result: $rawOut")
-            val cleanJson = if (rawOut.contains("[")) {
+            android.util.Log.d("BackupScribe", "Curator result: $rawOut")
+            val cleanJson = if (rawOut.contains("[") && rawOut.contains("]")) {
                 "[" + rawOut.substringAfter("[").substringBeforeLast("]") + "]"
             } else ""
 
+            val savedList = mutableListOf<String>()
+            val extraMeta = buildMap {
+                if (chatId.isNotBlank()) put("chatId", chatId)
+                if (attachedImagePath.isNotBlank()) put("imagePath", attachedImagePath)
+            }
+
             if (cleanJson.isNotBlank() && cleanJson != "[]") {
-                val arr = org.json.JSONArray(cleanJson)
-                val savedList = mutableListOf<String>()
+                val arr = runCatching { org.json.JSONArray(cleanJson) }.getOrNull() ?: org.json.JSONArray()
                 for (i in 0 until arr.length()) {
-                    val item = arr.getJSONObject(i)
-                    val cat = item.optString("category", "User Info")
-                    val title = item.optString("title", "")
-                    val facts = item.optString("facts", "")
-                    if (title.isNotBlank() && facts.isNotBlank()) {
-                        val (ok, savedTitle) = KbTools.upsertNote(kbEntryDao, GENERAL_KB_ID, cat, title, facts)
+                    val item = arr.optJSONObject(i) ?: continue
+                    val action = item.optString("action", "").trim().lowercase()
+                    if (action == "none") continue
+
+                    val rawCat = item.optString("category", "User Info")
+                    val mappedCat = KbUtils.mapCategory(rawCat)
+                    var title = item.optString("title", "").trim()
+                    if (title.isBlank()) continue
+
+                    if (mappedCat.equals("User Projects", ignoreCase = true)) {
+                        if (activeChatProject != null && action != "create") {
+                            title = activeChatProject.title
+                        } else if (action != "create") {
+                            val existingMatch = KbUtils.findExistingNote(allNotes, title)
+                            if (existingMatch != null && !KbUtils.canReuseExistingProjectNote(
+                                    existingTitle = existingMatch.title,
+                                    existingData = existingMatch.data,
+                                    currentChatId = chatId,
+                                    contextText = "$userText\n$chatTitle"
+                                )
+                            ) {
+                                val fallbackTitle = chatTitle.takeIf { it.isNotBlank() && !it.equals("New chat", ignoreCase = true) }
+                                    ?: provisionalTitle(userText)
+                                title = fallbackTitle
+                            }
+                        }
+                    }
+
+                    if (turnModifiedNotes.any { it.equals(title, ignoreCase = true) }) {
+                        android.util.Log.d("BackupScribe", "Skipping '$title' — already modified by assistant tool this turn.")
+                        continue
+                    }
+
+                    val existingNote = KbUtils.findExistingNote(allNotes, title)
+                    val shouldDelete = action == "delete" || item.optBoolean("delete", false)
+                    if (shouldDelete) {
+                        if (existingNote != null && existingNote.topic.equals("To Do", ignoreCase = true)) {
+                            kbEntryDao.delete(existingNote.id, GENERAL_KB_ID)
+                            savedList.add("Deleted $title")
+                        }
+                        continue
+                    }
+
+                    // Handle retitle when allowed (only auto-generated generic titles)
+                    val newTitle = item.optString("newTitle", "").trim()
+                    var workingNote = existingNote
+                    if ((action == "retitle" || newTitle.isNotBlank()) && workingNote != null && newTitle.isNotBlank()) {
+                        val titleSource = KbNotes.getTitleSource(workingNote)
+                        if (titleSource == "auto" && KbUtils.isGenericTitle(workingNote.title)) {
+                            val oldTitle = workingNote.title
+                            workingNote = KbNotes.renameEntry(
+                                dao = kbEntryDao,
+                                relationDao = relationDao,
+                                kbId = GENERAL_KB_ID,
+                                entry = workingNote,
+                                newTitle = newTitle,
+                                newTopic = workingNote.topic,
+                                titleSource = "auto"
+                            )
+                            renamePersonalProject(oldTitle, workingNote.title)
+                            savedList.add(workingNote.title)
+                            title = workingNote.title
+                            android.util.Log.d("BackupScribe", "Auto-retitled '$oldTitle' -> '${workingNote.title}'")
+                        }
+                    }
+
+                    // Parse section patches (or fallback to legacy facts)
+                    val patches = mutableListOf<KbUtils.SectionPatch>()
+                    val patchesArr = item.optJSONArray("patches")
+                    if (patchesArr != null) {
+                        for (pIdx in 0 until patchesArr.length()) {
+                            val pObj = patchesArr.optJSONObject(pIdx) ?: continue
+                            val sec = pObj.optString("section", "Progress")
+                            val op = pObj.optString("op", "add")
+                            val linesArr = pObj.optJSONArray("lines")
+                            val lines = mutableListOf<String>()
+                            if (linesArr != null) {
+                                for (lIdx in 0 until linesArr.length()) {
+                                    val s = linesArr.optString(lIdx, "").trim()
+                                    if (s.isNotBlank()) lines.add(s)
+                                }
+                            } else {
+                                val single = pObj.optString("lines", "").trim()
+                                if (single.isNotBlank()) lines.addAll(single.lines())
+                            }
+                            if (lines.isNotEmpty() || op.equals("replace", ignoreCase = true)) {
+                                patches.add(KbUtils.SectionPatch(sec, op, lines))
+                            }
+                        }
+                    }
+
+                    if (patches.isNotEmpty()) {
+                        val targetCat = workingNote?.topic ?: mappedCat
+                        val mergedContent = KbUtils.applySectionPatches(
+                            existingContent = workingNote?.content.orEmpty(),
+                            patches = patches,
+                            category = targetCat
+                        )
+                        if (mergedContent.isNotBlank()) {
+                            val noteExtra = extraMeta + ("titleSource" to (if (workingNote != null) KbNotes.getTitleSource(workingNote) else "auto"))
+                            val saved = KbNotes.saveFromText(
+                                dao = kbEntryDao,
+                                kbId = GENERAL_KB_ID,
+                                id = workingNote?.id,
+                                kind = targetCat,
+                                title = workingNote?.title ?: title,
+                                content = mergedContent,
+                                pinned = workingNote?.pinned ?: false,
+                                topic = targetCat,
+                                extraData = noteExtra
+                            )
+                            savedList.add(saved.title)
+                            if (targetCat.equals("User Projects", ignoreCase = true)) {
+                                syncProjectNoteToPersonalProjects(saved.title, saved.content)
+                            }
+                        }
+                        continue
+                    }
+
+                    // Legacy "facts" fallback if curator emitted facts instead of patches
+                    var facts = when (val factsObj = item.opt("facts")) {
+                        is org.json.JSONArray -> {
+                            val list = mutableListOf<String>()
+                            for (j in 0 until factsObj.length()) {
+                                val s = factsObj.optString(j, "").trim()
+                                if (s.isNotBlank()) list.add(s)
+                            }
+                            list.joinToString("\n")
+                        }
+                        is org.json.JSONObject -> {
+                            val list = mutableListOf<String>()
+                            for (k in factsObj.keys()) {
+                                val v = factsObj.optString(k, "").trim()
+                                if (v.isNotBlank()) list.add("$k: $v")
+                            }
+                            list.joinToString("\n")
+                        }
+                        is String -> factsObj.trim()
+                        else -> ""
+                    }
+
+                    if (mappedCat.equals("User Projects", ignoreCase = true) && attachedImagePath.isNotBlank() && !facts.contains("photo", ignoreCase = true)) {
+                        facts = "$facts\n- **Jobsite Photo**: Attached photo (${File(attachedImagePath).name})".trim()
+                    }
+                    val isDone = item.optString("status", "").equals("done", ignoreCase = true)
+                    if (isDone) {
+                        facts = if (facts.isNotBlank()) "$facts\nStatus: done" else "Status: done"
+                    }
+
+                    if (facts.isNotBlank()) {
+                        val noteExtra = extraMeta + ("titleSource" to (if (workingNote != null) KbNotes.getTitleSource(workingNote) else "auto"))
+                        val (ok, savedTitle) = KbTools.upsertNote(kbEntryDao, GENERAL_KB_ID, mappedCat, workingNote?.title ?: title, facts, noteExtra)
                         if (ok) {
                             savedList.add(savedTitle)
-                            android.util.Log.d("BackupScribe", "Saved note: $savedTitle in $cat")
+                            if (mappedCat.equals("User Projects", ignoreCase = true)) {
+                                val latest = kbEntryDao.getAllForKb(GENERAL_KB_ID).firstOrNull { it.title.equals(savedTitle, ignoreCase = true) }
+                                syncProjectNoteToPersonalProjects(savedTitle, latest?.content ?: facts)
+                            }
                         }
                     }
                 }
-                if (savedList.isNotEmpty()) {
-                    val newStats = (if (currentStats.isNotBlank()) "$currentStats\n" else "") +
-                            "Saved note: ${savedList.joinToString("; ")}"
-                    withContext(Dispatchers.Main) {
-                        if (replyIdx in messages.indices) {
-                            messages[replyIdx] = messages[replyIdx].copy(stats = newStats)
-                        }
+            }
+
+            if (savedList.isNotEmpty()) {
+                val distinctSaved = savedList.distinct()
+                val newStats = (if (currentStats.isNotBlank()) "$currentStats\n" else "") +
+                        "Saved note: ${distinctSaved.joinToString("; ")}"
+                withContext(Dispatchers.Main) {
+                    if (replyIdx in messages.indices) {
+                        messages[replyIdx] = messages[replyIdx].copy(stats = newStats)
                     }
-                    messageDao.save(
-                        MessageEntity(
-                            id = assistantMessageId,
-                            chatId = chatId,
-                            fromUser = false,
-                            text = cleanReply,
-                            stats = newStats,
-                            createdAt = System.currentTimeMillis(),
-                            thinking = thought
-                        )
+                }
+                messageDao.save(
+                    MessageEntity(
+                        id = assistantMessageId,
+                        chatId = chatId,
+                        fromUser = false,
+                        text = cleanReply,
+                        stats = newStats,
+                        createdAt = System.currentTimeMillis(),
+                        thinking = thought
                     )
-                }
+                )
             }
         } catch (t: Throwable) {
             android.util.Log.d("BackupScribe", "Backup scribe error: ${t.message}")
         }
+    }
+
+    private suspend fun runCampaignScribe(
+        campaignId: String,
+        userPrompt: String,
+        assistantReply: String
+    ) {
+        val e = engine ?: return
+        try {
+            val rosterBlock = storyRepository.buildScribeRosterBlock(campaignId)
+            val skin = CampaignAliasResolver.getActiveSkin()
+            val scribePrompt = DndConfig.scribePrompt(skin, rosterBlock)
+            val userTurnInput = "PLAYER ACTION:\n$userPrompt\n\nDM NARRATION:\n$assistantReply\n\nRecord what changed in valid JSON schema with keys scene, hero, and notes:"
+
+            var rawOut = ""
+            engineMutex.withLock {
+                try {
+                    e.createConversation(
+                        ConversationConfig(
+                            systemInstruction = Contents.of(scribePrompt),
+                            thinkingConfig = ThinkingConfig(enableThinking = false),
+                            samplerConfig = SamplerConfig(
+                                topK = DndConfig.SUMMARY.topK,
+                                topP = DndConfig.SUMMARY.topP.toDouble(),
+                                temperature = DndConfig.SUMMARY.temperature.toDouble()
+                            ),
+                            maxOutputToken = 350
+                        )
+                    ).use { c ->
+                        kotlinx.coroutines.withTimeout(20000L) {
+                            c.sendMessageAsync(userTurnInput).collect { rawOut += it.toString() }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    android.util.Log.d("CampaignScribe", "Campaign scribe LLM call failed: ${t.message}")
+                }
+            }
+
+            android.util.Log.d("CampaignScribe", "Campaign scribe raw result: $rawOut")
+            val cleanJson = rawOut.trim()
+            if (cleanJson.isNotBlank()) {
+                val outcome = storyRepository.validateAndApplyScribeJson(
+                    campaignId = campaignId,
+                    rawScribeJson = cleanJson,
+                    playerAction = userPrompt,
+                    dmReply = assistantReply
+                )
+                android.util.Log.d("CampaignScribe", "Campaign scribe applied: ${outcome.appliedCount} changes")
+            } else {
+                storyRepository.syncMirror(campaignId)
+            }
+        } catch (t: Throwable) {
+            android.util.Log.d("CampaignScribe", "Campaign scribe error: ${t.message}")
+            try { storyRepository.syncMirror(campaignId) } catch (_: Throwable) {}
+        }
+    }
+
+    private fun trimNarrationToTwoParagraphs(narration: String, maxWords: Int = 135): String {
+        val paragraphs = narration.split(Regex("\n\\s*\n")).map { it.trim() }.filter { it.isNotBlank() }
+        val keptParagraphs = if (paragraphs.size > 2) paragraphs.take(2) else paragraphs
+        var combined = keptParagraphs.joinToString("\n\n")
+        val words = combined.split(Regex("\\s+"))
+        if (words.size > maxWords) {
+            val truncated = words.take(maxWords).joinToString(" ")
+            val lastSentenceEnd = maxOf(
+                truncated.lastIndexOf(". "),
+                truncated.lastIndexOf("! "),
+                truncated.lastIndexOf("? "),
+                truncated.lastIndexOf(".\""),
+                truncated.lastIndexOf("!\""),
+                truncated.lastIndexOf("?\"")
+            )
+            if (lastSentenceEnd > 60) {
+                combined = truncated.substring(0, lastSentenceEnd + 1).trim()
+            }
+        }
+        return combined
     }
 
     private var sendJob: Job? = null
@@ -2834,11 +2696,52 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         DndLogger.logEvent("Generation stopped by user")
     }
 
+    fun regenerateMessage(targetMsg: ChatMessage) {
+        if (busy) return
+        val idx = messages.indexOf(targetMsg)
+        if (idx <= 0) return
+        val prevUserIdx = (idx - 1 downTo 0).firstOrNull { messages[it].fromUser } ?: return
+        val userMsg = messages[prevUserIdx]
+        val chatId = currentChatId
+        messages.removeAt(idx)
+        messages.removeAt(prevUserIdx)
+        scope.launch {
+            runCatching {
+                val dbMsgs = messageDao.observeForChat(chatId).first()
+                dbMsgs.lastOrNull { !it.fromUser && it.text.contains("Tap to regenerate", ignoreCase = true) }
+                    ?.let { messageDao.deleteById(it.id) }
+                dbMsgs.lastOrNull { it.fromUser && it.text == userMsg.text }
+                    ?.let { messageDao.deleteById(it.id) }
+            }
+            send(userMsg.text, userMsg.stats, userMsg.imagePath)
+        }
+    }
+
     fun send(text: String, rollCardStats: String = "", imagePath: String = pendingAttachmentPath.orEmpty()) {
-        val attachedPath = imagePath
+        val currentAttachment = pendingAttachmentInfo
         clearPendingAttachment()
-        val promptText = if (text.isBlank() && attachedPath.isNotBlank()) "Describe this image." else text
+        val attachedPath = currentAttachment?.path ?: imagePath
+        lastTurnAttachmentPath = attachedPath
+        lastTurnUserPrompt = text
+
+        // Check if a tool suggestion bubble should be offered for this prompt
+        if (currentCampaignId == null && pendingToolSuggestion == null) {
+            val suggestion = ToolIntentSuggester.suggestFor(text)
+            if (suggestion != null) {
+                pendingToolSuggestion = suggestion
+            }
+        }
+
+        // Keep the displayed prompt in the user bubble clean
+        val promptText = if (text.isBlank() && attachedPath.isNotBlank()) {
+            "Please analyze this attached file."
+        } else {
+            text
+        }
         if (busy || (promptText.isBlank() && attachedPath.isBlank())) return
+
+        // Immediately cancel any running idle scribe so sending the next message is never blocked
+        cancelScribeForSend()
 
         if (currentCampaignId != null && AttackDetector.isAttackIntent(promptText) && combatState.active) {
             val livingEnemies = combatState.enemies.filter { !it.isDown }
@@ -2867,7 +2770,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
         sendJob = scope.launch {
             turnGuard.reset()
-            activeKbTools?.savedThisTurn = false
+            turnModifiedNotes.clear()
+            turnToolOutcomes.clear()
             val activeProfile = currentProfileId?.let { profileDao.getById(it) }
             val campaignIdNow = currentCampaignId
             if (campaignIdNow != null) {
@@ -2899,6 +2803,221 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     busy = false
                     return@launch
                 }
+
+                // Deterministic 3-tier TurnEngine path for schemaVersion >= 2 campaigns (including Cult Fixture)
+                val v2State = storyDao.getState(campaignIdNow)
+                if (v2State != null && v2State.schemaVersion >= 2 && !v2State.legacyMode) {
+                    try {
+                        val activeCampaign = campaignDao.getById(campaignIdNow)
+                        if (activeCampaign != null) {
+                            CampaignAliasResolver.loadFromBuildState(activeCampaign.id, activeCampaign.buildState)
+                        }
+                        val activeSkin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+                        val currentSheet = ensureSheet(campaignIdNow)
+                        sheet = currentSheet
+
+                        // Time advancement is handled once inside TurnEngine (movement via TieredMapEngine, search/wait via TurnEngine)
+                        val recentSummary = messages.take((replyIdx - 1).coerceAtLeast(0))
+                            .filter { m ->
+                                m.text.isNotBlank() && !m.text.trim().startsWith("*You begin speaking")
+                            }
+                            .takeLast(2)
+                            .joinToString("\n") { m ->
+                                val speaker = if (m.fromUser) "You" else "DM"
+                                val cleanSnippet = if (m.fromUser) {
+                                    m.text.replace(Regex("\\s+"), " ").take(110)
+                                } else if (m.stats == "ConversationCard") {
+                                    com.dmgallery.campfire.dnd.ui.ArchivedConversationPayload.fromJsonString(m.text)?.summary
+                                        ?: "Finished a conversation."
+                                } else {
+                                    // Prefer quoted dialogue from DM's last reply so scenic openers don't loop
+                                    val quotes = Regex("\"([^\"]{8,120})\"").findAll(m.text).map { "\"${it.groupValues[1]}\"" }.toList()
+                                    if (quotes.isNotEmpty()) quotes.joinToString(" ")
+                                    else m.text.replace(Regex("\\s+"), " ").takeLast(120)
+                                }
+                                "$speaker: $cleanSnippet"
+                            }
+                        var streamError = false
+                        val turnResult = com.dmgallery.campfire.dnd.TurnEngine(storyRepository).executeTurn(
+                            campaignId = campaignIdNow,
+                            playerInput = promptText,
+                            skin = activeSkin,
+                            sheet = currentSheet,
+                            recentExchangeSummary = recentSummary,
+                            llmSummarize = { sys, user -> runShortSummaryLlm(sys, user) }
+                        ) { sysPrompt, turnPrompt ->
+                            var rawOut = ""
+                            try {
+                                LlmEngineQueue.runExclusive {
+                                    val e = ensureEngine()
+                                    conversation?.close()
+                                    conversation = null
+                                    val sysTks = SentencePieceTokenEstimator.countTokens(sysPrompt)
+                                    val turnTks = SentencePieceTokenEstimator.countTokens(turnPrompt)
+                                    DndLogger.logTag("TOKEN_BUDGET", "sys=$sysTks turn=$turnTks tools=0 totalInput=${sysTks + turnTks} maxOut=${DndConfig.DM_PLAY.maxTokens} cap=${DndConfig.EFFECTIVE_PLAY_CONTEXT_CAP}")
+                                    val genCfg = if (sysPrompt.startsWith("You are ")) DndConfig.NPC_CHAT else DndConfig.DM_PLAY
+                                    kotlinx.coroutines.withTimeout(DndConfig.DM_TIMEOUT_MS) {
+                                        e.createConversation(
+                                            ConversationConfig(
+                                                systemInstruction = Contents.of(sysPrompt),
+                                                thinkingConfig = ThinkingConfig(enableThinking = false),
+                                                samplerConfig = SamplerConfig(
+                                                    topK = genCfg.topK,
+                                                    topP = genCfg.topP.toDouble(),
+                                                    temperature = genCfg.temperature.toDouble()
+                                                ),
+                                                maxOutputToken = genCfg.maxTokens
+                                            )
+                                        ).use { conv ->
+                                            conv.sendMessageAsync(turnPrompt).collect { chunk ->
+                                                rawOut += chunk.toString()
+                                                val partial = BeatTextCleaner.clean(rawOut)
+                                                messages[replyIdx] = messages[replyIdx].copy(text = partial)
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (t: Throwable) {
+                                streamError = true
+                                android.util.Log.e("TurnEngine", "Narrator error: ${t.message}", t)
+                            }
+                            rawOut
+                        }
+
+                        val narrativeBody = turnResult.narrationText
+                            .lines()
+                            .filterNot { it.trim().matches(Regex("^\\d+\\.\\s+.*")) }
+                            .joinToString("\n")
+                            .trim()
+
+                        val finalReplyBase = if (narrativeBody.length < 10 || streamError) {
+                            val prefix = if (narrativeBody.isNotBlank()) "$narrativeBody\n\n" else ""
+                            "${prefix}Reply cut short. Tap to regenerate.".trim()
+                        } else {
+                            narrativeBody
+                        }
+                        val finalReply = listOfNotNull(
+                            finalReplyBase,
+                            turnResult.conversationEndNotice?.takeIf { it.isNotBlank() }?.let { "*$it*" },
+                            turnResult.npcInitiatedApproach?.takeIf { it.isNotBlank() }?.let { "*$it*" }
+                        ).joinToString("\n\n")
+
+                        val finalStats = when {
+                            narrativeBody.length < 10 || streamError -> "Tap to regenerate"
+                            !turnResult.speakerName.isNullOrBlank() -> "Speaker:${turnResult.speakerName}"
+                            else -> turnResult.rollCardStats.ifBlank { "TurnEngine" }
+                        }
+                        activeConversationNpcName = turnResult.activeConversationNpcName
+                        presentSceneNpcs = storyRepository.getPresentNpcsAtCurrentLocation(campaignIdNow)
+                        refreshAuthorityLockoutBanner(campaignIdNow)
+
+                        if (turnResult.interactionMode == ChatInteractionMode.CONVERSATION && !turnResult.speakerName.isNullOrBlank()) {
+                            // Player-initiated conversation: keep main D&D narration chat clean, open separate expandable Conversation Card!
+                            val npcName = turnResult.speakerName
+                            val briefNarration = "*You begin speaking with $npcName.*"
+                            messages[replyIdx] = messages[replyIdx].copy(text = briefNarration, stats = "TurnEngine", debugPrompt = turnResult.debugPrompt)
+                            messageDao.save(MessageEntity(userMessageId, chatId, fromUser = true, text = promptText, stats = rollCardStats, imagePath = attachedPath, createdAt = now))
+                            messageDao.save(MessageEntity(assistantMessageId, chatId, fromUser = false, text = briefNarration, stats = "TurnEngine", createdAt = now + 1))
+
+                            conversationBubbles.clear()
+                            if (!NpcConversationEngine.isPureApproachAction(promptText)) {
+                                conversationBubbles.add(com.dmgallery.campfire.dnd.ui.ConversationBubble(true, "You", promptText))
+                            }
+                            conversationBubbles.add(com.dmgallery.campfire.dnd.ui.ConversationBubble(false, npcName, finalReplyBase, debugPrompt = turnResult.debugPrompt))
+                            conversationCardExpanded = true
+                        } else {
+                            messages[replyIdx] = messages[replyIdx].copy(text = finalReply, stats = finalStats, debugPrompt = turnResult.debugPrompt)
+                            messageDao.save(MessageEntity(userMessageId, chatId, fromUser = true, text = promptText, stats = rollCardStats, imagePath = attachedPath, createdAt = now))
+                            messageDao.save(MessageEntity(assistantMessageId, chatId, fromUser = false, text = finalReply, stats = finalStats, createdAt = now + 1))
+
+                            // If an NPC initiated conversation (app-side rule or [[TALK:npc_id]]), open the separate Conversation Card with their opening line!
+                            if (!turnResult.npcInitiatedOpeningLine.isNullOrBlank() && !turnResult.activeConversationNpcName.isNullOrBlank()) {
+                                conversationBubbles.clear()
+                                conversationBubbles.add(
+                                    com.dmgallery.campfire.dnd.ui.ConversationBubble(
+                                        fromUser = false,
+                                        speakerName = turnResult.activeConversationNpcName,
+                                        text = turnResult.npcInitiatedOpeningLine,
+                                        debugPrompt = turnResult.npcInitiatedDebugPrompt
+                                    )
+                                )
+                                conversationCardExpanded = true
+                            }
+
+                            // Step 3(e): Lightweight post-turn Scribe for narrative location_events only (strictly validated; never changes clue status or moves NPCs)
+                            if (!streamError && finalReplyBase.length >= 20 && turnResult.interactionMode == ChatInteractionMode.NARRATION) {
+                                scope.launch {
+                                    runCatching {
+                                        val stNow = storyRepository.storyDao.getState(campaignIdNow)
+                                        val curLocNow = stNow?.currentLocationId?.let { cidLoc ->
+                                            storyRepository.storyDao.getLocations(campaignIdNow).firstOrNull { it.id == cidLoc }
+                                        }
+                                        if (curLocNow != null) {
+                                            val scribeSys = "Extract ONLY lasting physical/narrative changes to the current location as JSON: {\"location_events\":[{\"location_id\":\"${curLocNow.id}\",\"text\":\"...\"}]}. If nothing lasting changed, output {\"location_events\":[]}. Never mention clues or move NPCs."
+                                            val scribeUser = "Location: ${curLocNow.name} (${curLocNow.id})\nAction: $promptText\nNarration: $finalReplyBase"
+                                            val rawScribe = runShortSummaryLlm(scribeSys, scribeUser)
+                                            if (rawScribe.isNotBlank()) {
+                                                storyRepository.applyScribeLocationEvents(
+                                                    campaignId = campaignIdNow,
+                                                    rawScribeJson = rawScribe,
+                                                    turnNumber = messages.size
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        storyRepository.getCharacterSheet(campaignIdNow)?.let { sheet = it }
+                        if (turnResult.combatTriggered) {
+                            val allNotes = kbEntryDao.getAllForKb(campaignKbId(campaignIdNow))
+                            val enemyName = turnResult.encounterEnemyRole ?: activeSkin.defaultMinionName()
+                            val sceneInfo = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1)
+                            val wasActive = combatState.active
+                            if (!wasActive) takeCombatSnapshot()
+                            combatState = CombatEngine.startOrUpdateCombat(
+                                currentState = combatState,
+                                encounterPairs = listOf(enemyName to 1),
+                                npcStatsMap = sceneInfo.third,
+                                namedNpcList = allNotes.map { it.title },
+                                sceneLocation = sceneInfo.first,
+                                sceneDescription = sceneInfo.second,
+                                playerLevel = sheet?.level ?: 1
+                            )
+                            if (!wasActive && combatState.active && sheet != null) {
+                                val opened = CombatTurns.openCombat(combatState, turnState, sheet!!)
+                                combatState = opened.combat
+                                turnState = opened.turn
+                                sheet = opened.sheet
+                            }
+                        }
+                        storyRepository.syncMirror(campaignIdNow)
+                        NestedArcGenerator.prefetchUpcomingCrawlBetweenTurns(
+                            scope = scope,
+                            repo = storyRepository,
+                            campaignId = campaignIdNow,
+                            skin = activeSkin
+                        ) { sysP, usrP ->
+                            var out = ""
+                            val e = ensureEngine()
+                            e.createConversation(
+                                ConversationConfig(
+                                    systemInstruction = Contents.of(sysP),
+                                    thinkingConfig = ThinkingConfig(enableThinking = false),
+                                    samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = 0.7),
+                                    maxOutputToken = DndConfig.BUILD_CRAWL.maxTokens
+                                )
+                            ).use { c ->
+                                c.sendMessageAsync(usrP).collect { chunk -> out += chunk.toString() }
+                            }
+                            out
+                        }
+                    } finally {
+                        busy = false
+                    }
+                    return@launch
+                }
             }
 
             // Attack intent trigger
@@ -2923,7 +3042,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     npcStatsMap = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).third,
                     namedNpcList = noteTitles,
                     sceneLocation = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).first,
-                    sceneDescription = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).second
+                    sceneDescription = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).second,
+                    playerLevel = sheet?.level ?: 1
                 )
                 if (!wasActive && combatState.active && sheet != null) {
                     val opened = CombatTurns.openCombat(combatState, turnState, sheet!!)
@@ -2937,71 +3057,53 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             }
 
             var finalPrompt = promptText
+            var kbSystemContext = ""
+
+            if (campaignIdNow == null) {
+                kbSystemContext = injectContextForChat(promptText, attachedPath.isNotBlank())
+            }
 
             synchronized(kiwixSources) { kiwixSources.clear() }
             if (campaignIdNow != null) {
-                val currentState = storyDao.getState(campaignIdNow)
-                val currentFlags = runCatching { JSONObject(currentState?.flags.orEmpty()) }.getOrNull()
-                val pendingTurn = currentFlags?.optJSONObject("pendingTurn")
-                val isPendingRecovery = pendingTurn != null &&
-                        pendingTurn.optBoolean("mechanicsCommitted", false) &&
-                        !pendingTurn.optBoolean("narrationCompleted", false)
+                finalPrompt = buildCampaignTurnPrompt(
+                    campaignIdNow = campaignIdNow,
+                    promptText = promptText,
+                    userMessageId = userMessageId,
+                    assistantMessageId = assistantMessageId
+                )
+            }
 
-                val timeRes = if (!promptText.startsWith("[ROLL]") && !isPendingRecovery) {
-                    val isOocTurn = DmReplyParser.isOoc(promptText)
-                    val isSearch = promptText.contains("search", ignoreCase = true) || promptText.contains("examine", ignoreCase = true) || promptText.contains("investigate", ignoreCase = true)
-                    val isTravel = promptText.contains("travel", ignoreCase = true) || promptText.contains("head to", ignoreCase = true) || promptText.contains("go to", ignoreCase = true)
-                    val advanceReason = when {
-                        isOocTurn -> "ooc"
-                        isSearch -> "search"
-                        isTravel -> "travel"
-                        else -> "exploration"
+            // Inject context-safe attachment context without confusing vision turns with PDF tool instructions
+            if (currentAttachment != null) {
+                val isPhotoOnly = currentAttachment.isImage &&
+                        currentAttachment.structuredOverview.isBlank() &&
+                        currentAttachment.extractedText.isBlank()
+                val attDocBlock = if (isPhotoOnly) {
+                    buildString {
+                        append("\n\n[ATTACHED PHOTO CONTEXT]\n")
+                        append("The user attached a photo (${currentAttachment.originalName}). ")
+                        append("Examine the visual details in the image alongside the user's message and respond directly to their progress or question.\n")
+                        append("[END ATTACHED PHOTO CONTEXT]\n\n")
                     }
-                    storyRepository.advanceTime(campaignIdNow, advanceReason)
-                } else null
-
-                if (!isPendingRecovery && currentState != null) {
-                    val pendingTurnJson = JSONObject().apply {
-                        put("turnId", "${userMessageId}_${assistantMessageId}")
-                        put("userMessageId", userMessageId)
-                        put("assistantMessageId", assistantMessageId)
-                        put("mechanicsCommitted", true)
-                        put("narrationCompleted", false)
-                    }
-                    // advanceTime() has already persisted a newer StoryState (day, minute, clock).
-                    // Re-read it so this flag write can never restore the pre-advance copy.
-                    val latestState = storyDao.getState(campaignIdNow) ?: currentState
-                    val latestFlags = runCatching { JSONObject(latestState.flags) }.getOrNull() ?: JSONObject()
-                    latestFlags.put("pendingTurn", pendingTurnJson)
-                    storyDao.saveState(latestState.copy(flags = latestFlags.toString()))
-                }
-
-                val waveNoteOnTurn = if (timeRes?.clockStageAdvanced == true) {
-                    val waveEnemy = timeRes.waveEnemies ?: CampaignAliasResolver.defaultMinionName()
-                    // The clock already advanced once inside advanceTime() -> tickWorldClock().
-                    // Only open the wave encounter here so a turn can never tick it twice.
-                    triggerWaveEncounter(kbEntryDao.getAllForKb(campaignKbId(campaignIdNow)), waveEnemy)
-                    "[ESCAPE CLOCK STAGE ADVANCED — Wave triggered ($waveEnemy). Narrate incoming wave breach and include [ENCOUNTER: $waveEnemy]!]"
-                } else null
-                val (refText, refLabels) = campaignContextFor(campaignIdNow, promptText)
-                val statusLine = characterDao.getForCampaign(campaignIdNow)
-                    ?.let { "[Player status right now: " + CharacterSheet.fromJson(JSONObject(it.json)).statusLine() + "]" }
-                    .orEmpty()
-                val liveStoryBlock = storyRepository.buildStoryBlock(campaignIdNow)
-                val extra = listOfNotNull(
-                    liveStoryBlock.ifBlank { null },
-                    waveNoteOnTurn,
-                    refText.ifBlank { null },
-                    statusLine.ifBlank { null }
-                ).joinToString("\n\n")
-                if (extra.isNotBlank()) {
-                    finalPrompt = promptText + "\n\n" + extra
-                    if (refText.isNotBlank()) {
-                        synchronized(kiwixSources) {
-                            kiwixSources.add("Campaign notes loaded: " + refLabels.joinToString("; "))
+                } else {
+                    buildString {
+                        append("\n\n[ATTACHED FILE CONTEXT]\n")
+                        append("File Name: ${currentAttachment.originalName}\n")
+                        append("File Path: ${currentAttachment.path}\n")
+                        append("Type & Size: ${currentAttachment.summary} (${currentAttachment.sizeBytes / 1024} KB)\n")
+                        if (currentAttachment.structuredOverview.isNotBlank()) {
+                            append("Overview:\n${currentAttachment.structuredOverview}\n")
+                        } else if (currentAttachment.extractedText.isNotBlank()) {
+                            val textPreview = currentAttachment.extractedText.lines().take(20).joinToString("\n").take(800)
+                            append("Extracted Text Preview:\n$textPreview\n")
                         }
+                        if (!currentAttachment.isImage) {
+                            append("To read more of this document without filling the context window, call readDocument(filePath = \"${currentAttachment.path}\", pageNumber = X) or searchDocumentText(filePath = \"${currentAttachment.path}\", query = \"...\").\n")
+                        }
+                        append("[END ATTACHED FILE CONTEXT]\n\n")
                     }
                 }
+                finalPrompt = "$attDocBlock$finalPrompt"
             }
 
             var retryCount = 0
@@ -3012,6 +3114,15 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             var isNewChat = false
 
             val isDndTurn = (campaignIdNow != null || currentProfileId == DM_PROFILE_ID)
+            val gatedTools = if (campaignIdNow == null) {
+                ToolGate.selectTools(
+                    userMessage = promptText,
+                    profile = activeProfile,
+                    hasAttachment = attachedPath.isNotBlank() || docToolsChatId == chatId
+                )
+            } else emptySet()
+            var combinedExtraContext = kbSystemContext
+            var activeSessionNotesForTurn = currentSessionNotes
 
             // One engine at a time: turns, retries and follow-up option calls are serialized.
             engineMutex.withLock {
@@ -3019,12 +3130,40 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 needsRetry = false
                 var reply = ""
                 var thought = ""
+                var turnException: Throwable? = null
 
                 try {
+                    var historyCountBeforeTurn = 0
                     val e = ensureEngine()
-                    if (conversation == null) {
+                    if (retryCount == 0 || conversation == null) {
+                        conversation?.close()
                         val savedMessages = messageDao.observeForChat(chatId).first()
-                        conversation = newConversation(e, savedMessages)
+                            .filter { it.id != userMessageId && it.id != assistantMessageId && it.text.isNotBlank() }
+                        historyCountBeforeTurn = savedMessages.size
+
+                        if (campaignIdNow == null && retryCount == 0) {
+                            val chatBefore = chatDao.getById(chatId)
+                            activeSessionNotesForTurn = (chatBefore?.sessionNotes?.ifBlank { currentSessionNotes } ?: currentSessionNotes).trim()
+                            val retrieval = runDynamicRetrieval(
+                                e = e,
+                                userMessage = promptText,
+                                sessionNotes = activeSessionNotesForTurn,
+                                activeProfile = activeProfile
+                            )
+                            if (retrieval.sources.isNotEmpty()) {
+                                synchronized(kiwixSources) { kiwixSources.addAll(retrieval.sources) }
+                            }
+                            combinedExtraContext = listOf(kbSystemContext, retrieval.contextBlock)
+                                .filter { it.isNotBlank() }
+                                .joinToString("\n\n")
+                        }
+
+                        conversation = newConversation(
+                            e = e,
+                            history = savedMessages,
+                            extraSystemContext = combinedExtraContext,
+                            gatedTools = gatedTools
+                        )
                     }
                     val conv = conversation ?: throw java.io.IOException("Conversation unavailable")
 
@@ -3062,7 +3201,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             updatedAt = System.currentTimeMillis(),
                             campaignId = existing?.campaignId ?: currentCampaignId,
                             summary = existing?.summary ?: "",
-                            summarizedUpTo = existing?.summarizedUpTo ?: 0L
+                            summarizedUpTo = existing?.summarizedUpTo ?: 0L,
+                            sessionNotes = existing?.sessionNotes ?: currentSessionNotes
                         )
                     )
 
@@ -3083,7 +3223,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
                     try {
                         kotlinx.coroutines.withTimeout(DndConfig.DM_TIMEOUT_MS) {
-                            val msgFlow = if (attachedPath.isNotBlank() && File(attachedPath).exists()) {
+                            val isImg = attachedPath.isNotBlank() && File(attachedPath).exists() && (currentAttachment?.isImage != false && com.dmgallery.campfire.files.FileProcessor.isImageFile(File(attachedPath).name, ""))
+                            val msgFlow = if (isImg) {
                                 conv.sendMessageAsync(Contents.of(Content.ImageFile(attachedPath), Content.Text(finalPrompt)))
                             } else {
                                 conv.sendMessageAsync(finalPrompt)
@@ -3111,10 +3252,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
                                 messages[replyIdx] = messages[replyIdx].copy(text = displayReply, thinking = thought)
 
-                                if (isDndTurn && displayReply.length >= 40) {
+                                if (displayReply.length >= 40) {
                                     val isRep = RepetitionGuard.hasRepetition(displayReply)
-                                    val isNear = RepetitionGuard.isNearIdentical(displayReply, previousDmReply)
-                                    val isOverlap = if (displayReply.length >= 150) RepetitionGuard.hasLongTextOverlap(displayReply, previousDmTexts, 220) else false
+                                    val isNear = if (isDndTurn) RepetitionGuard.isNearIdentical(displayReply, previousDmReply) else false
+                                    val isOverlap = if (isDndTurn && displayReply.length >= 150) RepetitionGuard.hasLongTextOverlap(displayReply, previousDmTexts, 220) else false
 
                                     if (isRep || isNear || isOverlap) {
                                         val first300 = displayReply.take(300)
@@ -3127,9 +3268,13 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                         val matchedMsg = if (matchedIndex in previousDmMessages.indices) previousDmMessages[matchedIndex] else null
                                         val matchedSnippet = matchedMsg?.text?.take(200).orEmpty()
 
-                                        DndLogger.logEvent("Guardrail tripped [attempt length=${displayReply.length} rep=$isRep near=$isNear overlap=$isOverlap]:\nFirst 300: \"$first300\"\nMatched msg index: $matchedIndex\nMatched snippet: \"$matchedSnippet\"")
+                                        if (isDndTurn) {
+                                            DndLogger.logEvent("Guardrail tripped [attempt length=${displayReply.length} rep=$isRep near=$isNear overlap=$isOverlap]:\nFirst 300: \"$first300\"\nMatched msg index: $matchedIndex\nMatched snippet: \"$matchedSnippet\"")
+                                        } else {
+                                            android.util.Log.w("ChatViewModel", "Guardrail tripped [attempt length=${displayReply.length} rep=$isRep]:\nFirst 300: \"$first300\"")
+                                        }
 
-                                        reply = RepetitionGuard.trimToLastSentence(displayReply)
+                                        reply = RepetitionGuard.trimRunaway(displayReply)
                                         messages[replyIdx] = messages[replyIdx].copy(text = reply, thinking = thought)
                                         needsRetry = true
                                         throw kotlinx.coroutines.CancellationException("Repetition guard tripped")
@@ -3142,17 +3287,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             DndLogger.logEvent("Timeout tripped (${DndConfig.DM_TIMEOUT_MS} ms)")
                             reply = RepetitionGuard.trimToLastSentence(reply)
                             messages[replyIdx] = messages[replyIdx].copy(text = reply, thinking = thought)
-                        } else if (e.message?.contains("Failed to parse tool calls", ignoreCase = true) == true) {
-                            withContext(Dispatchers.Main) {
-                                messages.add(ChatMessage(false, "System: Invalid tool call format. Please try again using standard text.", stats = "Guardrail Catcher"))
-                                messages.add(ChatMessage(false, ""))
-                            }
-                            val retryIdx = messages.lastIndex
-                            var retryReply = ""
-                            conv.sendMessageAsync("System: Invalid tool call format. Please try again using standard text.").collect { chunk ->
-                                retryReply += chunk.toString()
-                                messages[retryIdx] = messages[retryIdx].copy(text = retryReply)
-                            }
+                        } else if (!isDndTurn && e !is CancellationException) {
+                            // Capture tool-parse / tool-execution exceptions for silent clean-history recovery
+                            android.util.Log.w("ChatViewModel", "General chat turn exception captured for guard: ${e.message}")
+                            turnException = e
                         } else if (e !is CancellationException) {
                             throw e
                         }
@@ -3164,6 +3302,47 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         .replace("<|observation>", "")
                         .replace("<|>", "")
                         .trim()
+
+                    // Phase 1A: Structural-first guard (exception, malformed call, EMPTY/ERROR tool, blank),
+                    // then short apology/deflection check. Silent single retry with failed turn dropped & no tools.
+                    if (!needsRetry && !isDndTurn) {
+                        val outcomesSnapshot = synchronized(turnToolOutcomes) { turnToolOutcomes.toList() }
+                        val verdict = ChatReplyGuard.evaluate(
+                            rawReply = reply,
+                            cleanReply = cleanReply,
+                            thrownException = turnException,
+                            toolOutcomes = outcomesSnapshot,
+                            toolsWereAttached = gatedTools.isNotEmpty()
+                        )
+                        if (verdict.shouldRetry) {
+                            android.util.Log.w("ChatViewModel", "ChatReplyGuard triggered retry (structural=${verdict.structural}): ${verdict.reason}")
+                            val okOutcomes = outcomesSnapshot.filter { it.status == ToolCallStatus.OK }
+                            val (followReply, firstMs) = generatePostToolFallback(
+                                e = e,
+                                chatId = chatId,
+                                userMessageId = userMessageId,
+                                assistantMessageId = assistantMessageId,
+                                activeProfile = activeProfile,
+                                attachedPath = attachedPath,
+                                isImageAttachment = currentAttachment?.isImage != false && com.dmgallery.campfire.files.FileProcessor.isImageFile(File(attachedPath).name, ""),
+                                finalPrompt = finalPrompt,
+                                replyIdx = replyIdx,
+                                thought = thought,
+                                t0 = t0,
+                                currentFirst = first,
+                                extraSystemContext = combinedExtraContext,
+                                sessionNotes = activeSessionNotesForTurn,
+                                okOutcomes = okOutcomes
+                            )
+                            if (firstMs >= 0) first = firstMs
+                            if (followReply.isNotBlank()) {
+                                cleanReply = followReply
+                                synchronized(kiwixSources) {
+                                    kiwixSources.add("Recovered (tool failed: ${verdict.failedToolName ?: "tool"})")
+                                }
+                            }
+                        }
+                    }
 
                     val encounterTags = CombatEngine.parseEncounterTag(cleanReply)
                     if (encounterTags.isNotEmpty()) {
@@ -3178,7 +3357,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             npcStatsMap = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).third,
                             namedNpcList = namedNpcList,
                             sceneLocation = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).first,
-                            sceneDescription = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).second
+                            sceneDescription = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).second,
+                            playerLevel = sheet?.level ?: 1
                         )
                         if (!wasActive && combatState.active && sheet != null) {
                             val opened = CombatTurns.openCombat(combatState, turnState, sheet!!)
@@ -3195,11 +3375,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
                     val total = System.currentTimeMillis() - t0
                     val sourcesNote = synchronized(kiwixSources) {
-                        if (kiwixSources.isEmpty()) {
-                            if (activeProfile?.kiwixEnabled == true) "No library search this turn" else ""
-                        } else {
-                            kiwixSources.joinToString("\n")
-                        }
+                        if (kiwixSources.isEmpty()) "" else kiwixSources.distinct().joinToString("\n")
                     }
 
                     var stats = "first text $first ms, total $total ms" +
@@ -3212,15 +3388,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         }
                     }
 
-                    val previousParsedDM = DmReplyParser.parse(previousDmReply)
-                    if (isDndTurn && DmOptionMatcher.isRepeated(parsedDM.options, previousParsedDM.options) && retryCount == 0) {
-                        DndLogger.logEvent("Option repetition detected. Triggering retry.")
-                        val optList = previousParsedDM.options.joinToString("; ") { it.text }
-                        finalPrompt += "\n\nYour 3 options MUST be completely different from these previous options: $optList"
-                        needsRetry = true
-                    }
-
-                    if (cleanReply.length < 20 && parsedDM.options.isEmpty() && parsedDM.pendingRoll == null) {
+                    if (cleanReply.length < 20 && parsedDM.pendingRoll == null) {
                         cleanReply = if (cleanReply.isBlank()) "Reply cut short. Tap to regenerate." else "$cleanReply\n\nReply cut short. Tap to regenerate."
                     }
 
@@ -3233,120 +3401,64 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             stats += "\nTap to regenerate"
                             needsRetry = false
                         } else {
-                            DndLogger.logEvent("Automatic retry starting with T+0.1, K-10")
+                            if (isDndTurn) {
+                                DndLogger.logEvent("Automatic retry starting with T+0.1, K-10")
+                            } else {
+                                android.util.Log.d("ChatViewModel", "Automatic retry starting with T+0.15, K-10")
+                            }
                             conversation?.close()
-                            val retryConfig = DndConfig.DM_PLAY.copy(
-                                temperature = (DndConfig.DM_PLAY.temperature + 0.1f).coerceAtMost(2.0f),
-                                topK = (DndConfig.DM_PLAY.topK - 10).coerceAtLeast(1)
+                            val baseTemp = if (isDndTurn) DndConfig.DM_PLAY.temperature else (activeProfile?.temperature ?: 0.7f)
+                            val baseTopK = if (isDndTurn) DndConfig.DM_PLAY.topK else (activeProfile?.topK ?: 40)
+                            val baseTopP = if (isDndTurn) DndConfig.DM_PLAY.topP else (activeProfile?.topP ?: 0.95f)
+                            val baseMaxTokens = if (isDndTurn) DndConfig.DM_PLAY.maxTokens else (activeProfile?.maxTokens ?: 1024)
+                            val baseThinking = if (isDndTurn) DndConfig.DM_PLAY.thinking else (activeProfile?.thinkingEnabled ?: false)
+                            val retryConfig = GenSettings(
+                                temperature = (baseTemp + 0.15f).coerceAtMost(1.2f),
+                                topK = (baseTopK - 10).coerceAtLeast(10),
+                                topP = baseTopP,
+                                maxTokens = baseMaxTokens,
+                                thinking = baseThinking
                             )
                             val savedMsgs = messageDao.observeForChat(chatId).first()
                             val msgsForRetry = savedMsgs.filter { it.id != assistantMessageId }
-                            finalPrompt += "\n\nBegin with a new sentence. Do not reuse sentences from earlier turns."
+                            finalPrompt += "\n\nStart fresh with new wording."
                             conversation = newConversation(e, msgsForRetry, currentProfileId, retryConfig)
                         }
                     }
 
                     if (isDndTurn && !needsRetry && cleanReply.isNotBlank() && !cleanReply.contains("Reply cut short")) {
-                        val currentParsed = DmReplyParser.parse(cleanReply)
-                        val has3Options = currentParsed.options.size == 3
-                        val hasRoll = currentParsed.pendingRoll != null
-                        val hasEncounterOrCombatEnd = currentParsed.encounter != null || currentParsed.combatEnd
-                        val isOoc = DmReplyParser.isOoc(cleanReply)
-
-                        if (!has3Options && !hasRoll && !hasEncounterOrCombatEnd && !isOoc) {
-                            val allNotes = if (currentCampaignId != null) kbEntryDao.getAllForKb(campaignKbId(currentCampaignId!!)) else emptyList()
-                            val currentSceneNote = allNotes.firstOrNull { it.title.equals("Current Scene", ignoreCase = true) || it.topic.equals("Scene", ignoreCase = true) }?.content.orEmpty()
-
-                            var followUpText = ""
-                            val e = engine
-                            if (e != null) {
-                                try {
-                                    e.createConversation(
-                                        ConversationConfig(
-                                            systemInstruction = Contents.of(
-                                                "You are the Dungeon Master of a solo D&D campaign. Output ONLY 3 numbered options for the player's next move. Format each option as '1. [Skill, Difficulty] Option text' or '1. Option text' if no check is needed."
-                                            ),
-                                            thinkingConfig = ThinkingConfig(enableThinking = false),
-                                            samplerConfig = SamplerConfig(40, 0.95, 0.6),
-                                            maxOutputToken = 150
-                                        )
-                                    ).use { followUpConv ->
-                                        val followUpPrompt = "Current scene:\n${currentSceneNote.ifBlank { "Unknown location" }}\n\nLast reply:\n$cleanReply\n\nProvide ONLY 3 numbered options for the player's next move, using the same bracket format for skill checks when applicable (e.g. [Persuasion, Medium]). Output ONLY the 3 numbered options."
-                                        kotlinx.coroutines.withTimeout(15000L) {
-                                            followUpConv.sendMessageAsync(followUpPrompt).collect { chunk ->
-                                                followUpText += chunk.toString()
-                                            }
-                                        }
-                                    }
-                                } catch (t: Throwable) {
-                                    DndLogger.logEvent("Follow-up options call failed: ${t.message}")
-                                }
-                            }
-
-                            val parsedFollowUp = DmReplyParser.parse(followUpText)
-                            val optionsToAdd = if (parsedFollowUp.options.size == 3) {
-                                parsedFollowUp.options
-                            } else {
-                                listOf(
-                                    DmOption("Look around", null, null),
-                                    DmOption("Talk to someone here", null, null),
-                                    DmOption("Move on", null, null)
-                                )
-                            }
-
-                            val formattedOpts = optionsToAdd.mapIndexed { idx, opt ->
-                                val bracket = if (opt.skill != null) {
-                                    val diffName = opt.difficulty?.name?.lowercase()?.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() } ?: "Medium"
-                                    "[${opt.skill}, $diffName] "
-                                } else ""
-                                "${idx + 1}. $bracket${opt.text}"
-                            }.joinToString("\n")
-
-                            val baseNarration = currentParsed.narration.ifBlank { cleanReply }
-                            cleanReply = if (baseNarration.isBlank()) formattedOpts else "$baseNarration\n\n$formattedOpts"
-                        }
-
-                        if (campaignIdNow != null) {
-                            val checkParsed = DmReplyParser.parse(cleanReply)
-                            if (checkParsed.options.isNotEmpty() && checkParsed.pendingRoll == null) {
-                                val allNotes = kbEntryDao.getAllForKb(campaignKbId(campaignIdNow))
-                                val (curLoc, presNpcs, connLocs) = extractSceneContext(allNotes)
-                                val clueNote = allNotes.firstOrNull { it.title.equals("Clue Trail", ignoreCase = true) }
-                                val clues = if (clueNote != null) ClueTracker.parseClueTrail(clueNote.content) else emptyList()
-                                val hasUnrevealedHere = if (clues.isEmpty()) true else ClueTracker.hasUnrevealedClueAt(clues, curLoc, presNpcs)
-                                val curLocNote = allNotes.firstOrNull {
-                                    (it.topic.equals("Locations", ignoreCase = true) || it.topic.equals("Location", ignoreCase = true)) &&
-                                    curLoc.isNotBlank() &&
-                                    (it.title.equals(curLoc, ignoreCase = true) || it.title.contains(curLoc, ignoreCase = true) || curLoc.contains(it.title, ignoreCase = true))
-                                }
-                                val poisHere = ClueTracker.extractPointsOfInterest(curLocNote?.content.orEmpty())
-                                val lastRolledSkill = if (text.startsWith("[ROLL]")) {
-                                    text.removePrefix("[ROLL]").trim().substringBefore(",").substringBefore(":").trim()
-                                } else null
-
-                                val filteredOpts = ClueTracker.filterOptionsForLocation(
-                                    options = checkParsed.options,
-                                    hasUnrevealedClueHere = hasUnrevealedHere,
-                                    connectedLocations = connLocs,
-                                    presentNpcs = presNpcs,
-                                    lastRolledSkill = lastRolledSkill,
-                                    pointsOfInterestHere = poisHere
-                                )
-                                if (filteredOpts != checkParsed.options) {
-                                    val formattedOpts = filteredOpts.mapIndexed { idx, opt ->
-                                        val bracket = if (opt.skill != null) {
-                                            val diffName = opt.difficulty?.name?.lowercase()?.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() } ?: "Medium"
-                                            "[${opt.skill}, $diffName] "
-                                        } else ""
-                                        "${idx + 1}. $bracket${opt.text}"
-                                    }.joinToString("\n")
-                                    val baseNarration = checkParsed.narration.ifBlank { cleanReply }
-                                    cleanReply = if (baseNarration.isBlank()) formattedOpts else "$baseNarration\n\n$formattedOpts"
-                                }
+                        // Enforce max 2 paragraphs on DM narration for crisp pacing and length
+                        val postParsed = DmReplyParser.parse(cleanReply)
+                        if (postParsed.narration.isNotBlank()) {
+                            val trimmedNarr = trimNarrationToTwoParagraphs(postParsed.narration, 135)
+                            if (trimmedNarr != postParsed.narration) {
+                                cleanReply = trimmedNarr
                             }
                         }
                     }
 
+                    if (!isDndTurn) {
+                        cleanReply = KbUtils.stripLeadingGreeting(cleanReply, historyCountBeforeTurn > 0)
+                        // Keep clarifying-question CLARIFY: marker sheet working even when ChatClarificationTools is gated off
+                        val extractedClarify = ChatClarificationTools.extractClarifyMarkers(cleanReply)
+                        if (extractedClarify.hadMarkers && extractedClarify.cleanedText.isNotBlank()) {
+                            cleanReply = extractedClarify.cleanedText
+                        }
+                        if (extractedClarify.questions.isNotEmpty()) {
+                            cleanReply = extractedClarify.cleanedText.ifBlank {
+                                "Quick follow-up so I can narrow this down:"
+                            }
+                            withContext(Dispatchers.Main) {
+                                pendingClarifyRequest = ChatClarifyRequest(
+                                    questionSet = com.dmgallery.campfire.estimator.QuestionSet(
+                                        questions = extractedClarify.questions,
+                                        intro = "Quick follow-up details."
+                                    ),
+                                    onAnswered = {}
+                                )
+                            }
+                        }
+                    }
                     finalCleanReply = cleanReply
                     finalThought = thought
                     finalStats = stats
@@ -3359,6 +3471,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     needsRetry = false
                 }
             } while (needsRetry && retryCount <= 1)
+            conversation?.close()
+            conversation = null
             }
 
             try {
@@ -3393,41 +3507,50 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     val captureAssistantId = assistantMessageId
                     val captureReplyIdx = replyIdx
                     val captureCampaignId = campaignIdNow
+                    val captureAttachedPath = attachedPath
+                    val captureIsNewChat = isNewChat
+
+                    // Release busy flag so the UI is responsive while title + scribe run sequentially on engineMutex
+                    busy = false
+
+                    // Phase 3: Enqueue idle-only user-message-only Session Facts scribe (never blocks next send)
+                    if (captureCampaignId == null && activeProfile?.sessionNotesEnabled != false) {
+                        enqueueSessionFactsScribe(captureChatId, userMessageId, capturePromptText)
+                    }
 
                     scope.launch(Dispatchers.IO) {
                         try {
-                            if (parsedDM.pendingRoll == null && captureCleanReply.isNotBlank() && !captureCleanReply.contains("Reply cut short")) {
-                                val scribeChanges = runScribe(captureChatId, capturePromptText, captureCleanReply)
-                                if (scribeChanges.isNotEmpty()) {
-                                    val newStats = captureStats + "\n" + scribeChanges.take(6).joinToString("\n") { "Scribe: $it" }
-                                    withContext(Dispatchers.Main) {
-                                        if (captureReplyIdx < messages.size) {
-                                            messages[captureReplyIdx] = messages[captureReplyIdx].copy(stats = newStats)
-                                        }
-                                    }
-                                    messageDao.save(
-                                        MessageEntity(
-                                            id = captureAssistantId,
-                                            chatId = captureChatId,
-                                            fromUser = false,
-                                            text = captureCleanReply,
-                                            stats = newStats,
-                                            createdAt = now + 1,
-                                            thinking = captureThought
-                                        )
-                                    )
+                            var resolvedChatTitle = chatDao.getById(captureChatId)?.title.orEmpty()
+                            if (captureIsNewChat) {
+                                val firstUserText = messageDao.observeForChat(captureChatId).first()
+                                    .firstOrNull { it.fromUser }?.text?.ifBlank { null } ?: text
+                                val generatedTitle = generateTitle(firstUserText, captureCleanReply)
+                                if (generatedTitle.isNotBlank()) {
+                                    resolvedChatTitle = generatedTitle
+                                    chatDao.getById(captureChatId)?.let { chatDao.save(it.copy(title = generatedTitle)) }
                                 }
                             }
 
-                            if (captureCampaignId == null && activeProfile?.toolsEnabled == true && captureCleanReply.isNotBlank() && !captureCleanReply.contains("Reply cut short")) {
-                                if (activeKbTools?.savedThisTurn == true) {
-                                    android.util.Log.d("BackupScribe", "Skip backup scribe: kbSave already called this turn.")
+                            if (captureCampaignId == null && activeProfile?.toolsEnabled != false && captureCleanReply.isNotBlank() && !captureCleanReply.contains("Reply cut short")) {
+                                if (KbUtils.shouldRunNoteCurator(capturePromptText, captureAttachedPath.isNotBlank())) {
+                                    runBackupScribe(
+                                        userText = capturePromptText,
+                                        chatId = captureChatId,
+                                        assistantMessageId = captureAssistantId,
+                                        cleanReply = captureCleanReply,
+                                        currentStats = captureStats,
+                                        thought = captureThought,
+                                        replyIdx = captureReplyIdx,
+                                        attachedImagePath = captureAttachedPath,
+                                        chatTitle = resolvedChatTitle
+                                    )
                                 } else {
-                                    runBackupScribe(capturePromptText, captureChatId, captureAssistantId, captureCleanReply, captureStats, captureThought, captureReplyIdx)
+                                    android.util.Log.d("BackupScribe", "Skip backup scribe: short message or pure question.")
                                 }
                             }
 
                             if (captureCampaignId != null) {
+                                runCampaignScribe(captureCampaignId, capturePromptText, captureCleanReply)
                                 val questTriggerOutcome = storyRepository.evaluateQuestTriggers(captureCampaignId)
                                 if (questTriggerOutcome.rewardChatLines.isNotEmpty()) {
                                     withContext(Dispatchers.Main) {
@@ -3455,29 +3578,22 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     }
                 }
 
-                // The player's turn is over once the reply is saved and scribe runs in the
-                // background, so the player is not blocked by maintenance work. The engine
-                // mutex still serializes engine access.
                 busy = false
-                // Already inside engineMutex here; taking it again would deadlock and skip
-                // context rebuild + title generation.
-                rebuildContext(chatId)
-                if (isNewChat) {
-                    // Titles are summarised from the first user entry, not the whole message.
-                    val firstUserText = messageDao.observeForChat(chatId).first()
-                        .firstOrNull { it.fromUser }?.text?.ifBlank { null } ?: text
-                    val title = generateTitle(firstUserText, finalCleanReply)
-                    if (title.isNotBlank()) {
-                        chatDao.getById(chatId)?.let { chatDao.save(it.copy(title = title)) }
-                    }
-                }
 
-                val voiceId = getVoiceForProfile(currentProfileId)
-                val autoSpeak = getAutoSpeakForProfile(currentProfileId)
+                val voiceId = activeChatVoiceOverride ?: getVoiceForProfile(currentProfileId)
+                val autoSpeak = activeChatAutoSpeakOverride ?: getAutoSpeakForProfile(currentProfileId)
                 if (autoSpeak && voiceId != "disabled" && finalCleanReply.isNotBlank()) {
                     withContext(Dispatchers.Main) {
                         speakMessage(finalCleanReply, voiceId)
                     }
+                }
+
+                // Check for deferred image generation request
+                val deferredImageReq = pendingImageGenPrompt
+                pendingImageGenPrompt = null
+                if (deferredImageReq != null) {
+                    val (imagePrompt, _) = deferredImageReq
+                    generateAndSaveImage(imagePrompt, chatId)
                 }
             } catch (t: Throwable) {
                 val errorText = finalCleanReply + "\n[ERROR: ${t::class.simpleName}: ${t.message}]"
@@ -3518,22 +3634,26 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
     private suspend fun generateTitle(userText: String, reply: String): String {
         val e = engine ?: return ""
         return try {
-            e.createConversation(
-                ConversationConfig(
-                    systemInstruction = Contents.of(
-                        "You write short chat titles. Reply with ONLY a concise title of 2 to 4 words. " +
-                                "No quotes and no ending punctuation."
-                    ),
-                    thinkingConfig = ThinkingConfig(enableThinking = false)
-                )
-            ).use { c ->
-                var out = ""
-                c.sendMessageAsync(
-                    "User: ${userText.take(300)}\nAssistant: ${reply.take(300)}\n\nTitle:"
-                ).collect { out += it.toString() }
-                val line = out.trim().trim('"', '\'', '.', '*', '#').lines().firstOrNull()?.trim() ?: ""
-                val words = line.split(Regex("\\s+")).filter { it.isNotBlank() }
-                if (words.isNotEmpty()) words.take(4).joinToString(" ") else ""
+            engineMutex.withLock {
+                conversation?.close()
+                conversation = null
+                e.createConversation(
+                    ConversationConfig(
+                        systemInstruction = Contents.of(
+                            "You write short chat titles. Reply with ONLY a concise title of 2 to 4 words. " +
+                                    "No quotes and no ending punctuation."
+                        ),
+                        thinkingConfig = ThinkingConfig(enableThinking = false)
+                    )
+                ).use { c ->
+                    var out = ""
+                    c.sendMessageAsync(
+                        "User: ${userText.take(300)}\nAssistant: ${reply.take(300)}\n\nTitle:"
+                    ).collect { out += it.toString() }
+                    val line = out.trim().trim('"', '\'', '.', '*', '#').lines().firstOrNull()?.trim() ?: ""
+                    val words = line.split(Regex("\\s+")).filter { it.isNotBlank() }
+                    if (words.isNotEmpty()) words.take(4).joinToString(" ") else ""
+                }
             }
         } catch (t: Throwable) {
             android.util.Log.w("ChatTitle", "Title generation failed: ${t.message}")
@@ -3559,7 +3679,13 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 // so tapping New Chat can never leave an empty chat in recents.
                 withContext(Dispatchers.Main.immediate) {
                     currentChatId = newId
+                    currentSessionNotes = ""
                     messages.clear()
+                    activeChatPromptOverride = null
+                    activeChatProfileOverride = null
+                    activeChatVoiceOverride = null
+                    activeChatVoiceSpeedOverride = null
+                    activeChatAutoSpeakOverride = null
                     status = ""
                 }
 
@@ -3600,14 +3726,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 val targetFile = resolveModelFile()
                 val modelPath = targetFile.absolutePath
 
-                val oldEngine = engine
-                oldEngine?.close()
-                engineCtx = profile.contextWindowSize
-                val newEng = createEngineWithVisionFallback(modelPath, profile.contextWindowSize)
-                engine = newEng
-
+                val e = ensureEngine()
                 conversation?.close()
-                conversation = newConversation(newEng, savedMessages, profile.id)
+                conversation = newConversation(e, savedMessages, profile.id)
 
                 messages.clear()
                 messages.addAll(
@@ -3626,6 +3747,115 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 status = "Could not switch profile: ${t.message}"
             } finally {
                 busy = false
+            }
+        }
+    }
+
+    fun updateActiveChatSessionSettings(
+        customPrompt: String?,
+        temperature: Float,
+        topK: Int,
+        topP: Float,
+        maxTokens: Int,
+        contextWindowSize: Int,
+        thinkingEnabled: Boolean,
+        mtpEnabled: Boolean,
+        toolsEnabled: Boolean,
+        webSearchEnabled: Boolean,
+        kiwixEnabled: Boolean,
+        kiwixCategories: String,
+        kbEnabled: Boolean,
+        voice: String? = null,
+        voiceSpeed: Float? = null,
+        autoSpeak: Boolean? = null,
+        contactsEnabled: Boolean? = null,
+        phoneToolsEnabled: Boolean? = null,
+        imageGenEnabled: Boolean? = null,
+        musicGenEnabled: Boolean? = null
+    ) {
+        scope.launch {
+            val baseProfile = activeChatProfileOverride
+                ?: profiles.firstOrNull { it.id == currentProfileId }
+                ?: profileDao.getById(currentProfileId)
+                ?: return@launch
+            try {
+                val updated = baseProfile.copy(
+                    systemPrompt = customPrompt ?: baseProfile.systemPrompt,
+                    temperature = temperature,
+                    topK = topK,
+                    topP = topP,
+                    maxTokens = maxTokens,
+                    contextWindowSize = contextWindowSize,
+                    thinkingEnabled = thinkingEnabled,
+                    mtpEnabled = mtpEnabled,
+                    toolsEnabled = true,
+                    webSearchEnabled = webSearchEnabled,
+                    kiwixEnabled = kiwixEnabled,
+                    smartSearchEnabled = kiwixEnabled,
+                    kiwixCategories = kiwixCategories,
+                    kbEnabled = true,
+                    contactsEnabled = contactsEnabled ?: baseProfile.contactsEnabled,
+                    phoneToolsEnabled = phoneToolsEnabled ?: baseProfile.phoneToolsEnabled,
+                    imageGenEnabled = imageGenEnabled ?: baseProfile.imageGenEnabled,
+                    musicGenEnabled = musicGenEnabled ?: baseProfile.musicGenEnabled
+                )
+                // DO NOT save to profileDao: session-only for this active chat!
+                activeChatProfileOverride = updated
+                activeChatPromptOverride = customPrompt
+                if (voice != null) activeChatVoiceOverride = voice
+                if (voiceSpeed != null) activeChatVoiceSpeedOverride = voiceSpeed
+                if (autoSpeak != null) activeChatAutoSpeakOverride = autoSpeak
+
+                val e = ensureEngine()
+                val savedMessages = messageDao.observeForChat(currentChatId).first()
+                conversation?.close()
+                conversation = newConversation(
+                    e = e,
+                    history = savedMessages,
+                    profileId = updated.id,
+                    promptOverride = customPrompt,
+                    profileOverride = updated
+                )
+                status = "Session settings applied"
+            } catch (t: Throwable) {
+                status = "Could not update session settings: ${t.message}"
+            }
+        }
+    }
+
+    /** Whether reasoning is currently on for the active persona/session (drives the top-bar brain icon). */
+    val thinkingOn: Boolean
+        get() = (activeChatProfileOverride ?: profiles.firstOrNull { it.id == currentProfileId })?.thinkingEnabled ?: true
+
+    /** Flips thinking for the active persona, persists it, and rebuilds the conversation with the new setting. */
+    fun toggleThinking() {
+        if (busy) return
+        scope.launch {
+            val base = activeChatProfileOverride
+                ?: profiles.firstOrNull { it.id == currentProfileId }
+                ?: profileDao.getById(currentProfileId)
+                ?: return@launch
+            val updated = base.copy(thinkingEnabled = !base.thinkingEnabled)
+            try {
+                if (activeChatProfileOverride != null) activeChatProfileOverride = updated
+                profileDao.getById(currentProfileId)?.let {
+                    profileDao.save(it.copy(thinkingEnabled = updated.thinkingEnabled))
+                }
+                val e = ensureEngine()
+                val savedMessages = messageDao.observeForChat(currentChatId).first()
+                engineMutex.withLock {
+                    conversation?.close()
+                    conversation = newConversation(
+                        e = e,
+                        history = savedMessages,
+                        profileId = updated.id,
+                        promptOverride = activeChatPromptOverride,
+                        profileOverride = updated
+                    )
+                }
+                status = if (updated.thinkingEnabled) "Thinking on" else "Thinking off"
+            } catch (t: Throwable) {
+                status = "Could not toggle thinking: ${t.message}"
             }
         }
     }
@@ -3667,15 +3897,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 val targetFile = resolveModelFile()
                 val modelPath = targetFile.absolutePath
 
-                val oldEngine = engine
-                oldEngine?.close()
-                engineCtx = contextWindowSize
-                val newEng = createEngineWithVisionFallback(modelPath, contextWindowSize)
-                engine = newEng
-
+                val e = ensureEngine()
                 val savedMessages = messageDao.observeForChat(currentChatId).first()
                 conversation?.close()
-                conversation = newConversation(newEng, savedMessages, updated.id)
+                conversation = newConversation(e, savedMessages, updated.id)
                 status = "Parameters updated"
             } catch (t: Throwable) {
                 status = "Could not update parameters: ${t.message}"
@@ -3713,8 +3938,12 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                 [SYSTEM_PROMPT]
                                 The complete system instructions for the profile
 
-                                Do not add any other sections. Make the system prompt
-                                detailed enough to guide behavior consistently.
+                                Do not add any other sections. Write the system prompt
+                                as a short, natural paragraph (under 120 words) that
+                                describes who the assistant is, how it talks, and what
+                                it helps with. Describe the behavior you want in
+                                positive terms instead of listing prohibitions, and aim
+                                for a warm, conversational voice.
                             """.trimIndent()
                         )
                     )
@@ -3764,6 +3993,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         profileToolsEnabledDraft = false
         profileWebSearchEnabledDraft = false
         profileKbEnabledDraft = false
+        profileContactsDraft = false
+        profilePhoneToolsDraft = true
+        profileImageGenDraft = false
+        profileMusicGenDraft = false
+        profileSessionNotesEnabledDraft = true
         profileTemperatureDraft = 0.7f
         profileTopKDraft = 40
         profileTopPDraft = 0.95f
@@ -3789,13 +4023,18 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         profileToolsEnabledDraft = profile.toolsEnabled
         profileWebSearchEnabledDraft = profile.webSearchEnabled
         profileKbEnabledDraft = profile.kbEnabled
+        profileContactsDraft = profile.contactsEnabled
+        profilePhoneToolsDraft = profile.phoneToolsEnabled
+        profileImageGenDraft = profile.imageGenEnabled
+        profileMusicGenDraft = profile.musicGenEnabled
+        profileSessionNotesEnabledDraft = profile.sessionNotesEnabled
         profileTemperatureDraft = profile.temperature
         profileTopKDraft = profile.topK
         profileTopPDraft = profile.topP
         profileMaxTokensDraft = profile.maxTokens
         profileContextWindowDraft = profile.contextWindowSize
         profileEditorOpen = true
-        profileKiwixEnabledDraft = profile.kiwixEnabled
+        profileKiwixEnabledDraft = profile.smartSearchEnabled || profile.kiwixEnabled
         profileKiwixCategoriesDraft = profile.kiwixCategories
     }
 
@@ -3816,6 +4055,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             profileToolsEnabledDraft = false
             profileWebSearchEnabledDraft = false
             profileKbEnabledDraft = false
+            profileContactsDraft = false
+            profilePhoneToolsDraft = true
+            profileImageGenDraft = false
+            profileMusicGenDraft = false
             profileTemperatureDraft = 0.7f
             profileTopKDraft = 40
             profileTopPDraft = 0.95f
@@ -3856,9 +4099,15 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     contextWindowSize = profileContextWindowDraft,
                     kiwixEnabled = profileKiwixEnabledDraft,
                     kiwixCategories = profileKiwixCategoriesDraft,
-                    toolsEnabled = profileToolsEnabledDraft,
+                    toolsEnabled = true,
                     webSearchEnabled = profileWebSearchEnabledDraft,
-                    kbEnabled = profileKbEnabledDraft
+                    kbEnabled = true,
+                    smartSearchEnabled = profileKiwixEnabledDraft,
+                    contactsEnabled = profileContactsDraft,
+                    phoneToolsEnabled = profilePhoneToolsDraft,
+                    imageGenEnabled = profileImageGenDraft,
+                    musicGenEnabled = profileMusicGenDraft,
+                    sessionNotesEnabled = profileSessionNotesEnabledDraft
                 )
 
                 profileDao.save(profile)
@@ -3878,15 +4127,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 val targetFile = File(modelsDir, activeLoadedModelName)
                 val modelPath = if (targetFile.exists()) targetFile.absolutePath else File(modelsDir, MODEL_FILE).absolutePath
 
-                val oldEngine = engine
-                oldEngine?.close()
-                engineCtx = profileContextWindowDraft
-                val newEng = createEngineWithVisionFallback(modelPath, profileContextWindowDraft)
-                engine = newEng
-
+                val e = ensureEngine()
                 val savedMessages = messageDao.observeForChat(currentChatId).first()
                 conversation?.close()
-                conversation = newConversation(newEng, savedMessages, profile.id)
+                conversation = newConversation(e, savedMessages, profile.id)
 
                 status = "Profile saved: ${profile.name}"
             } catch (t: Throwable) {
@@ -3922,20 +4166,34 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         }
     }
 
-    fun saveKbEntry(existingId: String?, topic: String, title: String, content: String, pinned: Boolean) {
+    fun saveKbEntry(
+        existingId: String?,
+        topic: String,
+        title: String,
+        content: String,
+        pinned: Boolean,
+        extraData: Map<String, String> = emptyMap()
+    ) {
         if (title.isBlank() || content.isBlank()) return
         val kbId = activeKbId
         scope.launch {
             try {
+                val cleanTopic = topic.trim().ifBlank { "General" }
+                val mergedExtra = extraData + ("titleSource" to "user")
                 val saved = KbNotes.saveFromText(
                     dao = kbEntryDao,
                     kbId = kbId,
                     id = existingId,
-                    kind = topic.trim().ifBlank { "General" },
+                    kind = cleanTopic,
                     title = title.trim(),
                     content = content.trim(),
-                    pinned = pinned
+                    pinned = pinned,
+                    topic = cleanTopic,
+                    extraData = mergedExtra
                 )
+                if (kbId == GENERAL_KB_ID && cleanTopic.equals("User Projects", ignoreCase = true)) {
+                    syncProjectNoteToPersonalProjects(saved.title, saved.content)
+                }
                 // Manual KB edits of table-owned fields sync to the tables at save time.
                 val cid = currentCampaignId
                 if (cid != null && kbId == campaignKbId(cid)) {
@@ -3943,6 +4201,32 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 }
             } catch (t: Throwable) {
                 status = "Could not save note: ${t.message}"
+            }
+        }
+    }
+
+    fun renameKbEntry(id: String, newTitle: String, newTopic: String) {
+        if (newTitle.isBlank()) return
+        val kbId = activeKbId
+        scope.launch {
+            try {
+                val existing = kbEntryDao.getById(id, kbId) ?: return@launch
+                val oldTitle = existing.title
+                val cleanTopic = newTopic.trim().ifBlank { existing.topic }
+                val updated = KbNotes.renameEntry(
+                    dao = kbEntryDao,
+                    relationDao = relationDao,
+                    kbId = kbId,
+                    entry = existing,
+                    newTitle = newTitle.trim(),
+                    newTopic = cleanTopic,
+                    titleSource = "user"
+                )
+                if (kbId == GENERAL_KB_ID && cleanTopic.equals("User Projects", ignoreCase = true)) {
+                    renamePersonalProject(oldTitle, updated.title)
+                }
+            } catch (t: Throwable) {
+                status = "Could not rename note: ${t.message}"
             }
         }
     }
@@ -3958,70 +4242,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         }
     }
 
-    fun selectCampaign(id: String?) {
-        selectedCampaignId = id
-        campaignChats = emptyList()
-        campaignChatsJob?.cancel()
-        if (id != null) {
-            scope.launch {
-                val c = campaignDao.getById(id)
-                if (c != null) {
-                    CampaignAliasResolver.loadFromBuildState(c.id, c.buildState)
-                }
-            }
-            campaignChatsJob = scope.launch {
-                chatDao.observeForCampaign(id).collect { campaignChats = it }
-            }
-        }
-    }
 
-    fun saveCampaign(existingId: String?, name: String, premise: String) {
-        if (name.isBlank()) return
-        scope.launch {
-            try {
-                val now = System.currentTimeMillis()
-                val existing = existingId?.let { campaignDao.getById(it) }
-                campaignDao.save(
-                    CampaignEntity(
-                        id = existing?.id ?: java.util.UUID.randomUUID().toString(),
-                        name = name.trim(),
-                        premise = premise.trim(),
-                        createdAt = existing?.createdAt ?: now,
-                        updatedAt = now
-                    )
-                )
-            } catch (t: Throwable) {
-                status = "Could not save campaign: ${t.message}"
-            }
-        }
-    }
-
-    fun deleteCampaign(id: String) {
-        scope.launch {
-            try {
-                messageDao.deleteForCampaign(id)
-                chatDao.deleteForCampaign(id)
-                kbEntryDao.deleteAllForKb(campaignKbId(id))
-                relationDao.deleteAllForKb(campaignKbId(id))
-                storyRepository.clearStoryData(id)
-                if (currentCampaignId == id) {
-                    currentCampaignId = null
-                    currentProfileId = "general"
-                    currentChatId = java.util.UUID.randomUUID().toString()
-                    messages.clear()
-                    engine?.let { eng ->
-                        conversation?.close()
-                        conversation = newConversation(eng)
-                    }
-                }
-                characterDao.deleteForCampaign(id)
-                campaignDao.delete(id)
-                if (selectedCampaignId == id) selectedCampaignId = null
-            } catch (t: Throwable) {
-                status = "Could not delete campaign: ${t.message}"
-            }
-        }
-    }
     fun resolveModelFile(): File {
         val context = getApplication<Application>()
         val modelsDir = context.getExternalFilesDir(null) ?: context.filesDir
@@ -4069,19 +4290,15 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
     }
 
     fun setActiveModelName(name: String) {
-        activeLoadedModelName = name
-        getApplication<Application>()
-            .getSharedPreferences("prefs", android.content.Context.MODE_PRIVATE)
-            .edit()
-            .putString("active_loaded_model_name", name)
-            .apply()
-
         scope.launch(Dispatchers.IO) {
             try {
+                val context = getApplication<Application>()
+                val targetFile = LlmEngineManager.resolveModelFileByName(context, name)
+                    ?: throw java.io.FileNotFoundException("Model file '$name' not found.")
                 withContext(Dispatchers.Main) {
                     status = "Loading model $name..."
                 }
-                reloadEngine()
+                reloadEngine(explicitFile = targetFile)
                 withContext(Dispatchers.Main) {
                     status = "Loaded model $name"
                 }
@@ -4093,10 +4310,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         }
     }
 
-    suspend fun ensureEngine(ctxSize: Int = engineCtx): Engine {
-        val currentEng = engine
-        if (currentEng != null) return currentEng
-        return reloadEngine(ctxSize)
+    suspend fun ensureEngine(ctxSize: Int = LlmEngineManager.DEFAULT_CONTEXT_WINDOW): Engine {
+        val e = LlmEngineManager.ensureEngine(getApplication<Application>(), ctxSize)
+        engine = e
+        ready = true
+        return e
     }
 
     fun unloadEngineForDream() {
@@ -4106,11 +4324,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             android.util.Log.w("ChatViewModel", "Error closing conversation: ${e.message}")
         }
         conversation = null
-        try {
-            engine?.close()
-        } catch (e: Throwable) {
-            android.util.Log.w("ChatViewModel", "Error closing engine: ${e.message}")
-        }
+        LlmEngineManager.unloadEngine()
         engine = null
         ready = false
         status = "Model unloaded for Local Dream (will reload on next chat)"
@@ -4123,11 +4337,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             android.util.Log.w("ChatViewModel", "Error closing conversation: ${e.message}")
         }
         conversation = null
-        try {
-            engine?.close()
-        } catch (e: Throwable) {
-            android.util.Log.w("ChatViewModel", "Error closing engine: ${e.message}")
-        }
+        LlmEngineManager.unloadEngine()
         engine = null
         ready = false
         status = "Model unloaded"
@@ -4136,41 +4346,6 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
     fun closeAndExitApp(context: Context) {
         unloadEngine()
         (context as? android.app.Activity)?.finish()
-    }
-
-    suspend fun askChessCoach(
-        systemPrompt: String,
-        userPrompt: String,
-        onChunk: (String) -> Unit
-    ): String = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        val e = ensureEngine()
-        var tempConv: com.google.ai.edge.litertlm.Conversation? = null
-        try {
-            tempConv = e.createConversation(
-                com.google.ai.edge.litertlm.ConversationConfig(
-                    systemInstruction = com.google.ai.edge.litertlm.Contents.of(systemPrompt),
-                    thinkingConfig = com.google.ai.edge.litertlm.ThinkingConfig(enableThinking = false),
-                    samplerConfig = com.google.ai.edge.litertlm.SamplerConfig(
-                        topK = 40,
-                        topP = 0.9,
-                        temperature = 0.6
-                    ),
-                    maxOutputToken = 350
-                )
-            )
-
-            var output = ""
-            tempConv.sendMessageAsync(userPrompt).collect { chunk ->
-                val str = chunk.toString()
-                output += str
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    onChunk(str)
-                }
-            }
-            output
-        } finally {
-            try { tempConv?.close() } catch (_: Exception) {}
-        }
     }
 
     suspend fun composeMusicFromPrompt(
@@ -4292,9 +4467,22 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         throw IllegalStateException("Failed to initialize LiteRT-LM model with GPU or CPU (both text-only and vision modes failed). Ensure the model file is valid and compatible.")
     }
 
-    suspend fun reloadEngine(ctxSize: Int = engineCtx): Engine {
+    suspend fun reloadEngine(
+        ctxSize: Int = LlmEngineManager.DEFAULT_CONTEXT_WINDOW,
+        explicitFile: File? = null
+    ): Engine {
         val context = getApplication<Application>()
-        val targetFile = resolveModelFile()
+        if (explicitFile == null && LlmEngineManager.isAutoLoadSuppressed(context)) {
+            ready = false
+            val crashed = LlmEngineManager.getLastCrashedModelName(context)
+            status = if (crashed != null) {
+                "Model '$crashed' crashed on load and was unloaded. Select another model in Model Manager."
+            } else {
+                "Previous model crashed on load and was unloaded. Select another model in Model Manager."
+            }
+            throw IllegalStateException(status)
+        }
+        val targetFile = explicitFile ?: resolveModelFile()
 
         if (!targetFile.exists() || targetFile.length() == 0L) {
             status = "Model file '${targetFile.name}' not found or empty. Please download or import one in Model Manager."
@@ -4303,58 +4491,26 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
         conversation?.close()
         conversation = null
-        engine?.close()
-        engine = null
 
-        engineCtx = ctxSize
         try {
-            val newEng = createEngineWithVisionFallback(targetFile.absolutePath, ctxSize)
+            val newEng = LlmEngineManager.loadModel(context, targetFile, ctxSize)
             engine = newEng
+            activeLoadedModelName = targetFile.name
+            crashedModelName = null
             status = "Ready"
             ready = true
             return newEng
         } catch (t: Throwable) {
             ready = false
+            engine = null
             android.util.Log.e("ChatViewModel", "Engine initialization failed for model ${targetFile.name}", t)
             status = "Could not initialize model '${targetFile.name}': ${t.message ?: "Format error or incompatible model"}"
             throw t
         }
     }
 
-    fun startCampaignSession(campaignId: String, profileId: String) {
-        if (busy || !ready) return
-        currentChatId = java.util.UUID.randomUUID().toString()
-        currentCampaignId = campaignId
-        currentProfileId = profileId
-        messages.clear()
-        busy = true
-        scope.launch {
-            try {
-                val profile = profileDao.getById(profileId) ?: return@launch
-                val e = reloadEngine(DndConfig.CONTEXT_WINDOW)
-                conversation = newConversation(e, emptyList(), profileId)
-                status = "Ready"
-            } catch (t: Throwable) {
-                status = "Could not start session: ${t.message}"
-            } finally {
-                busy = false
-            }
-        }
-    }
-    private val ctxStopWords = setOf(
-        "the", "and", "for", "you", "are", "was", "but", "not", "can", "its", "his", "her", "she", "him",
-        "they", "them", "that", "this", "with", "from", "have", "what", "your", "about", "into", "there",
-        "their", "would", "could", "should", "then", "when", "where", "which", "while", "will", "just",
-        "like", "some", "ask", "asks", "says", "say", "said", "walk", "look", "goes", "going", "does",
-        "did", "how", "who", "why", "out", "get", "got"
-    )
 
-    private fun noteWords(s: String): Set<String> =
-        s.lowercase().split(Regex("[^a-z]+"))
-            .filter { it.length >= 3 && it !in ctxStopWords }
-            .toSet()
-
-    private var scribeJob: Job? = null
+private var scribeJob: Job? = null
     var updatingNotes by mutableStateOf(false)
         private set
     var currentRollMode by mutableStateOf(RollMode.NORMAL)
@@ -4506,8 +4662,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 }
             } finally {
                 LocalDreamEngine.releaseNative()
+                QnnDreamEngine.stopNativeProcess()
                 try {
                     reloadEngine()
+                    rebuildContext(chatId)
                 } catch (e: Exception) {
                     android.util.Log.w("ChatViewModel", "Could not reload engine after image gen: ${e.message}")
                 }
@@ -4571,107 +4729,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         val body = lines.joinToString("\n")
 
         val result = "$header\n$body\n$footer"
-        return if (result.length > 1200) result.take(1200) + "…" else result
+        return if (result.length > 1200) result.take(1200) + "â€¦" else result
     }
 
-    private suspend fun campaignContextFor(
-        campaignId: String,
-        playerText: String
-    ): Pair<String, List<String>> {
-        val toolKbId = campaignKbId(campaignId)
-        val allEntries = kbEntryDao.getAllForKb(toolKbId)
-        val isStoryDmView = (currentProfileId == DM_PROFILE_ID || currentProfileId == HELPER_PROFILE_ID)
-        val entries = allEntries.filter { it.topic != "Player" && (isStoryDmView || !it.topic.startsWith("DM Only", ignoreCase = true)) }
-        if (allEntries.isEmpty()) return "" to emptyList()
 
-        val (currentLocation, presentNpcs, connectedLocations) = extractSceneContext(allEntries)
-        val locationMatch = currentLocation.ifBlank { null }
-
-        val mandatoryNotes = mutableListOf<KbEntryEntity>()
-        if (!locationMatch.isNullOrBlank()) {
-            entries.firstOrNull { it.title.contains(locationMatch, ignoreCase = true) || it.topic.contains(locationMatch, ignoreCase = true) }?.let {
-                mandatoryNotes.add(it)
-            }
-        }
-        for (npc in presentNpcs) {
-            entries.firstOrNull { it.title.contains(npc, ignoreCase = true) || it.topic.contains(npc, ignoreCase = true) }?.let {
-                if (it !in mandatoryNotes) mandatoryNotes.add(it)
-            }
-        }
-
-        val recentText = messages.dropLast(2).takeLast(2).joinToString(" ") { it.text }
-        val playerLower = playerText.lowercase()
-        val recentLower = recentText.lowercase()
-        val playerWords = noteWords(playerText)
-        val recentWords = noteWords(recentText) - playerWords
-
-        val scored = entries.map { e ->
-            val title = e.title.lowercase()
-            val topic = e.topic.lowercase()
-            val body = e.content.lowercase()
-            var score = 0
-            if (title.length > 2 && (playerLower.contains(title) || recentLower.contains(title))) score += 10
-            for (w in playerWords) {
-                if (title.contains(w)) score += 4
-                if (topic.contains(w)) score += 2
-                if (body.contains(w)) score += 1
-            }
-            for (w in recentWords) {
-                if (title.contains(w)) score += 2
-                if (body.contains(w)) score += 1
-            }
-            e to score
-        }.filter { it.second >= 2 }
-            .sortedByDescending { it.second }
-            .map { it.first }
-
-        val top = (mandatoryNotes + scored).distinctBy { it.id }.take(3)
-
-        val clueTrailNote = allEntries.firstOrNull { it.title.equals("Clue Trail", ignoreCase = true) }
-        val clues = if (clueTrailNote != null) ClueTracker.parseClueTrail(clueTrailNote.content) else emptyList()
-        val currentLocNote = allEntries.firstOrNull {
-            (it.topic.equals("Locations", ignoreCase = true) || it.topic.equals("Location", ignoreCase = true)) &&
-            currentLocation.isNotBlank() &&
-            (it.title.equals(currentLocation, ignoreCase = true) || it.title.contains(currentLocation, ignoreCase = true) || currentLocation.contains(it.title, ignoreCase = true))
-        }
-        val pointsOfInterestHere = ClueTracker.extractPointsOfInterest(currentLocNote?.content.orEmpty())
-        val clueStatusLine = ClueTracker.buildDmClueStatusLine(
-            clues = clues,
-            currentLocation = currentLocation,
-            presentNpcs = presentNpcs,
-            connectedLocations = connectedLocations,
-            pointsOfInterest = pointsOfInterestHere
-        )
-
-        val escapeStateNote = allEntries.firstOrNull { it.title.equals("Escape State", ignoreCase = true) }
-        val escapeClockLine = if (escapeStateNote != null) {
-            val ef = NoteFormat.parseContent(escapeStateNote.content)
-            val stage = ef["Current stage"].orEmpty()
-            val turn = ef["Turn counter"].orEmpty()
-            val chain = ef["Location chain"].orEmpty()
-            "[Escape Status — Turn $turn | Stage: $stage | Chain: $chain]"
-        } else ""
-
-        if (top.isEmpty() && clueStatusLine.isBlank() && escapeClockLine.isBlank()) return "" to emptyList()
-
-        val header = "[Campaign reference notes for this turn, not spoken by the user. " +
-                "Use these names and facts exactly. Notes marked DM Only are secrets: use them to steer the story " +
-                "with hints and behavior, and never state them outright unless you are assisting the DM.]\n"
-        val body = top.joinToString("\n\n") { "## ${it.title} [${it.topic}]\n${it.content.take(900)}" }
-        val labels = top.map {
-            if (it.topic.startsWith("DM Only", ignoreCase = true)) "a DM-only note" else it.title
-        }
-
-        val relBlock = buildRelationshipsBlock(campaignId)
-        val bodyList = mutableListOf<String>()
-        if (body.isNotBlank()) bodyList.add(body)
-        if (relBlock.isNotBlank()) bodyList.add(relBlock)
-        if (escapeClockLine.isNotBlank()) bodyList.add(escapeClockLine)
-        if (clueStatusLine.isNotBlank()) bodyList.add(clueStatusLine)
-
-        val fullBody = bodyList.joinToString("\n\n")
-        return (header + fullBody) to labels
-    }
     fun deleteProfile(profileId: String) {
         if (profileId == "general") {
             status = "Cannot delete default profile."
@@ -4745,25 +4806,6 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     repairStuckCampaign(chat.campaignId, chatId)
                 }
                 val savedMessages = messageDao.observeForChat(chatId).first()
-
-                // Switch the active chat on the main thread before the conversation is
-                // rebuilt (newConversation reads currentChatId/currentCampaignId), so the
-                // chat screen never has its message list rewritten from a worker thread.
-                withContext(Dispatchers.Main.immediate) {
-                    currentChatId = chat.id
-                    currentProfileId = chat.profileId ?: "general"
-                    currentCampaignId = chat.campaignId
-                    conversation?.close()
-                    conversation = null
-                    messages.clear()
-                }
-
-                val e: Engine = if (chat.campaignId != null) {
-                    reloadEngine(DndConfig.CONTEXT_WINDOW)
-                } else {
-                    ensureEngine()
-                }
-                val reopened = newConversation(e, savedMessages)
                 val openedMessages = savedMessages.map { saved ->
                     ChatMessage(
                         fromUser = saved.fromUser,
@@ -4774,9 +4816,16 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     )
                 }
 
+                // Populate the chat screen immediately from the database so the UI opens
+                // right away without blocking on engine initialization or mutex contention.
                 withContext(Dispatchers.Main.immediate) {
+                    currentChatId = chat.id
+                    currentSessionNotes = chat.sessionNotes
+                    currentProfileId = chat.profileId ?: "general"
+                    currentCampaignId = chat.campaignId
                     conversation?.close()
-                    conversation = reopened
+                    conversation = null
+                    messages.clear()
                     messages.addAll(openedMessages)
                 }
             } catch (t: Throwable) {
@@ -4816,6 +4865,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     }
 
                     currentChatId = newId
+                    currentSessionNotes = ""
                     conversation?.close()
                     conversation = newConversation(e)
                     messages.clear()
@@ -4874,6 +4924,14 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             } catch (_: Exception) {}
         }
 
+        // Sync Cost Estimator projects and Chess Profile into Council Knowledge Base
+        scope.launch(Dispatchers.IO) {
+            try {
+                com.dmgallery.campfire.estimator.ProjectKbSync.syncAllProjects(getApplication(), database)
+                ChessProfileSync.syncToKb(database)
+            } catch (_: Exception) {}
+        }
+
         // Observe saved chats
         scope.launch {
             chatDao.observeGeneral().collect { savedChats ->
@@ -4921,20 +4979,40 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             webSearchEnabled = true,
                             kiwixEnabled = true,
                             kiwixCategories = "General",
-                            kbEnabled = false
+                            kbEnabled = false,
+                            smartSearchEnabled = true,
+                            contactsEnabled = true,
+                            phoneToolsEnabled = true,
+                            imageGenEnabled = true,
+                            musicGenEnabled = false,
+                            sessionNotesEnabled = true
                         )
                     )
-                } else if (!generalProfile.toolsEnabled && !generalProfile.webSearchEnabled && !generalProfile.kiwixEnabled) {
-                    // Upgraded from legacy schema where defaults were 0; activate tools for general chat profile
-                    profileDao.save(generalProfile.copy(
-                        toolsEnabled = true,
-                        webSearchEnabled = true,
-                        kiwixEnabled = true,
-                        kiwixCategories = if (generalProfile.kiwixCategories.isBlank()) "General" else generalProfile.kiwixCategories
-                    ))
+                } else {
+                    var updatedGeneral = generalProfile
+                    if (!generalProfile.toolsEnabled && !generalProfile.webSearchEnabled && !generalProfile.kiwixEnabled) {
+                        updatedGeneral = updatedGeneral.copy(
+                            toolsEnabled = true,
+                            webSearchEnabled = true,
+                            kiwixEnabled = true,
+                            kiwixCategories = if (generalProfile.kiwixCategories.isBlank()) "General" else generalProfile.kiwixCategories
+                        )
+                    }
+                    if (updatedGeneral.temperature > 0.85f) {
+                        updatedGeneral = updatedGeneral.copy(temperature = 0.7f)
+                    }
+                    val isBuiltInPrompt = updatedGeneral.systemPrompt.startsWith("You are Campfire") ||
+                            updatedGeneral.systemPrompt.startsWith("You are the Council")
+                    if (isBuiltInPrompt && updatedGeneral.systemPrompt != SYSTEM_PROMPT) {
+                        updatedGeneral = updatedGeneral.copy(systemPrompt = SYSTEM_PROMPT)
+                    }
+                    if (updatedGeneral != generalProfile) {
+                        profileDao.save(updatedGeneral)
+                    }
                 }
                 val nowMs = System.currentTimeMillis()
-                if (profileDao.getById(DM_PROFILE_ID) == null) {
+                val existingDm = profileDao.getById(DM_PROFILE_ID)
+                if (existingDm == null) {
                     profileDao.save(
                         ProfileEntity(
                             id = DM_PROFILE_ID,
@@ -4943,7 +5021,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             createdAt = nowMs,
                             thinkingEnabled = false,
                             mtpEnabled = true,
-                            temperature = 0.9f,
+                            temperature = 1.0f,
                             topK = 40,
                             topP = 0.95f,
                             maxTokens = 1536,
@@ -4952,8 +5030,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             kiwixCategories = ""
                         )
                     )
+                } else if (existingDm.temperature < 0.95f) {
+                    profileDao.save(existingDm.copy(temperature = 1.0f))
                 }
-                if (profileDao.getById(HELPER_PROFILE_ID) == null) {
+                val existingHelper = profileDao.getById(HELPER_PROFILE_ID)
+                if (existingHelper == null) {
                     profileDao.save(
                         ProfileEntity(
                             id = HELPER_PROFILE_ID,
@@ -4962,7 +5043,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             createdAt = nowMs,
                             thinkingEnabled = false,
                             mtpEnabled = true,
-                            temperature = 0.8f,
+                            temperature = 1.0f,
                             topK = 40,
                             topP = 0.95f,
                             maxTokens = 1536,
@@ -4971,15 +5052,19 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             kiwixCategories = ""
                         )
                     )
+                } else if (existingHelper.temperature < 0.95f) {
+                    profileDao.save(existingHelper.copy(temperature = 1.0f))
                 }
             } catch (t: Throwable) {
                 status = "Profile database error: ${t.message}"
+                initialLoadDone = true
                 return@launch
             }
             try {
                 chatDao.deleteEmptyChats()
             } catch (t: Throwable) {
                 status = "Database error: ${t.message}"
+                initialLoadDone = true
                 return@launch
             }
 
@@ -5006,41 +5091,58 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     currentProfileId = savedProfileId?.ifBlank { null } ?: "general"
                 }
 
-                val targetFile = resolveModelFile()
-                activeLoadedModelName = targetFile.name
-
-                val activeProf = profiles.firstOrNull { it.id == currentProfileId } ?: profileDao.getById(currentProfileId)
-                val ctxSize = activeProf?.contextWindowSize ?: 8192
-                engineCtx = ctxSize
-
-                if (targetFile.exists() && targetFile.length() > 0) {
-                    val e = withContext(Dispatchers.IO) {
-                        createEngineWithVisionFallback(targetFile.absolutePath, ctxSize)
+                val app = getApplication<Application>()
+                if (LlmEngineManager.isAutoLoadSuppressed(app)) {
+                    val crashed = LlmEngineManager.getLastCrashedModelName(app)
+                    crashedModelName = crashed
+                    activeLoadedModelName = ""
+                    ready = false
+                    status = if (crashed != null) {
+                        "Model '$crashed' crashed on load and was unloaded. Select another model."
+                    } else {
+                        "Previous model crashed on load and was unloaded. Select another model."
                     }
-                    engine = e
-
-                    val savedMessages = messageDao.observeForChat(currentChatId).first()
-                    messages.clear()
-                    messages.addAll(
-                        savedMessages.map { saved ->
-                            ChatMessage(
-                                fromUser = saved.fromUser,
-                                text = saved.text,
-                                stats = saved.stats,
-                                thinking = saved.thinking,
-                                imagePath = saved.imagePath
-                            )
-                        }
-                    )
-
-                    conversation = newConversation(e, savedMessages, currentProfileId)
-                    status = "Ready"
-                    ready = true
                 } else {
-                    status = "Model file not found. Please download one in Model Manager."
+                    val targetFile = resolveModelFile()
+                    activeLoadedModelName = targetFile.name
+
+                    val activeProf = profiles.firstOrNull { it.id == currentProfileId } ?: profileDao.getById(currentProfileId)
+                    val ctxSize = activeProf?.contextWindowSize ?: 8192
+                    engineCtx = ctxSize
+
+                    if (targetFile.exists() && targetFile.length() > 0) {
+                        LlmEngineManager.beginModelLoadGuard(app, targetFile.name)
+                        try {
+                            val e = ensureEngine()
+
+                            val savedMessages = messageDao.observeForChat(currentChatId).first()
+                            messages.clear()
+                            messages.addAll(
+                                savedMessages.map { saved ->
+                                    ChatMessage(
+                                        fromUser = saved.fromUser,
+                                        text = saved.text,
+                                        stats = saved.stats,
+                                        thinking = saved.thinking,
+                                        imagePath = saved.imagePath
+                                    )
+                                }
+                            )
+
+                            conversation = newConversation(e, savedMessages, currentProfileId)
+                            status = "Ready"
+                            ready = true
+                        } finally {
+                            LlmEngineManager.endModelLoadGuard(app)
+                        }
+                    } else {
+                        status = "Model file not found. Please download one in Model Manager."
+                    }
                 }
             } catch (t: Throwable) {
                 status = "ERROR: ${t::class.simpleName}: ${t.message}"
+            } finally {
+                initialLoadDone = true
             }
         }
     }
@@ -5049,7 +5151,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         voiceEngine.release()
         scope.cancel()
         conversation?.close()
-        engine?.close()
+        // Shared engine managed by LlmEngineManager remains hot for side button assistant
     }
 }
 
@@ -5058,8 +5160,41 @@ class MainActivity : ComponentActivity() {
     private val chessVm: ChessViewModel by viewModels()
     private val estimatorVm: com.dmgallery.campfire.estimator.EstimatorViewModel by viewModels()
     private val receiptVm: com.dmgallery.campfire.estimator.receipts.ReceiptViewModel by viewModels()
+    private val codingVm: com.dmgallery.campfire.coding.CodingViewModel by viewModels()
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNudgeIntent(intent)
+    }
+
+    private fun handleNudgeIntent(intent: android.content.Intent?) {
+        val (sourceKey, typeKey) = com.dmgallery.campfire.nudge.NudgeNavigator.handleIntent(intent)
+        if (!sourceKey.isNullOrBlank()) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    val db = DatabaseProvider.get(applicationContext)
+                    val cur = db.nudgeStateDao().get(sourceKey)
+                    if (cur != null) {
+                        db.nudgeStateDao().upsert(cur.copy(ignoredCount = 0))
+                    }
+                    db.nudgeLogDao().insert(
+                        com.dmgallery.campfire.nudge.NudgeLogEntity(
+                            type = typeKey ?: "",
+                            key = sourceKey,
+                            at = System.currentTimeMillis(),
+                            outcome = "tapped",
+                            countsTowardCap = false
+                        )
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             val channel = android.app.NotificationChannel(
@@ -5072,15 +5207,216 @@ class MainActivity : ComponentActivity() {
             val notificationManager = getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
             notificationManager.createNotificationChannel(channel)
         }
+        handleNudgeIntent(intent)
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (!LlmEngineManager.isAutoLoadSuppressed(applicationContext)) {
+                try {
+                    LlmEngineManager.ensureEngine(applicationContext)
+                } catch (_: Throwable) {
+                }
+            }
+            try {
+                com.dmgallery.campfire.nudge.NudgeScheduler.reconcileAll(applicationContext)
+            } catch (_: Throwable) {
+            }
+        }
         setContent {
             CampfireTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    CampfireApp(vm, chessVm, estimatorVm, receiptVm)
+                    when {
+                        !vm.initialLoadDone && vm.startupModelFound -> SummoningCouncilScreen(
+                            councilName = vm.councilName,
+                            status = vm.status
+                        )
+                        !vm.initialLoadDone -> Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background)
+                        )
+                        vm.ready && vm.ownerName.isBlank() -> CouncilNameEntryScreen(
+                            onSubmit = { vm.updateOwnerName(it) }
+                        )
+                        else -> CampfireApp(
+                            vm = vm,
+                            chessVm = chessVm,
+                            estimatorVm = estimatorVm,
+                            receiptVm = receiptVm,
+                            codingVm = codingVm,
+                            initialScreen = if (vm.ready) AppScreen.HOME else AppScreen.MODEL_MANAGER
+                        )
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun CampfireSideDrawerSheet(
+    vm: ChatViewModel,
+    currentScreen: AppScreen,
+    onNavigateToScreen: (AppScreen) -> Unit,
+    onCloseDrawer: () -> Unit
+) {
+    ModalDrawerSheet(
+        drawerContainerColor = MaterialTheme.colorScheme.surface,
+        drawerShape = RoundedCornerShape(0.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxHeight()
+                .width(300.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Drawer Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    vm.councilName,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable {
+                            onNavigateToScreen(AppScreen.HOME)
+                            onCloseDrawer()
+                        }
+                )
+                IconButton(
+                    onClick = {
+                        if (vm.ready && !vm.busy) {
+                            vm.newChat()
+                            onNavigateToScreen(AppScreen.CHAT)
+                            onCloseDrawer()
+                        }
+                    }
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "New Chat")
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+
+            // Section 1: Recent Chats on top
+            if (vm.chats.isNotEmpty()) {
+                Text(
+                    "RECENT CHATS",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    vm.chats.take(8).forEach { chat ->
+                        val isSelected = (chat.id == vm.currentChatId && currentScreen == AppScreen.CHAT)
+                        NavigationDrawerItem(
+                            icon = {
+                                Icon(
+                                    Icons.Default.Chat,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    chat.title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            selected = isSelected,
+                            onClick = {
+                                vm.openChat(chat.id)
+                                onNavigateToScreen(AppScreen.CHAT)
+                                onCloseDrawer()
+                            },
+                            badge = {
+                                IconButton(
+                                    onClick = { vm.deleteChat(chat.id) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Delete chat",
+                                        tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            },
+                            shape = RoundedCornerShape(0.dp)
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+            }
+
+            // Options under recent chats without emojis
+            NavigationDrawerItem(
+                icon = {
+                    Icon(Icons.Default.Storage, contentDescription = null, modifier = Modifier.size(18.dp))
+                },
+                label = { Text("Model Manager") },
+                selected = currentScreen == AppScreen.MODEL_MANAGER,
+                onClick = {
+                    onNavigateToScreen(AppScreen.MODEL_MANAGER)
+                    onCloseDrawer()
+                },
+                shape = RoundedCornerShape(0.dp)
+            )
+
+            NavigationDrawerItem(
+                icon = {
+                    Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(18.dp))
+                },
+                label = { Text("Manage AI Personas") },
+                selected = currentScreen == AppScreen.CREATE_PROFILE,
+                onClick = {
+                    onNavigateToScreen(AppScreen.CREATE_PROFILE)
+                    onCloseDrawer()
+                },
+                shape = RoundedCornerShape(0.dp)
+            )
+
+            NavigationDrawerItem(
+                icon = {
+                    Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(18.dp))
+                },
+                label = { Text("Nudges & Brief") },
+                selected = currentScreen == AppScreen.NUDGES,
+                onClick = {
+                    onNavigateToScreen(AppScreen.NUDGES)
+                    onCloseDrawer()
+                },
+                shape = RoundedCornerShape(0.dp)
+            )
+
+            NavigationDrawerItem(
+                icon = {
+                    Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(18.dp))
+                },
+                label = { Text("Open-Source Credits") },
+                selected = currentScreen == AppScreen.CREDITS,
+                onClick = {
+                    onNavigateToScreen(AppScreen.CREDITS)
+                    onCloseDrawer()
+                },
+                shape = RoundedCornerShape(0.dp)
+            )
         }
     }
 }
@@ -5090,226 +5426,57 @@ fun CampfireApp(
     vm: ChatViewModel,
     chessVm: ChessViewModel,
     estimatorVm: com.dmgallery.campfire.estimator.EstimatorViewModel,
-    receiptVm: com.dmgallery.campfire.estimator.receipts.ReceiptViewModel
+    receiptVm: com.dmgallery.campfire.estimator.receipts.ReceiptViewModel,
+    codingVm: com.dmgallery.campfire.coding.CodingViewModel,
+    initialScreen: AppScreen = AppScreen.HOME
 ) {
-    var currentScreen by rememberSaveable { mutableStateOf(AppScreen.HOME) }
+    var currentScreen by rememberSaveable { mutableStateOf(initialScreen) }
+    var highlightProjectId by rememberSaveable { mutableStateOf<String?>(null) }
+    var kiwixReaderUrl by rememberSaveable { mutableStateOf("https://campfire.zim/main") }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val appContext = LocalContext.current
+
+    val pendingDest = com.dmgallery.campfire.nudge.NudgeNavigator.pending
+    LaunchedEffect(pendingDest) {
+        val dest = com.dmgallery.campfire.nudge.NudgeNavigator.consume() ?: return@LaunchedEffect
+        when (dest) {
+            is com.dmgallery.campfire.nudge.NudgeDestination.Chess -> currentScreen = AppScreen.CHESS
+            is com.dmgallery.campfire.nudge.NudgeDestination.DndCampaign -> {
+                val exists = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    DatabaseProvider.get(appContext).campaignDao().getById(dest.campaignId) != null
+                }
+                if (exists) {
+                    vm.selectCampaign(dest.campaignId)
+                    currentScreen = AppScreen.DND_CAMPAIGN
+                } else {
+                    currentScreen = AppScreen.HOME
+                }
+            }
+            is com.dmgallery.campfire.nudge.NudgeDestination.Project -> {
+                highlightProjectId = dest.projectId
+                currentScreen = AppScreen.PERSONAL_PROJECTS
+            }
+            is com.dmgallery.campfire.nudge.NudgeDestination.Todos -> currentScreen = AppScreen.TODO_LIST
+            is com.dmgallery.campfire.nudge.NudgeDestination.Brief -> currentScreen = AppScreen.HOME
+        }
+    }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
-        gesturesEnabled = !(currentScreen == AppScreen.CHAT && vm.currentCampaignId != null),
+        gesturesEnabled = currentScreen != AppScreen.KIWIX_READER && !(currentScreen == AppScreen.CHAT && vm.currentCampaignId != null),
         drawerContent = {
-            ModalDrawerSheet(
-                drawerContainerColor = MaterialTheme.colorScheme.surface,
-                drawerShape = RoundedCornerShape(0.dp)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .width(300.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    // Drawer Header
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            "Campfire AI",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
-                        )
-                        IconButton(
-                            onClick = {
-                                if (vm.ready && !vm.busy) {
-                                    vm.newChat()
-                                    currentScreen = AppScreen.CHAT
-                                    scope.launch { drawerState.close() }
-                                }
-                            }
-                        ) {
-                            Icon(Icons.Default.Add, contentDescription = "New Chat")
-                        }
+            CampfireSideDrawerSheet(
+                vm = vm,
+                currentScreen = currentScreen,
+                onNavigateToScreen = { screen ->
+                    if (screen == AppScreen.LOCAL_DREAM) {
+                        vm.unloadEngineForDream()
                     }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-
-                    // Section 1: Recent Chats
-                    if (vm.chats.isNotEmpty()) {
-                        Text(
-                            "RECENT CHATS",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            vm.chats.take(8).forEach { chat ->
-                                val isSelected = (chat.id == vm.currentChatId && currentScreen == AppScreen.CHAT)
-                                NavigationDrawerItem(
-                                    icon = {
-                                        Icon(
-                                            Icons.Default.Chat,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    },
-                                    label = {
-                                        Text(
-                                            chat.title,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                                        )
-                                    },
-                                    selected = isSelected,
-                                    onClick = {
-                                        vm.openChat(chat.id)
-                                        currentScreen = AppScreen.CHAT
-                                        scope.launch { drawerState.close() }
-                                    },
-                                    badge = {
-                                        IconButton(
-                                            onClick = { vm.deleteChat(chat.id) },
-                                            modifier = Modifier.size(28.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Delete,
-                                                contentDescription = "Delete chat",
-                                                tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(0.dp)
-                                )
-                            }
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-                    }
-
-                    // Section 2: Modes & Tools
-                    Text(
-                        "MODES & TOOLS",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("💬 Active Chat") },
-                        selected = currentScreen == AppScreen.CHAT,
-                        onClick = {
-                            currentScreen = AppScreen.CHAT
-                            scope.launch { drawerState.close() }
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("📚 Knowledge Bases") },
-                        selected = currentScreen == AppScreen.KB_HUB || currentScreen == AppScreen.KB_BROWSER || currentScreen == AppScreen.KIWIX_LIBRARY,
-                        onClick = {
-                            currentScreen = AppScreen.KB_HUB
-                            scope.launch { drawerState.close() }
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("🏗️ Estimator") },
-                        selected = currentScreen in setOf(
-                            AppScreen.ESTIMATOR_HOME, AppScreen.ESTIMATE_NEW, AppScreen.ESTIMATE_REVIEW,
-                            AppScreen.PROJECT_LIST, AppScreen.PROJECT_DETAIL, AppScreen.RECEIPT_CAPTURE,
-                            AppScreen.RECEIPT_REVIEW, AppScreen.RECEIPT_LIST
-                        ),
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            currentScreen = AppScreen.ESTIMATOR_HOME
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("🖼️ Image Generation") },
-                        selected = currentScreen == AppScreen.LOCAL_DREAM,
-                        onClick = {
-                            vm.unloadEngineForDream()
-                            currentScreen = AppScreen.LOCAL_DREAM
-                            scope.launch { drawerState.close() }
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("📷 View Generated Images") },
-                        selected = currentScreen == AppScreen.VIEW_IMAGES,
-                        onClick = {
-                            currentScreen = AppScreen.VIEW_IMAGES
-                            scope.launch { drawerState.close() }
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("🎵 16-Bit Music Studio") },
-                        selected = currentScreen == AppScreen.MUSIC_STUDIO,
-                        onClick = {
-                            currentScreen = AppScreen.MUSIC_STUDIO
-                            scope.launch { drawerState.close() }
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("🗡️ D&D Campaigns") },
-                        selected = currentScreen == AppScreen.DND_LIST || currentScreen == AppScreen.DND_CAMPAIGN,
-                        onClick = {
-                            currentScreen = AppScreen.DND_LIST
-                            scope.launch { drawerState.close() }
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("♟️ Campfire Chess Suite") },
-                        selected = currentScreen == AppScreen.CHESS,
-                        onClick = {
-                            currentScreen = AppScreen.CHESS
-                            scope.launch { drawerState.close() }
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("📦 Model Manager") },
-                        selected = currentScreen == AppScreen.MODEL_MANAGER,
-                        onClick = {
-                            currentScreen = AppScreen.MODEL_MANAGER
-                            scope.launch { drawerState.close() }
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-
-                    NavigationDrawerItem(
-                        label = { Text("ℹ️ Open-Source Credits") },
-                        selected = currentScreen == AppScreen.CREDITS,
-                        onClick = {
-                            currentScreen = AppScreen.CREDITS
-                            scope.launch { drawerState.close() }
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-                }
-            }
+                    currentScreen = screen
+                },
+                onCloseDrawer = { scope.launch { drawerState.close() } }
+            )
         }
     ) {
         when (currentScreen) {
@@ -5322,13 +5489,22 @@ fun CampfireApp(
                     currentScreen = screen
                 }
             )
-            AppScreen.CHAT -> ActiveChatScreen(
-                vm = vm,
-                onOpenDrawer = { scope.launch { drawerState.open() } },
-                onNavigateToModelManager = { currentScreen = AppScreen.MODEL_MANAGER },
-                onNavigateToCreateProfile = { currentScreen = AppScreen.CREATE_PROFILE },
-                onBackToCampaign = { currentScreen = AppScreen.DND_CAMPAIGN }
-            )
+            AppScreen.CHAT -> {
+                if (vm.currentCampaignId != null && vm.combatState.active && vm.sheet != null) {
+                    com.dmgallery.campfire.dnd.ui.CombatScreen(
+                        vm = vm,
+                        onReturnToChat = { }
+                    )
+                } else {
+                    ActiveChatScreen(
+                        vm = vm,
+                        onOpenDrawer = { scope.launch { drawerState.open() } },
+                        onNavigateToModelManager = { currentScreen = AppScreen.MODEL_MANAGER },
+                        onNavigateToCreateProfile = { currentScreen = AppScreen.CREATE_PROFILE },
+                        onBackToCampaign = { currentScreen = AppScreen.DND_CAMPAIGN }
+                    )
+                }
+            }
             AppScreen.KB_HUB -> KnowledgeBasesHubScreen(
                 vm = vm,
                 onNavigateHome = { currentScreen = AppScreen.HOME },
@@ -5355,10 +5531,14 @@ fun CampfireApp(
                 vm = vm,
                 onNavigateHome = { currentScreen = AppScreen.KB_HUB },
                 onNavigateToDownloader = { currentScreen = AppScreen.KIWIX_DOWNLOADER },
-                onNavigateToReader = { currentScreen = AppScreen.KIWIX_READER }
+                onNavigateToReader = { targetUrl ->
+                    kiwixReaderUrl = targetUrl ?: "https://campfire.zim/main"
+                    currentScreen = AppScreen.KIWIX_READER
+                }
             )
             AppScreen.KIWIX_READER -> KiwixReaderScreen(
                 vm = vm,
+                initialUrl = kiwixReaderUrl,
                 onNavigateHome = { currentScreen = AppScreen.KIWIX_LIBRARY }
             )
             AppScreen.KIWIX_DOWNLOADER -> KiwixDownloaderScreen(
@@ -5371,18 +5551,29 @@ fun CampfireApp(
                 onPrepareMemory = {
                     vm.unloadEngineForDream()
                     System.gc()
+                    Runtime.getRuntime().gc()
                 },
                 onReloadLlm = {
-                    try {
-                        scope.launch { vm.reloadEngine() }
-                    } catch (e: Exception) {
-                        android.util.Log.w("MainActivity", "Error reloading LLM engine after LocalDream: ${e.message}")
+                    scope.launch(Dispatchers.IO) {
+                        try {
+                            kotlinx.coroutines.delay(500)
+                            System.gc()
+                            Runtime.getRuntime().gc()
+                            android.util.Log.i("MainActivity", "Navigated away from LocalDream: Reloading LLM engine...")
+                            vm.reloadEngine()
+                            android.util.Log.i("MainActivity", "LLM engine reloaded and ready.")
+                        } catch (e: Exception) {
+                            android.util.Log.w("MainActivity", "Error reloading LLM engine after LocalDream: ${e.message}")
+                        }
                     }
                 }
             )
             AppScreen.VIEW_IMAGES -> ViewImagesScreen(
                 onNavigateHome = { currentScreen = AppScreen.HOME },
-                onNavigateToDream = { currentScreen = AppScreen.LOCAL_DREAM }
+                onNavigateToDream = {
+                    vm.unloadEngineForDream()
+                    currentScreen = AppScreen.LOCAL_DREAM
+                }
             )
             AppScreen.MUSIC_STUDIO -> com.dmgallery.campfire.music.MusicStudioScreen(
                 vm = vm,
@@ -5406,12 +5597,22 @@ fun CampfireApp(
                 onOpenBuild = { id ->
                     vm.openBuildProgress(id)
                     currentScreen = AppScreen.DND_BUILDING
+                },
+                onOpenSession0 = { id ->
+                    vm.openSession0Draft(id)
+                    currentScreen = AppScreen.DND_SESSION0
                 }
             )
             AppScreen.DND_BUILDER -> DndBuilderScreen(
                 vm = vm,
                 onBack = { currentScreen = AppScreen.DND_LIST },
-                onStarted = { currentScreen = AppScreen.DND_BUILDING }
+                onStarted = { currentScreen = AppScreen.DND_BUILDING },
+                onStartSession0 = { currentScreen = AppScreen.DND_SESSION0 }
+            )
+            AppScreen.DND_SESSION0 -> DndSession0Screen(
+                vm = vm,
+                onBack = { currentScreen = AppScreen.DND_LIST },
+                onBuildStarted = { currentScreen = AppScreen.DND_BUILDING }
             )
             AppScreen.DND_BUILDING -> DndBuildProgressScreen(
                 vm = vm,
@@ -5444,8 +5645,30 @@ fun CampfireApp(
                 chatVm = vm,
                 onNavigateHome = { currentScreen = AppScreen.HOME }
             )
+            AppScreen.NUDGES -> com.dmgallery.campfire.nudge.ui.NudgeSettingsScreen(
+                onNavigateHome = { currentScreen = AppScreen.HOME },
+                onOpenProjects = {
+                    highlightProjectId = null
+                    currentScreen = AppScreen.PERSONAL_PROJECTS
+                },
+                onOpenTodos = { currentScreen = AppScreen.TODO_LIST }
+            )
+            AppScreen.PERSONAL_PROJECTS -> com.dmgallery.campfire.nudge.ui.PersonalProjectsScreen(
+                highlightProjectId = highlightProjectId,
+                onBack = {
+                    highlightProjectId = null
+                    currentScreen = AppScreen.NUDGES
+                }
+            )
+            AppScreen.TODO_LIST -> com.dmgallery.campfire.nudge.ui.TodoScreen(
+                onBack = { currentScreen = AppScreen.NUDGES }
+            )
+            AppScreen.CODING_HOME -> com.dmgallery.campfire.coding.ui.CodingHomeScreen(
+                vm = codingVm,
+                onBack = { currentScreen = AppScreen.HOME }
+            )
 
-            // ── ESTIMATOR_HOME ──────────────────────────────────────────────────────────
+            // â”€â”€ ESTIMATOR_HOME â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             AppScreen.ESTIMATOR_HOME -> {
                 val projects by estimatorVm.projects.collectAsState()
                 EstimatorHomeScreen(
@@ -5459,7 +5682,7 @@ fun CampfireApp(
                 )
             }
 
-            // ── ESTIMATE_NEW ────────────────────────────────────────────────────────────
+            // â”€â”€ ESTIMATE_NEW â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             AppScreen.ESTIMATE_NEW -> {
                 var photos by remember { mutableStateOf<List<String>>(emptyList()) }
                 val generating by estimatorVm.generating.collectAsState()
@@ -5513,7 +5736,8 @@ fun CampfireApp(
                             workflow = pendingScopeWorkflow!!,
                             onWorkflowChanged = { updated -> estimatorVm.updateScopeWorkflow(updated) },
                             onApprove = { approved ->
-                                estimatorVm.approveScopeAndCalculateCost(approved)
+                                val session = if (vm.ready) CampfireLlmSession { vm.ensureEngine() } else null
+                                estimatorVm.approveScopeAndCalculateCost(approved, session = session)
                             },
                             onBack = { estimatorVm.clearPendingScope() }
                         )
@@ -5532,6 +5756,7 @@ fun CampfireApp(
                     else -> {
                         NewEstimateScreen(
                             isModelReady = vm.ready,
+                            errorBanner = specError,
                             onPhotosSelected = { capture.onPickFromGallery() },
                             photoCount = photos.size,
                             onGenerate = { name, brief, takeoff, useVision, _ ->
@@ -5551,7 +5776,7 @@ fun CampfireApp(
                 }
             }
 
-            // ── ESTIMATE_REVIEW ─────────────────────────────────────────────────────────
+            // â”€â”€ ESTIMATE_REVIEW â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             AppScreen.ESTIMATE_REVIEW -> {
                 val pending by estimatorVm.pendingReview.collectAsState()
                 val result = pending
@@ -5571,6 +5796,8 @@ fun CampfireApp(
 
                     EstimateReviewScreen(
                         projectName = project?.name ?: "New estimate",
+                        initialClientName = project?.clientName ?: "",
+                        initialClientAddress = project?.address ?: "",
                         lines = lines.toMutableList(),
                         fees = fees.toMutableList(),
                         displayMode = estimate?.displayMode ?: DisplayMode.ITEMIZED,
@@ -5588,7 +5815,7 @@ fun CampfireApp(
                         onRenamePhase = { oldPhase, newName -> estimatorVm.renamePhase(result.estimateId, oldPhase, newName) },
                         onDeletePhase = { estimatorVm.deletePhase(result.estimateId, it) },
                         onAddPhase   = { phaseName -> estimatorVm.addLine(result.estimateId, phaseName, "New Item", 1.0, "EA", 0.0) },
-                        onExportPdf  = {
+                        onExportPdf  = { phone ->
                             val est = estimate ?: EstimateEntity(
                                 id = result.estimateId,
                                 projectId = result.projectId,
@@ -5609,9 +5836,20 @@ fun CampfireApp(
                                 estimate = est,
                                 lines = lines,
                                 fees = fees,
-                                scopeItems = emptyList()
+                                scopeItems = emptyList(),
+                                clientPhone = phone
                             )
                             com.dmgallery.campfire.estimator.pdf.PdfShareHelper.shareOrView(context, file, "Estimate - ${proj.name}")
+                        },
+                        onApproveQuote = { cName, cPhone, cAddr ->
+                            estimatorVm.approveQuoteAndFileProject(
+                                estimateId = result.estimateId,
+                                projectId = result.projectId,
+                                clientName = cName,
+                                clientAddress = cAddr
+                            )
+                            estimatorVm.selectProject(result.projectId)
+                            currentScreen = AppScreen.PROJECT_DETAIL
                         },
                         onSave = {
                             estimatorVm.saveEstimate(result.estimateId, result.projectId)
@@ -5638,7 +5876,7 @@ fun CampfireApp(
                 }
             }
 
-            // ── RECEIPT_CAPTURE ─────────────────────────────────────────────────────────
+            // â”€â”€ RECEIPT_CAPTURE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             AppScreen.RECEIPT_CAPTURE -> {
                 val scan by receiptVm.scan.collectAsState()
                 var reviewData by remember { mutableStateOf<Pair<ParsedReceipt, String>?>(null) }
@@ -5665,7 +5903,7 @@ fun CampfireApp(
                 )
             }
 
-            // ── RECEIPT_REVIEW ──────────────────────────────────────────────────────────
+            // â”€â”€ RECEIPT_REVIEW â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             AppScreen.RECEIPT_REVIEW -> {
                 val scan by receiptVm.scan.collectAsState()
                 val projects by receiptVm.observeProjects().collectAsState(initial = emptyList<ProjectEntity>())
@@ -5691,7 +5929,7 @@ fun CampfireApp(
                 }
             }
 
-            // ── RECEIPT_LIST ────────────────────────────────────────────────────────────
+            // â”€â”€ RECEIPT_LIST â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             AppScreen.RECEIPT_LIST -> {
                 ReceiptListScreen(
                     vm = receiptVm,
@@ -5700,7 +5938,7 @@ fun CampfireApp(
                 )
             }
 
-            // ── PROJECT_LIST ────────────────────────────────────────────────────────────
+            // â”€â”€ PROJECT_LIST â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             AppScreen.PROJECT_LIST -> {
                 val projects by estimatorVm.projects.collectAsState()
                 ProjectListScreen(
@@ -5716,7 +5954,7 @@ fun CampfireApp(
                 )
             }
 
-            // ── YEAR_ARCHIVE ─────────────────────────────────────────────────────────────
+            // â”€â”€ YEAR_ARCHIVE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             AppScreen.YEAR_ARCHIVE -> {
                 val context = LocalContext.current
                 val database = remember { DatabaseProvider.get(context) }
@@ -5741,7 +5979,7 @@ fun CampfireApp(
                 )
             }
 
-            // ── PROJECT_DETAIL ──────────────────────────────────────────────────────────
+            // â”€â”€ PROJECT_DETAIL â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             AppScreen.PROJECT_DETAIL -> {
                 val projectId = estimatorVm.selectedProjectId.collectAsState().value
                 if (projectId == null) {
@@ -5788,7 +6026,7 @@ fun CampfireApp(
 
                     val p = project
                     if (p == null) {
-                        GenerationProgressScreen(GenerationProgress("Loading project…"))
+                        GenerationProgressScreen(GenerationProgress("Loading projectâ€¦"))
                     } else {
                         ProjectDetailScreen(
                             project = p,
@@ -5849,203 +6087,6 @@ fun CampfireApp(
     KbProposalDialog(vm)
 }
 
-@Composable
-fun AddLineDialog(
-    phase: String,
-    onDismiss: () -> Unit,
-    onConfirm: (description: String, qty: Double, unit: String, unitCost: Double) -> Unit
-) {
-    var description by remember { mutableStateOf("") }
-    var qtyText by remember { mutableStateOf("1.0") }
-    var unit by remember { mutableStateOf("ea") }
-    var costText by remember { mutableStateOf("0.0") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Add Line (${Phases.display(phase)})") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = description,
-                    onValueChange = { description = it },
-                    label = { Text("Description") },
-                    singleLine = true
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = qtyText,
-                        onValueChange = { qtyText = it },
-                        label = { Text("Qty") },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true
-                    )
-                    OutlinedTextField(
-                        value = unit,
-                        onValueChange = { unit = it },
-                        label = { Text("Unit") },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true
-                    )
-                }
-                OutlinedTextField(
-                    value = costText,
-                    onValueChange = { costText = it },
-                    label = { Text("Unit Cost ($)") },
-                    singleLine = true
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val qty = qtyText.toDoubleOrNull() ?: 1.0
-                    val cost = costText.toDoubleOrNull() ?: 0.0
-                    if (description.isNotBlank()) {
-                        onConfirm(description, qty, unit, cost)
-                    }
-                }
-            ) {
-                Text("Add")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        }
-    )
-}
-
-@Composable
-fun AddScopeItemDialog(
-    phase: String,
-    onDismiss: () -> Unit,
-    onConfirm: (description: String, qty: Double, unit: String) -> Unit
-) {
-    var description by remember { mutableStateOf("") }
-    var qty by remember { mutableStateOf("1") }
-    var unit by remember { mutableStateOf("EA") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Add Scope Item (${Phases.display(phase)})") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = description,
-                    onValueChange = { description = it },
-                    label = { Text("Description") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = qty,
-                        onValueChange = { qty = it },
-                        label = { Text("Qty") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = unit,
-                        onValueChange = { unit = it },
-                        label = { Text("Unit (EA, BOX, HRS)") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    if (description.isNotBlank()) {
-                        onConfirm(description, qty.toDoubleOrNull() ?: 1.0, unit)
-                    }
-                }
-            ) {
-                Text("Add")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        }
-    )
-}
-
-@Composable
-fun GenerationProgressScreen(
-    progress: GenerationProgress,
-    onResume: (() -> Unit)? = null
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .padding(24.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Text(
-                    text = "GENERATING ESTIMATE",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                if (progress.total > 0) {
-                    LinearProgressIndicator(
-                        progress = { progress.current.toFloat() / progress.total.toFloat() },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                } else {
-                    CircularProgressIndicator()
-                }
-                Text(
-                    text = progress.stage,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium
-                )
-                if (progress.total > 0) {
-                    Text(
-                        text = "Step ${progress.current} of ${progress.total}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (progress.detail.isNotBlank()) {
-                    Text(
-                        text = progress.detail,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (progress.stage.startsWith("Failed") && onResume != null) {
-                    Spacer(Modifier.height(8.dp))
-                    Button(
-                        onClick = onResume,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Resume")
-                    }
-                }
-            }
-        }
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
@@ -6058,194 +6099,37 @@ fun HomeScreen(
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
-            ModalDrawerSheet(
-                drawerContainerColor = MaterialTheme.colorScheme.surface,
-                drawerShape = RoundedCornerShape(0.dp)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .width(300.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(bottom = 24.dp)
-                ) {
-                    Spacer(Modifier.height(24.dp))
-                    Text(
-                        "Campfire Menu",
-                        modifier = Modifier.padding(16.dp),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-
-                    // Section 1: Recent Chats
-                    if (vm.chats.isNotEmpty()) {
-                        Text(
-                            "RECENT CHATS",
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            vm.chats.take(8).forEach { chat ->
-                                val isSelected = (chat.id == vm.currentChatId)
-                                NavigationDrawerItem(
-                                    icon = {
-                                        Icon(
-                                            Icons.Default.Chat,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    },
-                                    label = {
-                                        Text(
-                                            chat.title,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                                        )
-                                    },
-                                    selected = isSelected,
-                                    onClick = {
-                                        vm.openChat(chat.id)
-                                        onNavigateToScreen(AppScreen.CHAT)
-                                        scope.launch { drawerState.close() }
-                                    },
-                                    badge = {
-                                        IconButton(
-                                            onClick = { vm.deleteChat(chat.id) },
-                                            modifier = Modifier.size(28.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Delete,
-                                                contentDescription = "Delete chat",
-                                                tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(0.dp)
-                                )
-                            }
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-                    }
-
-                    Text(
-                        "MODES & TOOLS",
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("💬 New Chat") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            if (vm.ready && !vm.busy) {
-                                vm.newChat()
-                                onNavigateToScreen(AppScreen.CHAT)
-                            }
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("📚 Knowledge Bases") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            onNavigateToScreen(AppScreen.KB_HUB)
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("🏗️ Estimator") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            onNavigateToScreen(AppScreen.ESTIMATOR_HOME)
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("🖼️ Image Generation") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            onNavigateToScreen(AppScreen.LOCAL_DREAM)
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("🎵 16-Bit Music Studio") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            onNavigateToScreen(AppScreen.MUSIC_STUDIO)
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("🗡️ D&D Campaigns") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            onNavigateToScreen(AppScreen.DND_LIST)
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("♟️ Campfire Chess") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            onNavigateToScreen(AppScreen.CHESS)
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("📦 Model Manager") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            onNavigateToScreen(AppScreen.MODEL_MANAGER)
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("⚙️ Manage AI Profiles") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            onNavigateToScreen(AppScreen.CREATE_PROFILE)
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-                    NavigationDrawerItem(
-                        label = { Text("ℹ️ Open-Source Credits") },
-                        selected = false,
-                        onClick = {
-                            scope.launch { drawerState.close() }
-                            onNavigateToScreen(AppScreen.CREDITS)
-                        },
-                        shape = RoundedCornerShape(0.dp)
-                    )
-                }
-            }
+            CampfireSideDrawerSheet(
+                vm = vm,
+                currentScreen = AppScreen.HOME,
+                onNavigateToScreen = onNavigateToScreen,
+                onCloseDrawer = { scope.launch { drawerState.close() } }
+            )
         }
     ) {
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = { Text("Campfire", fontWeight = FontWeight.Bold) },
+                    title = {
+                        var showRename by remember { mutableStateOf(false) }
+                        Text(
+                            vm.councilName,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            modifier = Modifier.clickable { showRename = true }
+                        )
+                        if (showRename) {
+                            CouncilRenameDialog(
+                                currentName = vm.ownerName,
+                                onDismiss = { showRename = false },
+                                onSave = { newName ->
+                                    vm.updateOwnerName(newName)
+                                    showRename = false
+                                }
+                            )
+                        }
+                    },
                     navigationIcon = {
                         IconButton(onClick = { scope.launch { drawerState.open() } }) {
                             Icon(Icons.Default.Menu, contentDescription = "Menu")
@@ -6266,17 +6150,22 @@ fun HomeScreen(
                                     }
                                 },
                                 confirmButton = {
-                                    if (!vm.ready) {
+                                    if (!vm.ready && vm.crashedModelName == null) {
                                         TextButton(onClick = {
                                             showStatusDialog = false
-                                            scope.launch { vm.reloadEngine() }
+                                            scope.launch {
+                                                try {
+                                                    vm.reloadEngine()
+                                                } catch (_: Throwable) {
+                                                }
+                                            }
                                         }) { Text("Retry Load") }
                                     } else {
                                         TextButton(onClick = { showStatusDialog = false }) { Text("OK") }
                                     }
                                 },
                                 dismissButton = {
-                                    if (!vm.ready) {
+                                    if (!vm.ready && vm.crashedModelName == null) {
                                         TextButton(onClick = { showStatusDialog = false }) { Text("Close") }
                                     }
                                 }
@@ -6313,86 +6202,137 @@ fun HomeScreen(
                 )
             }
         ) { innerPadding ->
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Column(
+                com.dmgallery.campfire.nudge.ui.BriefHomeCard()
+                // Top button across entire top
+                HomeBigButton(
+                    text = "New Chat",
+                    onClick = {
+                        if (vm.ready && !vm.busy) {
+                            vm.newChat()
+                            onNavigateToScreen(AppScreen.CHAT)
+                        }
+                    }
+                )
+
+                // 2 columns: Row 1 - Image Gen & 16-Bit Music Studio
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(24.dp)
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    HomeBigButton(
-                        text = "New Chat",
+                    HomeTileButton(
+                        text = "Image Gen",
                         onClick = {
-                            if (vm.ready && !vm.busy) {
-                                vm.newChat()
-                                onNavigateToScreen(AppScreen.CHAT)
-                            }
-                        }
-                    )
-
-                    HomeBigButton(
-                        text = "Knowledge Bases",
-                        onClick = {
-                            onNavigateToScreen(AppScreen.KB_HUB)
-                        }
-                    )
-
-                    HomeBigButton(
-                        text = "Image Generation",
-                        onClick = {
+                            vm.unloadEngineForDream()
                             onNavigateToScreen(AppScreen.LOCAL_DREAM)
-                        }
+                        },
+                        modifier = Modifier.weight(1f)
                     )
-
-                    HomeBigButton(
+                    HomeTileButton(
                         text = "16-Bit Music Studio",
                         onClick = {
                             onNavigateToScreen(AppScreen.MUSIC_STUDIO)
-                        }
+                        },
+                        modifier = Modifier.weight(1f)
                     )
+                }
 
-                    val homeContext = LocalContext.current
+                // 2 columns: Row 2 - Chess & Cost Estimator
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    HomeTileButton(
+                        text = "Chess",
+                        onClick = {
+                            onNavigateToScreen(AppScreen.CHESS)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    HomeTileButton(
+                        text = "Cost Estimator",
+                        onClick = {
+                            onNavigateToScreen(AppScreen.ESTIMATOR_HOME)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // 2 columns: Row 3 - Coding Agent & D&D Campaign
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    HomeTileButton(
+                        text = "Coding Agent",
+                        onClick = {
+                            onNavigateToScreen(AppScreen.CODING_HOME)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    HomeTileButton(
+                        text = "D&D Campaign",
+                        onClick = {
+                            onNavigateToScreen(AppScreen.DND_LIST)
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Single column row: Knowledge Bases
+                HomeBigButton(
+                    text = "Knowledge Bases",
+                    onClick = {
+                        onNavigateToScreen(AppScreen.KB_HUB)
+                    }
+                )
+
+                Spacer(Modifier.height(4.dp))
+
+                val homeContext = LocalContext.current
+                OutlinedButton(
+                    onClick = {
+                        vm.closeAndExitApp(homeContext)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(0.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Close App & Unload Model", fontWeight = FontWeight.Bold)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                     OutlinedButton(
                         onClick = {
-                            vm.closeAndExitApp(homeContext)
+                            homeContext.startActivity(android.content.Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS))
                         },
-                        modifier = Modifier.fillMaxWidth(0.85f),
-                        shape = RoundedCornerShape(0.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(0.dp)
                     ) {
-                        Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Close App & Unload Model", fontWeight = FontWeight.Bold)
+                        Text("Enable Keyboard", textAlign = androidx.compose.ui.text.style.TextAlign.Center, style = MaterialTheme.typography.bodySmall)
                     }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(0.85f),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    OutlinedButton(
+                        onClick = {
+                            val imm = homeContext.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                            imm?.showInputMethodPicker()
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(0.dp)
                     ) {
-                        OutlinedButton(
-                            onClick = {
-                                homeContext.startActivity(android.content.Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS))
-                            },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(0.dp)
-                        ) {
-                            Text("Enable Keyboard", textAlign = androidx.compose.ui.text.style.TextAlign.Center, style = MaterialTheme.typography.bodySmall)
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                val imm = homeContext.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
-                                imm?.showInputMethodPicker()
-                            },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(0.dp)
-                        ) {
-                            Text("Switch Keyboard", textAlign = androidx.compose.ui.text.style.TextAlign.Center, style = MaterialTheme.typography.bodySmall)
-                        }
+                        Text("Switch Keyboard", textAlign = androidx.compose.ui.text.style.TextAlign.Center, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
@@ -6763,11 +6703,12 @@ fun KnowledgeBasesHubScreen(
 @Composable
 fun HomeBigButton(
     text: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Surface(
-        modifier = Modifier
-            .fillMaxWidth(0.85f)
+        modifier = modifier
+            .fillMaxWidth()
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(0.dp),
         color = MaterialTheme.colorScheme.surface,
@@ -6775,14 +6716,47 @@ fun HomeBigButton(
     ) {
         Box(
             modifier = Modifier
-                .padding(vertical = 24.dp, horizontal = 24.dp),
+                .padding(vertical = 20.dp, horizontal = 20.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = text,
-                style = MaterialTheme.typography.headlineSmall,
+                style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.ExtraBold,
                 letterSpacing = 2.sp,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+}
+
+@Composable
+fun HomeTileButton(
+    text: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(96.dp)
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(0.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                letterSpacing = 1.sp,
                 color = MaterialTheme.colorScheme.onSurface
             )
         }
@@ -7058,6 +7032,32 @@ fun ModelManagerScreen(
                 }
             }
 
+            vm.crashedModelName?.let { crashedName ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(0.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Model Unloaded After Crash",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Text(
+                            text = "Loading '$crashedName' crashed the app (likely too large for this device's memory). It has been unloaded so you can select another model below.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+
             // Tabs for Language Models vs Image Models vs Chess Models vs STT vs TTS
             ScrollableTabRow(
                 selectedTabIndex = selectedTab,
@@ -7129,7 +7129,7 @@ fun ModelManagerScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(entry.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                                Text("$sizeText • ${spec?.fileName ?: ""}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+                                Text("$sizeText â€¢ ${spec?.fileName ?: ""}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
                             }
 
                             if (effectiveStatus == DownloadStatus.INSTALLED) {
@@ -7293,7 +7293,7 @@ fun ModelManagerScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(file.name, fontWeight = FontWeight.Bold)
-                                Text("$sizeMb • ${file.absolutePath}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+                                Text("$sizeMb â€¢ ${file.absolutePath}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
                             }
                             Surface(shape = RoundedCornerShape(0.dp), color = MaterialTheme.colorScheme.primary) {
                                 Text("Installed", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.onPrimary)
@@ -7321,7 +7321,7 @@ fun ModelManagerScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(file.name, fontWeight = FontWeight.Bold)
-                                Text("$sizeMb • ${file.absolutePath}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
+                                Text("$sizeMb â€¢ ${file.absolutePath}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
                             }
                             Surface(shape = RoundedCornerShape(0.dp), color = MaterialTheme.colorScheme.primary) {
                                 Text("Installed", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.onPrimary)
@@ -7574,6 +7574,7 @@ fun CreateProfileScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -7708,266 +7709,265 @@ fun CreateProfileScreen(
 
                         HorizontalDivider()
 
+                        // TOOL CAPABILITIES
                         Text(
-                            "AI Generation Parameters",
+                            "Tool Capabilities",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
 
-                        // Context Window Size
-                        Column {
+                        // 1. Web Access
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Web Access", fontWeight = FontWeight.Medium)
+                                Text("Allows AI to search and fetch content from the live web", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = vm.profileWebSearchEnabledDraft,
+                                onCheckedChange = { vm.setProfileWebSearchEnabled(it) }
+                            )
+                        }
+
+                        // 2. Smart Search
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Smart Search", fontWeight = FontWeight.Medium)
+                                Text("Intelligent search hierarchy across web and offline Kiwix", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = vm.profileKiwixEnabledDraft,
+                                onCheckedChange = { vm.setProfileKiwixEnabled(it) }
+                            )
+                        }
+
+                        // 2b. Session Facts
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Session Facts", fontWeight = FontWeight.Medium)
+                                Text("Auto-remember concrete user facts and overrides per chat", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = vm.profileSessionNotesEnabledDraft,
+                                onCheckedChange = { vm.setProfileSessionNotesEnabled(it) }
+                            )
+                        }
+
+                        // 3. Contacts
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Contacts & Messaging", fontWeight = FontWeight.Medium)
+                                Text("Access contacts, send SMS messages and compose emails", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = vm.profileContactsDraft,
+                                onCheckedChange = { vm.setProfileContacts(it) }
+                            )
+                        }
+
+                        // 4. Phone Tools
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Phone Tools", fontWeight = FontWeight.Medium)
+                                Text("Calendar events, alarms, timers, and reminders", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = vm.profilePhoneToolsDraft,
+                                onCheckedChange = { vm.setProfilePhoneTools(it) }
+                            )
+                        }
+
+                        // 5. Image Generation
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Image Generation", fontWeight = FontWeight.Medium)
+                                Text("Generate images directly using on-device image models", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = vm.profileImageGenDraft,
+                                onCheckedChange = { vm.setProfileImageGen(it) }
+                            )
+                        }
+
+                        // 6. Music Generation
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Music Generation", fontWeight = FontWeight.Medium)
+                                Text("Generate musical clips and songs using on-device audio models", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = vm.profileMusicGenDraft,
+                                onCheckedChange = { vm.setProfileMusicGen(it) }
+                            )
+                        }
+
+                        HorizontalDivider()
+
+                        // ADVANCED GENERATION PARAMETERS DROPDOWN
+                        var advancedParamsExpanded by remember { mutableStateOf(false) }
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { advancedParamsExpanded = !advancedParamsExpanded },
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                        ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Text("Context Window Size (Tokens)")
                                 Text(
-                                    "${vm.profileContextWindowDraft}",
+                                    "Advanced Generation Parameters",
+                                    style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold
                                 )
-                            }
-                            Slider(
-                                value = vm.profileContextWindowDraft.toFloat(),
-                                onValueChange = { vm.setProfileContextWindow(it.toInt()) },
-                                valueRange = 1024f..16384f,
-                                steps = 10
-                            )
-                        }
-
-                        // Temperature
-                        Column {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("Temperature")
-                                Text(
-                                    String.format(
-                                        Locale.getDefault(),
-                                        "%.2f",
-                                        vm.profileTemperatureDraft
-                                    ), fontWeight = FontWeight.Bold
+                                Icon(
+                                    imageVector = if (advancedParamsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                    contentDescription = if (advancedParamsExpanded) "Collapse" else "Expand"
                                 )
                             }
-                            Slider(
-                                value = vm.profileTemperatureDraft,
-                                onValueChange = { vm.setProfileTemperature(it) },
-                                valueRange = 0.0f..2.0f,
-                                steps = 19
-                            )
                         }
 
-                        // Top K
-                        Column {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("Top K")
-                                Text("${vm.profileTopKDraft}", fontWeight = FontWeight.Bold)
-                            }
-                            Slider(
-                                value = vm.profileTopKDraft.toFloat(),
-                                onValueChange = { vm.setProfileTopK(it.toInt()) },
-                                valueRange = 1f..100f,
-                                steps = 98
-                            )
-                        }
-
-                        // Top P
-                        Column {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("Top P")
-                                Text(
-                                    String.format(
-                                        Locale.getDefault(),
-                                        "%.2f",
-                                        vm.profileTopPDraft
-                                    ), fontWeight = FontWeight.Bold
-                                )
-                            }
-                            Slider(
-                                value = vm.profileTopPDraft,
-                                onValueChange = { vm.setProfileTopP(it) },
-                                valueRange = 0.0f..1.0f,
-                                steps = 19
-                            )
-                        }
-
-                        // Max Tokens
-                        Column {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("Max Output Tokens")
-                                Text("${vm.profileMaxTokensDraft}", fontWeight = FontWeight.Bold)
-                            }
-                            Slider(
-                                value = vm.profileMaxTokensDraft.toFloat(),
-                                onValueChange = { vm.setProfileMaxTokens(it.toInt()) },
-                                valueRange = 256f..4096f,
-                                steps = 14
-                            )
-                        }
-
-                        HorizontalDivider()
-
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Enable Tools (Master Toggle)", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold)
-                            Switch(
-                                checked = vm.profileToolsEnabledDraft,
-                                onCheckedChange = { vm.setProfileToolsEnabled(it) }
-                            )
-                        }
-
-                        AnimatedVisibility(visible = vm.profileToolsEnabledDraft) {
+                        AnimatedVisibility(visible = advancedParamsExpanded) {
                             Column(
-                                modifier = Modifier.padding(start = 16.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("🌐 Web Search", modifier = Modifier.weight(1f))
-                                    Switch(
-                                        checked = vm.profileWebSearchEnabledDraft,
-                                        onCheckedChange = { vm.setProfileWebSearchEnabled(it) }
-                                    )
-                                }
-
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("📚 Kiwix Offline Search", modifier = Modifier.weight(1f))
-                                    Switch(
-                                        checked = vm.profileKiwixEnabledDraft,
-                                        onCheckedChange = { vm.setProfileKiwixEnabled(it) }
-                                    )
-                                }
-
-                                val ctx = androidx.compose.ui.platform.LocalContext.current
-                                var hasCalPerm by remember {
-                                    mutableStateOf(
-                                        androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.READ_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
-                                        androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.WRITE_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                                    )
-                                }
-                                val calLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-                                    contract = androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
-                                ) {
-                                    hasCalPerm = androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.READ_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
-                                        androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.WRITE_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                                }
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("📅 Calendar Access", modifier = Modifier.weight(1f))
-                                    Switch(
-                                        checked = hasCalPerm,
-                                        onCheckedChange = { want ->
-                                            if (want) {
-                                                calLauncher.launch(arrayOf(android.Manifest.permission.READ_CALENDAR, android.Manifest.permission.WRITE_CALENDAR))
-                                            }
-                                        }
-                                    )
-                                }
-
-                                if (vm.profileKiwixEnabledDraft) {
-                                    Column(
-                                        modifier = Modifier.padding(start = 32.dp, top = 4.dp, bottom = 8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                // Context Window Size
+                                Column {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
+                                        Text("Context Window Size (Tokens)")
                                         Text(
-                                            "Select Knowledge Categories",
-                                            style = MaterialTheme.typography.labelMedium,
+                                            "${vm.profileContextWindowDraft}",
                                             fontWeight = FontWeight.Bold
                                         )
-
-                                        val currentCategories = vm.profileKiwixCategoriesDraft
-                                            .split(",")
-                                            .map { it.trim() }
-                                            .filter { it.isNotBlank() }
-                                            .toMutableSet()
-
-                                        val availableCategories = vm.kiwixCategories.map { it.name }.ifEmpty { listOf("General", "Shop", "Medical") }
-
-                                        availableCategories.forEach { category ->
-                                            val isChecked = currentCategories.contains(category)
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    category,
-                                                    modifier = Modifier.weight(1f),
-                                                    style = MaterialTheme.typography.bodyMedium
-                                                )
-                                                Switch(
-                                                    checked = isChecked,
-                                                    onCheckedChange = { checked ->
-                                                        if (checked) {
-                                                            currentCategories.add(category)
-                                                        } else {
-                                                            currentCategories.remove(category)
-                                                        }
-                                                        vm.setProfileKiwixCategories(
-                                                            currentCategories.joinToString(", ")
-                                                        )
-                                                    }
-                                                )
-                                            }
-                                        }
                                     }
+                                    Slider(
+                                        value = vm.profileContextWindowDraft.toFloat(),
+                                        onValueChange = { vm.setProfileContextWindow(it.toInt()) },
+                                        valueRange = 1024f..16384f,
+                                        steps = 10
+                                    )
+                                }
+
+                                // Temperature
+                                Column {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text("Temperature")
+                                        Text(
+                                            String.format(
+                                                Locale.getDefault(),
+                                                "%.2f",
+                                                vm.profileTemperatureDraft
+                                            ), fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Slider(
+                                        value = vm.profileTemperatureDraft,
+                                        onValueChange = { vm.setProfileTemperature(it) },
+                                        valueRange = 0.0f..2.0f,
+                                        steps = 19
+                                    )
+                                }
+
+                                // Top K
+                                Column {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text("Top K")
+                                        Text("${vm.profileTopKDraft}", fontWeight = FontWeight.Bold)
+                                    }
+                                    Slider(
+                                        value = vm.profileTopKDraft.toFloat(),
+                                        onValueChange = { vm.setProfileTopK(it.toInt()) },
+                                        valueRange = 1f..100f,
+                                        steps = 98
+                                    )
+                                }
+
+                                // Top P
+                                Column {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text("Top P")
+                                        Text(
+                                            String.format(
+                                                Locale.getDefault(),
+                                                "%.2f",
+                                                vm.profileTopPDraft
+                                            ), fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Slider(
+                                        value = vm.profileTopPDraft,
+                                        onValueChange = { vm.setProfileTopP(it) },
+                                        valueRange = 0.0f..1.0f,
+                                        steps = 19
+                                    )
+                                }
+
+                                // Max Tokens
+                                Column {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text("Max Output Tokens")
+                                        Text("${vm.profileMaxTokensDraft}", fontWeight = FontWeight.Bold)
+                                    }
+                                    Slider(
+                                        value = vm.profileMaxTokensDraft.toFloat(),
+                                        onValueChange = { vm.setProfileMaxTokens(it.toInt()) },
+                                        valueRange = 256f..4096f,
+                                        steps = 14
+                                    )
                                 }
 
                                 Row(
                                     Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("🧠 Knowledge Base (Long-term Memory)", modifier = Modifier.weight(1f))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Enable Speculative Decoding (MTP)", fontWeight = FontWeight.Medium)
+                                        Text("Accelerates token generation via multi-token prediction", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
                                     Switch(
-                                        checked = vm.profileKbEnabledDraft,
-                                        onCheckedChange = { vm.setProfileKbEnabled(it) }
+                                        checked = vm.profileMtpDraft,
+                                        onCheckedChange = { vm.setProfileMtp(it) }
                                     )
                                 }
                             }
-                        }
-
-                        HorizontalDivider()
-
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Enable Thinking", modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = vm.profileThinkingDraft,
-                                onCheckedChange = { vm.setProfileThinking(it) }
-                            )
-                        }
-
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                "Enable Speculative Decoding (MTP)",
-                                modifier = Modifier.weight(1f)
-                            )
-                            Switch(
-                                checked = vm.profileMtpDraft,
-                                onCheckedChange = { vm.setProfileMtp(it) }
-                            )
                         }
 
                         HorizontalDivider()
@@ -8291,11 +8291,14 @@ fun ActiveChatScreen(
     var input by rememberSaveable { mutableStateOf("") }
     var profileMenuExpanded by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showDiceRollDialog by rememberSaveable { mutableStateOf(false) }
     var pendingRollRequest by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingRollDifficulty by rememberSaveable { mutableStateOf<Difficulty>(Difficulty.MEDIUM) }
     var pendingRollActionContext by rememberSaveable { mutableStateOf<String>("") }
     var pendingAttack by remember { mutableStateOf<Attack?>(null) }
     var showTargetSelectionDialog by remember { mutableStateOf(false) }
+    var editingChatKbEntry by remember { mutableStateOf<KbEntryEntity?>(null) }
+    var editingChatKbExtraData by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     val listState = rememberLazyListState()
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -8309,20 +8312,112 @@ fun ActiveChatScreen(
         }
     }
 
-    // Dialog state for active parameters including MTP and Thinking
-    var activeCtx by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.contextWindowSize ?: 4096) }
-    var activeTemp by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.temperature ?: 0.7f) }
-    var activeTopK by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.topK ?: 40) }
-    var activeTopP by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.topP ?: 0.95f) }
-    var activeMaxTokens by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.maxTokens ?: 1024) }
-    var activeThinking by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.thinkingEnabled ?: true) }
-    var activeMtp by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.mtpEnabled ?: true) }
-    var activeToolsEnabled by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.toolsEnabled ?: false) }
-    var activeWebSearch by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.webSearchEnabled ?: false) }
-    var activeKiwix by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.kiwixEnabled ?: false) }
-    var activeKiwixCategories by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.kiwixCategories ?: "") }
-    var activeKb by remember(selectedProfile?.id) { mutableStateOf(selectedProfile?.kbEnabled ?: false) }
+    val pickDocument = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            vm.setPendingAttachment(uri)
+        }
+    }
+
+    var cameraPhotoUri by rememberSaveable { mutableStateOf<Uri?>(null) }
+    val takePhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        if (success && cameraPhotoUri != null) {
+            vm.setPendingAttachment(cameraPhotoUri!!)
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            try {
+                val attachDir = File(ctx.filesDir, "chat_attachments").apply { if (!exists()) mkdirs() }
+                val photoFile = File(attachDir, "cam_${System.currentTimeMillis()}.jpg").apply { createNewFile() }
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    ctx,
+                    "${ctx.packageName}.fileprovider",
+                    photoFile
+                )
+                cameraPhotoUri = uri
+                takePhotoLauncher.launch(uri)
+            } catch (e: Exception) {
+                vm.status = "Camera launch error: ${e.message}"
+            }
+        } else {
+            android.widget.Toast.makeText(ctx, "Camera permission is required to take photos", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    var showAttachmentDialog by remember { mutableStateOf(false) }
+
+    fun launchCamera() {
+        val hasPermission = androidx.core.content.ContextCompat.checkSelfPermission(
+            ctx,
+            android.Manifest.permission.CAMERA
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+        if (hasPermission) {
+            try {
+                val attachDir = File(ctx.filesDir, "chat_attachments").apply { if (!exists()) mkdirs() }
+                val photoFile = File(attachDir, "cam_${System.currentTimeMillis()}.jpg").apply { createNewFile() }
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    ctx,
+                    "${ctx.packageName}.fileprovider",
+                    photoFile
+                )
+                cameraPhotoUri = uri
+                takePhotoLauncher.launch(uri)
+            } catch (e: Exception) {
+                vm.status = "Camera launch error: ${e.message}"
+                android.widget.Toast.makeText(ctx, "Could not open camera: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+            }
+        } else {
+            cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
+        }
+    }
+
+    // Dialog state for active parameters including prompt and voice
+    val effectiveProfile = vm.activeChatProfileOverride ?: selectedProfile
+    var activePrompt by remember(selectedProfile?.id, vm.activeChatPromptOverride) {
+        mutableStateOf(vm.activeChatPromptOverride ?: effectiveProfile?.systemPrompt ?: "")
+    }
+    var activeVoice by remember(selectedProfile?.id, vm.activeChatVoiceOverride) {
+        mutableStateOf(vm.activeChatVoiceOverride ?: vm.getVoiceForProfile(selectedProfile?.id))
+    }
+    var activeVoiceSpeed by remember(selectedProfile?.id, vm.activeChatVoiceSpeedOverride) {
+        mutableStateOf(vm.activeChatVoiceSpeedOverride ?: vm.getSpeedForProfile(selectedProfile?.id))
+    }
+    var activeAutoSpeak by remember(selectedProfile?.id, vm.activeChatAutoSpeakOverride) {
+        mutableStateOf(vm.activeChatAutoSpeakOverride ?: vm.getAutoSpeakForProfile(selectedProfile?.id))
+    }
+    var voiceDropdownOpen by remember { mutableStateOf(false) }
+    var advancedSettingsExpanded by remember { mutableStateOf(false) }
+
+    var activeCtx by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.contextWindowSize ?: 4096) }
+    var activeTemp by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.temperature ?: 0.7f) }
+    var activeTopK by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.topK ?: 40) }
+    var activeTopP by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.topP ?: 0.95f) }
+    var activeMaxTokens by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.maxTokens ?: 1024) }
+    var activeMtp by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.mtpEnabled ?: true) }
+    var activeWebSearch by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.webSearchEnabled ?: false) }
+    var activeSmartSearch by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.smartSearchEnabled ?: effectiveProfile?.kiwixEnabled ?: false) }
+    var activeContacts by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.contactsEnabled ?: false) }
+    var activePhoneTools by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.phoneToolsEnabled ?: false) }
+    var activeImageGen by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.imageGenEnabled ?: false) }
+    var activeMusicGen by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.musicGenEnabled ?: false) }
     var showSheet by remember { mutableStateOf(false) }
+    var showJournalModal by remember { mutableStateOf(false) }
+    val haptics = LocalHapticFeedback.current
+    var thinkingBadgeText by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(thinkingBadgeText) {
+        if (thinkingBadgeText != null) {
+            delay(1600)
+            thinkingBadgeText = null
+        }
+    }
     LaunchedEffect(vm.currentCampaignId) { vm.watchSheet(vm.currentCampaignId) }
 
     LaunchedEffect(Unit) {
@@ -8344,264 +8439,393 @@ fun ActiveChatScreen(
     if (showSettingsDialog) {
         AlertDialog(
             onDismissRequest = { showSettingsDialog = false },
-            title = { Text("Active Chat Parameters") },
+            title = { Text("Active Chat Settings") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("Adjust generation parameters for ${selectedProfile?.name ?: "Current Profile"}:", style = MaterialTheme.typography.bodySmall)
-
-                    // Context Window
-                    Column {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Context Window Size")
-                            Text("$activeCtx", fontWeight = FontWeight.Bold)
-                        }
-                        Slider(value = activeCtx.toFloat(), onValueChange = { activeCtx = it.toInt() }, valueRange = 1024f..16384f, steps = 10)
-                    }
-
-                    // Temperature
-                    Column {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Temperature")
-                            Text(String.format(Locale.getDefault(), "%.2f", activeTemp), fontWeight = FontWeight.Bold)
-                        }
-                        Slider(value = activeTemp, onValueChange = { activeTemp = it }, valueRange = 0.0f..2.0f)
-                    }
-
-                    // Top K
-                    Column {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Top K")
-                            Text("$activeTopK", fontWeight = FontWeight.Bold)
-                        }
-                        Slider(value = activeTopK.toFloat(), onValueChange = { activeTopK = it.toInt() }, valueRange = 1f..100f)
-                    }
-
-                    // Top P
-                    Column {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Top P")
-                            Text(String.format(Locale.getDefault(), "%.2f", activeTopP), fontWeight = FontWeight.Bold)
-                        }
-                        Slider(value = activeTopP, onValueChange = { activeTopP = it }, valueRange = 0.0f..1.0f)
-                    }
-
-                    // Max Tokens
-                    Column {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Max Tokens")
-                            Text("$activeMaxTokens", fontWeight = FontWeight.Bold)
-                        }
-                        Slider(value = activeMaxTokens.toFloat(), onValueChange = { activeMaxTokens = it.toInt() }, valueRange = 256f..4096f)
-                    }
-
-                    HorizontalDivider()
-
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
+                    // Persona info
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Enable Thinking", modifier = Modifier.weight(1f))
-                        Switch(
-                            checked = activeThinking,
-                            onCheckedChange = { activeThinking = it }
-                        )
-                    }
-
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Enable MTP Decoding", modifier = Modifier.weight(1f))
-                        Switch(
-                            checked = activeMtp,
-                            onCheckedChange = { activeMtp = it }
-                        )
-                    }
-
-                    HorizontalDivider()
-
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Enable Tools (Master Toggle)", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold)
-                        Switch(
-                            checked = activeToolsEnabled,
-                            onCheckedChange = { activeToolsEnabled = it }
-                        )
-                    }
-
-                    AnimatedVisibility(visible = activeToolsEnabled) {
-                        Column(
-                            modifier = Modifier.padding(start = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("🌐 Web Search", modifier = Modifier.weight(1f))
-                                Switch(
-                                    checked = activeWebSearch,
-                                    onCheckedChange = { activeWebSearch = it }
+                            Icon(Icons.Default.Person, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Column {
+                                Text("Loaded AI Persona", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    selectedProfile?.name ?: "General Assistant",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
+                        }
+                    }
 
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("📚 Kiwix Offline Search", modifier = Modifier.weight(1f))
-                                Switch(
-                                    checked = activeKiwix,
-                                    onCheckedChange = { enabled ->
-                                        activeKiwix = enabled
-                                        if (enabled && activeKiwixCategories.isBlank()) {
-                                            activeKiwixCategories = "General"
-                                        }
-                                    }
-                                )
-                            }
+                    // Direct prompt editor
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Persona System Prompt (Active Chat)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        OutlinedTextField(
+                            value = activePrompt,
+                            onValueChange = { activePrompt = it },
+                            placeholder = { Text("Enter system prompt instructions for this chat...") },
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 3,
+                            maxLines = 7
+                        )
+                        Text(
+                            "Changes to this prompt only apply to this active chat session and won't overwrite your saved persona.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
 
-                            val sheetCtx = androidx.compose.ui.platform.LocalContext.current
-                            var hasSheetCalPerm by remember {
-                                mutableStateOf(
-                                    androidx.core.content.ContextCompat.checkSelfPermission(sheetCtx, android.Manifest.permission.READ_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
-                                    androidx.core.content.ContextCompat.checkSelfPermission(sheetCtx, android.Manifest.permission.WRITE_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                                )
-                            }
-                            val sheetCalLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-                                contract = androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()
-                            ) {
-                                hasSheetCalPerm = androidx.core.content.ContextCompat.checkSelfPermission(sheetCtx, android.Manifest.permission.READ_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
-                                    androidx.core.content.ContextCompat.checkSelfPermission(sheetCtx, android.Manifest.permission.WRITE_CALENDAR) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                            }
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("📅 Calendar Access", modifier = Modifier.weight(1f))
-                                Switch(
-                                    checked = hasSheetCalPerm,
-                                    onCheckedChange = { want ->
-                                        if (want) {
-                                            sheetCalLauncher.launch(arrayOf(android.Manifest.permission.READ_CALENDAR, android.Manifest.permission.WRITE_CALENDAR))
-                                        }
-                                    }
-                                )
-                            }
+                    HorizontalDivider()
 
-                            if (activeKiwix) {
-                                Column(
-                                    modifier = Modifier.padding(start = 32.dp, top = 4.dp, bottom = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    // Voice options
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            "Voice Options (Text-to-Speech)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                OutlinedButton(
+                                    onClick = { voiceDropdownOpen = true },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(8.dp)
                                 ) {
                                     Text(
-                                        "Select Knowledge Categories",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold
+                                        vm.voiceEngine.getVoiceLabel(activeVoice),
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                                     )
-
-                                    val currentCategories = activeKiwixCategories
-                                        .split(",")
-                                        .map { it.trim() }
-                                        .filter { it.isNotBlank() }
-                                        .toMutableSet()
-
-                                    val availableCategories = vm.kiwixCategories.map { it.name }.ifEmpty { listOf("General", "Shop", "Medical") }
-
-                                    availableCategories.forEach { category ->
-                                        val isChecked = currentCategories.contains(category)
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                category,
-                                                modifier = Modifier.weight(1f),
-                                                style = MaterialTheme.typography.bodyMedium
-                                            )
-                                            Switch(
-                                                checked = isChecked,
-                                                onCheckedChange = { checked ->
-                                                    if (checked) {
-                                                        currentCategories.add(category)
-                                                    } else {
-                                                        currentCategories.remove(category)
-                                                    }
-                                                    activeKiwixCategories = currentCategories.joinToString(", ")
+                                    Icon(Icons.Default.ExpandMore, contentDescription = null)
+                                }
+                                DropdownMenu(
+                                    expanded = voiceDropdownOpen,
+                                    onDismissRequest = { voiceDropdownOpen = false }
+                                ) {
+                                    vm.voiceEngine.getAvailableVoices().forEach { (vId, vLabel) ->
+                                        DropdownMenuItem(
+                                            text = { Text(vLabel) },
+                                            onClick = {
+                                                activeVoice = vId
+                                                voiceDropdownOpen = false
+                                                if (vId != "disabled") {
+                                                    vm.voiceEngine.speak("This is a preview of ${vLabel.take(20)}", vId, activeVoiceSpeed)
                                                 }
-                                            )
-                                        }
+                                            }
+                                        )
                                     }
                                 }
                             }
+                            if (activeVoice != "disabled") {
+                                IconButton(onClick = {
+                                    vm.voiceEngine.speak("Greetings! This is a voice preview.", activeVoice, activeVoiceSpeed)
+                                }) {
+                                    Icon(
+                                        imageVector = Icons.Default.VolumeUp,
+                                        contentDescription = "Preview voice",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                if (vm.voiceEngine.isSpeaking) {
+                                    IconButton(onClick = { vm.stopSpeaking() }) {
+                                        Icon(
+                                            imageVector = Icons.Default.VolumeOff,
+                                            contentDescription = "Stop voice",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Voice Speed", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                String.format(Locale.getDefault(), "%.2fx", activeVoiceSpeed),
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Slider(
+                            value = activeVoiceSpeed,
+                            onValueChange = { activeVoiceSpeed = it },
+                            valueRange = 0.6f..1.4f,
+                            steps = 15,
+                            enabled = activeVoice != "disabled"
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Auto-speak Responses",
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Switch(
+                                checked = activeAutoSpeak,
+                                onCheckedChange = { activeAutoSpeak = it },
+                                enabled = activeVoice != "disabled"
+                            )
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    // Tool Capabilities
+                    Text(
+                        "Tool Capabilities",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    // 1. Web Access
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Web Access", style = MaterialTheme.typography.bodyMedium)
+                            Text("Live web search and browsing access", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = activeWebSearch,
+                            onCheckedChange = { activeWebSearch = it }
+                        )
+                    }
+
+                    // 2. Smart Search
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Smart Search", style = MaterialTheme.typography.bodyMedium)
+                            Text("Hierarchical search across web and offline Kiwix", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = activeSmartSearch,
+                            onCheckedChange = { activeSmartSearch = it }
+                        )
+                    }
+
+                    // 3. Contacts
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Contacts & Messaging", style = MaterialTheme.typography.bodyMedium)
+                            Text("Phone contacts, SMS messaging and emails", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = activeContacts,
+                            onCheckedChange = { activeContacts = it }
+                        )
+                    }
+
+                    // 4. Phone Tools
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Phone Tools", style = MaterialTheme.typography.bodyMedium)
+                            Text("Calendar, alarms, timers, and reminders", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = activePhoneTools,
+                            onCheckedChange = { activePhoneTools = it }
+                        )
+                    }
+
+                    // 5. Image Generation
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Image Generation", style = MaterialTheme.typography.bodyMedium)
+                            Text("On-device AI image generation", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = activeImageGen,
+                            onCheckedChange = { activeImageGen = it }
+                        )
+                    }
+
+                    // 6. Music Generation
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Music Generation", style = MaterialTheme.typography.bodyMedium)
+                            Text("On-device AI music generation", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = activeMusicGen,
+                            onCheckedChange = { activeMusicGen = it }
+                        )
+                    }
+
+                    HorizontalDivider()
+
+                    // Advanced Settings Expandable Dropdown
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { advancedSettingsExpanded = !advancedSettingsExpanded },
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                "Advanced Settings",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Icon(
+                                imageVector = if (advancedSettingsExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (advancedSettingsExpanded) "Collapse" else "Expand"
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = advancedSettingsExpanded) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            // Context Window
+                            Column {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Context Window Size")
+                                    Text("$activeCtx", fontWeight = FontWeight.Bold)
+                                }
+                                Slider(value = activeCtx.toFloat(), onValueChange = { activeCtx = it.toInt() }, valueRange = 1024f..16384f, steps = 10)
+                            }
+
+                            // Temperature
+                            Column {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Temperature")
+                                    Text(String.format(Locale.getDefault(), "%.2f", activeTemp), fontWeight = FontWeight.Bold)
+                                }
+                                Slider(value = activeTemp, onValueChange = { activeTemp = it }, valueRange = 0.0f..2.0f)
+                            }
+
+                            // Top K
+                            Column {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Top K")
+                                    Text("$activeTopK", fontWeight = FontWeight.Bold)
+                                }
+                                Slider(value = activeTopK.toFloat(), onValueChange = { activeTopK = it.toInt() }, valueRange = 1f..100f)
+                            }
+
+                            // Top P
+                            Column {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Top P")
+                                    Text(String.format(Locale.getDefault(), "%.2f", activeTopP), fontWeight = FontWeight.Bold)
+                                }
+                                Slider(value = activeTopP, onValueChange = { activeTopP = it }, valueRange = 0.0f..1.0f)
+                            }
+
+                            // Max Tokens
+                            Column {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Max Tokens")
+                                    Text("$activeMaxTokens", fontWeight = FontWeight.Bold)
+                                }
+                                Slider(value = activeMaxTokens.toFloat(), onValueChange = { activeMaxTokens = it.toInt() }, valueRange = 256f..4096f)
+                            }
 
                             Row(
                                 Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("🧠 Knowledge Base (Long-term Memory)", modifier = Modifier.weight(1f))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Enable MTP Decoding", style = MaterialTheme.typography.bodyMedium)
+                                    Text("Speculative decoding for faster generation", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                                 Switch(
-                                    checked = activeKb,
-                                    onCheckedChange = { activeKb = it }
+                                    checked = activeMtp,
+                                    onCheckedChange = { activeMtp = it }
                                 )
+                            }
+
+                            if (vm.currentCampaignId != null) {
+                                HorizontalDivider()
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Show DCs on roll cards", modifier = Modifier.weight(1f))
+                                    Switch(
+                                        checked = DndConfig.SHOW_DC,
+                                        onCheckedChange = { DndConfig.SHOW_DC = it }
+                                    )
+                                }
                             }
                         }
                     }
-
-                    // DM options are campaign-only. An assistant chat keeps its normal
-                    // composer and shows nothing D&D-specific, whatever persona it uses.
-                    if (vm.currentCampaignId != null) {
-                        HorizontalDivider()
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Show DM options as buttons", modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = vm.showDndOptions,
-                                onCheckedChange = { vm.updateShowDndOptions(it) }
-                            )
-                        }
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Show DCs on roll cards", modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = DndConfig.SHOW_DC,
-                                onCheckedChange = { DndConfig.SHOW_DC = it }
-                            )
-                        }
-                    }
-
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
                         showSettingsDialog = false
-                        vm.updateActiveProfileParameters(
-                            activeTemp,
-                            activeTopK,
-                            activeTopP,
-                            activeMaxTokens,
-                            activeCtx,
-                            activeThinking,
-                            activeMtp,
-                            activeToolsEnabled,
-                            activeWebSearch,
-                            activeKiwix,
-                            activeKiwixCategories,
-                            activeKb
+                        vm.updateActiveChatSessionSettings(
+                            customPrompt = activePrompt,
+                            temperature = activeTemp,
+                            topK = activeTopK,
+                            topP = activeTopP,
+                            maxTokens = activeMaxTokens,
+                            contextWindowSize = activeCtx,
+                            thinkingEnabled = vm.thinkingOn,
+                            mtpEnabled = activeMtp,
+                            toolsEnabled = true,
+                            webSearchEnabled = activeWebSearch,
+                            kiwixEnabled = activeSmartSearch,
+                            kiwixCategories = "General",
+                            kbEnabled = true,
+                            voice = activeVoice,
+                            voiceSpeed = activeVoiceSpeed,
+                            autoSpeak = activeAutoSpeak,
+                            contactsEnabled = activeContacts,
+                            phoneToolsEnabled = activePhoneTools,
+                            imageGenEnabled = activeImageGen,
+                            musicGenEnabled = activeMusicGen
                         )
                     }
                 ) {
-                    Text("Apply & Restart")
+                    Text("Apply to Active Chat")
                 }
             },
             dismissButton = {
@@ -8661,48 +8885,125 @@ fun ActiveChatScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     } else {
-                        Box {
-                            TextButton(
-                                onClick = { profileMenuExpanded = true },
-                                enabled = vm.ready && !vm.busy
-                            ) {
-                                Text(
-                                    "Profile: ${selectedProfile?.name ?: "General"}",
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box {
+                                TextButton(
+                                    onClick = { profileMenuExpanded = true },
+                                    enabled = vm.ready && !vm.busy
+                                ) {
+                                    Text(
+                                        "Profile: ${selectedProfile?.name ?: "General"}",
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
 
-                            DropdownMenu(
-                                expanded = profileMenuExpanded,
-                                onDismissRequest = { profileMenuExpanded = false }
-                            ) {
-                                // DM personas are not user-selectable; they only drive campaigns.
-                                vm.profiles
-                                    .filterNot { it.id == DM_PROFILE_ID || it.id == HELPER_PROFILE_ID }
-                                    .forEach { profile ->
+                                DropdownMenu(
+                                    expanded = profileMenuExpanded,
+                                    onDismissRequest = { profileMenuExpanded = false }
+                                ) {
+                                    // DM personas are not user-selectable; they only drive campaigns.
+                                    vm.profiles
+                                        .filterNot { it.id == DM_PROFILE_ID || it.id == HELPER_PROFILE_ID }
+                                        .forEach { profile ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    profile.name,
+                                                    fontWeight = if (profile.id == vm.currentProfileId) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            },
+                                            onClick = {
+                                                profileMenuExpanded = false
+                                                vm.switchProfile(profile.id)
+                                            }
+                                        )
+                                    }
+                                    HorizontalDivider()
                                     DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                profile.name,
-                                                fontWeight = if (profile.id == vm.currentProfileId) FontWeight.Bold else FontWeight.Normal
-                                            )
-                                        },
+                                        text = { Text("(create/Manage profiles)", fontWeight = FontWeight.Medium) },
                                         onClick = {
                                             profileMenuExpanded = false
-                                            vm.switchProfile(profile.id)
+                                            onNavigateToCreateProfile()
                                         }
                                     )
                                 }
-                                HorizontalDivider()
-                                DropdownMenuItem(
-                                    text = { Text("(create/Manage profiles)", fontWeight = FontWeight.Medium) },
-                                    onClick = {
-                                        profileMenuExpanded = false
-                                        onNavigateToCreateProfile()
-                                    }
+                            }
+
+                            IconButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    val willBeOn = !vm.thinkingOn
+                                    thinkingBadgeText = if (willBeOn) "Thinking ON" else "Thinking OFF"
+                                    vm.toggleThinking()
+                                },
+                                modifier = Modifier
+                                    .padding(start = 4.dp)
+                                    .size(36.dp)
+                                    .border(
+                                        if (!vm.thinkingOn) BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                                        else BorderStroke(0.dp, androidx.compose.ui.graphics.Color.Transparent),
+                                        CircleShape
+                                    )
+                                    .background(
+                                        if (vm.thinkingOn) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent,
+                                        shape = CircleShape
+                                    )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Psychology,
+                                    contentDescription = if (vm.thinkingOn) "Thinking enabled (tap to disable)" else "Thinking disabled (tap to enable)",
+                                    tint = if (vm.thinkingOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                    modifier = Modifier.size(20.dp)
                                 )
+                            }
+
+                            AnimatedVisibility(
+                                visible = thinkingBadgeText != null,
+                                enter = fadeIn(),
+                                exit = fadeOut()
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+                                    modifier = Modifier.padding(start = 4.dp)
+                                ) {
+                                    Text(
+                                        text = thinkingBadgeText.orEmpty(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+
+                            if (selectedProfile?.sessionNotesEnabled != false) {
+                                val factCount = remember(vm.currentSessionNotes) {
+                                    SessionFactsScribe.countFacts(vm.currentSessionNotes)
+                                }
+                                Surface(
+                                    onClick = { vm.showSessionFactsDialog = true },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (factCount > 0) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                                    ),
+                                    modifier = Modifier.padding(start = 6.dp)
+                                ) {
+                                    Text(
+                                        text = if (factCount > 0) "Facts ($factCount)" else "Facts",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (factCount > 0) MaterialTheme.colorScheme.onPrimaryContainer
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -8726,12 +9027,9 @@ fun ActiveChatScreen(
                         ) {
                             Icon(Icons.Default.Add, contentDescription = "New Chat")
                         }
-                        IconButton(onClick = onNavigateToModelManager) {
-                            Icon(Icons.Default.Storage, contentDescription = "Model Manager")
-                        }
                     }
                     IconButton(onClick = { showSettingsDialog = true }) {
-                        Icon(Icons.Default.Settings, contentDescription = "Parameters")
+                        Icon(Icons.Default.Settings, contentDescription = "Settings")
                     }
                 }
             )
@@ -8762,8 +9060,16 @@ fun ActiveChatScreen(
                 }
             }
 
-            // 1. Sticky Header (D&D Mode) - AbilityStrip removed for campaign chat cleanliness
-            if (isDndMode && liveSheet != null) {
+            // 1. Sticky Header (D&D Mode) - Persistent Hero Status Pill or legacy PlayerStickyHeader
+            if (isCampaignChat && vm.activePlayerState != null) {
+                HeroStatusPill(
+                    state = vm.activePlayerState!!,
+                    onModifyHp = { delta -> vm.modifyHeroHp(delta) },
+                    onModifyGold = { delta -> vm.modifyHeroGold(delta) },
+                    onClick = { showSheet = true }
+                )
+                Spacer(Modifier.height(6.dp))
+            } else if (isDndMode && liveSheet != null) {
                 PlayerStickyHeader(sheet = liveSheet, onExpandClick = { showSheet = true })
                 Spacer(Modifier.height(4.dp))
             } else if (isDndMode) {
@@ -8774,6 +9080,7 @@ fun ActiveChatScreen(
                 vm.messages.size,
                 vm.messages.lastOrNull()?.text,
                 vm.messages.lastOrNull()?.thinking,
+                vm.messages.lastOrNull()?.stats,
                 isDndMode
             ) {
                 groupDndMessages(vm.messages, isDndMode)
@@ -8842,10 +9149,72 @@ fun ActiveChatScreen(
                                     ThinkingBlock(m.thinking, streaming = vm.busy && m.text.isEmpty())
                                 }
 
-                                if (displayText.isNotBlank() || m.imagePath.isNotBlank() || (m.stats.isNotBlank() && !m.stats.contains("Scribe:"))) {
-                                    SelectionContainer {
+                                val archivedConvPayload = if (!m.fromUser && m.stats == "ConversationCard") {
+                                    remember(m.text) { com.dmgallery.campfire.dnd.ui.ArchivedConversationPayload.fromJsonString(m.text) }
+                                } else null
+
+                                if (archivedConvPayload != null) {
+                                    com.dmgallery.campfire.dnd.ui.ArchivedConversationCard(
+                                        payload = archivedConvPayload,
+                                        onSpeak = { text, speaker -> vm.speakMessage(text, speakerName = speaker) },
+                                        isSpeakingText = { text ->
+                                            val clean = vm.voiceEngine.cleanTextForSpeech(text)
+                                            vm.voiceEngine.isSpeaking && vm.voiceEngine.currentlySpeakingText == clean
+                                        },
+                                        onStopSpeaking = { vm.stopSpeaking() }
+                                    )
+                                } else if (displayText.isNotBlank() || m.imagePath.isNotBlank() || (m.stats.isNotBlank() && !m.stats.contains("Scribe:"))) {
+                                    var showPromptDialog by remember(m.text, m.debugPrompt) { mutableStateOf(false) }
+                                    if (showPromptDialog && m.debugPrompt.isNotBlank()) {
+                                        val debugClipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+                                        AlertDialog(
+                                            onDismissRequest = { showPromptDialog = false },
+                                            title = {
+                                                Text(
+                                                    "Exact Gemma Prompt",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            },
+                                            text = {
+                                                SelectionContainer {
+                                                    Column(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .heightIn(max = 420.dp)
+                                                            .verticalScroll(rememberScrollState())
+                                                    ) {
+                                                        Text(
+                                                            text = m.debugPrompt,
+                                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                            confirmButton = {
+                                                TextButton(onClick = {
+                                                    debugClipboard.setText(androidx.compose.ui.text.AnnotatedString(m.debugPrompt))
+                                                    showPromptDialog = false
+                                                }) { Text("Copy") }
+                                            },
+                                            dismissButton = {
+                                                TextButton(onClick = { showPromptDialog = false }) { Text("Close") }
+                                            }
+                                        )
+                                    }
+                                    val surfaceModifier = if (!m.fromUser && m.debugPrompt.isNotBlank()) {
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .combinedClickable(
+                                                onClick = {},
+                                                onLongClick = { showPromptDialog = true }
+                                            )
+                                    } else {
+                                        Modifier.fillMaxWidth()
+                                    }
+                                    val bubbleBody: @Composable () -> Unit = {
                                         Surface(
-                                            modifier = Modifier.fillMaxWidth(),
+                                            modifier = surfaceModifier,
                                             shape = RoundedCornerShape(0.dp),
                                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
                                             color = if (m.fromUser) {
@@ -8855,34 +9224,109 @@ fun ActiveChatScreen(
                                             }
                                         ) {
                                             Column(modifier = Modifier.padding(12.dp)) {
-                                                if (displayText.isNotBlank()) {
+                                                val speakerHeader = if (!m.fromUser && m.stats.startsWith("Speaker:")) {
+                                                    m.stats.removePrefix("Speaker:").trim().takeIf { it.isNotBlank() }
+                                                } else null
+                                                if (speakerHeader != null) {
                                                     Text(
-                                                        text = displayText,
-                                                        style = MaterialTheme.typography.bodyMedium
+                                                        text = speakerHeader,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                    Spacer(Modifier.height(4.dp))
+                                                }
+                                                if (displayText.isNotBlank()) {
+                                                    ChatMarkdownView(
+                                                        markdown = displayText,
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        isFromUser = m.fromUser
                                                     )
                                                 }
                                                 if (m.imagePath.isNotBlank()) {
-                                                    val imgFile = remember(m.imagePath) { File(m.imagePath) }
-                                                    if (imgFile.exists()) {
+                                                    val attachFile = remember(m.imagePath) { File(m.imagePath) }
+                                                    if (attachFile.exists()) {
                                                         Spacer(Modifier.height(8.dp))
-                                                        AsyncImage(
-                                                            model = imgFile,
-                                                            contentDescription = "Generated Scene",
-                                                            modifier = Modifier
-                                                                .fillMaxWidth()
-                                                                .heightIn(max = 280.dp)
-                                                                .clip(RoundedCornerShape(0.dp)),
-                                                            contentScale = ContentScale.FillWidth
-                                                        )
+                                                        val isImg = com.dmgallery.campfire.files.FileProcessor.isImageFile(attachFile.name, "")
+                                                        if (isImg) {
+                                                            AsyncImage(
+                                                                model = attachFile,
+                                                                contentDescription = "Attachment Image",
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .heightIn(max = 280.dp)
+                                                                    .clip(RoundedCornerShape(4.dp)),
+                                                                contentScale = ContentScale.FillWidth
+                                                            )
+                                                        } else {
+                                                            val isPdf = attachFile.name.endsWith(".pdf", ignoreCase = true)
+                                                            Surface(
+                                                                shape = RoundedCornerShape(8.dp),
+                                                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)),
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .clickable {
+                                                                        try {
+                                                                            val uri = androidx.core.content.FileProvider.getUriForFile(
+                                                                                ctx,
+                                                                                "${ctx.packageName}.fileprovider",
+                                                                                attachFile
+                                                                            )
+                                                                            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                                                                val mime = if (isPdf) "application/pdf" else "*/*"
+                                                                                setDataAndType(uri, mime)
+                                                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                                            }
+                                                                            ctx.startActivity(viewIntent)
+                                                                        } catch (_: Exception) {}
+                                                                    }
+                                                            ) {
+                                                                Row(
+                                                                    modifier = Modifier.padding(10.dp),
+                                                                    verticalAlignment = Alignment.CenterVertically
+                                                                ) {
+                                                                    val isPdf = attachFile.name.endsWith(".pdf", ignoreCase = true)
+                                                                    Text(if (isPdf) "\uD83D\uDCC4" else "\uD83D\uDCC1", fontSize = 22.sp)
+                                                                    Spacer(Modifier.width(10.dp))
+                                                                    Column(modifier = Modifier.weight(1f)) {
+                                                                        Text(
+                                                                            text = attachFile.name.substringAfterLast('_'),
+                                                                            style = MaterialTheme.typography.bodyMedium,
+                                                                            fontWeight = FontWeight.Medium,
+                                                                            maxLines = 1
+                                                                        )
+                                                                        val sizeKb = attachFile.length() / 1024
+                                                                        Text(
+                                                                            text = if (isPdf) "PDF Document • $sizeKb KB (Tap to view)" else "Document File • $sizeKb KB (Tap to view)",
+                                                                            style = MaterialTheme.typography.labelSmall,
+                                                                            color = MaterialTheme.colorScheme.primary
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
-                                                if (m.stats.isNotBlank() && !m.stats.contains("Scribe:")) {
+                                                if (m.stats.isNotBlank() && !m.stats.contains("Scribe:") && !m.stats.startsWith("Speaker:")) {
                                                     Spacer(Modifier.height(4.dp))
                                                     Text(
                                                         m.stats,
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = MaterialTheme.colorScheme.outline
                                                     )
+                                                }
+
+                                                if (!m.fromUser && (displayText.contains("Tap to regenerate", ignoreCase = true) || m.stats.contains("Tap to regenerate", ignoreCase = true))) {
+                                                    Spacer(Modifier.height(6.dp))
+                                                    OutlinedButton(
+                                                        onClick = { vm.regenerateMessage(m) },
+                                                        enabled = !vm.busy,
+                                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                                    ) {
+                                                        Text("🔄 Tap to regenerate", style = MaterialTheme.typography.labelMedium)
+                                                    }
                                                 }
 
                                                 if (!m.fromUser && displayText.isNotBlank()) {
@@ -8897,7 +9341,7 @@ fun ActiveChatScreen(
                                                                 if (isThisSpeaking) {
                                                                     vm.stopSpeaking()
                                                                 } else {
-                                                                    vm.speakMessage(displayText)
+                                                                    vm.speakMessage(displayText, speakerName = speakerHeader)
                                                                 }
                                                             },
                                                             modifier = Modifier.size(24.dp)
@@ -8911,8 +9355,53 @@ fun ActiveChatScreen(
                                                         }
                                                     }
                                                 }
+
+                                                if (m.fromUser && !isCampaignChat && selectedProfile?.sessionNotesEnabled != false && displayText.isNotBlank()) {
+                                                    var userBubbleMenuExpanded by remember(m.text) { mutableStateOf(false) }
+                                                    Box(modifier = Modifier.align(Alignment.End)) {
+                                                        Text(
+                                                            text = "⋮",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.outline,
+                                                            modifier = Modifier
+                                                                .padding(top = 2.dp)
+                                                                .combinedClickable(
+                                                                    onClick = { userBubbleMenuExpanded = true },
+                                                                    onLongClick = {
+                                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                        userBubbleMenuExpanded = true
+                                                                    }
+                                                                )
+                                                                .padding(horizontal = 4.dp)
+                                                        )
+                                                        DropdownMenu(
+                                                            expanded = userBubbleMenuExpanded,
+                                                            onDismissRequest = { userBubbleMenuExpanded = false }
+                                                        ) {
+                                                            DropdownMenuItem(
+                                                                text = { Text("Mark as [OVERRIDE] fact") },
+                                                                onClick = {
+                                                                    userBubbleMenuExpanded = false
+                                                                    vm.addManualSessionFact(displayText, asOverride = true)
+                                                                }
+                                                            )
+                                                            DropdownMenuItem(
+                                                                text = { Text("Add to Session Facts") },
+                                                                onClick = {
+                                                                    userBubbleMenuExpanded = false
+                                                                    vm.addManualSessionFact(displayText, asOverride = false)
+                                                                }
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
+                                    }
+                                    if (!m.fromUser && m.debugPrompt.isNotBlank()) {
+                                        bubbleBody()
+                                    } else {
+                                        SelectionContainer { bubbleBody() }
                                     }
                                 }
                             }
@@ -8936,7 +9425,7 @@ fun ActiveChatScreen(
                                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f))
                                     ) {
                                         Text(
-                                            text = "⚔️ Encounter: ${parsedReply.encounter}",
+                                            text = "âš”ï¸ Encounter: ${parsedReply.encounter}",
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                             style = MaterialTheme.typography.labelMedium,
                                             fontWeight = FontWeight.Bold,
@@ -8950,7 +9439,7 @@ fun ActiveChatScreen(
                                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f))
                                     ) {
                                         Text(
-                                            text = "⚔️ Encounter: " + encounterTags.joinToString(", ") { "${it.first} x${it.second}" },
+                                            text = "âš”ï¸ Encounter: " + encounterTags.joinToString(", ") { "${it.first} x${it.second}" },
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                             style = MaterialTheme.typography.labelMedium,
                                             fontWeight = FontWeight.Bold,
@@ -8964,7 +9453,7 @@ fun ActiveChatScreen(
                                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
                                     ) {
                                         Text(
-                                            text = "🕊️ Combat Ended",
+                                            text = "ðŸ•Šï¸ Combat Ended",
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -8975,11 +9464,130 @@ fun ActiveChatScreen(
                                 if (hasScribeUpdate) {
                                     AssistChip(
                                         onClick = { },
-                                        label = { Text("📝 Notes updated") },
+                                        label = { Text("ðŸ“ Notes updated") },
                                         colors = AssistChipDefaults.assistChipColors(
                                             containerColor = MaterialTheme.colorScheme.surfaceVariant
                                         )
                                     )
+                                }
+
+                                if (!isCampaignChat) {
+                                    val savedNoteTitles = remember(m.stats) {
+                                        m.stats.lines()
+                                            .filter { it.trim().startsWith("Saved note:", ignoreCase = true) }
+                                            .flatMap { line ->
+                                                line.substringAfter(":").split(";").map { it.trim() }
+                                            }
+                                            .filter { it.isNotBlank() && !it.startsWith("Deleted ", ignoreCase = true) }
+                                            .distinct()
+                                    }
+                                    val msgIdx = vm.messages.indexOf(m)
+                                    val prevUserMsg = if (msgIdx > 0) vm.messages.getOrNull(msgIdx - 1)?.takeIf { it.fromUser } else null
+
+                                    savedNoteTitles.forEach { noteTitle ->
+                                        val matchedEntry = vm.kbEntries.firstOrNull {
+                                            it.title.equals(noteTitle, ignoreCase = true)
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    val imgPath = prevUserMsg?.imagePath.orEmpty()
+                                                    editingChatKbExtraData = buildMap {
+                                                        put("chatId", vm.currentChatId)
+                                                        if (imgPath.isNotBlank()) put("imagePath", imgPath)
+                                                    }
+                                                    editingChatKbEntry = matchedEntry ?: KbEntryEntity(
+                                                        id = "",
+                                                        kbId = GENERAL_KB_ID,
+                                                        topic = "User Projects",
+                                                        title = noteTitle,
+                                                        content = if (prevUserMsg != null) "- ${prevUserMsg.text}" else "",
+                                                        pinned = false,
+                                                        createdAt = System.currentTimeMillis(),
+                                                        updatedAt = System.currentTimeMillis(),
+                                                        data = org.json.JSONObject(editingChatKbExtraData).toString()
+                                                    )
+                                                }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = "📋 Saved Note: ${matchedEntry?.title ?: noteTitle}",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                                    )
+                                                    Text(
+                                                        text = "${matchedEntry?.topic ?: "User Projects"} • Tap to view or edit",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                                    )
+                                                }
+                                                Icon(
+                                                    imageVector = Icons.Default.Edit,
+                                                    contentDescription = "Edit note",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (savedNoteTitles.isEmpty() && !vm.busy && displayText.length > 20 && prevUserMsg != null &&
+                                        (prevUserMsg.imagePath.isNotBlank() || KbUtils.hasProjectIntent(prevUserMsg.text, prevUserMsg.imagePath.isNotBlank()))
+                                    ) {
+                                        val existingChatProj = vm.kbEntries.firstOrNull {
+                                            it.topic.equals("User Projects", ignoreCase = true) &&
+                                                    it.data.contains(vm.currentChatId)
+                                        }
+                                        AssistChip(
+                                            onClick = {
+                                                val chatTitle = vm.chats.firstOrNull { it.id == vm.currentChatId }?.title
+                                                    ?.takeIf { it.isNotBlank() && !it.equals("New chat", ignoreCase = true) }
+                                                    ?: "New Project"
+                                                val imgPath = prevUserMsg.imagePath
+                                                editingChatKbExtraData = buildMap {
+                                                    put("chatId", vm.currentChatId)
+                                                    if (imgPath.isNotBlank()) put("imagePath", imgPath)
+                                                }
+                                                editingChatKbEntry = existingChatProj?.copy(
+                                                    content = KbUtils.mergeMarkdownContent(existingChatProj.content, "- ${prevUserMsg.text}")
+                                                ) ?: KbEntryEntity(
+                                                    id = "",
+                                                    kbId = GENERAL_KB_ID,
+                                                    topic = "User Projects",
+                                                    title = chatTitle,
+                                                    content = buildString {
+                                                        append("- **Update**: ${prevUserMsg.text.trim()}")
+                                                        if (imgPath.isNotBlank()) {
+                                                            append("\n- **Jobsite Photo**: Attached photo (${File(imgPath).name})")
+                                                        }
+                                                    },
+                                                    pinned = false,
+                                                    createdAt = System.currentTimeMillis(),
+                                                    updatedAt = System.currentTimeMillis(),
+                                                    data = org.json.JSONObject(editingChatKbExtraData).toString()
+                                                )
+                                            },
+                                            label = {
+                                                Text(
+                                                    if (existingChatProj != null) "📋 Update Project Note: ${existingChatProj.title}"
+                                                    else "➕ Save as Project Note"
+                                                )
+                                            },
+                                            colors = AssistChipDefaults.assistChipColors(
+                                                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                                            )
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -9023,6 +9631,37 @@ fun ActiveChatScreen(
             var showCustomActionDialog by remember { mutableStateOf(false) }
             var customActionInitialText by remember { mutableStateOf("") }
 
+            editingChatKbEntry?.let { entry ->
+                key(entry.id.ifBlank { entry.title }) {
+                    KbEntryDialog(
+                        entry = entry,
+                        relations = vm.activeRelations,
+                        onDeleteRelation = { id -> vm.deleteRelation(id) },
+                        onRename = { newTitle, newTopic ->
+                            if (entry.id.isNotBlank()) {
+                                vm.renameKbEntry(entry.id, newTitle, newTopic)
+                            }
+                        },
+                        onDismiss = {
+                            editingChatKbEntry = null
+                            editingChatKbExtraData = emptyMap()
+                        },
+                        onSave = { topic, title, content, pinned ->
+                            vm.saveKbEntry(
+                                existingId = entry.id.ifBlank { null },
+                                topic = topic,
+                                title = title,
+                                content = content,
+                                pinned = pinned,
+                                extraData = editingChatKbExtraData
+                            )
+                            editingChatKbEntry = null
+                            editingChatKbExtraData = emptyMap()
+                        }
+                    )
+                }
+            }
+
             if (showCustomActionDialog) {
                 CustomActionDialog(
                     sheet = vm.sheet,
@@ -9065,7 +9704,27 @@ fun ActiveChatScreen(
                 }
             }
 
-            // 2. Action Dock (D&D Mode)
+            // 1.75. Room Lockout Banner (explains why rooms are locked and how to lift it)
+            if (isDndMode && !vm.authorityLockoutBanner.isNullOrBlank()) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = vm.authorityLockoutBanner.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
+            // 2. Action Dock (D&D Mode — only shown for pending rolls or downed saves/recovery)
             if (isDndMode) {
                 val latestMsgText = vm.messages.lastOrNull()?.text.orEmpty()
                 val parsedReply = remember(latestMsgText) { DmReplyParser.parse(latestMsgText) }
@@ -9073,47 +9732,7 @@ fun ActiveChatScreen(
                 DndActionDock(
                     vm = vm,
                     parsedReply = parsedReply,
-                    pendingRollRequest = pendingRollRequest,
-                    pendingRollDifficulty = pendingRollDifficulty,
-                    showButtons = vm.showDndOptions,
                     forceCollapsed = (!isAtBottom || vm.busy),
-                    onSelectOption = { option ->
-                        if (vm.ready && !vm.busy) {
-                            if (vm.combatState.active) {
-                                val livingEnemies = vm.combatState.enemies.filter { !it.isDown }
-                                val chosenAttack = vm.sheet?.attacks?.firstOrNull { option.text.contains(it.name, ignoreCase = true) }
-                                    ?: Attack("Attack", 3, "1d6+1")
-
-                                if (livingEnemies.size > 1) {
-                                    pendingAttack = chosenAttack
-                                    showTargetSelectionDialog = true
-                                } else if (livingEnemies.size == 1) {
-                                    val targetId = livingEnemies.first().id
-                                    vm.performCombatTurn(chosenAttack, targetId, RollMode.NORMAL)
-                                }
-                            } else if (option.skill != null) {
-                                vm.performRoll(
-                                    rollRequest = option.skill,
-                                    mode = RollMode.NORMAL,
-                                    difficulty = option.difficulty ?: Difficulty.MEDIUM,
-                                    actionContext = option.text
-                                )
-                            } else {
-                                vm.send(option.text)
-                            }
-                        }
-                    },
-                    onEditOption = { option ->
-                        customActionInitialText = option.text
-                        showCustomActionDialog = true
-                    },
-                    onSelectQuickRoll = { skillName ->
-                        if (vm.ready && !vm.busy) {
-                            pendingRollRequest = skillName
-                            pendingRollDifficulty = Difficulty.MEDIUM
-                            pendingRollActionContext = ""
-                        }
-                    },
                     onSelectRollChip = { skill, difficulty ->
                         if (vm.ready && !vm.busy) {
                             pendingRollRequest = skill
@@ -9121,15 +9740,11 @@ fun ActiveChatScreen(
                             pendingRollActionContext = parsedReply.narration
                         }
                     },
-                    onSomethingElse = {
-                        customActionInitialText = ""
-                        showCustomActionDialog = true
-                    },
                     enabled = vm.ready && !vm.busy
                 )
             }
 
-            // Input Bar — always shown. The D&D action dock supplements the composer, it must
+            // Input Bar â€” always shown. The D&D action dock supplements the composer, it must
             // never replace it, or a campaign/assistant chat ends up with no way to type.
             val shouldShowInputBar = true
 
@@ -9139,37 +9754,163 @@ fun ActiveChatScreen(
                         .fillMaxWidth()
                         .padding(top = 8.dp)
                 ) {
+                    val pendingInfo = vm.pendingAttachmentInfo
                     val pendingPath = vm.pendingAttachmentPath
-                    if (!pendingPath.isNullOrBlank()) {
+                    if (pendingInfo != null || !pendingPath.isNullOrBlank()) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(bottom = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(64.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                            ) {
-                                AsyncImage(
-                                    model = File(pendingPath),
-                                    contentDescription = "Attachment preview",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                IconButton(
-                                    onClick = { vm.clearPendingAttachment() },
+                            val isImg = pendingInfo?.isImage == true || (pendingInfo == null && File(pendingPath.orEmpty()).exists() && com.dmgallery.campfire.files.FileProcessor.isImageFile(File(pendingPath.orEmpty()).name, ""))
+                            if (isImg) {
+                                Box(
                                     modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .size(24.dp)
-                                        .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+                                        .size(64.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                ) {
+                                    AsyncImage(
+                                        model = File(pendingPath.orEmpty()),
+                                        contentDescription = "Attachment preview",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    IconButton(
+                                        onClick = { vm.clearPendingAttachment() },
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(24.dp)
+                                            .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Remove attachment",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            } else {
+                                val fileName = pendingInfo?.originalName ?: File(pendingPath.orEmpty()).name
+                                val summary = pendingInfo?.summary ?: "${File(pendingPath.orEmpty()).length() / 1024} KB"
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        val isPdf = fileName.endsWith(".pdf", ignoreCase = true)
+                                        Text(text = if (isPdf) "\uD83D\uDCC4" else "\uD83D\uDCC1", fontSize = 20.sp)
+                                        Spacer(Modifier.width(8.dp))
+                                        Column {
+                                            Text(
+                                                text = fileName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1
+                                            )
+                                            Text(
+                                                text = summary,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        if (pendingInfo?.extractedText?.isNotBlank() == true) {
+                                            TextButton(
+                                                onClick = { vm.ocrViewerAttachment = pendingInfo },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                            ) {
+                                                Text("View OCR", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { vm.clearPendingAttachment() },
+                                            modifier = Modifier.size(24.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Close,
+                                                contentDescription = "Remove attachment",
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Tool suggestion bubble
+                    val activeSuggestion = vm.pendingToolSuggestion
+                    if (activeSuggestion != null) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            tonalElevation = 3.dp,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = when (activeSuggestion.iconName) {
+                                        "palette" -> "🎨"
+                                        "alarm" -> "⏰"
+                                        "code" -> "💻"
+                                        "search" -> "🌐"
+                                        "library" -> "📚"
+                                        else -> "🛠️"
+                                    },
+                                    fontSize = 24.sp
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = activeSuggestion.title,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                    Text(
+                                        text = activeSuggestion.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Button(
+                                    onClick = {
+                                        val promptToRun = activeSuggestion.actionPrompt
+                                        vm.pendingToolSuggestion = null
+                                        if (activeSuggestion.category == "Image Generation") {
+                                            val genPrompt = promptToRun.removePrefix("Generate an image:").trim()
+                                            vm.generateAndSaveImage(genPrompt, vm.currentChatId)
+                                        } else {
+                                            vm.send(promptToRun)
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Use Tool", style = MaterialTheme.typography.labelMedium)
+                                }
+                                Spacer(Modifier.width(4.dp))
+                                IconButton(
+                                    onClick = { vm.pendingToolSuggestion = null },
+                                    modifier = Modifier.size(24.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Close,
-                                        contentDescription = "Remove attachment",
-                                        tint = Color.White,
+                                        contentDescription = "Dismiss",
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
@@ -9177,45 +9918,52 @@ fun ActiveChatScreen(
                         }
                     }
 
-                    Row(
+                    // Separate expandable NPC Conversation Card (isolated from main D&D narration chat, like CombatScreen)
+                    val inExpandedConv = isCampaignChat && !vm.activeConversationNpcName.isNullOrBlank() && vm.conversationCardExpanded
+                    if (isCampaignChat && !vm.activeConversationNpcName.isNullOrBlank()) {
+                        com.dmgallery.campfire.dnd.ui.NpcConversationCard(
+                            npcName = vm.activeConversationNpcName!!,
+                            lines = vm.conversationBubbles,
+                            busy = vm.conversationBusy,
+                            expanded = vm.conversationCardExpanded,
+                            onToggleExpand = { vm.toggleConversationCardExpanded() },
+                            onSend = { msg -> vm.sendConversationMessage(msg) },
+                            onLeave = { vm.exitActiveConversation() },
+                            onSpeak = { text, speaker -> vm.speakMessage(text, speakerName = speaker) },
+                            isSpeakingText = { text ->
+                                val clean = vm.voiceEngine.cleanTextForSpeech(text)
+                                vm.voiceEngine.isSpeaking && vm.voiceEngine.currentlySpeakingText == clean
+                            },
+                            onStopSpeaking = { vm.stopSpeaking() }
+                        )
+                    }
+
+                    if (!inExpandedConv) Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(
-                            onClick = {
-                                pickMedia.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        if (!isCampaignChat) {
+                            IconButton(
+                                onClick = {
+                                    showAttachmentDialog = true
+                                },
+                                enabled = vm.ready && !vm.busy,
+                                modifier = Modifier
+                                    .size(50.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = "Attach photo or file",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(24.dp)
                                 )
-                            },
-                            enabled = vm.ready && !vm.busy,
-                            modifier = Modifier
-                                .size(50.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surfaceVariant)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Image,
-                                contentDescription = "Attach photo",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(22.dp)
-                            )
+                            }
+                            Spacer(Modifier.width(8.dp))
                         }
 
-                        Spacer(Modifier.width(8.dp))
-
-                        OutlinedTextField(
-                            value = input,
-                            onValueChange = { input = it },
-                            modifier = Modifier
-                                .weight(1f)
-                                .focusRequester(focusRequester),
-                            enabled = vm.ready && !vm.busy,
-                            placeholder = { Text(if (vm.voiceEngine.isListening) "Listening... Speak now" else "Type a message...") },
-                            shape = RoundedCornerShape(24.dp)
-                        )
-
-                        Spacer(Modifier.width(8.dp))
-
+                        val haptic = LocalHapticFeedback.current
                         val recordAudioLauncher = rememberLauncherForActivityResult(
                             contract = ActivityResultContracts.RequestPermission()
                         ) { isGranted ->
@@ -9233,30 +9981,80 @@ fun ActiveChatScreen(
                             }
                         }
 
-                        IconButton(
-                            onClick = {
-                                if (vm.voiceEngine.isListening) {
-                                    vm.voiceEngine.stopListening()
-                                } else {
-                                    recordAudioLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
-                                }
-                            },
-                            modifier = Modifier
-                                .size(50.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (vm.voiceEngine.isListening) MaterialTheme.colorScheme.errorContainer
-                                    else MaterialTheme.colorScheme.surfaceVariant
+                        fun startSttListening() {
+                            val hasPermission = ContextCompat.checkSelfPermission(
+                                ctx,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (hasPermission) {
+                                vm.voiceEngine.startListening(
+                                    onResult = { spokenText ->
+                                        input = if (input.isBlank()) spokenText else "$input $spokenText"
+                                    },
+                                    onError = { err ->
+                                        vm.status = err
+                                    }
                                 )
-                        ) {
-                            Icon(
-                                imageVector = if (vm.voiceEngine.isListening) Icons.Default.MicOff else Icons.Default.Mic,
-                                contentDescription = "Voice Dictation",
-                                tint = if (vm.voiceEngine.isListening) MaterialTheme.colorScheme.error
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(22.dp)
-                            )
+                            } else {
+                                recordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
                         }
+
+                        OutlinedTextField(
+                            value = input,
+                            onValueChange = { input = it },
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(focusRequester)
+                                .pointerInput(Unit) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                        val longPressTimeout = viewConfiguration.longPressTimeoutMillis
+                                        val upOrCancel = withTimeoutOrNull(longPressTimeout) {
+                                            waitForUpOrCancellation(pass = PointerEventPass.Initial)
+                                        }
+                                        if (upOrCancel == null) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            startSttListening()
+                                            waitForUpOrCancellation(pass = PointerEventPass.Initial)
+                                            if (vm.voiceEngine.isListening) {
+                                                vm.voiceEngine.stopListening()
+                                            }
+                                        }
+                                    }
+                                },
+                            enabled = vm.ready && !vm.busy,
+                            placeholder = {
+                                Text(
+                                    if (vm.voiceEngine.isListening) "🎙️ Listening... Release to finish"
+                                    else "Type a message... (Hold to speak)"
+                                )
+                            },
+                            leadingIcon = if (vm.voiceEngine.isListening) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Default.Mic,
+                                        contentDescription = "Listening",
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            } else null,
+                            trailingIcon = if (isCampaignChat || isDndMode) {
+                                {
+                                    IconButton(
+                                        onClick = { showJournalModal = true },
+                                        enabled = vm.ready
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                                            contentDescription = "Open Campaign Journal",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            } else null,
+                            shape = RoundedCornerShape(24.dp)
+                        )
 
                         Spacer(Modifier.width(8.dp))
 
@@ -9300,12 +10098,101 @@ fun ActiveChatScreen(
 
     val panelSheet = vm.sheet
     if (showSheet && panelSheet != null) {
+        val inActiveCombat = vm.combatState.active
         CharacterSheetPanel(
             vm = vm,
             sheet = panelSheet,
+            inCombat = inActiveCombat,
+            enabled = vm.ready && !vm.busy,
             onDismiss = { showSheet = false },
+            onRollSkill = { skill ->
+                pendingRollRequest = skill
+                pendingRollDifficulty = Difficulty.MEDIUM
+                pendingRollActionContext = ""
+            },
+            onAttack = { atk ->
+                if (inActiveCombat) {
+                    val target = vm.combatState.enemies.firstOrNull { !it.isDown }
+                    if (target != null) {
+                        vm.doTurnAction { s -> CombatTurns.playerAttack(vm.combatState, vm.turnState, s, atk, target.id) }
+                    }
+                } else {
+                    vm.send("I attack with my ${atk.name}.")
+                }
+            },
+            onCastSpell = { sp ->
+                if (inActiveCombat) {
+                    val target = vm.combatState.enemies.firstOrNull { !it.isDown }
+                    vm.doTurnAction { s -> CombatTurns.castSpell(vm.combatState, vm.turnState, s, sp, target?.id) }
+                } else {
+                    vm.updateSheet { s -> if (sp.level >= 1) s.useSlot(sp.level) else s }
+                    vm.send("I cast ${sp.name}.")
+                }
+            },
+            onUseItem = { item ->
+                if (inActiveCombat) {
+                    vm.doTurnAction { s -> CombatTurns.useItem(vm.combatState, vm.turnState, s, item) }
+                } else {
+                    vm.send("I use ${item.name}.")
+                }
+            },
+            onDropItem = { item ->
+                vm.updateSheet { s -> s.withoutItem(ItemEntry(item.name, 1)) }
+            },
             onShortRest = { count -> vm.takeShortRest(count) },
-            onLongRest = { vm.takeLongRest() }
+            onLongRest = { vm.takeLongRest() },
+            onUseFeature = { feat ->
+                if (inActiveCombat) {
+                    vm.doTurnAction { s -> CombatTurns.useFeature(vm.combatState, vm.turnState, s, feat.name) }
+                } else {
+                    vm.send("I use ${feat.name}.")
+                }
+            },
+            onUseFeatureOption = { feat, opt ->
+                if (inActiveCombat) {
+                    vm.doTurnAction { s -> CombatTurns.useFeature(vm.combatState, vm.turnState, s, feat.name, opt) }
+                } else {
+                    vm.send("I use ${feat.name} ($opt).")
+                }
+            }
+        )
+    }
+
+    if (showJournalModal) {
+        var modalQuests by remember { mutableStateOf<List<QuestJournalItem>?>(null) }
+        var modalPeople by remember { mutableStateOf<List<NpcJournalItem>?>(null) }
+        var modalCrawl by remember { mutableStateOf<ActiveCrawlState?>(null) }
+        var modalMapSnapshot by remember { mutableStateOf<TieredMapSnapshot?>(null) }
+        var modalPinVersion by remember { mutableStateOf(0) }
+
+        LaunchedEffect(vm.currentCampaignId, vm.kbEntries.size, vm.sheet, modalPinVersion) {
+            val cid = vm.currentCampaignId ?: return@LaunchedEffect
+            modalQuests = vm.storyRepository.getJournalQuests(cid)
+            modalPeople = vm.storyRepository.getJournalPeople(cid)
+            modalCrawl = vm.storyRepository.getActiveCrawlState(cid)
+            modalMapSnapshot = vm.storyRepository.getTieredMapSnapshot(cid)
+        }
+
+        DndJournalScreen(
+            entries = vm.kbEntries,
+            onDismiss = { showJournalModal = false },
+            storyQuests = modalQuests,
+            storyPeople = modalPeople,
+            activeCrawl = modalCrawl,
+            onPinQuest = { qId ->
+                val cid = vm.currentCampaignId
+                if (cid != null) {
+                    vm.scope.launch {
+                        vm.storyRepository.setPinnedQuest(cid, qId)
+                        modalPinVersion++
+                    }
+                }
+            },
+            mapSnapshot = modalMapSnapshot,
+            onTravelToLocation = { node ->
+                showJournalModal = false
+                vm.send("Head to ${node.name}.")
+            }
         )
     }
 
@@ -9331,6 +10218,60 @@ fun ActiveChatScreen(
         )
     }
 
+    if (showAttachmentDialog) {
+        AlertDialog(
+            onDismissRequest = { showAttachmentDialog = false },
+            title = { Text("Add Attachment") },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    ListItem(
+                        headlineContent = { Text("Photo Library") },
+                        supportingContent = { Text("Upload an image from gallery") },
+                        leadingContent = { Icon(Icons.Default.PhotoLibrary, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                        modifier = Modifier.clickable {
+                            showAttachmentDialog = false
+                            pickMedia.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        }
+                    )
+                    ListItem(
+                        headlineContent = { Text("Take Photo") },
+                        supportingContent = { Text("Capture with device camera") },
+                        leadingContent = { Icon(Icons.Default.CameraAlt, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                        modifier = Modifier.clickable {
+                            showAttachmentDialog = false
+                            launchCamera()
+                        }
+                    )
+                    ListItem(
+                        headlineContent = { Text("Attach Document / File") },
+                        supportingContent = { Text("PDF, text, code, docx, or data file") },
+                        leadingContent = { Icon(Icons.Default.AttachFile, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                        modifier = Modifier.clickable {
+                            showAttachmentDialog = false
+                            pickDocument.launch(arrayOf("*/*"))
+                        }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAttachmentDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showDiceRollDialog) {
+        DiceRollDialog(
+            hero = vm.activePlayerState,
+            onDismiss = { showDiceRollDialog = false },
+            onRollSubmitted = { rollMsg ->
+                showDiceRollDialog = false
+                vm.send(rollMsg)
+            }
+        )
+    }
+
     if (showTargetSelectionDialog && pendingAttack != null) {
         SelectTargetDialog(
             enemies = vm.combatState.enemies,
@@ -9346,7 +10287,254 @@ fun ActiveChatScreen(
             }
         )
     }
+
+    // Coding Approval Gate Dialog in main chat
+    com.dmgallery.campfire.coding.CodingApprovalDialog(gate = vm.codingApprovalGate)
+
+    // Clarification Questions Sheet in main chat
+    val activeClarify = vm.pendingClarifyRequest
+    if (activeClarify != null) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { vm.pendingClarifyRequest = null },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = MaterialTheme.colorScheme.background
+            ) {
+                com.dmgallery.campfire.estimator.ui.ClarifyQuestionsScreen(
+                    questionSet = activeClarify.questionSet,
+                    onBack = { vm.pendingClarifyRequest = null },
+                    skipAllLabel = if (activeClarify.questionSet.questions.size > 1) "Skip all" else "Skip",
+                    finishAnsweredLabel = "Send",
+                    finishSkipLabel = "Skip",
+                    onSkipAll = { vm.pendingClarifyRequest = null },
+                    onGenerate = { answers ->
+                        vm.pendingClarifyRequest = null
+                        if (answers.isNotEmpty()) {
+                            val formattedAnswers = buildString {
+                                answers.forEach { (qId, ans) ->
+                                    val q = activeClarify.questionSet.questions.firstOrNull { it.id == qId }
+                                    val label = ans.custom?.ifBlank { null }
+                                        ?: q?.options?.firstOrNull { it.value == ans.value }?.label
+                                        ?: ans.value
+                                    val heading = q?.prompt ?: qId
+                                    append("$heading: $label\n")
+                                }
+                            }.trim()
+                            if (formattedAnswers.isNotBlank()) {
+                                vm.send(formattedAnswers)
+                            }
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    // Session Facts Dialog (per-chat pinned facts; long-press a fact to toggle [OVERRIDE])
+    if (vm.showSessionFactsDialog) {
+        SessionFactsDialog(
+            notes = vm.currentSessionNotes,
+            onDismiss = { vm.showSessionFactsDialog = false },
+            onToggleOverride = { idx -> vm.toggleSessionFactOverride(idx) },
+            onDeleteLine = { idx -> vm.deleteSessionFactLine(idx) },
+            onAddFact = { fact, asOverride -> vm.addManualSessionFact(fact, asOverride) },
+            onClearAll = { vm.updateSessionNotes("") }
+        )
+    }
+
+    // OCR Viewer Sheet for attachments
+    val viewingAttachment = vm.ocrViewerAttachment
+    if (viewingAttachment != null) {
+        AlertDialog(
+            onDismissRequest = { vm.ocrViewerAttachment = null },
+            title = {
+                Text(
+                    text = "OCR Text — ${viewingAttachment.originalName}",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 400.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    if (viewingAttachment.extractedText.isNotBlank()) {
+                        SelectionContainer {
+                            Text(
+                                text = viewingAttachment.extractedText,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "No text extracted from this attachment.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { vm.ocrViewerAttachment = null }) {
+                    Text("Close")
+                }
+            }
+        )
+    }
 }
 }
+}
+
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+fun SessionFactsDialog(
+    notes: String,
+    onDismiss: () -> Unit,
+    onToggleOverride: (Int) -> Unit,
+    onDeleteLine: (Int) -> Unit,
+    onAddFact: (String, Boolean) -> Unit,
+    onClearAll: () -> Unit
+) {
+    val lines = remember(notes) {
+        notes.lines().map { it.trim() }.filter { it.isNotBlank() }
+    }
+    var newFactText by remember { mutableStateOf("") }
+    var newAsOverride by remember { mutableStateOf(false) }
+    val haptics = LocalHapticFeedback.current
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text(
+                    text = "Session Facts",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Long-press a fact to toggle [OVERRIDE]",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (lines.isEmpty()) {
+                    Text(
+                        text = "No session facts yet. Concrete facts you mention in chat are added automatically when idle, or add one below.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    lines.forEachIndexed { idx, line ->
+                        val isOverride = SessionFactsScribe.isOverrideLine(line)
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isOverride) MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f)
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isOverride) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)
+                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .combinedClickable(
+                                    onClick = {},
+                                    onLongClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onToggleOverride(idx)
+                                    }
+                                )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = line.removePrefix("- ").trim(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = if (isOverride) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = { onDeleteLine(idx) },
+                                    modifier = Modifier.size(24.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Delete fact",
+                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.outline
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
+                OutlinedTextField(
+                    value = newFactText,
+                    onValueChange = { newFactText = it },
+                    label = { Text("Add fact (e.g. 28x64 house, 50 psf snow)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = newAsOverride,
+                            onCheckedChange = { newAsOverride = it }
+                        )
+                        Text("Tag [OVERRIDE]", style = MaterialTheme.typography.labelMedium)
+                    }
+                    Button(
+                        onClick = {
+                            if (newFactText.isNotBlank()) {
+                                onAddFact(newFactText, newAsOverride)
+                                newFactText = ""
+                                newAsOverride = false
+                            }
+                        },
+                        enabled = newFactText.isNotBlank(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Add")
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            if (lines.isNotEmpty()) {
+                TextButton(onClick = onClearAll) {
+                    Text("Clear All", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Done")
+            }
+        }
+    )
 }
 

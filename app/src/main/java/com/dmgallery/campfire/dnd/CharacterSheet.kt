@@ -48,7 +48,11 @@ data class CharacterSheet(
     val hitDiceUsed: Int = 0,
     val featureUses: Map<String, Int> = emptyMap(),
     val isRaging: Boolean = false,
-    val rageRoundsLeft: Int = 0
+    val rageRoundsLeft: Int = 0,
+    val background: String = "",
+    val feats: List<String> = emptyList(),
+    val faction: String = "",
+    val faith: String = ""
 ) {
     fun mod(i: Int): Int = Math.floorDiv(abilities.getOrElse(i) { 10 } - 10, 2)
     val profBonus: Int get() = 2 + (level - 1) / 4
@@ -232,8 +236,20 @@ data class CharacterSheet(
     }
 
     fun promptText(): String = buildString {
-        append("Name: $name ($race $cls, level $level)\n")
+        val bgSuffix = if (background.isNotBlank()) ", $background" else ""
+        append("Name: $name ($race $cls$bgSuffix, level $level)\n")
         append(statusLine()).append(", speed $speed\n")
+        if (faction.isNotBlank() || faith.isNotBlank()) {
+            append("Affiliations: ")
+            append(
+                listOfNotNull(
+                    faction.takeIf { it.isNotBlank() }?.let { "Faction: $it" },
+                    faith.takeIf { it.isNotBlank() }?.let { "Faith: $it" }
+                ).joinToString(", ")
+            )
+            append('\n')
+        }
+        if (feats.isNotEmpty()) append("Feats: ").append(feats.joinToString(", ")).append('\n')
         if (attacks.isNotEmpty()) append("Attacks: ").append(attacks.joinToString(", ") { it.name }).append('\n')
         if (spells.isNotEmpty()) append("Spells: ").append(spells.joinToString(", ") { it.name + if (it.level == 0) " (cantrip)" else " (L${it.level})" }).append('\n')
         append("Inventory: ").append(if (inventory.isEmpty()) "nothing" else inventory.joinToString(", ") { if (it.qty > 1) "${it.name} x${it.qty}" else it.name })
@@ -264,6 +280,10 @@ data class CharacterSheet(
         put("featureUses", fuObj)
         put("isRaging", isRaging)
         put("rageRoundsLeft", rageRoundsLeft)
+        put("background", background)
+        put("feats", JSONArray(feats))
+        put("faction", faction)
+        put("faith", faith)
     }
 
     companion object {
@@ -300,7 +320,11 @@ data class CharacterSheet(
                 hitDiceUsed = o.optInt("hitDiceUsed", 0),
                 featureUses = fuMap,
                 isRaging = o.optBoolean("isRaging", false),
-                rageRoundsLeft = o.optInt("rageRoundsLeft", 0)
+                rageRoundsLeft = o.optInt("rageRoundsLeft", 0),
+                background = o.optString("background"),
+                feats = o.optJSONArray("feats").strings(),
+                faction = o.optString("faction"),
+                faith = o.optString("faith")
             )
         }
 
@@ -323,53 +347,110 @@ data class CharacterSheet(
             return ItemEntry(t.take(40), 1)
         }
 
-        /** f has lowercase keys: race, class, level, hp, ac, speed, abilities, skills, attacks, spells, spell slots, inventory/equipment, gold... */
+        fun calculateMaxHpForLevel(className: String, level: Int, conMod: Int, feats: List<String> = emptyList()): Int {
+            val lvl = level.coerceIn(1, 20)
+            val hitDie = DndRules.classHitDieInfo(className)
+            val level1Hp = (hitDie.dieSides + conMod).coerceAtLeast(1)
+            val subsequentHp = if (lvl > 1) (lvl - 1) * (hitDie.avgRoll + conMod).coerceAtLeast(1) else 0
+            val toughBonus = if (feats.any { it.contains("Tough", ignoreCase = true) }) 2 * lvl else 0
+            return (level1Hp + subsequentHp + toughBonus).coerceAtLeast(lvl)
+        }
+
+        /** f has lowercase keys: race, class, level, hp, ac, speed, abilities, skills, attacks, spells, spell slots, inventory/equipment, gold, background, feats... */
         fun fromFields(name: String, f: Map<String, String>): CharacterSheet {
             fun num(key: String, def: Int): Int = NUM_REGEX.find(f[key].orEmpty())?.value?.toIntOrNull() ?: def
             fun parts(s: String?): List<String> =
                 s.orEmpty().split(';', ',', '\n').map { it.trim() }.filter { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
 
-            val abilities = ABILITY_NAMES.map { a ->
-                Regex("$a\\s*[:=]?\\s*(\\d+)", RegexOption.IGNORE_CASE).find(f["abilities"].orEmpty())
-                    ?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 30) ?: 10
+            val clsName = f["class"].orEmpty()
+            val raceName = f["race"].orEmpty()
+            val bgTitle = (f["background title"] ?: f["background_title"] ?: f["origin"]).orEmpty().ifBlank {
+                val rawBg = f["background"].orEmpty().trim()
+                if (rawBg.split(Regex("\\s+")).size <= 4 && !rawBg.endsWith(".")) rawBg else ""
             }
-            val skills = SKILL_PAIR_REGEX.findAll(f["skills"].orEmpty())
-                .map { SkillEntry(it.groupValues[1].trim(), it.groupValues[2].toInt()) }.toList()
+            val parsedFeats = parts(f["feats"])
+
+            val hasExplicitAbilities = f["abilities"]?.isNotBlank() == true
+            val abilities = if (hasExplicitAbilities) {
+                ABILITY_NAMES.map { a ->
+                    Regex("$a\\s*[:=]?\\s*(\\d+)", RegexOption.IGNORE_CASE).find(f["abilities"].orEmpty())
+                        ?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 30) ?: 10
+                }
+            } else if (clsName.isNotBlank()) {
+                DndData.recommendedAbilitiesForClassAndRace(clsName, raceName)
+            } else {
+                List(6) { 10 }
+            }
+
             val lvl = num("level", 1).coerceIn(1, 20)
             val prof = 2 + (lvl - 1) / 4
             val strMod = Math.floorDiv(abilities[0] - 10, 2)
             val dexMod = Math.floorDiv(abilities[1] - 10, 2)
-            val clsName = f["class"].orEmpty()
+            val conMod = Math.floorDiv(abilities[2] - 10, 2)
 
-            val attacks = f["attacks"].orEmpty().split(';', '\n').map { it.trim() }
+            val explicitSkills = SKILL_PAIR_REGEX.findAll(f["skills"].orEmpty())
+                .map { SkillEntry(it.groupValues[1].trim(), it.groupValues[2].toInt()) }.toList()
+            val plainSkillNames = if (explicitSkills.isEmpty() && !f["skills"].isNullOrBlank()) {
+                parts(f["skills"]).mapNotNull { raw ->
+                    RollEngine.SKILL_ABILITY.keys.firstOrNull { it.equals(raw, ignoreCase = true) }
+                }.distinct()
+            } else emptyList()
+            val skills = when {
+                explicitSkills.isNotEmpty() -> explicitSkills
+                plainSkillNames.isNotEmpty() -> plainSkillNames.map { skName ->
+                    val abIdx = RollEngine.SKILL_ABILITY[skName] ?: 0
+                    val abMod = Math.floorDiv(abilities[abIdx] - 10, 2)
+                    SkillEntry(skName, abMod + prof)
+                }
+                clsName.isNotBlank() -> DndData.defaultSkillsForClassAndBackground(clsName, bgTitle).map { skName ->
+                    val abIdx = RollEngine.SKILL_ABILITY[skName] ?: 0
+                    val abMod = Math.floorDiv(abilities[abIdx] - 10, 2)
+                    SkillEntry(skName, abMod + prof)
+                }
+                else -> emptyList()
+            }
+
+            fun buildWeaponAttack(displayName: String, baseWeaponName: String = displayName): Attack {
+                val wInfo = DndRules.findWeaponInfo(baseWeaponName) ?: DndRules.findWeaponInfo(displayName)
+                return if (wInfo != null) {
+                    val abMod = when {
+                        wInfo.isRanged -> dexMod
+                        wInfo.isFinesse -> maxOf(strMod, dexMod)
+                        else -> strMod
+                    }
+                    val dmgParts = wInfo.damageDice.split(" ", limit = 2)
+                    val dicePart = dmgParts[0]
+                    val typePart = dmgParts.getOrElse(1) { "slashing" }
+                    val modStr = when {
+                        abMod > 0 -> "+$abMod"
+                        abMod < 0 -> "$abMod"
+                        else -> ""
+                    }
+                    Attack(displayName, abMod + prof, "$dicePart$modStr $typePart".trim())
+                } else {
+                    Attack(displayName, strMod + prof, "1d6${if (strMod > 0) "+$strMod" else if (strMod < 0) "$strMod" else ""} bludgeoning")
+                }
+            }
+
+            val parsedAttacks = f["attacks"].orEmpty().split(';', '\n').map { it.trim() }
                 .filter { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
                 .map { s ->
                     val m = ATTACK_PARSE_REGEX.find(s)
                     if (m != null) {
                         Attack(m.groupValues[1].trim(), m.groupValues[2].toInt(), m.groupValues[3].trim())
                     } else {
-                        val wName = s.take(40).trim()
-                        val wInfo = DndRules.findWeaponInfo(wName)
-                        if (wInfo != null) {
-                            val abMod = when {
-                                wInfo.isRanged -> dexMod
-                                wInfo.isFinesse -> maxOf(strMod, dexMod)
-                                else -> strMod
-                            }
-                            val dmgParts = wInfo.damageDice.split(" ", limit = 2)
-                            val dicePart = dmgParts[0]
-                            val typePart = dmgParts.getOrElse(1) { "slashing" }
-                            val modStr = when {
-                                abMod > 0 -> "+$abMod"
-                                abMod < 0 -> "$abMod"
-                                else -> ""
-                            }
-                            Attack(wName, abMod + prof, "$dicePart$modStr $typePart".trim())
-                        } else {
-                            Attack(wName, strMod + prof, "1d6${if (strMod > 0) "+$strMod" else if (strMod < 0) "$strMod" else ""} bludgeoning")
-                        }
+                        buildWeaponAttack(s.take(40).trim())
                     }
                 }
+            val attacks = if (parsedAttacks.isNotEmpty()) {
+                parsedAttacks
+            } else if (clsName.isNotBlank()) {
+                val activeSkin = CampaignAliasResolver.getActiveSkin()
+                DndData.defaultBaseWeaponsForClass(clsName).map { baseW ->
+                    val disp = activeSkin?.weaponNames?.get(baseW)?.takeIf { it.isNotBlank() } ?: baseW
+                    buildWeaponAttack(disp, baseW)
+                }
+            } else emptyList()
             val spells = parts(f["spells"]).map { s ->
                 val m = SPELL_PAREN_REGEX.find(s)
                 if (m != null) {
@@ -386,7 +467,18 @@ data class CharacterSheet(
             if (specifiedSlots > 0 && slots[0] == 0) {
                 slots[0] = specifiedSlots.coerceIn(0, 9)
             }
-            val hpMax = num("hp", 10).coerceAtLeast(1)
+
+            val computedLevelHp = calculateMaxHpForLevel(clsName, lvl, conMod, parsedFeats)
+            val rawHp = num("hp", -1)
+            val hpMax = when {
+                rawHp <= 0 -> if (clsName.isNotBlank()) computedLevelHp else 10
+                lvl > 1 && rawHp < computedLevelHp -> computedLevelHp
+                else -> rawHp.coerceAtLeast(1)
+            }
+
+            val baseSpeed = num("speed", DndData.findRace(raceName)?.speed ?: 30)
+            val featSpeedBonus = if (parsedFeats.any { it.contains("Mobile", ignoreCase = true) }) 10 else 0
+            val finalSpeed = baseSpeed + featSpeedBonus
 
             val rawSaves = f["saves"].orEmpty()
             val parsedSaves = ABILITY_NAMES.filter { abbrev ->
@@ -394,20 +486,61 @@ data class CharacterSheet(
                 regex.containsMatchIn(rawSaves)
             }
             val saveProfs = if (parsedSaves.isNotEmpty()) parsedSaves else classDefaultSaves(clsName)
+            val startingXp = DndRules.XP_THRESHOLDS.getOrElse(lvl - 1) { 0 }
+
+            fun cleanAffiliation(raw: String?): String {
+                val t = raw.orEmpty().trim()
+                val lower = t.lowercase()
+                if (lower.isEmpty() || lower == "n/a" || lower == "no" ||
+                    lower.startsWith("none") || lower.contains("unaffiliated")
+                ) {
+                    return ""
+                }
+                return t
+            }
+            val rawFaction = cleanAffiliation(f["faction"] ?: f["affiliation"])
+            val rawFaith = cleanAffiliation(f["faith"] ?: f["religion"])
+
+            val defaultAc = if (clsName.isNotBlank()) {
+                val clsProf = DndData.findClass(clsName)
+                val baseCls = clsProf?.name.orEmpty()
+                when {
+                    clsProf != null && "heavy" in clsProf.armorProfs -> 16
+                    clsProf != null && "medium" in clsProf.armorProfs -> 14 + dexMod.coerceAtMost(2)
+                    clsProf != null && "light" in clsProf.armorProfs -> 12 + dexMod
+                    baseCls == "Barbarian" -> 10 + dexMod + conMod
+                    baseCls == "Monk" -> 10 + dexMod + Math.floorDiv(abilities[4] - 10, 2)
+                    else -> 10 + dexMod
+                }.coerceAtLeast(10)
+            } else 10
+            val finalAc = if (f["ac"].isNullOrBlank()) defaultAc else num("ac", defaultAc)
+
+            val baseInventory = parts(f["inventory"] ?: f["equipment"]).mapNotNull { parseItem(it) }.toMutableList()
+            for (atk in attacks) {
+                if (atk.name.equals("Unarmed Strike", ignoreCase = true)) continue
+                if (baseInventory.none { it.name.equals(atk.name, ignoreCase = true) }) {
+                    baseInventory.add(ItemEntry(atk.name, 1))
+                }
+            }
 
             return CharacterSheet(
                 name = name.ifBlank { "Adventurer" },
-                race = f["race"].orEmpty(), cls = clsName,
+                race = raceName, cls = clsName,
                 level = lvl,
-                hpMax = hpMax, hp = hpMax, ac = num("ac", 10), speed = num("speed", 30),
+                hpMax = hpMax, hp = hpMax, ac = finalAc, speed = finalSpeed,
                 abilities = abilities, skills = skills, attacks = attacks,
                 slotsMax = slots, spells = spells,
-                inventory = parts(f["inventory"] ?: f["equipment"]).mapNotNull { parseItem(it) },
-                gold = num("gold", 0).coerceAtLeast(0),
-                notes = listOf(f["background"], f["personality"], f["goal"]).filter { !it.isNullOrBlank() }.joinToString(" "),
+                inventory = baseInventory,
+                gold = num("gold", if (lvl > 1) lvl * 15 else 0).coerceAtLeast(0),
+                notes = listOf(f["background"], f["personality"], f["goal"], f["notes"]).filter { !it.isNullOrBlank() }.distinct().joinToString(" "),
                 saveProfs = saveProfs,
+                xp = startingXp,
                 hitDiceMax = lvl,
-                hitDiceUsed = 0
+                hitDiceUsed = 0,
+                background = bgTitle,
+                feats = parsedFeats,
+                faction = rawFaction,
+                faith = rawFaith
             )
         }
 

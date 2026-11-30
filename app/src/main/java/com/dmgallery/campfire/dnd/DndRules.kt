@@ -209,8 +209,14 @@ object DndRules {
         WeaponInfo("Maul", setOf("two-handed", "heavy"), "2d6 bludgeoning", 1, 1)
     )
 
+    val BASE_RACES: List<String>
+        get() = DndData.RACES.map { it.name }
+
     val BASE_CLASSES: List<String>
         get() = DndData.CLASSES.map { it.name }
+
+    val BASE_BACKGROUNDS: List<String>
+        get() = DndData.BACKGROUNDS.map { it.name }
 
     val BASE_WEAPONS: List<String>
         get() = WEAPON_TABLE.map { it.name }.filter { it != "Unarmed Strike" }
@@ -276,12 +282,15 @@ object DndRules {
      * - At distance == 2 (10 ft): Reach melee weapons + ranged/thrown weapons in `attacks` or `inventory`.
      * - At distance > 2 (>10 ft): Ranged or thrown weapons in `attacks` or `inventory` within range.
      */
-    fun resolvePlayerAttacksForDistance(sheet: CharacterSheet, distanceSpaces: Int): List<Attack> {
+    /**
+     * Collects every weapon attack on `sheet.attacks`, any weapon items in `sheet.inventory`,
+     * and ensures `Unarmed Strike` is always available.
+     */
+    fun resolveAllPlayerAttacks(sheet: CharacterSheet): List<Attack> {
         val strMod = sheet.mod(0)
         val dexMod = sheet.mod(1)
         val prof = sheet.profBonus
 
-        // Collect all known attacks from sheet.attacks + any weapons in sheet.inventory not already in sheet.attacks
         val allAttacks = mutableListOf<Attack>()
         allAttacks.addAll(sheet.attacks)
 
@@ -316,7 +325,6 @@ object DndRules {
             }
         }
 
-        // Always ensure Unarmed Strike is available for adjacent melee (distance == 1)
         val hasUnarmed = allAttacks.any { it.name.equals("Unarmed Strike", ignoreCase = true) }
         if (!hasUnarmed) {
             val unarmedDmg = (1 + strMod).coerceAtLeast(1)
@@ -328,7 +336,11 @@ object DndRules {
                 )
             )
         }
+        return allAttacks
+    }
 
+    fun resolvePlayerAttacksForDistance(sheet: CharacterSheet, distanceSpaces: Int): List<Attack> {
+        val allAttacks = resolveAllPlayerAttacks(sheet)
         val result = mutableListOf<Attack>()
         for (atk in allAttacks) {
             if (!canUseWeaponAtDistance(atk.name, distanceSpaces)) continue

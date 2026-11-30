@@ -1,5 +1,6 @@
 package com.dmgallery.campfire
 
+import kotlinx.coroutines.launch
 import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -41,6 +42,7 @@ fun PlayerStickyHeader(
     }
 
     Surface(
+        onClick = onExpandClick,
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(8.dp),
         color = MaterialTheme.colorScheme.surface,
@@ -49,7 +51,7 @@ fun PlayerStickyHeader(
     ) {
         Column(
             modifier = Modifier
-                .clickable { onExpandClick() }
+                .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
@@ -105,7 +107,7 @@ fun PlayerStickyHeader(
             ) {
                 Surface(shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.tertiaryContainer) {
                     Text(
-                        "${sheet.gold} gp",
+                        CampaignAliasResolver.getActiveSkin()?.formatCurrencyCompact(sheet.gold) ?: "${sheet.gold} gp",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
@@ -312,10 +314,12 @@ fun CharacterSheetPanel(
     onNoSlotsNotice: (level: Int) -> Unit = {},
     onShortRest: (hitDiceToSpend: Int) -> Unit = {},
     onLongRest: () -> Unit = {},
-    onUseFeature: (FeatureRule) -> Unit = {}
+    onUseFeature: (FeatureRule) -> Unit = {},
+    onUseFeatureOption: (FeatureRule, String) -> Unit = { f, _ -> onUseFeature(f) }
 ) {
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var selectedTab by rememberSaveable { mutableStateOf(initialTab.coerceIn(0, 4)) }
+    var selectedTab by rememberSaveable(initialTab) { mutableStateOf(initialTab.coerceIn(0, 3)) }
+    val clampedTab = selectedTab.coerceIn(0, 3)
     var dialog by remember { mutableStateOf("") }
     val upd: ((CharacterSheet) -> CharacterSheet) -> Unit = { f -> vm.updateSheet(f) }
 
@@ -337,66 +341,66 @@ fun CharacterSheetPanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    val bgPart = if (sheet.background.isNotBlank()) " • ${sheet.background}" else ""
                     Text(
-                        "${sheet.name} • ${sheet.race.ifBlank { "Human" }} ${sheet.cls.ifBlank { "Hero" }}, Lvl ${sheet.level}",
+                        "${sheet.name} • ${sheet.race.ifBlank { "Human" }} ${sheet.cls.ifBlank { "Hero" }}$bgPart, Lvl ${sheet.level}",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
+                    val sheetCurrency = CampaignAliasResolver.getActiveSkin()?.formatCurrencyCompact(sheet.gold) ?: "${sheet.gold}gp"
                     Text(
-                        "HP ${sheet.hp}/${sheet.hpMax} · AC ${sheet.ac} · ${sheet.speed}ft · ${sheet.gold}gp · XP ${sheet.xp}",
+                        "HP ${sheet.hp}/${sheet.hpMax} · AC ${sheet.ac} · ${sheet.speed}ft · $sheetCurrency · XP ${sheet.xp}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (sheet.faction.isNotBlank() || sheet.faith.isNotBlank()) {
+                        val aff = listOfNotNull(
+                            sheet.faction.takeIf { it.isNotBlank() }?.let { "Faction: $it" },
+                            sheet.faith.takeIf { it.isNotBlank() }?.let { "Faith: $it" }
+                        ).joinToString(" · ")
+                        Text(
+                            aff,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    if (sheet.feats.isNotEmpty()) {
+                        Text(
+                            "Feats: ${sheet.feats.joinToString(", ")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Default.Close, contentDescription = "Close")
                 }
             }
 
-            // Ability Scores row (STR, DEX, CON, INT, WIS, CHA)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                ABILITY_NAMES.forEachIndexed { i, name ->
-                    val score = sheet.abilities.getOrElse(i) { 10 }
-                    val mod = sheet.mod(i)
-                    val modStr = if (mod >= 0) "+$mod" else "$mod"
-
-                    Card(
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(8.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(vertical = 4.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(name, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                            Text(modStr, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.ExtraBold)
-                            Text("$score", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
-            }
-
-            // 5 Selectable Tabs
-            val tabs = listOf("Skills", "Attacks", "Spells", "Items", "Journal")
-            ScrollableTabRow(
-                selectedTabIndex = selectedTab,
-                edgePadding = 0.dp,
+            // 4 Selectable Tabs
+            val tabs = listOf("Skills/Abilities", "Actions", "Items", "Journal")
+            TabRow(
+                selectedTabIndex = clampedTab,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 tabs.forEachIndexed { i, title ->
                     Tab(
-                        selected = selectedTab == i,
+                        selected = clampedTab == i,
                         onClick = {
                             if (enabled) {
                                 selectedTab = i
                                 onTabSelected(i)
                             }
                         },
-                        text = { Text(title, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold) },
+                        text = {
+                            Text(
+                                title,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         enabled = enabled
                     )
                 }
@@ -407,11 +411,22 @@ fun CharacterSheetPanel(
                     .fillMaxWidth()
                     .weight(1f)
             ) {
-                when (selectedTab) {
+                when (clampedTab) {
                     0 -> SheetSkillsTab(sheet = sheet, enabled = enabled, onRollSkill = { skill -> onRollSkill(skill); onDismiss() })
-                    1 -> SheetAttacksTab(sheet = sheet, inCombat = inCombat, enabled = enabled, onAttack = { atk -> onAttack(atk); onDismiss() }, onAddAttack = { dialog = "attack" })
-                    2 -> SheetSpellsTab(sheet = sheet, enabled = enabled, onCastSpell = { sp -> onCastSpell(sp); onDismiss() }, onNoSlotsNotice = onNoSlotsNotice, onAddSpell = { dialog = "spell" }, onAddSlots = { dialog = "slots" })
-                    3 -> SheetItemsTab(
+                    1 -> SheetActionsTab(
+                        sheet = sheet,
+                        inCombat = inCombat,
+                        enabled = enabled,
+                        onAttack = { atk -> onAttack(atk); onDismiss() },
+                        onAddAttack = { dialog = "attack" },
+                        onUseFeature = { feat -> onUseFeature(feat); onDismiss() },
+                        onUseFeatureOption = { feat, opt -> onUseFeatureOption(feat, opt); onDismiss() },
+                        onCastSpell = { sp -> onCastSpell(sp); onDismiss() },
+                        onNoSlotsNotice = onNoSlotsNotice,
+                        onAddSpell = { dialog = "spell" },
+                        onAddSlots = { dialog = "slots" }
+                    )
+                    2 -> SheetItemsTab(
                         sheet = sheet,
                         inCombat = inCombat,
                         enabled = enabled,
@@ -421,31 +436,62 @@ fun CharacterSheetPanel(
                         onShortRestClick = { dialog = "short_rest" },
                         onLongRestClick = { dialog = "long_rest_confirm" }
                     )
-                    4 -> {
+                    else -> {
                         var journalSubTab by rememberSaveable { mutableStateOf(0) }
+                        val clampedSubTab = journalSubTab.coerceIn(0, 2)
                         val entries = vm.kbEntries
-                        val quests = remember(entries) { DndJournal.extractQuests(entries) }
-                        val metNpcs = remember(entries) { DndJournal.extractMetNpcs(entries) }
-                        val places = remember(entries) { DndJournal.extractPlaces(entries) }
                         val worldMap = remember(entries) { WorldMap.buildLayout(entries) }
 
+                        var storyQuests by remember { mutableStateOf<List<QuestJournalItem>?>(null) }
+                        var storyPeople by remember { mutableStateOf<List<NpcJournalItem>?>(null) }
+                        var activeCrawl by remember { mutableStateOf<ActiveCrawlState?>(null) }
+                        var mapSnapshot by remember { mutableStateOf<TieredMapSnapshot?>(null) }
+                        var pinVersion by remember { mutableStateOf(0) }
+
+                        LaunchedEffect(vm.currentCampaignId, entries.size, vm.sheet, pinVersion) {
+                            val cid = vm.currentCampaignId ?: return@LaunchedEffect
+                            storyQuests = vm.storyRepository.getJournalQuests(cid)
+                            storyPeople = vm.storyRepository.getJournalPeople(cid)
+                            activeCrawl = vm.storyRepository.getActiveCrawlState(cid)
+                            mapSnapshot = vm.storyRepository.getTieredMapSnapshot(cid)
+                        }
+                        val quests = storyQuests ?: remember(entries) { DndJournal.extractQuests(entries) }
+                        val metNpcs = storyPeople ?: remember(entries) { DndJournal.extractMetNpcs(entries) }
+
                         Column(modifier = Modifier.fillMaxSize()) {
-                            TabRow(selectedTabIndex = journalSubTab) {
-                                listOf("Quests", "People", "Places", "Map", "My Notes").forEachIndexed { j, subTitle ->
+                            TabRow(selectedTabIndex = clampedSubTab) {
+                                listOf("Quests", "People", "Map").forEachIndexed { j, subTitle ->
                                     Tab(
-                                        selected = journalSubTab == j,
+                                        selected = clampedSubTab == j,
                                         onClick = { journalSubTab = j },
                                         text = { Text(subTitle, style = MaterialTheme.typography.labelSmall) }
                                     )
                                 }
                             }
                             Box(modifier = Modifier.weight(1f).padding(top = 8.dp)) {
-                                when (journalSubTab) {
-                                    0 -> JournalQuestsTab(quests)
+                                when (clampedSubTab) {
+                                    0 -> JournalQuestsTab(
+                                        quests = quests,
+                                        activeCrawl = activeCrawl,
+                                        onPinQuest = { qId ->
+                                            val cid = vm.currentCampaignId
+                                            if (cid != null) {
+                                                vm.scope.launch {
+                                                    vm.storyRepository.setPinnedQuest(cid, qId)
+                                                    pinVersion++
+                                                }
+                                            }
+                                        }
+                                    )
                                     1 -> JournalPeopleTab(metNpcs)
-                                    2 -> JournalPlacesTab(places)
-                                    3 -> JournalMapTab(worldMap)
-                                    else -> JournalMyNotesTab(myNotes, onSaveMyNotes)
+                                    else -> JournalMapTab(
+                                        layout = worldMap,
+                                        snapshot = mapSnapshot,
+                                        onTravelToLocation = { node ->
+                                            onDismiss()
+                                            vm.send("Head to ${node.name}.")
+                                        }
+                                    )
                                 }
                             }
                         }
@@ -553,6 +599,37 @@ fun SheetSkillsTab(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        Text("Ability Scores", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            ABILITY_NAMES.forEachIndexed { i, name ->
+                val score = sheet.abilities.getOrElse(i) { 10 }
+                val mod = sheet.mod(i)
+
+                Card(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable(enabled = enabled) { onRollSkill(name) },
+                    shape = RoundedCornerShape(8.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp, horizontal = 2.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(name, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        Text(signed(mod), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.ExtraBold)
+                        Text("$score", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+
         Text("Saving Throws", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -637,19 +714,80 @@ fun SheetSkillsTab(
 }
 
 @Composable
+fun SheetActionsTab(
+    sheet: CharacterSheet,
+    inCombat: Boolean = false,
+    enabled: Boolean = true,
+    onAttack: (Attack) -> Unit,
+    onAddAttack: () -> Unit = {},
+    onUseFeature: (FeatureRule) -> Unit = {},
+    onUseFeatureOption: (FeatureRule, String) -> Unit = { f, _ -> onUseFeature(f) },
+    onCastSpell: (SpellEntry) -> Unit,
+    onNoSlotsNotice: (Int) -> Unit = {},
+    onAddSpell: () -> Unit = {},
+    onAddSlots: () -> Unit = {}
+) {
+    var actionSubTab by rememberSaveable { mutableStateOf(0) }
+    val clampedSubTab = actionSubTab.coerceIn(0, 1)
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        TabRow(selectedTabIndex = clampedSubTab) {
+            listOf("Actions/Attacks", "Spells").forEachIndexed { idx, title ->
+                Tab(
+                    selected = clampedSubTab == idx,
+                    onClick = { actionSubTab = idx },
+                    text = { Text(title, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold) }
+                )
+            }
+        }
+        Box(modifier = Modifier.weight(1f).padding(top = 8.dp)) {
+            when (clampedSubTab) {
+                0 -> SheetAttacksTab(
+                    sheet = sheet,
+                    inCombat = inCombat,
+                    enabled = enabled,
+                    onAttack = onAttack,
+                    onAddAttack = onAddAttack,
+                    onUseFeature = onUseFeature,
+                    onUseFeatureOption = onUseFeatureOption
+                )
+                else -> SheetSpellsTab(
+                    sheet = sheet,
+                    enabled = enabled,
+                    onCastSpell = onCastSpell,
+                    onNoSlotsNotice = onNoSlotsNotice,
+                    onAddSpell = onAddSpell,
+                    onAddSlots = onAddSlots
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun SheetAttacksTab(
     sheet: CharacterSheet,
     inCombat: Boolean = false,
     enabled: Boolean = true,
     onAttack: (Attack) -> Unit,
-    onAddAttack: () -> Unit = {}
+    onAddAttack: () -> Unit = {},
+    onUseFeature: (FeatureRule) -> Unit = {},
+    onUseFeatureOption: (FeatureRule, String) -> Unit = { f, _ -> onUseFeature(f) }
 ) {
+    val allAttacks = remember(sheet.attacks, sheet.inventory, sheet.abilities, sheet.level) {
+        DndRules.resolveAllPlayerAttacks(sheet)
+    }
+    val features = remember(sheet.cls, sheet.level) {
+        DndRules.featuresForClassAndLevel(sheet.cls, sheet.level)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        Text("Attacks", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
         if (!inCombat) {
             Surface(
                 shape = RoundedCornerShape(8.dp),
@@ -664,11 +802,7 @@ fun SheetAttacksTab(
             }
         }
 
-        if (sheet.attacks.isEmpty()) {
-            Text("No attacks on character sheet.", color = MaterialTheme.colorScheme.outline, style = MaterialTheme.typography.bodyMedium)
-        }
-
-        sheet.attacks.forEach { a ->
+        allAttacks.forEach { a ->
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -702,6 +836,74 @@ fun SheetAttacksTab(
 
         OutlinedButton(onClick = onAddAttack, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
             Text("+ Add attack")
+        }
+
+        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        Text("Special Class Actions (${sheet.cls.ifBlank { "Class" }} Lvl ${sheet.level})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+
+        if (features.isEmpty()) {
+            Text("No special class actions at this level.", color = MaterialTheme.colorScheme.outline, style = MaterialTheme.typography.bodySmall)
+        }
+
+        features.forEach { feature ->
+            val usesUsed = sheet.featureUses[feature.name] ?: 0
+            val usesLeft = if (feature.usesMax > 0) (feature.usesMax - usesUsed).coerceAtLeast(0) else -1
+            val isPassive = feature.name in setOf("Sneak Attack", "Extra Attack", "Disciple of Life", "Eldritch Invocations", "Uncanny Dodge")
+
+            Card(
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(feature.name, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                        if (isPassive) {
+                            Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                                Text("Passive", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                            }
+                        } else if (feature.usesMax > 0) {
+                            Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                                Text("$usesLeft/${feature.usesMax} left", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                            }
+                        } else {
+                            Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.tertiaryContainer) {
+                                Text("At will", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                            }
+                        }
+                    }
+
+                    Text(feature.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+                    if (feature.name == "Cunning Action") {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf("Hide", "Dash", "Disengage").forEach { opt ->
+                                OutlinedButton(
+                                    onClick = { if (enabled) onUseFeatureOption(feature, opt) },
+                                    enabled = enabled && inCombat,
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(opt, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    } else if (!isPassive && feature.isAutomated && (feature.usesMax <= 0 || usesLeft > 0)) {
+                        Button(
+                            onClick = { if (enabled) onUseFeature(feature) },
+                            enabled = enabled,
+                            modifier = Modifier.align(Alignment.End),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text(if (feature.name == "Rage") "Rage!" else "Use")
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -822,7 +1024,8 @@ fun SheetItemsTab(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Gold: ${sheet.gold} gp", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+            val curLong = CampaignAliasResolver.getActiveSkin()?.formatCurrencyLong(sheet.gold) ?: "${sheet.gold} gp"
+            Text("Money: $curLong", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {

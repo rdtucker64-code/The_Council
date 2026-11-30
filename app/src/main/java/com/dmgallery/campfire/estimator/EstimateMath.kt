@@ -43,24 +43,25 @@ data class EstimateTotals(
 
 object EstimateMath {
 
-    /** Sums lines into phase buckets in canonical phase order. */
+    /** Sums lines into phase buckets in canonical phase order (owned/excluded lines contribute $0). */
     fun phaseSummaries(lines: List<EstimateLineEntity>): List<PhaseSummary> =
         lines.groupBy { it.phase }
             .map { (phase, group) ->
+                val billable = group.filterNot { it.owned || it.excludeFromTotal }
                 PhaseSummary(
                     phase = phase,
-                    materials = Money.round(group.sumOf { it.materialTotal }),
-                    labor = Money.round(group.sumOf { it.laborTotal }),
+                    materials = Money.round(billable.sumOf { it.materialTotal }),
+                    labor = Money.round(billable.sumOf { it.laborTotal }),
                     lineCount = group.size
                 )
             }
             .sortedBy { Phases.index(it.phase) }
 
     fun subtotalMaterials(lines: List<EstimateLineEntity>): Double =
-        Money.round(lines.sumOf { it.materialTotal })
+        Money.round(lines.filterNot { it.owned || it.excludeFromTotal }.sumOf { it.materialTotal })
 
     fun subtotalLabor(lines: List<EstimateLineEntity>): Double =
-        Money.round(lines.sumOf { it.laborTotal })
+        Money.round(lines.filterNot { it.owned || it.excludeFromTotal }.sumOf { it.laborTotal })
 
     /**
      * Drops legacy duplicate overhead fees if an explicit editable Markup fee is present.
@@ -157,11 +158,12 @@ object EstimateMath {
 
         val phases = lines.groupBy { it.phase }
             .map { (phase, group) ->
+                val billable = group.filterNot { it.owned || it.excludeFromTotal }
                 PresentedPhase(
                     phase = phase,
                     label = Phases.display(phase),
-                    materials = Money.round(group.sumOf { it.materialTotal }),
-                    labor = Money.round(group.sumOf { it.laborTotal }),
+                    materials = Money.round(billable.sumOf { it.materialTotal }),
+                    labor = Money.round(billable.sumOf { it.laborTotal }),
                     lines = group.sortedBy { it.sortOrder }
                 )
             }

@@ -21,9 +21,12 @@ data class EstimatorBuildState(
     val confirmedTrades: Set<String> = emptySet(),
     val excludedTrades: Set<String> = emptySet(),
     val measurements: Map<String, Double> = emptyMap(),
-    val durationDays: Double = 2.0,
+    val durationDays: Double = 0.0,
     val permitRequired: Boolean = false,
     val notes: List<String> = emptyList(),
+    val flags: Map<String, Boolean> = emptyMap(),
+    val rawAnswers: Map<String, String> = emptyMap(),
+    val workflowJson: String? = null,
     val roundNumber: Int = 1,
     val isComplete: Boolean = false
 ) {
@@ -39,6 +42,12 @@ data class EstimatorBuildState(
         val newExcluded = excludedTrades.toMutableSet()
         newExcluded.addAll(effects.excludePhases)
 
+        val newFlags = flags.toMutableMap()
+        newFlags.putAll(effects.flags)
+
+        val newRaw = rawAnswers.toMutableMap()
+        newRaw.putAll(effects.raw)
+
         // Document each user answer into notes
         answers.forEach { (qid, ans) ->
             val q = questions.find { it.id == qid }
@@ -51,7 +60,7 @@ data class EstimatorBuildState(
         }
 
         val days = effects.takeoff[TakeoffKeys.DURATION_DAYS] ?: durationDays
-        val permit = effects.flags["permit"] == true || (!effects.flags.containsKey("permit_off") && permitRequired)
+        val permit = newFlags["permit"] == true
 
         return copy(
             measurements = newMeasurements,
@@ -60,7 +69,31 @@ data class EstimatorBuildState(
             durationDays = days,
             permitRequired = permit,
             notes = newNotes,
+            flags = newFlags,
+            rawAnswers = newRaw,
             roundNumber = roundNumber + 1
+        )
+    }
+
+    /** Reconstructs structured [AnswerEffects] losslessly from persisted build state + optional Room takeoff rows. */
+    fun toAnswerEffects(persistedTakeoff: Map<String, Double> = emptyMap()): AnswerEffects {
+        val mergedTakeoff = measurements.toMutableMap().apply {
+            putAll(persistedTakeoff)
+            if (durationDays > 0.0 && TakeoffKeys.DURATION_DAYS !in this) {
+                put(TakeoffKeys.DURATION_DAYS, durationDays)
+            }
+        }
+        val mergedFlags = flags.toMutableMap()
+        if (permitRequired && "permit" !in mergedFlags) {
+            mergedFlags["permit"] = true
+        }
+        return AnswerEffects(
+            takeoff = mergedTakeoff,
+            forcePhases = confirmedTrades,
+            excludePhases = excludedTrades,
+            notes = notes,
+            flags = mergedFlags,
+            raw = rawAnswers
         )
     }
 
@@ -107,6 +140,19 @@ data class EstimatorBuildState(
         o.put("durationDays", durationDays)
         o.put("permitRequired", permitRequired)
         o.put("notes", JSONArray(notes))
+
+        val flagsObj = JSONObject()
+        flags.forEach { (k, v) -> flagsObj.put(k, v) }
+        o.put("flags", flagsObj)
+
+        val rawObj = JSONObject()
+        rawAnswers.forEach { (k, v) -> rawObj.put(k, v) }
+        o.put("rawAnswers", rawObj)
+
+        if (!workflowJson.isNullOrBlank()) {
+            o.put("workflowJson", workflowJson)
+        }
+
         o.put("roundNumber", roundNumber)
         o.put("isComplete", isComplete)
         return o
@@ -131,6 +177,18 @@ data class EstimatorBuildState(
             val notesList = mutableListOf<String>()
             o.optJSONArray("notes")?.let { for (i in 0 until it.length()) notesList.add(it.getString(i)) }
 
+            val flagsMap = mutableMapOf<String, Boolean>()
+            o.optJSONObject("flags")?.let { fObj ->
+                fObj.keys().forEach { k -> flagsMap[k] = fObj.optBoolean(k, false) }
+            }
+
+            val rawMap = mutableMapOf<String, String>()
+            o.optJSONObject("rawAnswers")?.let { rObj ->
+                rObj.keys().forEach { k -> rawMap[k] = rObj.optString(k, "") }
+            }
+
+            val wfJson = o.optString("workflowJson", "").takeIf { it.isNotBlank() }
+
             return EstimatorBuildState(
                 projectId = o.optString("projectId"),
                 projectName = o.optString("projectName"),
@@ -140,9 +198,12 @@ data class EstimatorBuildState(
                 confirmedTrades = confTrades,
                 excludedTrades = exclTrades,
                 measurements = meas,
-                durationDays = o.optDouble("durationDays", 2.0),
+                durationDays = o.optDouble("durationDays", 0.0),
                 permitRequired = o.optBoolean("permitRequired", false),
                 notes = notesList,
+                flags = flagsMap,
+                rawAnswers = rawMap,
+                workflowJson = wfJson,
                 roundNumber = o.optInt("roundNumber", 1),
                 isComplete = o.optBoolean("isComplete", false)
             )

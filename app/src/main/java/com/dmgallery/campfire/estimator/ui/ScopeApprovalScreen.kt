@@ -49,13 +49,15 @@ fun ScopeApprovalScreen(
     onBack: () -> Unit
 ) {
     var phases by remember(workflow) { mutableStateOf(workflow.phases) }
+    var removedItems by remember(workflow) { mutableStateOf(workflow.removedItems) }
     var editingItemTarget by remember { mutableStateOf<Pair<String, ScopeTaskItem>?>(null) } // (phaseId, item)
     var addingItemToPhaseId by remember { mutableStateOf<String?>(null) }
     var showAddPhaseDialog by remember { mutableStateOf(false) }
 
-    fun notifyChanged(updatedPhases: List<WorkflowPhase>) {
+    fun notifyChanged(updatedPhases: List<WorkflowPhase>, updatedRemoved: List<String> = removedItems) {
         phases = updatedPhases
-        val updatedWorkflow = workflow.copy(phases = updatedPhases)
+        removedItems = updatedRemoved
+        val updatedWorkflow = workflow.copy(phases = updatedPhases, removedItems = updatedRemoved)
         onWorkflowChanged(updatedWorkflow)
     }
 
@@ -68,15 +70,18 @@ fun ScopeApprovalScreen(
                 title = {
                     Column {
                         Text(
-                            "FINALIZE SCOPE OF WORK",
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = 1.sp,
-                            style = MaterialTheme.typography.titleMedium
+                            workflow.projectName.ifBlank { "Project Scope" },
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
                         Text(
-                            workflow.projectName.ifBlank { "Project Scope" },
+                            "FINALIZE SCOPE OF WORK",
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 1.sp,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
                 },
@@ -92,6 +97,8 @@ fun ScopeApprovalScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .imePadding()
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
                     Row(
@@ -123,7 +130,7 @@ fun ScopeApprovalScreen(
 
                         Button(
                             onClick = {
-                                val finalized = workflow.copy(phases = phases)
+                                val finalized = workflow.copy(phases = phases, removedItems = removedItems)
                                 onApprove(finalized)
                             },
                             enabled = activeCount > 0,
@@ -143,10 +150,74 @@ fun ScopeApprovalScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .imePadding()
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp)
         ) {
+            // Project Name & Scope Header
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(
+                            "PROJECT",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            workflow.projectName.ifBlank { "New Project" },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (workflow.brief.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                workflow.brief,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 3,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (phases.isEmpty()) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text(
+                                "AI Model Required",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "An AI model is required to automatically draft project phases from your brief. Please ensure an AI model is loaded, or tap '+ Add Phase' below to build your scope manually.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+            }
+
             // Informational banner explaining the Scope-First process
             item {
                 Card(
@@ -207,12 +278,18 @@ fun ScopeApprovalScreen(
                         editingItemTarget = Pair(phase.id, item)
                     },
                     onDeleteTask = { taskId ->
+                        val deletedDesc = phases.getOrNull(index)?.items?.firstOrNull { it.id == taskId }?.description
                         val updated = phases.mapIndexed { i, p ->
                             if (i == index) {
                                 p.copy(items = p.items.filter { it.id != taskId })
                             } else p
                         }
-                        notifyChanged(updated)
+                        val updatedRemoved = if (!deletedDesc.isNullOrBlank()) {
+                            (removedItems + deletedDesc).distinct()
+                        } else {
+                            removedItems
+                        }
+                        notifyChanged(updated, updatedRemoved)
                     },
                     onAddTask = {
                         addingItemToPhaseId = phase.id
@@ -463,7 +540,24 @@ private fun TaskRow(
                         }
                     }
 
-                    if (item.qty > 0.0) {
+                    if (!item.qtyKnown || item.qty <= 0.0) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f)
+                        ) {
+                            Text(
+                                if (item.qtySource == QtySource.DEFAULT && item.qty > 0.0) {
+                                    "⚠ Default: ${if (item.qty % 1.0 == 0.0) item.qty.toInt() else item.qty} ${item.unit}"
+                                } else {
+                                    "⚠ Needs measurement"
+                                },
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    } else if (item.qty > 0.0) {
                         Text(
                             "${if (item.qty % 1.0 == 0.0) item.qty.toInt().toString() else item.qty.toString()} ${item.unit}",
                             style = MaterialTheme.typography.labelSmall,
@@ -472,11 +566,27 @@ private fun TaskRow(
                     }
 
                     if (item.notes.isNotBlank()) {
-                        Text(
-                            "• ${item.notes}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                        val isForgotten = item.notes.contains("commonly forgotten", ignoreCase = true)
+                        if (isForgotten) {
+                            Surface(
+                                shape = RoundedCornerShape(4.dp),
+                                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
+                            ) {
+                                Text(
+                                    "Added: commonly forgotten",
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                            }
+                        } else {
+                            Text(
+                                "• ${item.notes}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                 }
             }
@@ -564,12 +674,15 @@ private fun EditTaskDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val qty = qtyStr.toDoubleOrNull() ?: 1.0
+                    val parsedQty = qtyStr.toDoubleOrNull()
+                    val hasQty = parsedQty != null && parsedQty > 0.0
                     onSave(
                         item.copy(
                             description = description.trim(),
                             trade = trade.trim().lowercase(),
-                            qty = qty,
+                            qty = parsedQty ?: 0.0,
+                            qtyKnown = hasQty,
+                            qtySource = if (hasQty) QtySource.MEASURED else QtySource.UNKNOWN,
                             unit = unit.trim().ifBlank { "lot" },
                             notes = notes.trim()
                         )

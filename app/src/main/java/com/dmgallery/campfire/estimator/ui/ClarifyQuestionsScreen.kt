@@ -44,7 +44,11 @@ import com.dmgallery.campfire.estimator.QuestionSet
 fun ClarifyQuestionsScreen(
     questionSet: QuestionSet,
     onBack: () -> Unit,
-    onGenerate: (answers: Map<String, Answer>) -> Unit
+    onGenerate: (answers: Map<String, Answer>) -> Unit,
+    skipAllLabel: String = "Skip all & Build Scope",
+    finishAnsweredLabel: String = "Save & Build Scope of Work",
+    finishSkipLabel: String = "Skip & Build Scope",
+    onSkipAll: (() -> Unit)? = null
 ) {
     var answers by remember(questionSet) { mutableStateOf<Map<String, Answer>>(emptyMap()) }
     var currentIndex by remember { mutableIntStateOf(0) }
@@ -88,8 +92,10 @@ fun ClarifyQuestionsScreen(
                         }
                     },
                     actions = {
-                        TextButton(onClick = { onGenerate(answers) }) {
-                            Text("Skip all & Build Scope", style = MaterialTheme.typography.labelMedium)
+                        TextButton(onClick = {
+                            if (onSkipAll != null) onSkipAll() else onGenerate(answers)
+                        }) {
+                            Text(skipAllLabel, style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 )
@@ -108,6 +114,8 @@ fun ClarifyQuestionsScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .imePadding()
                         .padding(horizontal = 20.dp, vertical = 16.dp)
                 ) {
                     Button(
@@ -135,8 +143,8 @@ fun ClarifyQuestionsScreen(
                     ) {
                         Text(
                             text = when {
-                                isLast && isAnswered -> "Save & Build Scope of Work"
-                                isLast && !isAnswered -> "Skip & Build Scope"
+                                isLast && isAnswered -> finishAnsweredLabel
+                                isLast && !isAnswered -> finishSkipLabel
                                 isAnswered -> "Next"
                                 else -> "Skip"
                             },
@@ -168,6 +176,7 @@ fun ClarifyQuestionsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .imePadding()
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 24.dp)
                 ) {

@@ -65,7 +65,7 @@ fun DictationScreen(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(260.dp),
+            .height(290.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
         tonalElevation = 6.dp
     ) {

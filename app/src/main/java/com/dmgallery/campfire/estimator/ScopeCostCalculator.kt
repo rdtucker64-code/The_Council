@@ -29,18 +29,21 @@ object ScopeCostCalculator {
         estimateId: String,
         scope: ScopeWorkflow,
         costBookDao: CostBookDao,
-        answerEffects: AnswerEffects = AnswerEffects()
+        answerEffects: AnswerEffects = AnswerEffects(),
+        session: LlmSession? = null
     ): CostCalculationResult {
         val durationDays = answerEffects.takeoff[TakeoffKeys.DURATION_DAYS]
-            ?: answerEffects.raw["q_duration"]?.let { Regex("""\d+(?:\.\d+)?""").find(it)?.value?.toDoubleOrNull() }
-            ?: answerEffects.raw["duration"]?.let { Regex("""\d+(?:\.\d+)?""").find(it)?.value?.toDoubleOrNull() }
+            ?: answerEffects.raw["q_duration"]?.let { ScopeGenerator.findExplicitDuration(it) ?: Regex("""\d+(?:\.\d+)?""").find(it)?.value?.toDoubleOrNull() }
+            ?: answerEffects.raw["duration"]?.let { ScopeGenerator.findExplicitDuration(it) ?: Regex("""\d+(?:\.\d+)?""").find(it)?.value?.toDoubleOrNull() }
             ?: ScopeGenerator.findExplicitDuration(scope.brief)
+            ?: answerEffects.notes.firstNotNullOfOrNull { ScopeGenerator.findExplicitDuration(it) }
 
         val result = PhaseBreakdownEngine.breakdownAndPrice(
             projectId = projectId,
             estimateId = estimateId,
             scope = scope,
             costBookDao = costBookDao,
+            session = session,
             answerEffects = answerEffects,
             durationDays = durationDays
         )
@@ -75,8 +78,19 @@ object ScopeCostCalculator {
 
         // Domain & trade specific labor estimations
         return when {
+            // Foundation & Post Supports
+            phase == Phases.FOUNDATION || phase.contains("foundation") || desc.contains("deck block") || desc.contains("pier block") || desc.contains("footing") -> {
+                when {
+                    desc.contains("gravel") || desc.contains("stone") || desc.contains("leveling pad") -> (item.qty * 0.3).coerceIn(0.5, 3.0)
+                    desc.contains("deck block") || desc.contains("pier block") -> (item.qty * 0.4).coerceIn(0.5, 4.0)
+                    desc.contains("post") && (desc.contains("install") || desc.contains("base") || desc.contains("erect")) -> (item.qty * 0.5).coerceIn(1.0, 4.0)
+                    desc.contains("concrete") || desc.contains("pour") -> (item.qty * 1.5).coerceIn(2.0, 8.0)
+                    else -> 1.0
+                }
+            }
+
             // Flooring
-            phase.contains("floor") || desc.contains("floor") || desc.contains("lvp") || desc.contains("plank") -> {
+            Phases.isFinishFlooring(phaseId, item.description) -> {
                 when {
                     desc.contains("underlayment") || desc.contains("subfloor") || desc.contains("prep") || desc.contains("patch") -> {
                         (item.qty * 0.015).coerceAtLeast(2.0)
@@ -98,7 +112,7 @@ object ScopeCostCalculator {
                     desc.contains("dutchman") || desc.contains("timber restoration") || desc.contains("timber repair") -> 6.0
                     desc.contains("chink") || desc.contains("backer rod") -> 4.5
                     desc.contains("stain") || desc.contains("preservative") -> 3.5
-                    else -> 4.0
+                    else -> 2.0
                 }
             }
 
@@ -109,7 +123,7 @@ object ScopeCostCalculator {
                     desc.contains("disassembl") || desc.contains("drain") -> 2.5
                     desc.contains("install") || desc.contains("replacement") || desc.contains("torque") -> 3.5
                     desc.contains("fluid") || desc.contains("bleed") || desc.contains("road test") -> 1.5
-                    else -> 3.0
+                    else -> 1.5
                 }
             }
 
@@ -119,7 +133,19 @@ object ScopeCostCalculator {
                     desc.contains("load") || desc.contains("stage") || desc.contains("sort") -> 3.0
                     desc.contains("transport") || desc.contains("disposal") || desc.contains("offload") -> 2.5
                     desc.contains("sweep") || desc.contains("rake") -> 1.0
-                    else -> 3.0
+                    else -> 1.5
+                }
+            }
+
+            // Exterior Siding & Cladding
+            phase == Phases.SIDING || phase.contains("siding") || desc.contains("siding") || desc.contains("clapboard") || desc.contains("hardie") || desc.contains("housewrap") || desc.contains("tyvek") -> {
+                when {
+                    desc.contains("housewrap") || desc.contains("tyvek") || desc.contains("weather barrier") -> {
+                        if (item.unit.equals("sqft", ignoreCase = true)) (item.qty * 0.01).coerceAtLeast(2.0) else 4.0
+                    }
+                    item.unit.equals("sqft", ignoreCase = true) -> (item.qty * 0.055).coerceAtLeast(8.0)
+                    item.unit.equals("sq", ignoreCase = true) || item.unit.equals("square", ignoreCase = true) -> (item.qty * 5.5).coerceAtLeast(8.0)
+                    else -> 8.0
                 }
             }
 
@@ -131,11 +157,12 @@ object ScopeCostCalculator {
             // Framing / Structural
             phase == Phases.FRAMING || phase.contains("framing") || phase.contains("structural") || desc.contains("rafter") || desc.contains("sheathing") || desc.contains("ledger") || desc.contains("beam") -> {
                 when {
-                    desc.contains("rafter") -> (item.qty * 0.75).coerceAtLeast(4.0)
-                    desc.contains("sheathing") -> (item.qty * 0.03).coerceAtLeast(3.0)
-                    desc.contains("ledger") || desc.contains("beam") -> 4.0
+                    desc.contains("rafter") -> (item.qty * 0.35).coerceIn(1.5, 8.0)
+                    desc.contains("sheathing") -> (item.qty * 0.025).coerceIn(1.0, 6.0)
+                    desc.contains("ledger") -> (item.qty * 0.12).coerceIn(1.0, 4.0)
+                    desc.contains("beam") -> (item.qty * 0.15).coerceIn(1.5, 5.0)
                     desc.contains("backing") || desc.contains("niche") -> 2.5
-                    else -> 4.0
+                    else -> 2.0
                 }
             }
 
@@ -151,7 +178,11 @@ object ScopeCostCalculator {
 
             // Roofing
             phase == Phases.ROOFING || phase.contains("roof") || desc.contains("roof") || desc.contains("shingle") -> {
-                (item.qty * 0.04).coerceAtLeast(4.0)
+                when {
+                    desc.contains("flashing") || desc.contains("drip edge") -> 1.0
+                    desc.contains("underlayment") -> (item.qty * 0.015).coerceIn(0.5, 3.0)
+                    else -> (item.qty * 0.035).coerceIn(1.5, 8.0)
+                }
             }
 
             // Plumbing
@@ -161,7 +192,7 @@ object ScopeCostCalculator {
                     desc.contains("valve") -> 3.5
                     desc.contains("pressure test") -> 1.0
                     desc.contains("trim kit") || desc.contains("head") -> 1.5
-                    else -> 3.0
+                    else -> 1.5
                 }
             }
 
@@ -171,12 +202,28 @@ object ScopeCostCalculator {
             }
 
             // Site Prep / Demo / Cleanup / Fixtures
-            phase == Phases.SITEPREP || phase.contains("site_prep") || desc.contains("site prep") || desc.contains("mobilize") -> 2.0
+            phase == Phases.SITEPREP || phase.contains("site_prep") || desc.contains("site prep") || desc.contains("mobilize") -> {
+                when {
+                    desc.contains("drop cloth") || desc.contains("tarp") || desc.contains("runner") || desc.contains("protection") -> 0.5
+                    desc.contains("grade") || desc.contains("grading") || desc.contains("level ground") -> 1.5
+                    desc.contains("clear") || desc.contains("move furniture") -> 1.0
+                    else -> 1.0
+                }
+            }
+            phase == Phases.FOUNDATION || phase.contains("foundation") || desc.contains("deck block") || desc.contains("pier block") || desc.contains("footing") -> {
+                when {
+                    desc.contains("deck block") || desc.contains("pier block") -> (item.qty * 0.4).coerceIn(0.5, 4.0)
+                    desc.contains("gravel") || desc.contains("stone") || desc.contains("leveling pad") -> (item.qty * 0.3).coerceIn(0.5, 3.0)
+                    desc.contains("post") && (desc.contains("install") || desc.contains("base") || desc.contains("erect")) -> (item.qty * 0.5).coerceIn(1.0, 4.0)
+                    desc.contains("concrete") || desc.contains("pour") -> (item.qty * 1.5).coerceIn(2.0, 8.0)
+                    else -> 1.0
+                }
+            }
             phase == Phases.DEMO || phase.contains("demo") || desc.contains("demo") || desc.contains("tear out") -> if (desc.contains("tub") || desc.contains("shower")) 5.0 else 3.5
             phase == Phases.FIXTURES || phase.contains("fixture") -> if (desc.contains("shower") || desc.contains("tub")) 7.0 else 3.5
-            phase == Phases.CLEANUP || phase.contains("cleanup") || desc.contains("cleanup") || desc.contains("vacuum") || desc.contains("walkthrough") -> 2.0
+            phase == Phases.CLEANUP || phase.contains("cleanup") || desc.contains("cleanup") || desc.contains("vacuum") || desc.contains("walkthrough") -> if (desc.contains("magnetic") || desc.contains("sweep")) 1.0 else 1.5
 
-            else -> 3.0
+            else -> 1.5
         }
     }
 
@@ -184,6 +231,9 @@ object ScopeCostCalculator {
         val desc = item.description.lowercase()
         if (desc.contains("walkthrough") || desc.contains("inspection") ||
             desc.contains("test") || desc.contains("clear site") ||
+            desc.contains("clear work") || desc.contains("grade") ||
+            desc.contains("grading") || desc.contains("mobilize") ||
+            desc.contains("staging") || desc.contains("move furniture") ||
             desc.contains("sweep") || desc.contains("wipe down") ||
             desc.contains("remove floor protection") || desc.contains("remove dust")
         ) {
@@ -204,23 +254,66 @@ object ScopeCostCalculator {
         val phase = phaseId.lowercase()
         val trade = item.trade.lowercase()
         val contextLower = contextBrief.lowercase()
+        val combinedDisposalContext = "$desc $contextLower"
+
+        val hasDumpster = combinedDisposalContext.contains("dumpster")
+        val isOnSiteDisposal = !hasDumpster && (
+            Regex("""\b(dump(?:ed|ing)?|dispose[d]?|leave|left|pile[d]?|scatter|mulch|compost)\b[^.\n]{0,40}\bon[- ]?site\b""").containsMatchIn(combinedDisposalContext) ||
+            Regex("""\bon[- ]?site\b[^.\n]{0,30}\b(dump(?:ed|ing)?|disposal|pile|compost|clippings)\b""").containsMatchIn(combinedDisposalContext) ||
+            combinedDisposalContext.contains("no dump fee") ||
+            combinedDisposalContext.contains("no haul") ||
+            combinedDisposalContext.contains("client disposal")
+        )
+
+        val yardTerms = listOf(
+            "lawn", "grass", "mow", "bush", "shrub", "hedge", "tree", "branch",
+            "weed", "leaf", "leaves", "clipping", "prune", "pruning", "yard",
+            "garden", "landscap", "foliage", "brush", "overgrown", "overgrowth"
+        )
+        val isYardOrLandscapingTask = yardTerms.any { desc.contains(it) || phase.contains(it) || trade.contains(it) } ||
+            (yardTerms.any { contextLower.contains(it) } && (phase == Phases.CLEANUP || phase.contains("cleanup") || phase.contains("site") || phase.contains("prep") || desc.contains("trim") || desc.contains("edge") || desc.contains("blow") || desc.contains("rake") || desc.contains("clear")))
 
         // 1. CLEANUP check
         if (phase == Phases.CLEANUP || phase.contains("cleanup") || desc.contains("cleanup") || desc.contains("sweep") || desc.contains("vacuum") || desc.contains("walkthrough")) {
+            if (isOnSiteDisposal || (isYardOrLandscapingTask && !desc.contains("bag"))) {
+                return MaterialSpec("", "", 0.0, 0.0)
+            }
             return MaterialSpec("Heavy-Duty 42-Gal. Contractor Trash Bags", "pack", 1.0, 33.17)
         }
 
-        // 2. SITEPREP check
+        // 2. SITEPREP check (drop cloths & tarps gated behind painting, demo, dust/drywall, or exterior work — NOT trim-only)
         if (phase == Phases.SITEPREP || phase.contains("site_prep") || phase.contains("prep") || phase.contains("staging")) {
-            return if (desc.contains("runner") || desc.contains("protection")) {
-                MaterialSpec("Floor protection runner / Ram Board (100 ft roll)", "roll", 1.0, 38.00)
-            } else {
-                MaterialSpec("Poly dust barrier plastic & zipper kit", "lot", 1.0, 28.50)
+            val isNoPaintBrief = Regex("""\bno\s+paint(?:ing)?\b""").containsMatchIn(contextLower)
+            val needsSurfaceProtection = (!isNoPaintBrief && (contextLower.contains("paint") || contextLower.contains("stain") || contextLower.contains("primer"))) ||
+                listOf("demo", "demolish", "tear out", "gut", "drywall", "sheetrock", "plaster", "sand", "dust", "roof", "siding", "exterior", "masonry", "concrete", "tile", "shower", "tub")
+                    .any { contextLower.contains(it) }
+            return when {
+                desc.contains("drop cloth") || desc.contains("canvas") -> {
+                    if (needsSurfaceProtection) MaterialSpec(EstimatorDefaults.CANONICAL_DROP_CLOTH_NAME, "lot", 1.0, EstimatorDefaults.CANONICAL_DROP_CLOTH_PRICE)
+                    else MaterialSpec("", "", 0.0, 0.0)
+                }
+                desc.contains("tarp") -> {
+                    if (needsSurfaceProtection) MaterialSpec(EstimatorDefaults.CANONICAL_DROP_CLOTH_NAME, "lot", 1.0, EstimatorDefaults.CANONICAL_DROP_CLOTH_PRICE)
+                    else MaterialSpec("", "", 0.0, 0.0)
+                }
+                desc.contains("sand") || desc.contains("fill dirt") -> MaterialSpec("Leveling Sand Fill", "bag", 2.0, 11.00)
+                desc.contains("runner") || desc.contains("ram board") || desc.contains("floor protect") -> {
+                    if (needsSurfaceProtection) MaterialSpec("Floor protection runner / Ram Board 100 ft roll", "roll", 1.0, 38.00)
+                    else MaterialSpec("", "", 0.0, 0.0)
+                }
+                desc.contains("dust barrier") || desc.contains("zipper") -> {
+                    if (needsSurfaceProtection) MaterialSpec("Poly dust barrier plastic & zipper kit", "lot", 1.0, 28.50)
+                    else MaterialSpec("", "", 0.0, 0.0)
+                }
+                else -> MaterialSpec("", "", 0.0, 0.0)
             }
         }
 
         // 3. DEMO check
         if (phase == Phases.DEMO || phase.contains("demo") || desc.contains("demolish") || desc.contains("tear out") || desc.contains("remove")) {
+            if (isOnSiteDisposal || (isYardOrLandscapingTask && !hasDumpster && !desc.contains("bag"))) {
+                return MaterialSpec("", "", 0.0, 0.0)
+            }
             return if (desc.contains("dumpster") || desc.contains("dump fee") || desc.contains("disposal")) {
                 MaterialSpec("Debris disposal and dump fee", "lot", 1.0, 150.00)
             } else {
@@ -232,7 +325,7 @@ object ScopeCostCalculator {
         val isTaskSalvaged = desc.contains("salvage") || desc.contains("reinstall") || desc.contains("reuse") || desc.contains("keep") || desc.contains("existing") || desc.contains("repurpose") || desc.contains("reinstalled")
         val isSalvagedOrReused = isTaskSalvaged || isPhaseSalvaged || contextLower.contains("reinstall baseboard") || contextLower.contains("salvage baseboard")
 
-        if (isSalvagedOrReused && (phase.contains("floor") || desc.contains("floor") || phase == Phases.FINISH_CARPENTRY || desc.contains("baseboard") || desc.contains("trim"))) {
+        if (isSalvagedOrReused && (Phases.isFinishFlooring(phaseId, item.description) || phase == Phases.FINISH_CARPENTRY || desc.contains("baseboard") || desc.contains("trim"))) {
             if (desc.contains("paint") || desc.contains("enamel") || desc.contains("finish")) {
                 return MaterialSpec("1 Qt. Semi-Gloss Enamel Trim Paint", "can", 1.0, 24.50)
             }
@@ -240,8 +333,29 @@ object ScopeCostCalculator {
         }
 
         return when {
+            // Foundation & Post Supports
+            phase == Phases.FOUNDATION || phase.contains("foundation") || desc.contains("deck block") || desc.contains("pier block") || desc.contains("footing") -> {
+                when {
+                    desc.contains("gravel") || desc.contains("crushed stone") || desc.contains("paver base") -> {
+                        MaterialSpec("Crushed Stone / Paver Base Gravel", "bag", item.qty.coerceAtLeast(1.0), 14.26)
+                    }
+                    desc.contains("deck block") || desc.contains("pier block") -> {
+                        MaterialSpec("Concrete Deck Block 10 in. x 10 in. x 8 in.", "ea", item.qty.coerceAtLeast(1.0), 18.34)
+                    }
+                    desc.contains("post base") || desc.contains("bracket") -> {
+                        MaterialSpec("Galvanized 4x4 Post Base Anchor Bracket", "ea", item.qty.coerceAtLeast(1.0), 12.50)
+                    }
+                    desc.contains("concrete") || desc.contains("pour") || desc.contains("sonotube") -> {
+                        MaterialSpec("50 lb. Fast-Setting Concrete Mix", "bag", (item.qty * 2.0).coerceAtLeast(2.0), 7.85)
+                    }
+                    else -> {
+                        MaterialSpec("Concrete Deck Block 10 in. x 10 in. x 8 in.", "ea", item.qty.coerceAtLeast(1.0), 18.34)
+                    }
+                }
+            }
+
             // Flooring
-            phase.contains("floor") || desc.contains("floor") || desc.contains("lvp") || desc.contains("plank") -> {
+            Phases.isFinishFlooring(phaseId, item.description) -> {
                 when {
                     desc.contains("underlayment") || desc.contains("vapor barrier") -> {
                         MaterialSpec("Acoustic Vapor Barrier Underlayment", "sqft", item.qty.coerceAtLeast(1.0), 0.45)
@@ -258,8 +372,18 @@ object ScopeCostCalculator {
                 }
             }
 
-            // Baseboards & Trim
-            phase == Phases.FINISH_CARPENTRY || desc.contains("baseboard") || desc.contains("trim") || desc.contains("threshold") -> {
+            // Baseboards & Trim (never match bush/hedge/lawn trimming)
+            !isYardOrLandscapingTask && (
+                phase == Phases.FINISH_CARPENTRY ||
+                desc.contains("baseboard") ||
+                desc.contains("threshold") ||
+                desc.contains("molding") ||
+                desc.contains("moulding") ||
+                desc.contains("casing") ||
+                desc.contains("quarter round") ||
+                desc.contains("shoe mold") ||
+                (Regex("""\btrim\b""").containsMatchIn(desc) && !desc.contains("trimming"))
+            ) -> {
                 when {
                     desc.contains("baseboard") -> {
                         val lf = if (item.unit == "lf") item.qty else 80.0
@@ -328,9 +452,11 @@ object ScopeCostCalculator {
                 }
             }
 
-            // Hauling / Dump Runs
-            trade.contains("labor") || phase.contains("transport_disposal") || desc.contains("dump") || desc.contains("haul") -> {
-                if (desc.contains("tarp") || desc.contains("strap")) {
+            // Hauling / Dump Runs (only for actual off-site disposal, never on-site dumping or generic labor)
+            phase.contains("transport_disposal") || desc.contains("transfer station") || desc.contains("dump run") || desc.contains("dump fee") || desc.contains("haul") -> {
+                if (isOnSiteDisposal) {
+                    MaterialSpec("", "", 0.0, 0.0)
+                } else if (desc.contains("tarp") || desc.contains("strap")) {
                     MaterialSpec("Heavy-Duty Cargo Tarps & Ratchet Tie-Down Straps", "lot", 1.0, 32.00)
                 } else {
                     MaterialSpec("Municipal Transfer Station Disposal & Dump Fee", "lot", 1.0, 125.00)
@@ -341,20 +467,36 @@ object ScopeCostCalculator {
 
             // Framing / Structural Timber
             phase == Phases.FRAMING || phase.contains("framing") || phase.contains("structural") || phase.contains("timber") ||
-                desc.contains("ledger") || desc.contains("beam") || desc.contains("rafter") || desc.contains("sheathing") || desc.contains("joist") || desc.contains("stud") -> {
+                desc.contains("ledger") || desc.contains("beam") || desc.contains("rafter") || desc.contains("sheath") || desc.contains("osb") || desc.contains("joist") || desc.contains("stud") -> {
                 when {
-                    desc.contains("sheathing") -> {
+                    desc.contains("sheath") || desc.contains("osb") -> {
                         val sheets = Math.ceil(item.qty / 32.0).coerceAtLeast(2.0)
-                        MaterialSpec("5/8 in. x 4 ft. x 8 ft. Rated OSB Roof Sheathing", "sheet", sheets, 30.51)
+                        if (desc.contains("wall") || desc.contains("7/16")) {
+                            MaterialSpec("7/16 in. x 4 ft. x 8 ft. OSB Wall Sheathing", "sheet", sheets, 18.50)
+                        } else {
+                            MaterialSpec("5/8 in. x 4 ft. x 8 ft. Rated OSB Roof Sheathing", "sheet", sheets, 30.51)
+                        }
                     }
-                    desc.contains("rafter") -> MaterialSpec("2 in. x 8 in. x 8 ft. Kiln-Dried Framing Lumber Rafters", "ea", item.qty.coerceAtLeast(1.0), 9.32)
-                    desc.contains("beam") -> MaterialSpec("2 in. x 8 in. x 10 ft. Kiln-Dried Framing Lumber for Beam", "ea", item.qty.coerceAtLeast(1.0), 18.24)
-                    desc.contains("ledger") -> MaterialSpec("2 in. x 8 in. x 10 ft. Kiln-Dried Framing Lumber Ledger", "ea", item.qty.coerceAtLeast(1.0), 26.27)
+                    desc.contains("rafter") -> {
+                        val len = if (contextLower.contains("8 ft out") || contextLower.contains("8 feet out") || contextLower.contains("8' out")) 10 else 8
+                        MaterialSpec("2x8 ${len}ft Lumber", "ea", item.qty.coerceAtLeast(1.0), 9.32)
+                    }
+                    desc.contains("beam") -> {
+                        val plies = PlyParser.pliesOrDefault(contextBrief + " " + item.description, "beam", default = 1)
+                        val runs = if (item.unit == "lf") Math.ceil(item.qty / 10.0).coerceAtLeast(1.0) else item.qty.coerceAtLeast(1.0)
+                        val totalBoards = (runs * plies).coerceAtLeast(plies.toDouble())
+                        MaterialSpec("2x8 10ft Lumber", "ea", totalBoards, 18.24)
+                    }
+                    desc.contains("ledger") -> {
+                        val runs = if (item.unit == "lf") Math.ceil(item.qty / 10.0).coerceAtLeast(1.0) else item.qty.coerceAtLeast(1.0)
+                        MaterialSpec("2x8 10ft Lumber", "ea", runs, 26.27)
+                    }
                     desc.contains("hanger") -> MaterialSpec("2x8 Face-Mount Galvanized Rafter Hangers", "ea", item.qty.coerceAtLeast(1.0), 5.25)
                     desc.contains("flashing") -> MaterialSpec("10 ft. Galvanized Metal Z-Flashing", "ea", 1.0, 32.02)
                     desc.contains("stud") || desc.contains("2x4") -> MaterialSpec("2 in. x 4 in. x 8 ft. Prime Wood Stud", "ea", item.qty.coerceAtLeast(1.0), 7.31)
-                    desc.contains("niche") || desc.contains("backing") -> MaterialSpec("Framing lumber & backing materials (${item.description})", item.unit.ifBlank { "ea" }, item.qty.coerceAtLeast(1.0), 32.50)
-                    else -> MaterialSpec("Framing materials & lumber (${item.description})", item.unit.ifBlank { "lot" }, item.qty.coerceAtLeast(1.0), 45.00)
+                    desc.contains("niche") -> MaterialSpec("Recessed shampoo niche framing lumber", item.unit.ifBlank { "ea" }, item.qty.coerceAtLeast(1.0), 32.50)
+                    desc.contains("backing") -> MaterialSpec("Framing lumber and backing materials", item.unit.ifBlank { "ea" }, item.qty.coerceAtLeast(1.0), 32.50)
+                    else -> MaterialSpec("Framing materials & lumber", item.unit.ifBlank { "lot" }, item.qty.coerceAtLeast(1.0), 45.00)
                 }
             }
 
@@ -419,6 +561,42 @@ object ScopeCostCalculator {
                 }
             }
 
+            // Exterior Siding & Cladding
+            phase == Phases.SIDING || phase.contains("siding") || desc.contains("siding") || desc.contains("clapboard") || desc.contains("hardie") || desc.contains("housewrap") || desc.contains("tyvek") -> {
+                when {
+                    desc.contains("housewrap") || desc.contains("tyvek") || desc.contains("weather barrier") -> {
+                        val rolls = if (item.unit.equals("sqft", ignoreCase = true)) Math.ceil(item.qty / 900.0).coerceAtLeast(1.0) else item.qty.coerceAtLeast(1.0)
+                        MaterialSpec("Weather-Resistant Housewrap Barrier (9 ft x 100 ft roll)", "roll", rolls, 135.00)
+                    }
+                    desc.contains("fastener") || desc.contains("nail") -> {
+                        MaterialSpec("Galvanized Siding Fasteners / Nails (box)", "box", item.qty.coerceAtLeast(1.0), 65.00)
+                    }
+                    desc.contains("starter") || desc.contains("j-channel") || desc.contains("j channel") || desc.contains("corner") || desc.contains("fascia") || desc.contains("soffit") -> {
+                        val lf = if (item.unit.equals("lf", ignoreCase = true)) item.qty.coerceAtLeast(1.0) else 80.0
+                        MaterialSpec("Exterior Siding Trim / J-Channel / Starter Strip", "lf", lf, 2.25)
+                    }
+                    else -> {
+                        val squares = when {
+                            item.unit.equals("sq", ignoreCase = true) || item.unit.equals("square", ignoreCase = true) -> item.qty.coerceAtLeast(1.0)
+                            item.unit.equals("sqft", ignoreCase = true) -> Math.ceil(item.qty / 100.0).coerceAtLeast(1.0)
+                            else -> 1.0
+                        }
+                        MaterialSpec("Exterior Siding Panels (100 sq ft / square)", "sq", squares, 145.00)
+                    }
+                }
+            }
+
+            // Electrical
+            phase == Phases.ELECTRICAL || phase.contains("electr") -> {
+                when {
+                    desc.contains("panel") || desc.contains("breaker") -> MaterialSpec("Main Breaker Panel & Circuit Breakers", "lot", 1.0, 285.00)
+                    desc.contains("outlet") || desc.contains("receptacle") -> MaterialSpec("15A/20A Duplex Receptacles, Boxes & Wall Plates", "ea", item.qty.coerceAtLeast(1.0), 14.50)
+                    desc.contains("switch") -> MaterialSpec("Single-Pole Rocker Switches, Boxes & Wall Plates", "ea", item.qty.coerceAtLeast(1.0), 12.50)
+                    desc.contains("light") || desc.contains("fixture") -> MaterialSpec("Recessed / Surface Light Fixture & Junction Box", "ea", item.qty.coerceAtLeast(1.0), 42.00)
+                    else -> MaterialSpec("12/2 NM-B Romex Cable, Boxes & Wire Connectors", "lot", 1.0, 85.00)
+                }
+            }
+
             // Roofing
             phase == Phases.ROOFING || phase.contains("roof") || desc.contains("shingle") -> {
                 if (desc.contains("shingle")) {
@@ -432,16 +610,25 @@ object ScopeCostCalculator {
 
             // Cleanup
             phase == Phases.CLEANUP || phase.contains("cleanup") -> {
-                MaterialSpec("Heavy-Duty 42-Gal. Contractor Trash Bags", "pack", 1.0, 33.17)
+                if (isOnSiteDisposal || (isYardOrLandscapingTask && !desc.contains("bag"))) {
+                    MaterialSpec("", "", 0.0, 0.0)
+                } else {
+                    MaterialSpec("Heavy-Duty 42-Gal. Contractor Trash Bags", "pack", 1.0, 33.17)
+                }
             }
 
-            // Universal graceful fallback based on unit (never default to screws!)
+            // Universal graceful fallback based on unit (never default to screws or bill phantom materials on labor-only yard work)
             else -> {
-                when (item.unit.lowercase()) {
-                    "sqft" -> MaterialSpec("Materials & supplies (${item.description})", "sqft", item.qty.coerceAtLeast(1.0), 3.50)
-                    "lf" -> MaterialSpec("Materials & supplies (${item.description})", "lf", item.qty.coerceAtLeast(1.0), 3.00)
-                    "ea" -> MaterialSpec("Hardware & components (${item.description})", "ea", item.qty.coerceAtLeast(1.0), 25.00)
-                    else -> MaterialSpec("Project materials & supplies allowance (${item.description})", "lot", 1.0, 50.00)
+                val yardMaterialTerms = listOf("mulch", "topsoil", "soil", "seed", "sod", "fertilizer", "gravel", "stone", "paver", "fabric", "bag")
+                if (isYardOrLandscapingTask && yardMaterialTerms.none { desc.contains(it) }) {
+                    MaterialSpec("", "", 0.0, 0.0)
+                } else {
+                    when (item.unit.lowercase()) {
+                        "sqft" -> MaterialSpec("Materials and supplies", "sqft", item.qty.coerceAtLeast(1.0), 3.50)
+                        "lf" -> MaterialSpec("Materials and supplies", "lf", item.qty.coerceAtLeast(1.0), 3.00)
+                        "ea" -> MaterialSpec("Hardware and components", "ea", item.qty.coerceAtLeast(1.0), 25.00)
+                        else -> MaterialSpec("Project materials and supplies allowance", "lot", 1.0, 50.00)
+                    }
                 }
             }
         }

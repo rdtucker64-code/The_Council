@@ -13,26 +13,22 @@ class MusicTools(
         /** Every scene and genre the composer knows. */
         val STYLES: List<String> get() = MusicComposer.styleNames()
 
-        fun buildPromptForRequest(userPrompt: String): String = MusicComposer.SPEC_PROMPT
+        fun buildPromptForRequest(userPrompt: String): String = MusicComposer.buildPromptForRequest(userPrompt)
 
         /** Every call builds a fresh variation (new key, tempo, progression, melody) unless you pass a seed. */
-        fun getPresetMml(style: String, seed: Long = System.nanoTime(), targetBpm: Int? = null): String {
-            var params = MusicComposer.paramsForStyle(style, seed)
-            if (targetBpm != null) params = params.copy(bpm = targetBpm.coerceIn(50, 220))
-            return MusicComposer.compose(params)
-        }
+        fun getPresetMml(style: String, seed: Long = System.nanoTime(), targetBpm: Int? = null): String =
+            MusicComposer.getPresetMml(style, seed, targetBpm)
+
+        fun getPresetMml(scenes: List<String>, genres: List<String>, seed: Long = System.nanoTime(), targetBpm: Int? = null): String =
+            MusicComposer.getPresetMml(scenes, genres, seed, targetBpm)
 
         /** Free-text prompt -> MML. `spec` is the optional reply from the LLM (see MusicComposer.SPEC_PROMPT). */
         fun composeFromPrompt(prompt: String, spec: String = "", targetBpm: Int? = null): String =
-            MusicComposer.compose(MusicComposer.paramsFromPrompt(prompt, spec, targetBpm = targetBpm))
+            MusicComposer.composeFromPrompt(prompt, spec, targetBpm)
 
         /** Free-text prompt -> SongComposition (MML + 2-4 word title). */
-        fun composeFromPromptWithTitle(prompt: String, spec: String = "", targetBpm: Int? = null): SongComposition {
-            val params = MusicComposer.paramsFromPrompt(prompt, spec, targetBpm = targetBpm)
-            val mml = MusicComposer.compose(params)
-            val title = MusicComposer.extractTitle(spec, prompt)
-            return SongComposition(mml = mml, title = title)
-        }
+        fun composeFromPromptWithTitle(prompt: String, spec: String = "", targetBpm: Int? = null): SongComposition =
+            MusicComposer.composeFromPromptWithTitle(prompt, spec, targetBpm)
 
         // Old prompt, no longer used by the studio. Kept so existing references still compile.
         const val MUSIC_PROMPT_INSTRUCTIONS = MusicComposerPromptHolder.LEGACY
@@ -40,7 +36,7 @@ class MusicTools(
 
     @Tool(description = "Generate a 16-bit chiptune music loop (lead melody, harmony, bass and drums) for atmosphere, combat, dungeons, taverns, etc.")
     fun generateMusicLoop(
-        @ToolParam(description = "Music style or genre. Scenes: combat, boss, chase, stealth, dungeon, horror, mystery, sad, calm, cozy, tavern, town, adventure, victory, romance, whimsical. Genres: lofi, trap, dubstep, dnb, hiphop, synthwave, edm, metal, rock, funk, soul, jazz, reggae, western, pirate, ambient, classical, orchestral, bluegrass, country. You may combine a genre and a scene in one phrase, e.g. 'hiphop combat' or 'western boss'.") style: String,
+        @ToolParam(description = "Music style or genre. Scenes: combat, boss, chase, stealth, dungeon, horror, mystery, sad, calm, cozy, tavern, town, adventure, victory, romance, whimsical. Genres: lofi, dubstep, rap, synthwave, edm, metal, rock, funk, jazz, reggae, country, folk, pirate, ambient, classical, middle_eastern. You may combine a genre and a scene in one phrase, e.g. 'rap combat' or 'middle_eastern boss'.") style: String,
         @ToolParam(description = "Target tempo in BPM, e.g. 140. Use 0 to let the composer choose.") tempoBpm: Int
     ): String {
         val cleanStyle = style.lowercase().trim()

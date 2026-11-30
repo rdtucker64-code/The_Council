@@ -10,7 +10,17 @@
 #include <utility>
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
+#include <dlfcn.h>
+#include <sys/stat.h>
 #include <android/log.h>
+
+#ifdef CAMPFIRE_HAS_QNN
+#include "QnnInterface.h"
+#include "System/QnnSystemInterface.h"
+#include "HTP/QnnHtpDevice.h"
+#include "HTP/QnnHtpPerfInfrastructure.h"
+#endif
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
@@ -32,8 +42,268 @@ static void stbi_write_mem_callback(void* context, void* data, int size) {
     buf->bytes.insert(buf->bytes.end(), p, p + size);
 }
 
+// ============================================================================
+// Qualcomm QNN Runtime Environment & Library Loader (HTP V79 NPU / GPU / CPU)
+// ============================================================================
+struct QnnRuntimeState {
+    std::mutex mutex;
+    bool initialized = false;
+    bool htpAvailable = false;
+    bool gpuAvailable = false;
+    bool cpuAvailable = false;
+    bool skelPresentOnDisk = false;
+    std::string nativeLibDir;
+    void* libSystemHandle = nullptr;
+    void* libHtpStubHandle = nullptr;
+    void* libHtpPrepareHandle = nullptr;
+    void* libHtpNetRunExtHandle = nullptr;
+    void* libHtpHandle = nullptr;
+    void* libGpuHandle = nullptr;
+    void* libCpuHandle = nullptr;
+#ifdef CAMPFIRE_HAS_QNN
+    const QnnInterface_t* htpInterface = nullptr;
+    const QnnInterface_t* gpuInterface = nullptr;
+    const QnnInterface_t* cpuInterface = nullptr;
+    const QnnSystemInterface_t* sysInterface = nullptr;
+    Qnn_BackendHandle_t htpBackendHandle = nullptr;
+    Qnn_DeviceHandle_t htpDeviceHandle = nullptr;
+    uint32_t htpPowerConfigId = 0;
+#endif
+};
+
+static QnnRuntimeState g_qnn;
+
+static bool fileExistsOnDisk(const std::string& path) {
+    struct stat st{};
+    return (stat(path.c_str(), &st) == 0 && st.st_size > 0);
+}
+
+static std::string detectNativeLibDirFromDladdr() {
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<const void*>(&detectNativeLibDirFromDladdr), &info) != 0 && info.dli_fname != nullptr) {
+        std::string fullPath(info.dli_fname);
+        size_t slashPos = fullPath.find_last_of('/');
+        if (slashPos != std::string::npos) {
+            return fullPath.substr(0, slashPos);
+        }
+    }
+    return "";
+}
+
+static void* loadQnnLibrary(const std::string& dir, const char* libName, int flags = RTLD_NOW | RTLD_LOCAL) {
+    std::string fullPath = dir.empty() ? std::string(libName) : (dir + "/" + libName);
+    dlerror();
+    void* handle = dlopen(fullPath.c_str(), flags);
+    if (!handle && !dir.empty()) {
+        // Fallback to basename lookup via linker namespace
+        handle = dlopen(libName, flags);
+    }
+    if (handle) {
+        LOGI("[QNN] Loaded %s (%p)", fullPath.c_str(), handle);
+    } else {
+        const char* err = dlerror();
+        LOGW("[QNN] Could not dlopen %s: %s", fullPath.c_str(), err ? err : "unknown");
+    }
+    return handle;
+}
+
+static void configureHtpV79PerformanceMode() {
+#ifdef CAMPFIRE_HAS_QNN
+    if (!g_qnn.htpInterface) return;
+    auto& core = g_qnn.htpInterface->QNN_INTERFACE_VER_NAME;
+    if (!core.deviceGetInfrastructure) return;
+
+    QnnDevice_Infrastructure_t deviceInfra = nullptr;
+    if (core.deviceGetInfrastructure(&deviceInfra) != QNN_SUCCESS || !deviceInfra) {
+        return;
+    }
+
+    auto* htpInfra = reinterpret_cast<QnnHtpDevice_Infrastructure_t*>(deviceInfra);
+    if (htpInfra->infraType != QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF) {
+        return;
+    }
+
+    QnnHtpDevice_PerfInfrastructure_t& perfInfra = htpInfra->perfInfra;
+    if (!perfInfra.createPowerConfigId || !perfInfra.setPowerConfig) {
+        return;
+    }
+
+    uint32_t powerConfigId = 0;
+    if (perfInfra.createPowerConfigId(/*deviceId=*/0, /*coreId=*/0, &powerConfigId) != QNN_SUCCESS) {
+        return;
+    }
+    g_qnn.htpPowerConfigId = powerConfigId;
+
+    QnnHtpPerfInfrastructure_PowerConfig_t dcvsConfig{};
+    dcvsConfig.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+    dcvsConfig.dcvsV3Config.contextId = powerConfigId;
+    dcvsConfig.dcvsV3Config.setDcvsEnable = 1;
+    dcvsConfig.dcvsV3Config.dcvsEnable = 0;
+    dcvsConfig.dcvsV3Config.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
+    dcvsConfig.dcvsV3Config.setSleepLatency = 1;
+    dcvsConfig.dcvsV3Config.sleepLatency = 40;
+    dcvsConfig.dcvsV3Config.setSleepDisable = 1;
+    dcvsConfig.dcvsV3Config.sleepDisable = 1;
+    dcvsConfig.dcvsV3Config.setBusParams = 1;
+    dcvsConfig.dcvsV3Config.busVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+    dcvsConfig.dcvsV3Config.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+    dcvsConfig.dcvsV3Config.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+    dcvsConfig.dcvsV3Config.setCoreParams = 1;
+    dcvsConfig.dcvsV3Config.coreVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+    dcvsConfig.dcvsV3Config.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+    dcvsConfig.dcvsV3Config.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+
+    const QnnHtpPerfInfrastructure_PowerConfig_t* powerConfigs[] = {&dcvsConfig, nullptr};
+    if (perfInfra.setPowerConfig(powerConfigId, powerConfigs) == QNN_SUCCESS) {
+        LOGI("[QNN] Enabled Hexagon V79 HTP High-Performance DCVS mode (powerConfigId=%u)", powerConfigId);
+    }
+#endif
+}
+
+static bool initQnnRuntimeLocked(const std::string& explicitNativeLibDir) {
+    std::string libDir = !explicitNativeLibDir.empty() ? explicitNativeLibDir : g_qnn.nativeLibDir;
+    if (libDir.empty()) {
+        libDir = detectNativeLibDirFromDladdr();
+    }
+    if (!libDir.empty()) {
+        g_qnn.nativeLibDir = libDir;
+    }
+
+    if (g_qnn.initialized && (g_qnn.htpAvailable || g_qnn.gpuAvailable)) {
+        return true;
+    }
+
+    if (!libDir.empty()) {
+        // Configure ADSP_LIBRARY_PATH / CDSP_LIBRARY_PATH / DSP_LIBRARY_PATH so Hexagon FastRPC finds libQnnHtpV79Skel.so on disk
+        std::string dspSearchPath = libDir + ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp";
+        setenv("ADSP_LIBRARY_PATH", dspSearchPath.c_str(), 1);
+        setenv("CDSP_LIBRARY_PATH", dspSearchPath.c_str(), 1);
+        setenv("DSP_LIBRARY_PATH", dspSearchPath.c_str(), 1);
+
+        std::string ldSearchPath = libDir + ":/system/lib64:/vendor/lib64:/vendor/lib64/egl";
+        setenv("LD_LIBRARY_PATH", ldSearchPath.c_str(), 1);
+
+        LOGI("[QNN] Configured DSP paths: ADSP_LIBRARY_PATH=%s", dspSearchPath.c_str());
+
+        std::string skelPath = libDir + "/libQnnHtpV79Skel.so";
+        g_qnn.skelPresentOnDisk = fileExistsOnDisk(skelPath);
+        LOGI("[QNN] DSP skel verification: %s -> exists=%s",
+             skelPath.c_str(), g_qnn.skelPresentOnDisk ? "true" : "false");
+    }
+
+    // Load QNN shared libraries in dependency order
+    if (!g_qnn.libSystemHandle) {
+        g_qnn.libSystemHandle = loadQnnLibrary(libDir, "libQnnSystem.so", RTLD_NOW | RTLD_GLOBAL);
+    }
+    if (!g_qnn.libHtpStubHandle) {
+        g_qnn.libHtpStubHandle = loadQnnLibrary(libDir, "libQnnHtpV79Stub.so", RTLD_NOW | RTLD_GLOBAL);
+    }
+    if (!g_qnn.libHtpPrepareHandle) {
+        g_qnn.libHtpPrepareHandle = loadQnnLibrary(libDir, "libQnnHtpPrepare.so", RTLD_NOW | RTLD_GLOBAL);
+    }
+    if (!g_qnn.libHtpNetRunExtHandle) {
+        g_qnn.libHtpNetRunExtHandle = loadQnnLibrary(libDir, "libQnnHtpNetRunExtensions.so", RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!g_qnn.libHtpHandle) {
+        g_qnn.libHtpHandle = loadQnnLibrary(libDir, "libQnnHtp.so", RTLD_NOW | RTLD_GLOBAL);
+    }
+    if (!g_qnn.libGpuHandle) {
+        g_qnn.libGpuHandle = loadQnnLibrary(libDir, "libQnnGpu.so", RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!g_qnn.libCpuHandle) {
+        g_qnn.libCpuHandle = loadQnnLibrary(libDir, "libQnnCpu.so", RTLD_NOW | RTLD_LOCAL);
+    }
+
+#ifdef CAMPFIRE_HAS_QNN
+    using QnnInterfaceGetProvidersFn = Qnn_ErrorHandle_t (*)(const QnnInterface_t***, uint32_t*);
+    using QnnSystemInterfaceGetProvidersFn = Qnn_ErrorHandle_t (*)(const QnnSystemInterface_t***, uint32_t*);
+
+    if (g_qnn.libSystemHandle && !g_qnn.sysInterface) {
+        auto getSysProviders = reinterpret_cast<QnnSystemInterfaceGetProvidersFn>(
+                dlsym(g_qnn.libSystemHandle, "QnnSystemInterface_getProviders"));
+        if (getSysProviders) {
+            const QnnSystemInterface_t** providers = nullptr;
+            uint32_t numProviders = 0;
+            if (getSysProviders(&providers, &numProviders) == QNN_SUCCESS && numProviders > 0 && providers) {
+                g_qnn.sysInterface = providers[0];
+                LOGI("[QNN] QnnSystemInterface initialized (%u provider(s))", numProviders);
+            }
+        }
+    }
+
+    if (g_qnn.libHtpHandle && !g_qnn.htpInterface) {
+        auto getProviders = reinterpret_cast<QnnInterfaceGetProvidersFn>(
+                dlsym(g_qnn.libHtpHandle, "QnnInterface_getProviders"));
+        if (getProviders) {
+            const QnnInterface_t** providers = nullptr;
+            uint32_t numProviders = 0;
+            if (getProviders(&providers, &numProviders) == QNN_SUCCESS && numProviders > 0 && providers) {
+                g_qnn.htpInterface = providers[0];
+                g_qnn.htpAvailable = true;
+                LOGI("[QNN] QnnHtp interface provider resolved (backendId=%u)", providers[0]->backendId);
+                configureHtpV79PerformanceMode();
+            }
+        }
+    }
+
+    if (g_qnn.libGpuHandle && !g_qnn.gpuInterface) {
+        auto getProviders = reinterpret_cast<QnnInterfaceGetProvidersFn>(
+                dlsym(g_qnn.libGpuHandle, "QnnInterface_getProviders"));
+        if (getProviders) {
+            const QnnInterface_t** providers = nullptr;
+            uint32_t numProviders = 0;
+            if (getProviders(&providers, &numProviders) == QNN_SUCCESS && numProviders > 0 && providers) {
+                g_qnn.gpuInterface = providers[0];
+                g_qnn.gpuAvailable = true;
+                LOGI("[QNN] QnnGpu interface provider resolved (backendId=%u)", providers[0]->backendId);
+            }
+        }
+    }
+
+    if (g_qnn.libCpuHandle && !g_qnn.cpuInterface) {
+        auto getProviders = reinterpret_cast<QnnInterfaceGetProvidersFn>(
+                dlsym(g_qnn.libCpuHandle, "QnnInterface_getProviders"));
+        if (getProviders) {
+            const QnnInterface_t** providers = nullptr;
+            uint32_t numProviders = 0;
+            if (getProviders(&providers, &numProviders) == QNN_SUCCESS && numProviders > 0 && providers) {
+                g_qnn.cpuInterface = providers[0];
+                g_qnn.cpuAvailable = true;
+                LOGI("[QNN] QnnCpu interface provider resolved (backendId=%u)", providers[0]->backendId);
+            }
+        }
+    }
+#else
+    g_qnn.htpAvailable = (g_qnn.libHtpHandle != nullptr && g_qnn.libHtpStubHandle != nullptr &&
+                          dlsym(g_qnn.libHtpHandle, "QnnInterface_getProviders") != nullptr);
+    g_qnn.gpuAvailable = (g_qnn.libGpuHandle != nullptr &&
+                          dlsym(g_qnn.libGpuHandle, "QnnInterface_getProviders") != nullptr);
+    g_qnn.cpuAvailable = (g_qnn.libCpuHandle != nullptr &&
+                          dlsym(g_qnn.libCpuHandle, "QnnInterface_getProviders") != nullptr);
+#endif
+
+    g_qnn.initialized = true;
+    LOGI("[QNN] Runtime status -> HTP(NPU)=%s, SkelOnDisk=%s, QnnGpu=%s, QnnCpu=%s",
+         g_qnn.htpAvailable ? "READY" : "UNAVAILABLE",
+         g_qnn.skelPresentOnDisk ? "YES" : "NO",
+         g_qnn.gpuAvailable ? "READY" : "UNAVAILABLE",
+         g_qnn.cpuAvailable ? "READY" : "UNAVAILABLE");
+
+    return (g_qnn.htpAvailable || g_qnn.gpuAvailable || g_qnn.cpuAvailable);
+}
+
+static bool ensureQnnRuntimeInitialized(const std::string& explicitNativeLibDir = "") {
+    std::lock_guard<std::mutex> lock(g_qnn.mutex);
+    return initQnnRuntimeLocked(explicitNativeLibDir);
+}
+
 // Safetensors header parser & validator
 static bool validateSafetensorsHeader(const std::string& modelPath, uint64_t& outHeaderSize) {
+    if (modelPath.length() < 12 || modelPath.compare(modelPath.length() - 12, 12, ".safetensors") != 0) {
+        LOGI("Bypassing safetensors header check for model path: %s", modelPath.c_str());
+        outHeaderSize = 0;
+        return true;
+    }
     std::ifstream file(modelPath, std::ios::binary);
     if (!file.is_open()) {
         LOGE("Failed to open safetensors model file: %s", modelPath.c_str());
@@ -76,6 +346,10 @@ static void sd_native_progress_cb(int step, int steps, float time, void* data) {
     env->CallVoidMethod(bridge->listenerGlobal, bridge->methodId,
                         static_cast<jint>(step), static_cast<jint>(steps), static_cast<jfloat>(time));
 
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+
     if (needDetach) {
         bridge->jvm->DetachCurrentThread();
     }
@@ -99,83 +373,104 @@ static bool runStableDiffusionPipeline(
         ProgressCallbackBridge* progressBridge,
         std::vector<uint8_t>& outRgbPixels) {
 
-    std::lock_guard<std::mutex> lock(g_sd_mutex);
+    try {
+        // Ensure QNN HTP V79 / QNN GPU environment and libraries are initialized
+        ensureQnnRuntimeInitialized();
 
-    bool needNewCtx = (g_sd_ctx == nullptr) ||
-                      (g_loaded_model_path != modelPath) ||
-                      (g_loaded_backend != backendStr);
+        std::lock_guard<std::mutex> lock(g_sd_mutex);
 
-    if (needNewCtx) {
-        if (g_sd_ctx != nullptr) {
-            LOGI("Releasing existing SD context (previous model: %s, backend: %s)",
-                 g_loaded_model_path.c_str(), g_loaded_backend.c_str());
-            free_sd_ctx(g_sd_ctx);
-            g_sd_ctx = nullptr;
-            g_loaded_model_path.clear();
-            g_loaded_backend.clear();
-        }
+        bool needNewCtx = (g_sd_ctx == nullptr) ||
+                          (g_loaded_model_path != modelPath) ||
+                          (g_loaded_backend != backendStr);
 
-        uint64_t headerSize = 0;
-        if (!validateSafetensorsHeader(modelPath, headerSize)) {
-            LOGE("Model header validation failed for %s", modelPath.c_str());
-            return false;
-        }
+        if (needNewCtx) {
+            if (g_sd_ctx != nullptr) {
+                LOGI("Releasing existing SD context (previous model: %s, backend: %s)",
+                     g_loaded_model_path.c_str(), g_loaded_backend.c_str());
+                free_sd_ctx(g_sd_ctx);
+                g_sd_ctx = nullptr;
+                g_loaded_model_path.clear();
+                g_loaded_backend.clear();
+            }
 
-        LOGI("Configuring SD Pipeline (Model: %s, Dimensions: %dx%d, Steps: %d, Backend: %s)",
-             modelPath.c_str(), width, height, steps, backendStr.c_str());
+            uint64_t headerSize = 0;
+            if (!validateSafetensorsHeader(modelPath, headerSize)) {
+                LOGE("Model header validation failed for %s", modelPath.c_str());
+                return false;
+            }
 
-        // Parse requested backend and map directly to fastest compiled backend
-        std::string b = backendStr;
-        for (char& c : b) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            LOGI("Configuring SD Pipeline (Model: %s, Dimensions: %dx%d, Steps: %d, Backend: %s)",
+                 modelPath.c_str(), width, height, steps, backendStr.c_str());
 
-        const char* targetBackend = nullptr;
-        if (b == "cpu") {
-            targetBackend = "cpu";
-        } else if (b == "npu" || b == "hexagon") {
+            // Parse requested backend and map directly to fastest compiled hardware accelerator
+            std::string b = backendStr;
+            for (char& c : b) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+            const char* targetBackend = nullptr;
+            if (b == "cpu") {
+                targetBackend = "cpu";
+            } else if (b == "npu" || b == "hexagon" || b == "qnn") {
 #if defined(GGML_USE_HEXAGON) || defined(SD_USE_HEXAGON)
-            targetBackend = "hexagon";
-#elif defined(SD_USE_VULKAN) || defined(GGML_USE_VULKAN)
-            targetBackend = "vulkan";
+                targetBackend = "hexagon";
+#elif defined(SD_USE_OPENCL) || defined(GGML_USE_OPENCL) || defined(SD_USE_VULKAN) || defined(GGML_USE_VULKAN)
+                targetBackend = "gpu";
 #else
-            targetBackend = "cpu";
+                targetBackend = "cpu";
 #endif
-        } else {
-#if defined(SD_USE_VULKAN) || defined(GGML_USE_VULKAN)
-            targetBackend = "vulkan";
+            } else if (b == "opencl") {
+#if defined(SD_USE_OPENCL) || defined(GGML_USE_OPENCL)
+                targetBackend = "opencl";
 #else
-            targetBackend = "cpu";
+                targetBackend = "gpu";
 #endif
-        }
+            } else {
+                // "gpu", "vulkan", or "auto": use accelerated GPU backend (OpenCL0 on Adreno 830 / Vulkan0)
+#if defined(SD_USE_OPENCL) || defined(GGML_USE_OPENCL) || defined(SD_USE_VULKAN) || defined(GGML_USE_VULKAN)
+                targetBackend = "gpu";
+#else
+                targetBackend = "cpu";
+#endif
+            }
 
-        sd_ctx_params_t ctx_params;
-        sd_ctx_params_init(&ctx_params);
-        ctx_params.model_path = modelPath.c_str();
-        ctx_params.wtype = SD_TYPE_COUNT; // Preserve native model quantization (Q4_0, Q8_0, etc.)
-        ctx_params.enable_mmap = true;
+            sd_ctx_params_t ctx_params;
+            sd_ctx_params_init(&ctx_params);
+            ctx_params.model_path = modelPath.c_str();
+            ctx_params.wtype = SD_TYPE_COUNT; // Preserve native model quantization (F16, Q4_0, Q8_0, etc.)
+            ctx_params.enable_mmap = true;
 
-        bool isAccelBackend = (targetBackend != nullptr && std::string(targetBackend) != "cpu");
-        ctx_params.flash_attn = isAccelBackend;
-        ctx_params.diffusion_flash_attn = isAccelBackend;
-        ctx_params.auto_fit = true;
+            bool isAccelBackend = (targetBackend != nullptr && std::string(targetBackend) != "cpu");
+            ctx_params.flash_attn = false;
+            ctx_params.diffusion_flash_attn = false;
+            ctx_params.auto_fit = true;
 
-        // Optimal mobile CPU threads (Snapdragon 8 Elite 8-core Oryon CPU: 2 Prime + 6 Performance cores)
-        int hardwareThreads = static_cast<int>(std::thread::hardware_concurrency());
-        ctx_params.n_threads = (hardwareThreads > 0) ? std::min(hardwareThreads, 8) : 4;
+            // Optimal mobile CPU threads
+            int hardwareThreads = static_cast<int>(std::thread::hardware_concurrency());
+            ctx_params.n_threads = (hardwareThreads > 0) ? std::min(hardwareThreads / 2, 4) : 4;
 
         ctx_params.backend = targetBackend;
-        ctx_params.params_backend = targetBackend;
+        // Leave params_backend nullptr when auto_fit is enabled so stable-diffusion.cpp
+        // automatically stages weights onto GPU/NPU memory within device max-alloc limits.
+        ctx_params.params_backend = isAccelBackend ? nullptr : targetBackend;
 
-        LOGI("Initializing Stable Diffusion context (Backend: %s, Threads: %d, MMAP: true, FlashAttn: %s)...",
+        LOGI("Initializing Stable Diffusion context (Backend: %s, Threads: %d, MMAP: true, AutoFit: true, FlashAttn: %s)...",
              targetBackend ? targetBackend : "auto", ctx_params.n_threads, isAccelBackend ? "true" : "false");
 
         sd_ctx_t* sd_ctx = new_sd_ctx(&ctx_params);
 
-        // Fallback chain: NPU -> Vulkan GPU -> OpenMP CPU
+        // Fallback chain: Hexagon NPU -> Adreno OpenCL GPU -> Multi-threaded OpenMP CPU
         if (sd_ctx == nullptr && targetBackend != nullptr && std::string(targetBackend) != "cpu") {
             if (std::string(targetBackend) == "hexagon") {
-                LOGW("Requested NPU/Hexagon backend failed at runtime. Falling back to Vulkan GPU backend...");
-                ctx_params.backend = "vulkan";
-                ctx_params.params_backend = "vulkan";
+                LOGW("Requested NPU/Hexagon backend failed at runtime. Falling back to Adreno OpenCL GPU backend...");
+                ctx_params.backend = "gpu";
+                ctx_params.params_backend = nullptr;
+                sd_ctx = new_sd_ctx(&ctx_params);
+            }
+            if (sd_ctx == nullptr && std::string(targetBackend) != "opencl") {
+                LOGW("Retrying with explicit OpenCL GPU backend and conservative attention settings...");
+                ctx_params.backend = "opencl";
+                ctx_params.params_backend = nullptr;
+                ctx_params.flash_attn = false;
+                ctx_params.diffusion_flash_attn = false;
                 sd_ctx = new_sd_ctx(&ctx_params);
             }
             if (sd_ctx == nullptr) {
@@ -247,6 +542,32 @@ static bool runStableDiffusionPipeline(
         free_sd_image_generation_result(result);
     }
     return false;
+    } catch (const std::exception& e) {
+        LOGE("Unhandled C++ exception in runStableDiffusionPipeline: %s", e.what());
+        sd_set_progress_callback(nullptr, nullptr);
+        return false;
+    } catch (...) {
+        LOGE("Unknown native exception in runStableDiffusionPipeline");
+        sd_set_progress_callback(nullptr, nullptr);
+        return false;
+    }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_dmgallery_campfire_LocalDreamEngine_initQnnNative(
+        JNIEnv* env,
+        jclass clazz,
+        jstring jNativeLibDir) {
+    std::string nativeLibDir;
+    if (jNativeLibDir != nullptr) {
+        const char* chars = env->GetStringUTFChars(jNativeLibDir, nullptr);
+        if (chars != nullptr) {
+            nativeLibDir.assign(chars);
+            env->ReleaseStringUTFChars(jNativeLibDir, chars);
+        }
+    }
+    bool ok = ensureQnnRuntimeInitialized(nativeLibDir);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL

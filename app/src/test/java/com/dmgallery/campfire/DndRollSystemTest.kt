@@ -124,29 +124,6 @@ class DndRollSystemTest {
     }
 
     @Test
-    fun testOptionsRepeatDetection() {
-        val prevOpts = listOf(
-            DmOption("Sneak past the guard", "Stealth", Difficulty.MEDIUM),
-            DmOption("Climb the wall", "Athletics", Difficulty.HARD),
-            DmOption("Wait in shadows", null, null)
-        )
-
-        val currOptsMatch = listOf(
-            DmOption("Sneak past the guard", "Stealth", Difficulty.MEDIUM),
-            DmOption("Climb the wall", "Athletics", Difficulty.HARD),
-            DmOption("Charge the gate", null, null)
-        )
-        assertTrue(DmOptionMatcher.isRepeated(currOptsMatch, prevOpts))
-
-        val currOptsDifferent = listOf(
-            DmOption("Sneak past the guard", "Stealth", Difficulty.MEDIUM),
-            DmOption("Bribe the guard", "Persuasion", Difficulty.EASY),
-            DmOption("Create a distraction", "Deception", Difficulty.MEDIUM)
-        )
-        assertFalse(DmOptionMatcher.isRepeated(currOptsDifferent, prevOpts))
-    }
-
-    @Test
     fun testAttackIntentDetection() {
         assertTrue(AttackDetector.isAttackIntent("I attack the guard"))
         assertTrue(AttackDetector.isAttackIntent("I shoot at the goblin"))

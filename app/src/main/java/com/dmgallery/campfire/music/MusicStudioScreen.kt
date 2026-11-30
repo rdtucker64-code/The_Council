@@ -30,6 +30,29 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToInt
 
+
+private fun defaultGenreForScene(scene: String): String = when (scene.lowercase()) {
+    "combat", "boss", "chase" -> "rock"
+    "tavern", "town" -> "folk"
+    "calm", "cozy", "sad" -> "lofi"
+    "stealth", "dungeon", "horror", "mystery" -> "ambient"
+    "adventure", "victory" -> "classical"
+    "romance" -> "classical"
+    "whimsical" -> "funk"
+    else -> "rock"
+}
+
+private fun defaultSceneForGenre(genre: String): String = when (genre.lowercase()) {
+    "metal", "rock" -> "combat"
+    "folk", "country", "pirate" -> "tavern"
+    "lofi", "ambient" -> "calm"
+    "dubstep", "edm" -> "boss"
+    "rap", "hiphop", "funk", "jazz", "soul" -> "town"
+    "classical", "orchestral" -> "adventure"
+    "middle_eastern" -> "dungeon"
+    else -> "combat"
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MusicStudioScreen(
@@ -37,7 +60,7 @@ fun MusicStudioScreen(
     onNavigateHome: () -> Unit
 ) {
     val context = LocalContext.current
-    val synth = remember { ChiptuneSynth() }
+    val synth = remember { ChiptuneSynth(context.applicationContext) }
     val scope = rememberCoroutineScope()
 
     var userPrompt by remember { mutableStateOf("") }
@@ -55,7 +78,8 @@ fun MusicStudioScreen(
     }
 
     var currentlyPlayingSongId by remember { mutableStateOf<String?>(null) }
-    var selectedPreset by remember { mutableStateOf("") }
+    val selectedScenes = remember { mutableStateListOf<String>() }
+    val selectedGenres = remember { mutableStateListOf<String>() }
     var isLooping by remember { mutableStateOf(true) }
     var statusText by remember { mutableStateOf("Ready to play 16-bit music loops") }
 
@@ -76,12 +100,24 @@ fun MusicStudioScreen(
             }
             val durSec = String.format(Locale.US, "%.1fs", track.totalDurationMs / 1000.0)
             val modeLabel = if (isLooping) "looping" else "single play"
-            statusText = "Playing '${song.title}' ($modeLabel, ${track.bpm} BPM, $durSec)..."
+            statusText = "Synthesizing '${song.title}' (${track.bpm} BPM, $durSec)..."
             currentlyPlayingSongId = song.id
-            synth.playTrack(track, onComplete = {
-                currentlyPlayingSongId = null
-                statusText = "Playback complete."
-            })
+            synth.playTrack(
+                track = track,
+                onStarted = {
+                    if (currentlyPlayingSongId == song.id) {
+                        statusText = "Playing '${song.title}' ($modeLabel, ${track.bpm} BPM, $durSec)..."
+                    }
+                },
+                onComplete = {
+                    currentlyPlayingSongId = null
+                    statusText = "Playback complete."
+                },
+                onError = { err ->
+                    currentlyPlayingSongId = null
+                    statusText = "Audio error: $err"
+                }
+            )
         } catch (e: Exception) {
             statusText = "Error playing music: ${e.message}"
             currentlyPlayingSongId = null
@@ -102,11 +138,37 @@ fun MusicStudioScreen(
         MusicStore.remove(context, song.id)
     }
 
-    fun applyPreset(style: String) {
-        selectedPreset = style
+    fun toggleScene(scene: String) {
+        if (selectedScenes.contains(scene)) {
+            selectedScenes.remove(scene)
+        } else {
+            if (selectedScenes.size >= 2) selectedScenes.removeAt(0)
+            selectedScenes.add(scene)
+            if (selectedGenres.isEmpty()) {
+                selectedGenres.add(defaultGenreForScene(scene))
+            }
+        }
+    }
+
+    fun toggleGenre(genre: String) {
+        if (selectedGenres.contains(genre)) {
+            selectedGenres.remove(genre)
+        } else {
+            if (selectedGenres.size >= 2) selectedGenres.removeAt(0)
+            selectedGenres.add(genre)
+            if (selectedScenes.isEmpty()) {
+                selectedScenes.add(defaultSceneForGenre(genre))
+            }
+        }
+    }
+
+    fun generatePresetLoop() {
+        if (selectedScenes.isEmpty() && selectedGenres.isEmpty()) return
+        val effScenes = if (selectedScenes.isNotEmpty()) selectedScenes.toList() else listOf(defaultSceneForGenre(selectedGenres.first()))
+        val effGenres = if (selectedGenres.isNotEmpty()) selectedGenres.toList() else listOf(defaultGenreForScene(selectedScenes.first()))
         val targetBpm = if (usePresetBpm) presetBpmValue.roundToInt() else null
-        val mml = MusicTools.getPresetMml(style, targetBpm = targetBpm) // fresh variation every press
-        val title = presetLabel(style) + " Preset"
+        val mml = MusicComposer.getPresetMml(scenes = effScenes, genres = effGenres, targetBpm = targetBpm)
+        val title = effScenes.joinToString(" ") { presetLabel(it) } + " " + effGenres.joinToString(" ") { presetLabel(it) } + " Preset"
         val existing = songsList.firstOrNull { it.source == "Preset" && it.title.equals(title, ignoreCase = true) }
         val songToPlay = if (existing != null) {
             val fresh = existing.copy(mmlCode = mml)
@@ -180,6 +242,7 @@ fun MusicStudioScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -270,10 +333,14 @@ fun MusicStudioScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Preset Styles", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                            if (selectedPreset.isNotBlank()) {
+                            if (selectedScenes.isNotEmpty() || selectedGenres.isNotEmpty()) {
                                 Spacer(Modifier.width(8.dp))
+                                val selSummary = listOfNotNull(
+                                    if (selectedScenes.isNotEmpty()) "${selectedScenes.size} scene(s)" else null,
+                                    if (selectedGenres.isNotEmpty()) "${selectedGenres.size} genre(s)" else null
+                                ).joinToString(", ")
                                 Text(
-                                    "(${presetLabel(selectedPreset)})",
+                                    "($selSummary)",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -339,25 +406,43 @@ fun MusicStudioScreen(
                                 }
                             }
 
-                            Text("Scenes", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            Text("Scenes (Select 1 or 2)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                             FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 MusicComposer.sceneNames().forEach { key ->
-                                    PresetButton(presetLabel(key), selectedPreset == key) { applyPreset(key) }
+                                    PresetButton(presetLabel(key), selectedScenes.contains(key)) { toggleScene(key) }
                                 }
                             }
-                            Text("Genres", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                            Text("Genres (Select 1 or 2)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                             FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 MusicComposer.genreNames().forEach { key ->
-                                    PresetButton(presetLabel(key), selectedPreset == key) { applyPreset(key) }
+                                    PresetButton(presetLabel(key), selectedGenres.contains(key)) { toggleGenre(key) }
                                 }
+                            }
+
+                            val canGenPreset = selectedScenes.isNotEmpty() || selectedGenres.isNotEmpty()
+                            val scTitle = if (selectedScenes.isNotEmpty()) selectedScenes.joinToString("+") { presetLabel(it) } else "Auto"
+                            val gnTitle = if (selectedGenres.isNotEmpty()) selectedGenres.joinToString("+") { presetLabel(it) } else "Auto"
+                            Button(
+                                onClick = { generatePresetLoop() },
+                                enabled = canGenPreset,
+                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                                shape = RoundedCornerShape(0.dp)
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (canGenPreset) "GENERATE LOOP ($scTitle + $gnTitle)" else "SELECT A SCENE OR GENRE",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }
@@ -574,12 +659,15 @@ fun SongCardItem(
 }
 
 private fun presetLabel(key: String): String = when (key) {
-    "hiphop" -> "Hip-Hop"
-    "dnb" -> "DnB"
+    "rap" -> "Rap"
     "edm" -> "EDM"
     "lofi" -> "Lo-Fi"
+    "middle_eastern" -> "Middle Eastern"
+    "hiphop" -> "Rap"
+    "dnb" -> "DnB"
     else -> key.replaceFirstChar { it.uppercase() }
 }
+
 
 @Composable
 private fun PresetButton(label: String, selected: Boolean, onClick: () -> Unit) {

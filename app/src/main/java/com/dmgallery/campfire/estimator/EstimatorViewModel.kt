@@ -135,6 +135,32 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
 
         if (persistentPendingScope != null) {
             _pendingScopeWorkflow.value = persistentPendingScope
+        } else {
+            // Restore the most recent in-progress ESTIMATING draft per-project from Room after process restart
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val allProjects = projectDao.getProjectsSync()
+                    val estimating = allProjects
+                        .filter { it.status == ProjectStatus.ESTIMATING && !it.specJson.isNullOrBlank() }
+                        .maxByOrNull { it.updatedAt }
+                    if (estimating != null) {
+                        val json = org.json.JSONObject(estimating.specJson!!)
+                        if (json.has("workflowJson")) {
+                            val restoredBuild = EstimatorBuildState.fromJson(json)
+                            val savedTakeoff = takeoffDao.getForProject(estimating.id).associate { it.key to it.value }
+                            val restoredEffects = restoredBuild.toAnswerEffects(savedTakeoff)
+                            val wfJson = restoredBuild.workflowJson
+                            if (!wfJson.isNullOrBlank()) {
+                                val restoredWf = ScopeWorkflow.fromJson(org.json.JSONObject(wfJson))
+                                persistentBuildState = restoredBuild
+                                pendingAnswerEffects = restoredEffects
+                                persistentPendingScope = restoredWf
+                                _pendingScopeWorkflow.value = restoredWf
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
         }
 
         viewModelScope.launch {
@@ -185,6 +211,10 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
      * If gaps exist, pauses generation and presents the clarifying wizard.
      * If all facts are known, directly generates the Scope of Work.
      */
+    fun clearScopeError() {
+        _specError.value = null
+    }
+
     fun initiateScopeGeneration(
         session: LlmSession?,
         name: String,
@@ -193,37 +223,45 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
         photoPaths: List<String> = emptyList(),
         useVision: Boolean = false
     ) {
+        if (session == null) {
+            _specError.value = "No AI model is loaded. Open Model Manager and load a model before generating a scope."
+            return
+        }
+        _specError.value = null
         val projId = UUID.randomUUID().toString()
         val explicitTrades = ScopeGenerator.findExplicitTrades(brief)
-        val explicitDuration = ScopeGenerator.findExplicitDuration(brief)
+        val explicitDuration = takeoff[TakeoffKeys.DURATION_DAYS]?.takeIf { it > 0.0 }
+            ?: ScopeGenerator.findExplicitDuration(brief)
         val initialTakeoff = if (explicitDuration != null) {
             takeoff + (TakeoffKeys.DURATION_DAYS to explicitDuration)
         } else {
             takeoff
         }
-        val initialBuildState = EstimatorBuildState(
-            projectId = projId,
-            projectName = name,
-            originalBrief = brief,
-            explicitTrades = explicitTrades,
-            durationDays = explicitDuration ?: 2.0,
-            measurements = initialTakeoff,
-            roundNumber = 1
-        )
-        persistentBuildState = initialBuildState
-        pendingAnswerEffects = AnswerEffects(takeoff = initialTakeoff)
 
-        pendingJob = PendingJob(name, brief, takeoff, photoPaths, useVision)
         _questionsLoading.value = true
         _progress.value = GenerationProgress("Analyzing trades & drafting project scope...")
         viewModelScope.launch {
             try {
+                val resolvedName = if (name.isNotBlank()) name else ScopeGenerator.generateProjectName(session, brief)
+                val initialBuildState = EstimatorBuildState(
+                    projectId = projId,
+                    projectName = resolvedName,
+                    originalBrief = brief,
+                    explicitTrades = explicitTrades,
+                    durationDays = explicitDuration ?: 0.0,
+                    measurements = initialTakeoff,
+                    roundNumber = 1
+                )
+                persistentBuildState = initialBuildState
+                pendingAnswerEffects = AnswerEffects(takeoff = initialTakeoff)
+                pendingJob = PendingJob(resolvedName, brief, initialTakeoff, photoPaths, useVision)
+
                 // Save initial project entity immediately to DB (DnD CampaignBuilder pattern)
                 val now = System.currentTimeMillis()
                 projectDao.upsert(
                     ProjectEntity(
                         id = projId,
-                        name = name,
+                        name = resolvedName,
                         brief = brief,
                         status = ProjectStatus.ESTIMATING,
                         priceRegion = "Portland, ME",
@@ -233,20 +271,23 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 )
 
-                // 1. Draft the scope of work
+                // 1. Draft the scope of work using the loaded LLM (with vision if photos attached) + deterministic clarifier
                 val draftWorkflow = ScopeGenerator.generate(
                     projectId = projId,
-                    projectName = name,
+                    projectName = resolvedName,
                     brief = brief,
-                    takeoff = takeoff,
+                    takeoff = initialTakeoff,
                     photoPaths = photoPaths,
                     session = session,
-                    answerEffects = pendingAnswerEffects
+                    answerEffects = pendingAnswerEffects,
+                    allowDeterministicFallback = false,
+                    useVision = useVision
                 )
                 _pendingScopeWorkflow.value = draftWorkflow
                 persistentPendingScope = draftWorkflow
+                persistBuildStateAndTakeoff(initialBuildState, draftWorkflow)
 
-                // 2. Questions come directly from what the model/engine couldn't resolve on this job (draft gaps)
+                // 2. Questions come directly from what the model couldn't resolve on this job (draft gaps)
                 val draftGaps = draftWorkflow.gaps
 
                 if (draftGaps.isNotEmpty()) {
@@ -262,15 +303,12 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
                     persistentQuestions = null
                 }
             } catch (t: Throwable) {
-                Log.w("EstimatorVM", "Scope draft gap extraction failed: ${t.message}")
-                generateScopeOfWork(
-                    session = session,
-                    name = name,
-                    brief = brief,
-                    takeoff = takeoff,
-                    photoPaths = photoPaths,
-                    useVision = useVision
-                )
+                Log.w("EstimatorVM", "LLM scope generation failed: ${t.message}")
+                _questions.value = null
+                persistentQuestions = null
+                _pendingScopeWorkflow.value = null
+                persistentPendingScope = null
+                _specError.value = t.message ?: "AI model failed to generate a scope. Please try again."
             } finally {
                 _questionsLoading.value = false
             }
@@ -308,24 +346,6 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
         val updatedBuild = currentBuild.withAnswerEffects(effects, set?.questions ?: emptyList(), answers)
         persistentBuildState = updatedBuild
 
-        // Persist to database immediately
-        viewModelScope.launch {
-            try {
-                val p = projectDao.get(updatedBuild.projectId)
-                if (p != null) {
-                    projectDao.upsert(
-                        p.copy(
-                            brief = updatedBuild.buildFullNarrativeBrief(),
-                            specJson = updatedBuild.toJson().toString(),
-                            updatedAt = System.currentTimeMillis()
-                        )
-                    )
-                }
-            } catch (e: Exception) {
-                Log.w("EstimatorVM", "Failed to persist build state: ${e.message}")
-            }
-        }
-
         _questions.value = null
         persistentQuestions = null
 
@@ -334,6 +354,11 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
             ScopeGenerator.updateWithAnswers(draft, mergedEffects)
         } else {
             null
+        }
+
+        // Persist structured build state, workflow, and takeoff rows to Room immediately
+        viewModelScope.launch(Dispatchers.IO) {
+            persistBuildStateAndTakeoff(updatedBuild, updatedScope ?: draft)
         }
 
         // Check if there are remaining gaps to clarify (recursive loop 1, capped at 2 rounds)
@@ -382,6 +407,11 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
         useVision: Boolean = false,
         answerEffects: AnswerEffects = pendingAnswerEffects
     ) {
+        if (session == null) {
+            _specError.value = "No AI model is loaded. Open Model Manager and load a model before generating a scope."
+            return
+        }
+        _specError.value = null
         pendingAnswerEffects = answerEffects
         pendingJob = PendingJob(name, brief, takeoff, photoPaths, useVision)
         _questionsLoading.value = true
@@ -394,34 +424,82 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
                     takeoff = takeoff,
                     photoPaths = photoPaths,
                     session = session,
-                    answerEffects = answerEffects
+                    answerEffects = answerEffects,
+                    allowDeterministicFallback = false,
+                    useVision = useVision
                 )
                 _pendingScopeWorkflow.value = workflow
                 persistentPendingScope = workflow
             } catch (t: Throwable) {
-                val fallback = ScopeGenerator.generateDeterministic(
-                    projectId = UUID.randomUUID().toString(),
-                    projectName = name,
-                    brief = brief,
-                    inputs = TakeoffInputs(takeoff).withWorkContext(brief),
-                    answerEffects = answerEffects
-                )
-                _pendingScopeWorkflow.value = fallback
-                persistentPendingScope = fallback
+                Log.w("EstimatorVM", "LLM scope generation failed: ${t.message}")
+                _pendingScopeWorkflow.value = null
+                persistentPendingScope = null
+                _specError.value = t.message ?: "AI model failed to generate a scope. Please try again."
             } finally {
                 _questionsLoading.value = false
             }
         }
     }
 
+    private suspend fun persistBuildStateAndTakeoff(
+        buildState: EstimatorBuildState,
+        workflow: ScopeWorkflow?
+    ) {
+        try {
+            val stateWithWf = if (workflow != null) {
+                buildState.copy(workflowJson = workflow.toJson().toString())
+            } else {
+                buildState
+            }
+            persistentBuildState = stateWithWf
+            val now = System.currentTimeMillis()
+            val existing = projectDao.get(stateWithWf.projectId)
+            if (existing != null) {
+                projectDao.upsert(
+                    existing.copy(
+                        brief = stateWithWf.buildFullNarrativeBrief(),
+                        specJson = stateWithWf.toJson().toString(),
+                        updatedAt = now
+                    )
+                )
+            }
+            // Always clear stale takeoff keys for this project before upserting current values
+            takeoffDao.deleteAllForProject(stateWithWf.projectId)
+            val rows = stateWithWf.measurements
+                .filter { (_, v) -> v > 0.0 }
+                .map { (k, v) ->
+                    TakeoffInputEntity(
+                        projectId = stateWithWf.projectId,
+                        key = k,
+                        value = v,
+                        source = "user",
+                        confidence = 1.0,
+                        updatedAt = now
+                    )
+                }
+            if (rows.isNotEmpty()) {
+                takeoffDao.upsertAll(rows)
+            }
+        } catch (e: Exception) {
+            Log.w("EstimatorVM", "Failed to persist build state & takeoff: ${e.message}")
+        }
+    }
+
     fun updateScopeWorkflow(workflow: ScopeWorkflow) {
         _pendingScopeWorkflow.value = workflow
         persistentPendingScope = workflow
+        val curBuild = persistentBuildState
+        if (curBuild != null && curBuild.projectId == workflow.projectId) {
+            viewModelScope.launch(Dispatchers.IO) {
+                persistBuildStateAndTakeoff(curBuild, workflow)
+            }
+        }
     }
 
     fun approveScopeAndCalculateCost(
         workflow: ScopeWorkflow,
-        answerEffects: AnswerEffects = pendingAnswerEffects
+        answerEffects: AnswerEffects = pendingAnswerEffects,
+        session: LlmSession? = null
     ) {
         if (_generating.value) return
         _generating.value = true
@@ -433,14 +511,42 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
                 val projectId = workflow.projectId
                 val estimateId = UUID.randomUUID().toString()
 
-                // 1. Upsert Project
+                // 0. Rehydrate persisted structured takeoff + build state from Room (survives force-stop)
+                val savedTakeoff = try {
+                    takeoffDao.getForProject(projectId).associate { it.key to it.value }
+                } catch (_: Exception) { emptyMap() }
+                val persistedBuild = try {
+                    val existingProj = projectDao.get(projectId)
+                    existingProj?.specJson?.takeIf { it.isNotBlank() }?.let { rawJson ->
+                        val obj = org.json.JSONObject(rawJson)
+                        if (obj.has("originalBrief")) EstimatorBuildState.fromJson(obj) else null
+                    }
+                } catch (_: Exception) { null }
+                val persistedEffects = persistedBuild?.toAnswerEffects(savedTakeoff)
+                    ?: AnswerEffects(takeoff = savedTakeoff)
+
+                val mergedEffects = AnswerEffects(
+                    takeoff = persistedEffects.takeoff + answerEffects.takeoff,
+                    forcePhases = persistedEffects.forcePhases + answerEffects.forcePhases,
+                    excludePhases = persistedEffects.excludePhases + answerEffects.excludePhases,
+                    notes = (persistedEffects.notes + answerEffects.notes).distinct(),
+                    flags = persistedEffects.flags + answerEffects.flags,
+                    raw = persistedEffects.raw + answerEffects.raw,
+                    spec = answerEffects.spec ?: persistedEffects.spec
+                )
+
+                // 1. Upsert Project (preserve finalized build state + workflow)
+                val finalBuild = (persistedBuild ?: persistentBuildState)?.copy(
+                    workflowJson = workflow.toJson().toString(),
+                    isComplete = true
+                )
                 val project = ProjectEntity(
                     id = projectId,
                     name = workflow.projectName,
                     brief = workflow.brief,
                     status = ProjectStatus.DRAFT,
                     priceRegion = "Portland, ME",
-                    specJson = workflow.toJson().toString(),
+                    specJson = finalBuild?.toJson()?.toString() ?: workflow.toJson().toString(),
                     createdAt = now,
                     updatedAt = now
                 )
@@ -452,19 +558,40 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
                 scopeDao.upsertAll(scopeEntities)
 
                 // 3. Compute cost lines from approved scope items (preserving set timeline as fact)
-                val durationDays = answerEffects.takeoff[TakeoffKeys.DURATION_DAYS]
-                    ?: persistentBuildState?.durationDays
+                val durationDays = mergedEffects.takeoff[TakeoffKeys.DURATION_DAYS]?.takeIf { it > 0.0 }
                     ?: ScopeGenerator.findExplicitDuration(workflow.brief)
-                val effectiveEffects = if (durationDays != null && durationDays > 0.0 && TakeoffKeys.DURATION_DAYS !in answerEffects.takeoff) {
-                    answerEffects.copy(takeoff = answerEffects.takeoff + (TakeoffKeys.DURATION_DAYS to durationDays))
-                } else answerEffects
+                    ?: mergedEffects.notes.firstNotNullOfOrNull { ScopeGenerator.findExplicitDuration(it) }
+                    ?: persistedBuild?.durationDays?.takeIf { it > 0.0 }
+                    ?: persistentBuildState?.durationDays?.takeIf { it > 0.0 }
+                val profile = com.dmgallery.campfire.estimator.pdf.ContractorProfile.load(getApplication())
+                val effectiveTakeoff = mergedEffects.takeoff.toMutableMap()
+                if (durationDays != null && durationDays > 0.0 && TakeoffKeys.DURATION_DAYS !in effectiveTakeoff) {
+                    effectiveTakeoff[TakeoffKeys.DURATION_DAYS] = durationDays
+                }
+                if (profile.defaultHourlyRate > 0.0 && (effectiveTakeoff[TakeoffKeys.LABOR_RATE] ?: 0.0) <= 0.0) {
+                    effectiveTakeoff[TakeoffKeys.LABOR_RATE] = profile.defaultHourlyRate
+                }
+                if (profile.defaultMarkupPct > 0.0 && (effectiveTakeoff[TakeoffKeys.MARKUP_PCT] ?: 0.0) <= 0.0) {
+                    effectiveTakeoff[TakeoffKeys.MARKUP_PCT] = profile.defaultMarkupPct
+                }
+                if (profile.defaultTaxPct > 0.0 && (effectiveTakeoff[TakeoffKeys.TAX_PCT] ?: 0.0) <= 0.0) {
+                    effectiveTakeoff[TakeoffKeys.TAX_PCT] = profile.defaultTaxPct
+                }
+                profile.tradeRateOverrides.forEach { (tradeKey, rate) ->
+                    val canonicalKey = "${TakeoffKeys.LABOR_RATE}.${TaskLibrary.canonicalTradeKey(tradeKey)}"
+                    if (rate > 0.0 && (effectiveTakeoff[canonicalKey] ?: 0.0) <= 0.0) {
+                        effectiveTakeoff[canonicalKey] = rate
+                    }
+                }
+                val effectiveEffects = mergedEffects.copy(takeoff = effectiveTakeoff)
 
                 val costResult = ScopeCostCalculator.calculate(
                     projectId = projectId,
                     estimateId = estimateId,
                     scope = workflow,
                     costBookDao = costBookDao,
-                    answerEffects = effectiveEffects
+                    answerEffects = effectiveEffects,
+                    session = session
                 )
 
                 // 4. Persist lines and fees
@@ -516,6 +643,8 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
                     .putString("pending_review_project_id", projectId)
                     .putString("pending_review_estimate_id", estimateId)
                     .apply()
+
+                ProjectKbSync.syncProject(getApplication(), db, projectId)
 
                 _progress.value = GenerationProgress("Ready for review", 1, 1)
             } catch (t: Throwable) {
@@ -911,8 +1040,38 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Approve quote with client details and file into an active project. */
+    fun approveQuoteAndFileProject(
+        estimateId: String,
+        projectId: String,
+        clientName: String,
+        clientAddress: String
+    ) {
+        viewModelScope.launch {
+            val p = projectDao.get(projectId)
+            if (p != null) {
+                projectDao.upsert(
+                    p.copy(
+                        clientName = clientName,
+                        address = clientAddress,
+                        status = ProjectStatus.ACTIVE,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            } else {
+                projectDao.setStatus(projectId, ProjectStatus.ACTIVE)
+            }
+            estimateDao.setStatus(estimateId, EstimateStatus.APPROVED, System.currentTimeMillis())
+            _pendingReview.value = null
+            ProjectKbSync.syncProject(getApplication(), db, projectId)
+        }
+    }
+
     fun setProjectStatus(projectId: String, status: String) {
-        viewModelScope.launch { projectDao.setStatus(projectId, status) }
+        viewModelScope.launch {
+            projectDao.setStatus(projectId, status)
+            ProjectKbSync.syncProject(getApplication(), db, projectId)
+        }
     }
 
     private suspend fun recompute(estimateId: String) {
@@ -1131,6 +1290,10 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
         runDao.deleteAllForProject(projectId)
         try { receiptItemDao.clearProject(projectId) } catch (_: Exception) {}
         try { receiptDao.clearDefaultProject(projectId) } catch (_: Exception) {}
+        val projToDelete = projectDao.get(projectId)
+        if (projToDelete != null) {
+            ProjectKbSync.removeProjectNote(db, projToDelete.name)
+        }
         projectDao.delete(projectId)
     }
 
