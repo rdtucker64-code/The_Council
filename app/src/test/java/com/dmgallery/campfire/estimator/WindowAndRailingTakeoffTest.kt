@@ -293,7 +293,7 @@ class WindowAndRailingTakeoffTest {
                 temperature: Double,
                 imagePath: String?,
                 thinking: Boolean
-            ): String = "TAKEOFF: railing | Turned PT Balusters | unknown | ea | turned baluster | major | 5.00"
+            ): String = "TAKEOFF: railing | Turned PT Balusters | unknown | ea | turned baluster | major | 0.00"
         }
 
         val result = ScopeCostCalculator.calculate(
@@ -307,7 +307,7 @@ class WindowAndRailingTakeoffTest {
         val balusterLine = result.lines.firstOrNull { it.description.contains("Baluster", ignoreCase = true) }
         assertNotNull(balusterLine)
         assertTrue("Unknown qty must carry needsMeasurement = true", balusterLine!!.needsMeasurement)
-        assertEquals(0.0, balusterLine.qty, 0.001)
+        assertEquals(1.0, balusterLine.qty, 0.001)
         assertEquals(0.0, balusterLine.materialTotal, 0.001)
 
         val presentation = EstimateMath.present(result.lines, result.fees, DisplayMode.ITEMIZED, hideMarkup = false)

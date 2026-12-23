@@ -66,6 +66,7 @@ fun ClarifyQuestionsScreen(
     val isAnswered = currentAnswer != null
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             Column {
                 TopAppBar(
@@ -176,7 +177,6 @@ fun ClarifyQuestionsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .imePadding()
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 24.dp)
                 ) {

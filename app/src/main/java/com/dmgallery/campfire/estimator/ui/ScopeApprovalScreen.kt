@@ -423,8 +423,13 @@ private fun PhaseCard(
                     Spacer(Modifier.width(10.dp))
 
                     Column {
+                        val displayName = if (phase.name.isBlank() || phase.name.equals(phase.id, ignoreCase = true) || phase.name.length > 35) {
+                            Phases.display(phase.id)
+                        } else {
+                            Phases.display(phase.id, phase.name)
+                        }
                         Text(
-                            phase.name,
+                            displayName,
                             fontWeight = FontWeight.Bold,
                             style = MaterialTheme.typography.titleMedium,
                             color = if (phase.isIncluded) MaterialTheme.colorScheme.onSurface

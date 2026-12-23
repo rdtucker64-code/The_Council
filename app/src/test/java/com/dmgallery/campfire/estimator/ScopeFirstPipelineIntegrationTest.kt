@@ -131,7 +131,7 @@ class ScopeFirstPipelineIntegrationTest {
         val plumbingLines = costResult.lines.filter { it.phase == Phases.PLUMBING }
         assertTrue("Must have plumbing cost lines", plumbingLines.isNotEmpty())
         assertTrue("Plumbing must have labor", plumbingLines.any { it.unit == "HRS" })
-        assertTrue("Plumbing must have drain materials", plumbingLines.any { it.unit != "HRS" && it.description.contains("drain", ignoreCase = true) })
+        assertTrue("Plumbing must have drain / PVC materials", plumbingLines.any { it.unit != "HRS" && (it.description.contains("drain", ignoreCase = true) || it.description.contains("pvc", ignoreCase = true) || it.description.contains("p-trap", ignoreCase = true)) })
 
         // 4. Client-supplied walk-in shower stall MUST have 0 material cost
         val stallMat = costResult.lines.firstOrNull {

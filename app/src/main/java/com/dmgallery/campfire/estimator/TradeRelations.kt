@@ -292,7 +292,11 @@ object TradeRelations {
             }
 
             // Supply lines / Valves
-            if (descLower.contains("supply") || descLower.contains("pex") || descLower.contains("valve") || descLower.contains("rough-in")) {
+            val isReusedSupplyOrValve = descLower.contains("reuse") || descLower.contains("keep") ||
+                descLower.contains("existing") || descLower.contains("salvage") ||
+                answerEffects.flags["keep_valve"] == true || answerEffects.flags["reuse_supply_lines"] == true
+
+            if ((descLower.contains("supply") || descLower.contains("pex") || descLower.contains("valve") || descLower.contains("rough-in")) && !isReusedSupplyOrValve) {
                 out += CalcLine(
                     phase = Phases.PLUMBING,
                     trade = "plumber",
@@ -317,6 +321,8 @@ object TradeRelations {
                     confidence = 0.95,
                     source = LineSource.CALCULATOR
                 )
+            }
+            if (descLower.contains("supply") || descLower.contains("pex") || descLower.contains("valve") || descLower.contains("rough-in")) {
                 out += CalcLine(
                     phase = Phases.PLUMBING,
                     trade = "plumber",

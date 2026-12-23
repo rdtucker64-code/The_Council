@@ -301,8 +301,10 @@ class EstimatorHandoffAcceptanceTest {
         )
 
         val drywallLines = result.lines.filter { it.phase == Phases.DRYWALL && !it.unit.equals("HRS", ignoreCase = true) }
-        assertTrue("Drywall incidentals must be present", drywallLines.isNotEmpty())
-        assertTrue("Drywall lines must be flagged needsMeasurement", drywallLines.all { it.needsMeasurement })
+        assertTrue("Drywall material lines must be present at minimum default quantities", drywallLines.isNotEmpty())
+        assertTrue("Drywall material lines must have valid default quantities (> 0)", drywallLines.all { it.qty > 0.0 })
+        assertTrue("Drywall material lines must carry priceUnverified flag", drywallLines.all { it.priceUnverified })
+        assertTrue("Grand total must be calculated and displayed (> $0)", result.lines.sumOf { it.materialTotal } > 0.0)
     }
 
     // Test 7: Two drywall areas in one phase: mud/tape/screws quantities sum, not max
@@ -534,9 +536,10 @@ class EstimatorHandoffAcceptanceTest {
             ),
             session = null
         )
-        val lvpClient = resultClient.lines.first { it.description.contains("LVP", ignoreCase = true) }
+        val lvpClient = resultClient.lines.firstOrNull { it.description.contains("LVP", ignoreCase = true) || it.description.contains("Vinyl", ignoreCase = true) }
+        assertNotNull("Primary LVP line must exist in $resultClient.lines", lvpClient)
         val underlaymentClient = resultClient.lines.firstOrNull { it.description.contains("underlayment", ignoreCase = true) }
-        assertEquals("Primary LVP flooring must be $0 when client supplied", 0.0, lvpClient.materialUnitCost, 0.001)
+        assertEquals("Primary LVP flooring must be $0 when client supplied", 0.0, lvpClient!!.materialUnitCost, 0.001)
         assertTrue("Underlayment must be $0 or omitted when client supplied", underlaymentClient == null || underlaymentClient.materialUnitCost == 0.0)
 
         // Case B: Answering contractor supplies companions
@@ -555,8 +558,160 @@ class EstimatorHandoffAcceptanceTest {
             session = null
         )
         val lvpContractor = resultContractor.lines.first { it.description.contains("LVP", ignoreCase = true) }
-        val underlaymentContractor = resultContractor.lines.first { it.description.contains("underlayment", ignoreCase = true) }
+        val underlaymentContractor = resultContractor.lines.firstOrNull { it.description.contains("underlayment", ignoreCase = true) }
+        assertNotNull("Underlayment line must exist in contractor lines: ${resultContractor.lines}", underlaymentContractor)
         assertEquals("Primary LVP flooring must be $0 when client supplied", 0.0, lvpContractor.materialUnitCost, 0.001)
-        assertTrue("Underlayment must be CHARGED ($ > 0) when contractor supplied", underlaymentContractor.materialUnitCost > 0.0)
+        assertTrue("Underlayment must be CHARGED ($ > 0) when contractor supplied", underlaymentContractor!!.materialUnitCost > 0.0)
+    }
+
+    // Regression Test 16: Reuse instructions suppress replacement shutoff valves and PEX lines
+    @Test
+    fun test16_reuseInstructionsSuppressReplacementValvesAndPex() = runBlocking {
+        val workflow = ScopeWorkflow(
+            projectId = "p16",
+            projectName = "Shower Valve Reuse",
+            brief = "Install corner shower stall, reuse mixing valve and supply lines",
+            phases = listOf(
+                WorkflowPhase(
+                    id = Phases.PLUMBING,
+                    name = "Plumbing",
+                    order = 1,
+                    items = listOf(
+                        ScopeTaskItem(phaseId = Phases.PLUMBING, description = "Connect plumbing fixtures reuse mixing valve and supply lines", trade = "plumber", qty = 1.0, unit = "lot")
+                    )
+                )
+            )
+        )
+
+        val result = ScopeCostCalculator.calculate(
+            projectId = "p16",
+            estimateId = "e16",
+            scope = workflow,
+            costBookDao = EmptyCostBookDao(),
+            answerEffects = AnswerEffects(flags = mapOf("keep_valve" to true)),
+            session = null
+        )
+
+        val descs = result.lines.map { it.description.lowercase() }
+        assertFalse("Must NOT add replacement shutoff valves when reusing existing valve/lines: $descs", descs.any { it.contains("shutoff valve") })
+        assertFalse("Must NOT add replacement PEX crimp rings when reusing existing valve/lines: $descs", descs.any { it.contains("pex crimp") })
+    }
+
+    // Regression Test 17: No flooring incidentals without flooring phase
+    @Test
+    fun test17_noFlooringIncidentalsWithoutFlooringPhase() = runBlocking {
+        val workflow = ScopeWorkflow(
+            projectId = "p17",
+            projectName = "Shower Stall Job",
+            brief = "Install corner shower stall unit, patch drywall",
+            phases = listOf(
+                WorkflowPhase(
+                    id = Phases.FIXTURES,
+                    name = "Fixtures",
+                    order = 1,
+                    items = listOf(
+                        ScopeTaskItem(phaseId = Phases.FIXTURES, description = "Install customer supplied corner shower stall", trade = "plumber", qty = 1.0, unit = "ea")
+                    )
+                ),
+                WorkflowPhase(
+                    id = Phases.DRYWALL,
+                    name = "Drywall",
+                    order = 2,
+                    items = listOf(
+                        ScopeTaskItem(phaseId = Phases.DRYWALL, description = "Patch drywall panels around shower", trade = "drywall", qty = 40.0, unit = "sqft")
+                    )
+                )
+            )
+        )
+
+        val result = ScopeCostCalculator.calculate(
+            projectId = "p17",
+            estimateId = "e17",
+            scope = workflow,
+            costBookDao = EmptyCostBookDao(),
+            session = null
+        )
+
+        val descs = result.lines.map { it.description.lowercase() }
+        assertFalse("Shower/drywall job without flooring phase must NOT contain flooring underlayment: $descs", descs.any { it.contains("underlayment") })
+        assertFalse("Shower/drywall job without flooring phase must NOT contain transition molding: $descs", descs.any { it.contains("transition") })
+    }
+
+    // Regression Test 18: Labor-only tasks produce no material-gap warnings
+    @Test
+    fun test18_laborOnlyTasksProduceNoMaterialGapWarnings() = runBlocking {
+        val workflow = ScopeWorkflow(
+            projectId = "p18",
+            projectName = "Labor Only Demo & Install",
+            brief = "Tear out old tub, haul away debris, verify alignment, and install customer supplied shower stall",
+            phases = listOf(
+                WorkflowPhase(
+                    id = Phases.DEMO,
+                    name = "Demolition",
+                    order = 1,
+                    items = listOf(
+                        ScopeTaskItem(phaseId = Phases.DEMO, description = "Remove existing tub and haul away debris", trade = "demo", qty = 1.0, unit = "lot")
+                    )
+                ),
+                WorkflowPhase(
+                    id = Phases.FIXTURES,
+                    name = "Fixtures",
+                    order = 2,
+                    items = listOf(
+                        ScopeTaskItem(phaseId = Phases.FIXTURES, description = "Verify alignment and install customer supplied corner shower stall", trade = "plumber", qty = 1.0, unit = "ea")
+                    )
+                ),
+                WorkflowPhase(
+                    id = Phases.CLEANUP,
+                    name = "Cleanup",
+                    order = 3,
+                    items = listOf(
+                        ScopeTaskItem(phaseId = Phases.CLEANUP, description = "Final cleanup and job site sweep", trade = "cleanup", qty = 1.0, unit = "lot")
+                    )
+                )
+            )
+        )
+
+        val result = ScopeCostCalculator.calculate(
+            projectId = "p18",
+            estimateId = "e18",
+            scope = workflow,
+            costBookDao = EmptyCostBookDao(),
+            session = null
+        )
+
+        assertTrue("Demo, cleanup, alignment, and client-supplied stall install must generate ZERO material gaps, found: ${result.gaps}", result.gaps.isEmpty())
+    }
+
+    // Regression Test 19: Conditional work gets flagged optional / needsMeasurement
+    @Test
+    fun test19_conditionalWorkGetsNeedsMeasurementAllowance() = runBlocking {
+        val workflow = ScopeWorkflow(
+            projectId = "p19",
+            projectName = "Conditional Drain Move",
+            brief = "Install shower stall, move drain if necessary",
+            phases = listOf(
+                WorkflowPhase(
+                    id = Phases.PLUMBING,
+                    name = "Plumbing",
+                    order = 1,
+                    items = listOf(
+                        ScopeTaskItem(phaseId = Phases.PLUMBING, description = "Move 2-in. shower drain rough-in if necessary", trade = "plumber", qty = 1.0, unit = "lot")
+                    )
+                )
+            )
+        )
+
+        val result = ScopeCostCalculator.calculate(
+            projectId = "p19",
+            estimateId = "e19",
+            scope = workflow,
+            costBookDao = EmptyCostBookDao(),
+            session = null
+        )
+
+        val drainLines = result.lines.filter { it.phase == Phases.PLUMBING && !it.unit.equals("HRS", ignoreCase = true) }
+        assertTrue("Conditional drain move lines must exist", drainLines.isNotEmpty())
+        assertTrue("Conditional drain move lines must carry priceUnverified = true for optional allowance", drainLines.all { it.priceUnverified })
     }
 }

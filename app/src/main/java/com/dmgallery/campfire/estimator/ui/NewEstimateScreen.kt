@@ -43,6 +43,7 @@ fun NewEstimateScreen(
     val canGenerate = brief.isNotBlank() && isModelReady
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = {
@@ -92,7 +93,6 @@ fun NewEstimateScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)

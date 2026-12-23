@@ -61,25 +61,31 @@ object Phases {
         WINDOWS_DOORS, ROOFING, SIDING, CLEANUP
     )
 
-    fun display(p: String): String = when (p) {
-        DEMO -> "Demo"
-        SITEPREP -> "Site Prep"
-        FOUNDATION -> "Foundation"
-        FRAMING -> "Framing"
-        ROOFING -> "Roofing"
-        SIDING -> "Siding"
-        WINDOWS_DOORS -> "Windows & Doors"
-        ELECTRICAL -> "Electrical"
-        PLUMBING -> "Plumbing"
-        HVAC -> "HVAC"
-        INSULATION -> "Insulation"
-        DRYWALL -> "Drywall"
-        FINISH_CARPENTRY -> "Finish Carpentry"
-        FLOORING -> "Flooring"
-        PAINT -> "Paint"
-        FIXTURES -> "Fixtures"
-        CLEANUP -> "Cleanup"
-        else -> p.replace('_', ' ').split(" ").filter { it.isNotBlank() }.joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
+    fun display(p: String, fallbackName: String = ""): String {
+        val canonical = when (p) {
+            DEMO -> "Demo"
+            SITEPREP -> "Site Prep"
+            FOUNDATION -> "Foundation"
+            FRAMING -> "Framing"
+            ROOFING -> "Roofing"
+            SIDING -> "Siding"
+            WINDOWS_DOORS -> "Windows & Doors"
+            ELECTRICAL -> "Electrical"
+            PLUMBING -> "Plumbing"
+            HVAC -> "HVAC"
+            INSULATION -> "Insulation"
+            DRYWALL -> "Drywall"
+            FINISH_CARPENTRY -> "Finish Carpentry"
+            FLOORING -> "Flooring"
+            PAINT -> "Paint"
+            FIXTURES -> "Fixtures"
+            CLEANUP -> "Cleanup"
+            else -> p.replace('_', ' ').split(" ").filter { it.isNotBlank() }.joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }
+        }
+        if (fallbackName.isNotBlank() && !fallbackName.equals(p, ignoreCase = true) && !fallbackName.equals("general", ignoreCase = true) && fallbackName.length <= 30) {
+            return fallbackName
+        }
+        return canonical
     }
 
     /** Professional breakdown narrative title matching contractor scope sheets. */

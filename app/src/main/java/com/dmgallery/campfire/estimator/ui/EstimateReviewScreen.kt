@@ -89,6 +89,7 @@ fun EstimateReviewScreen(
     var collapsedSections by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = {
@@ -165,31 +166,36 @@ fun EstimateReviewScreen(
                         OutlinedButton(
                             onClick = onDiscard,
                             modifier = Modifier.weight(0.9f),
-                            shape = RoundedCornerShape(24.dp)
+                            shape = RoundedCornerShape(24.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                         ) {
-                            Text("DISCARD")
+                            Text("DISCARD", maxLines = 1, softWrap = false, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
                             onClick = { onExportPdf(clientPhone) },
-                            modifier = Modifier.weight(1.1f),
-                            shape = RoundedCornerShape(24.dp)
+                            modifier = Modifier.weight(1.2f),
+                            shape = RoundedCornerShape(24.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                         ) {
-                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("PRINT / PDF")
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(2.dp))
+                            Text("PRINT / PDF", maxLines = 1, softWrap = false, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                         Button(
                             onClick = { showApproveDialog = true },
                             enabled = !presentation.hasUnmeasuredLines,
                             modifier = Modifier
-                                .weight(1.6f)
+                                .weight(1.4f)
                                 .height(48.dp),
-                            shape = RoundedCornerShape(24.dp)
+                            shape = RoundedCornerShape(24.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                         ) {
                             Text(
                                 if (presentation.hasUnmeasuredLines) "Measurements Needed" else "Approve Quote",
                                 fontWeight = FontWeight.Bold,
-                                fontSize = if (presentation.hasUnmeasuredLines) 13.sp else 15.sp
+                                maxLines = 1,
+                                softWrap = false,
+                                fontSize = if (presentation.hasUnmeasuredLines) 12.sp else 13.sp
                             )
                         }
                     }
@@ -200,8 +206,7 @@ fun EstimateReviewScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .imePadding(),
+                .padding(padding),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {

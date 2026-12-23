@@ -75,6 +75,8 @@ object PhaseBreakdownEngine {
             return strictlyExcludedConcepts.any { concept ->
                 if (concept == "trim" && (p == Phases.FIXTURES || p == Phases.PLUMBING || d.contains("shower") || d.contains("faucet") || d.contains("valve") || d.contains("fixture"))) {
                     false
+                } else if (concept == "primer" && (d.contains("pre-primed") || d.contains("preprimed") || d.contains("primed"))) {
+                    false
                 } else {
                     Regex("""\b${Regex.escape(concept)}s?\b""").containsMatchIn(d)
                 }
@@ -349,11 +351,6 @@ object PhaseBreakdownEngine {
                             }
 
                             val incidentals = TradeRelations.findIncidentalItems(incidentalTrigger, phase.id, triggerQty, triggerUnit, relationEffects)
-                                .map { inc ->
-                                    if (itemNeedsMeasurement) {
-                                        inc.copy(needsMeasurement = true)
-                                    } else inc
-                                }
                             phaseCalcLines.addAll(incidentals)
                         }
                     }
@@ -463,10 +460,12 @@ object PhaseBreakdownEngine {
                         }
                     }
 
-                    val total = if (isExcludedLine || calcLine.needsMeasurement) {
+                    val isUnpriceableZero = calcLine.needsMeasurement && unitCost <= 0.0
+                    val calcQty = if (effectiveQty > 0.0) effectiveQty else 1.0
+                    val total = if (isExcludedLine || isUnpriceableZero) {
                         0.0
                     } else {
-                        Money.round(effectiveQty * unitCost * (1.0 + calcLine.wastePct))
+                        Money.round(calcQty * unitCost * (1.0 + calcLine.wastePct))
                     }
 
                     // Strict protection: brad nails never belong in Paint
@@ -484,7 +483,7 @@ object PhaseBreakdownEngine {
                     }
                     val finalDesc = LineNamer.clean(rawFinalDesc)
                     val finalConfidence = when {
-                        calcLine.needsMeasurement -> 0.20
+                        isUnpriceableZero -> 0.20
                         isUnknownZeroPrice -> 0.20
                         source == LineSource.COST_BOOK -> 0.90
                         priceUnverified -> 0.35
@@ -498,7 +497,7 @@ object PhaseBreakdownEngine {
                             phase = if (calcLine.phase.isNotBlank() && calcLine.phase == Phases.FINISH_CARPENTRY && phase.id.startsWith("demo")) Phases.FINISH_CARPENTRY else phase.id,
                             trade = calcLine.trade.ifBlank { trade },
                             description = finalDesc,
-                            qty = effectiveQty,
+                            qty = calcQty,
                             unit = effectiveUnit,
                             materialUnitCost = unitCost,
                             laborUnitCost = 0.0,
@@ -510,8 +509,8 @@ object PhaseBreakdownEngine {
                             sortOrder = sortOrder++,
                             owned = isOwnedLine,
                             excludeFromTotal = isExcludedLine,
-                            needsMeasurement = calcLine.needsMeasurement,
-                            priceUnverified = priceUnverified
+                            needsMeasurement = isUnpriceableZero,
+                            priceUnverified = priceUnverified || calcLine.needsMeasurement
                         )
                     )
                 }

@@ -555,15 +555,16 @@ object ScopeGenerator {
         }
 
         val addOrMergePhase = { id: String, name: String, items: List<ScopeTaskItem> ->
+            val displayName = Phases.display(id, name)
             val existing = phases.firstOrNull { it.id == id }
             if (existing != null) {
                 // If same name or generic display name, merge items into existing phase
-                if (existing.name.equals(name, ignoreCase = true) || name == Phases.display(id)) {
+                if (existing.name.equals(displayName, ignoreCase = true) || displayName == Phases.display(id)) {
                     val idx = phases.indexOf(existing)
                     phases[idx] = existing.copy(items = existing.items + items)
                 } else {
                     // Distinct sub-phase name: prefer semantic slug of name over opaque "_2"
-                    val nameSlug = slugifyPhaseName(name)
+                    val nameSlug = slugifyPhaseName(displayName)
                     var uniqueId = if (nameSlug.isNotBlank() && phases.none { it.id == nameSlug }) nameSlug else "${id}_2"
                     var c = 2
                     while (phases.any { it.id == uniqueId }) {
@@ -573,7 +574,7 @@ object ScopeGenerator {
                     phases.add(
                         WorkflowPhase(
                             id = uniqueId,
-                            name = name,
+                            name = displayName,
                             order = phaseOrder++,
                             items = items
                         )
@@ -583,7 +584,7 @@ object ScopeGenerator {
                 phases.add(
                     WorkflowPhase(
                         id = id,
-                        name = name,
+                        name = displayName,
                         order = phaseOrder++,
                         items = items
                     )

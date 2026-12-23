@@ -189,7 +189,7 @@ object EstimateMath {
         }
 
         val unmeasured = lines
-            .filter { it.needsMeasurement && !it.owned && !it.excludeFromTotal }
+            .filter { it.needsMeasurement && !it.owned && !it.excludeFromTotal && it.materialUnitCost <= 0.0 }
             .map { LineNamer.clean(it.description) }
 
         return QuotePresentation(

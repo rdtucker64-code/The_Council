@@ -233,16 +233,31 @@ object ScopeCostCalculator {
 
     fun isMaterialRequired(item: ScopeTaskItem, phaseId: String): Boolean {
         val desc = item.description.lowercase()
-        if (desc.contains("walkthrough") || desc.contains("inspection") ||
-            desc.contains("test") || desc.contains("clear site") ||
-            desc.contains("clear work") || desc.contains("grade") ||
-            desc.contains("grading") || desc.contains("mobilize") ||
-            desc.contains("staging") || desc.contains("move furniture") ||
-            desc.contains("sweep") || desc.contains("wipe down") ||
-            desc.contains("remove floor protection") || desc.contains("remove dust")
-        ) {
+        val phase = phaseId.lowercase()
+
+        val hasMaterialActionWord = desc.contains("fill") || desc.contains("patch") || desc.contains("install") ||
+            desc.contains("apply") || desc.contains("repair") || desc.contains("lay") ||
+            desc.contains("hang") || desc.contains("mount") || desc.contains("frame") ||
+            desc.contains("tile") || desc.contains("paint") || desc.contains("pour")
+
+        // Pure labor-only tasks (demo, removal, haul-away, cleanup, walkthroughs, inspections, alignment)
+        if (!hasMaterialActionWord && (
+            phase == Phases.DEMO || phase == Phases.CLEANUP || phase == Phases.SITEPREP ||
+            desc.contains("demo") || desc.contains("demolition") || desc.contains("remove") ||
+            desc.contains("removal") || desc.contains("tear out") || desc.contains("rip out") ||
+            desc.contains("haul") || desc.contains("haul-away") || desc.contains("dispose") ||
+            desc.contains("disposal") || desc.contains("dumpster") || desc.contains("trash") ||
+            desc.contains("clean") || desc.contains("cleanup") || desc.contains("debris") ||
+            desc.contains("vacuum") || desc.contains("sweep") || desc.contains("wipe") ||
+            desc.contains("walkthrough") || desc.contains("inspection") || desc.contains("inspect") ||
+            desc.contains("verify") || desc.contains("align") || desc.contains("alignment") ||
+            desc.contains("check") || desc.contains("test") || desc.contains("measure") ||
+            desc.contains("layout") || desc.contains("clear site") || desc.contains("clear work") ||
+            desc.contains("mobilize") || desc.contains("staging") || desc.contains("move furniture")
+        )) {
             return false
         }
+
         return true
     }
 
@@ -487,7 +502,9 @@ object ScopeCostCalculator {
 
             // Plumbing
             phase == Phases.PLUMBING || phase.contains("plumb") -> {
+                val isReused = desc.contains("reuse") || desc.contains("keep") || desc.contains("existing") || desc.contains("salvage")
                 when {
+                    isReused && (desc.contains("valve") || desc.contains("supply")) -> MaterialSpec("Existing shower mixing valve & supply lines (reused)", "ea", 1.0, 0.0)
                     desc.contains("drain") -> MaterialSpec("2 in. PVC DWV Drain Pipe and Fittings Assortment", "lot", 1.0, 49.20)
                     desc.contains("valve") -> MaterialSpec("Pressure-balanced shower mixing valve rough body & PEX fittings", "ea", 1.0, 125.00)
                     desc.contains("trim kit") || desc.contains("head") -> MaterialSpec("Shower trim kit, faceplate, and shower head", "ea", 1.0, 85.00)
