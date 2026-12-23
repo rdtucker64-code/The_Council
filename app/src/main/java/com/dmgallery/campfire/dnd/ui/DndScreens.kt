@@ -19,6 +19,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.dmgallery.campfire.*
+import com.dmgallery.campfire.dnd.LayoutLabKind
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -28,11 +29,15 @@ fun DndListScreen(
     onOpenCampaign: (String) -> Unit,
     onBuild: () -> Unit,
     onOpenBuild: (String) -> Unit,
-    onOpenSession0: (String) -> Unit = onOpenBuild
+    onOpenSession0: (String) -> Unit = onOpenBuild,
+    onOpenDevEpisode: (String) -> Unit = {},
+    onOpenLayoutLabSample: (LayoutLabKind, Long) -> Unit = { _, _ -> }
 ) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val isDebugBuild = remember(ctx) { EpisodeRunner.isDebugBuild(ctx) }
     var creating by remember { mutableStateOf(false) }
-    var pickingDebugOneShot by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<CampaignEntity?>(null) }
+    var showLayoutLab by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -64,12 +69,37 @@ fun DndListScreen(
                 onClick = onBuild
             )
 
-            OutlinedButton(
-                onClick = { pickingDebugOneShot = true },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = !vm.busy
-            ) {
-                Text("🧪 Load Debug One-Shot")
+            if (isDebugBuild) {
+                OutlinedButton(
+                    onClick = {
+                        vm.launchDevEpisodeSkeleton(
+                            skeleton = BuiltInEpisodeSkeletons.MURDER_MYSTERY_SKELETON,
+                            onOpened = onOpenDevEpisode
+                        )
+                    },
+                    enabled = !vm.busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(0.dp)
+                ) {
+                    Text("DEV: Launch Murder Mystery (No LLM)", fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = {
+                        vm.launchDevFactionSeason(onOpened = onOpenDevEpisode)
+                    },
+                    enabled = !vm.busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(0.dp)
+                ) {
+                    Text("DEV: Launch Faction Arc Town (No LLM)", fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = { showLayoutLab = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(0.dp)
+                ) {
+                    Text("DEV: Layout Lab (Random Rooms)", fontWeight = FontWeight.SemiBold)
+                }
             }
 
             Text(
@@ -171,6 +201,16 @@ fun DndListScreen(
         }
     }
 
+    if (showLayoutLab && isDebugBuild) {
+        LayoutLabDialog(
+            onDismiss = { showLayoutLab = false },
+            onOpenWalkable = { kind, seed ->
+                showLayoutLab = false
+                onOpenLayoutLabSample(kind, seed)
+            }
+        )
+    }
+
     if (creating) {
         CampaignDialog(
             campaign = null,
@@ -203,46 +243,6 @@ fun DndListScreen(
             },
             dismissButton = {
                 TextButton(onClick = { deleting = null }) { Text("Cancel") }
-            }
-        )
-    }
-
-    if (pickingDebugOneShot) {
-        AlertDialog(
-            onDismissRequest = { pickingDebugOneShot = false },
-            title = { Text("Load Debug One-Shot") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    DebugOneShotId.values().forEach { oneShot ->
-                        OutlinedCard(
-                            onClick = {
-                                if (oneShot.available) {
-                                    pickingDebugOneShot = false
-                                    vm.loadDebugOneShot(oneShot) { cid -> onOpenCampaign(cid) }
-                                }
-                            },
-                            enabled = oneShot.available,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(0.dp)
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = if (oneShot.available) oneShot.title else "${oneShot.title} (Next)",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = oneShot.subtitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { pickingDebugOneShot = false }) { Text("Close") }
             }
         )
     }

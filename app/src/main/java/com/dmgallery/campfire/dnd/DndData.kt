@@ -356,7 +356,7 @@ object DndData {
             else -> listOf("Athletics", "Perception")
         }
         val bgSkills = findBackground(backgroundName)?.skills.orEmpty()
-        return (bgSkills + classSkills).distinct().take(4)
+        return (classSkills + bgSkills).distinct().take(6)
     }
 
     fun defaultBaseWeaponsForClass(className: String): List<String> {
@@ -490,13 +490,6 @@ object DndData {
             ?: WEAPONS.filter { n.contains(it.name.lowercase()) }.maxByOrNull { it.name.length }
     }
 
-    /** Builds a sheet Attack for a weapon, assuming proficiency. Damage string matches the app's "1d8+3 slashing" format. */
-    fun attackFor(sheet: CharacterSheet, weapon: WeaponStats): Attack {
-        val mod = weapon.attackMod(sheet.mod(0), sheet.mod(1))
-        val dmgMod = if (mod == 0) "" else if (mod > 0) "+$mod" else "$mod"
-        return Attack(weapon.name, mod + sheet.profBonus, "${weapon.dice}$dmgMod ${weapon.damageType}")
-    }
-
     // ------------------------------------------------------------------ ARMOR
     val ARMOR: List<ArmorStats> = listOf(
         ArmorStats("Padded", "light", 11, null, 0, true, 5),
@@ -546,41 +539,492 @@ object DndData {
         return 10 + sheet.mod(1) + extra + if (shield) SHIELD_BONUS else 0
     }
 
+    // ------------------------------------------------- 5E STARTING KIT & SHEET
+    // Class starting equipment from the 5e Player's Handbook, used by character creation
+    // and the dev launchers so a character always starts with real 5e gear and stats.
+    data class StartingKit(
+        val armor: String? = null,
+        val shield: Boolean = false,
+        val items: List<ItemEntry> = emptyList()
+    )
+
+    fun startingKitForClass(className: String): StartingKit {
+        val cls = findClass(className)?.name ?: "Fighter"
+        return when (cls) {
+            "Barbarian" -> StartingKit(null, false, listOf(
+                ItemEntry("Greataxe"), ItemEntry("Handaxe", 2), ItemEntry("Javelin", 4), ItemEntry("Explorer's Pack")
+            ))
+            "Bard" -> StartingKit("Leather", false, listOf(
+                ItemEntry("Leather Armor"), ItemEntry("Rapier"), ItemEntry("Dagger"),
+                ItemEntry("Lute"), ItemEntry("Entertainer's Pack")
+            ))
+            "Cleric" -> StartingKit("Scale Mail", true, listOf(
+                ItemEntry("Scale Mail"), ItemEntry("Shield"), ItemEntry("Mace"),
+                ItemEntry("Light Crossbow"), ItemEntry("Crossbow Bolts", 20),
+                ItemEntry("Priest's Pack"), ItemEntry("Holy Symbol")
+            ))
+            "Druid" -> StartingKit("Leather", true, listOf(
+                ItemEntry("Leather Armor"), ItemEntry("Shield"), ItemEntry("Scimitar"),
+                ItemEntry("Quarterstaff"), ItemEntry("Explorer's Pack"), ItemEntry("Druidic Focus")
+            ))
+            "Fighter" -> StartingKit("Chain Mail", true, listOf(
+                ItemEntry("Chain Mail"), ItemEntry("Shield"), ItemEntry("Longsword"),
+                ItemEntry("Heavy Crossbow"), ItemEntry("Crossbow Bolts", 20), ItemEntry("Dungeoneer's Pack")
+            ))
+            "Monk" -> StartingKit(null, false, listOf(
+                ItemEntry("Quarterstaff"), ItemEntry("Dart", 10), ItemEntry("Explorer's Pack")
+            ))
+            "Paladin" -> StartingKit("Chain Mail", true, listOf(
+                ItemEntry("Chain Mail"), ItemEntry("Shield"), ItemEntry("Warhammer"),
+                ItemEntry("Javelin", 5), ItemEntry("Priest's Pack"), ItemEntry("Holy Symbol")
+            ))
+            "Ranger" -> StartingKit("Leather", false, listOf(
+                ItemEntry("Leather Armor"), ItemEntry("Longbow"), ItemEntry("Shortsword"),
+                ItemEntry("Arrows", 20), ItemEntry("Explorer's Pack")
+            ))
+            "Rogue" -> StartingKit("Leather", false, listOf(
+                ItemEntry("Leather Armor"), ItemEntry("Rapier"), ItemEntry("Shortbow"),
+                ItemEntry("Arrows", 20), ItemEntry("Dagger", 2),
+                ItemEntry("Thieves' Tools"), ItemEntry("Burglar's Pack")
+            ))
+            "Sorcerer" -> StartingKit(null, false, listOf(
+                ItemEntry("Light Crossbow"), ItemEntry("Crossbow Bolts", 20), ItemEntry("Dagger", 2),
+                ItemEntry("Arcane Focus"), ItemEntry("Dungeoneer's Pack")
+            ))
+            "Warlock" -> StartingKit("Leather", false, listOf(
+                ItemEntry("Leather Armor"), ItemEntry("Light Crossbow"), ItemEntry("Crossbow Bolts", 20),
+                ItemEntry("Dagger", 2), ItemEntry("Arcane Focus"), ItemEntry("Dungeoneer's Pack")
+            ))
+            "Wizard" -> StartingKit(null, false, listOf(
+                ItemEntry("Quarterstaff"), ItemEntry("Dagger"), ItemEntry("Spellbook"),
+                ItemEntry("Arcane Focus"), ItemEntry("Scholar's Pack")
+            ))
+            else -> StartingKit("Leather", false, listOf(
+                ItemEntry("Leather Armor"), ItemEntry("Shortsword"), ItemEntry("Light Crossbow"),
+                ItemEntry("Crossbow Bolts", 20), ItemEntry("Explorer's Pack")
+            ))
+        }
+    }
+
+    private fun startingInventoryForClass(className: String, skin: CampaignSkin? = null): List<ItemEntry> {
+        val merged = LinkedHashMap<String, Int>()
+        for (item in startingKitForClass(className).items) {
+            val display = skin?.weaponNames?.get(item.name)?.takeIf { it.isNotBlank() } ?: item.name
+            merged[display] = (merged[display] ?: 0) + item.qty
+        }
+        return merged.map { ItemEntry(it.key, it.value) }
+    }
+
+    /**
+     * Builds a complete 5e character sheet from the hardcoded class, race, background,
+     * weapon, armor, skill, and spell data above. Display names can use campaign-skin aliases
+     * while mechanics always resolve from the base 5e race/class/background.
+     */
+    fun buildCharacterSheet(
+        name: String,
+        baseClass: String,
+        baseRace: String = "Human",
+        level: Int = 1,
+        background: String = "",
+        displayClass: String = baseClass,
+        displayRace: String = baseRace,
+        displayBackground: String = background,
+        feats: List<String> = emptyList(),
+        skin: CampaignSkin? = null,
+        notes: String = "",
+        faction: String = "",
+        faith: String = "",
+        subclass: String = ""
+    ): CharacterSheet {
+        val clsCanon = findClass(baseClass)?.name ?: "Fighter"
+        val raceCanon = findRace(baseRace)?.name ?: baseRace.ifBlank { "Human" }
+        val bgCanon = findBackground(background)?.name ?: background.trim()
+        val lvl = level.coerceIn(1, 20)
+        val prof = 2 + (lvl - 1) / 4
+        val abilities = recommendedAbilitiesForClassAndRace(clsCanon, raceCanon)
+        val mods = abilities.map { Math.floorDiv(it - 10, 2) }
+        val hpMax = CharacterSheet.calculateMaxHpForLevel(clsCanon, lvl, mods[2], feats)
+        val kit = startingKitForClass(clsCanon)
+        val armor = kit.armor?.let { findArmor(it) }
+        val baseAc = when {
+            armor == null && clsCanon == "Barbarian" -> 10 + mods[1] + mods[2]
+            armor == null && clsCanon == "Monk" -> 10 + mods[1] + mods[4]
+            else -> computeAc(armor, mods[1], kit.shield)
+        }
+        val ac = (baseAc + if (feats.any { it.equals("Dual Wielder", ignoreCase = true) }) 1 else 0).coerceAtLeast(10)
+        val speed = (findRace(raceCanon)?.speed ?: 30) + if (feats.any { it.equals("Mobile", ignoreCase = true) }) 10 else 0
+        val expertise = when (clsCanon) {
+            "Rogue" -> listOf("Stealth", "Sleight of Hand")
+            "Bard" -> if (lvl >= 3) listOf("Persuasion", "Deception") else emptyList()
+            else -> emptyList()
+        }
+        val skills = defaultSkillsForClassAndBackground(clsCanon, bgCanon).map { skillName ->
+            val abMod = mods[RollEngine.SKILL_ABILITY[skillName] ?: 0]
+            val mult = if (expertise.any { it.equals(skillName, ignoreCase = true) }) 2 else 1
+            SkillEntry(skillName, abMod + prof * mult)
+        }
+        val attacks = defaultBaseWeaponsForClass(clsCanon).map { baseWeapon ->
+            val displayWeapon = skin?.weaponNames?.get(baseWeapon)?.takeIf { it.isNotBlank() } ?: baseWeapon
+            val weapon = findWeapon(baseWeapon)
+            val abMod = weapon?.attackMod(mods[0], mods[1]) ?: mods[0]
+            val dmgMod = if (abMod > 0) "+$abMod" else if (abMod < 0) "$abMod" else ""
+            val dice = weapon?.dice ?: "1d6"
+            val type = weapon?.damageType ?: "slashing"
+            Attack(displayWeapon, abMod + prof, "$dice$dmgMod $type".trim())
+        }
+        val spells = defaultBaseSpellsForClassAndLevel(clsCanon, lvl).map { (baseSpell, spellLevel) ->
+            val displaySpell = skin?.spellNames?.get(baseSpell)?.takeIf { it.isNotBlank() } ?: baseSpell
+            SpellEntry(displaySpell, spellLevel)
+        }
+        val inventory = startingInventoryForClass(clsCanon, skin)
+        val finalBg = displayBackground.trim().ifBlank { bgCanon }
+        return CharacterSheet(
+            name = name.trim().ifBlank { "Adventurer" },
+            race = displayRace.trim().ifBlank { raceCanon },
+            cls = displayClass.trim().ifBlank { clsCanon },
+            level = lvl,
+            hpMax = hpMax,
+            hp = hpMax,
+            ac = ac,
+            speed = speed,
+            abilities = abilities,
+            skills = skills,
+            attacks = attacks,
+            slotsMax = slotsFor(clsCanon, lvl),
+            spells = spells,
+            inventory = inventory,
+            gold = lvl * 15,
+            notes = notes.trim(),
+            saveProfs = CharacterSheet.classDefaultSaves(clsCanon),
+            xp = DndRules.XP_THRESHOLDS.getOrElse(lvl - 1) { 0 },
+            hitDiceMax = lvl,
+            background = finalBg,
+            feats = feats,
+            faction = faction.trim(),
+            faith = faith.trim(),
+            subclass = subclass.trim(),
+            expertiseSkills = expertise
+        )
+    }
+
+    // --------------------------------------------------------------- SUBCLASSES & FEATS
+    data class SubclassSpec(
+        val name: String,
+        val className: String,
+        val summary: String,
+        val featuresByLevel: Map<Int, List<ClassFeature>>
+    )
+
+    data class FeatSpec(
+        val name: String,
+        val summary: String
+    )
+
+    data class LevelUpChoices(
+        val hpRollOverride: Int? = null,
+        val chosenSubclass: String? = null,
+        val asiBonuses: Map<Int, Int> = emptyMap(),
+        val chosenFeat: String? = null,
+        val chosenExpertise: List<String> = emptyList()
+    )
+
+    val CORE_FEATS: List<FeatSpec> = listOf(
+        FeatSpec("Alert", "+5 to initiative; can't be surprised while conscious."),
+        FeatSpec("Tough", "+2 max HP per character level (retroactive and future)."),
+        FeatSpec("War Caster", "Advantage on CON saves to maintain spell concentration."),
+        FeatSpec("Lucky", "3 luck points per long rest to reroll a d20."),
+        FeatSpec("Mobile", "+10 ft speed; melee targets can't make opportunity attacks against you."),
+        FeatSpec("Sharpshooter", "Ignore half/three-quarters cover and long-range disadvantage on ranged attacks."),
+        FeatSpec("Great Weapon Master", "Bonus melee attack on crit or kill with heavy weapon."),
+        FeatSpec("Resilient", "+1 to one ability score and proficiency in its saving throws.")
+    )
+
+    fun subclassUnlockLevel(className: String): Int {
+        val c = CampaignAliasResolver.resolveClass(className).lowercase()
+        return when {
+            c.contains("cleric") || c.contains("sorcerer") || c.contains("warlock") -> 1
+            c.contains("druid") || c.contains("wizard") -> 2
+            else -> 3
+        }
+    }
+
+    fun expertiseGrantCountAt(className: String, newLevel: Int): Int {
+        val c = CampaignAliasResolver.resolveClass(className).lowercase()
+        return when {
+            c.contains("rogue") && (newLevel == 1 || newLevel == 6) -> 2
+            c.contains("bard") && (newLevel == 3 || newLevel == 10) -> 2
+            else -> 0
+        }
+    }
+
+    val SUBCLASSES: List<SubclassSpec> = listOf(
+        // Barbarian (L3)
+        SubclassSpec(
+            "Path of the Berserker", "Barbarian",
+            "Channel untamed fury into a bonus-action Frenzy melee strike while raging.",
+            mapOf(3 to listOf(f("Frenzy", "Make a bonus-action melee weapon attack while raging.")))
+        ),
+        SubclassSpec(
+            "Path of the Totem Warrior", "Barbarian",
+            "Bear totem spirit grants resistance to all damage except psychic while raging.",
+            mapOf(3 to listOf(f("Totem Spirit: Bear", "While raging, resist all damage except psychic.")))
+        ),
+        // Bard (L3)
+        SubclassSpec(
+            "College of Lore", "Bard",
+            "Master of wit and secrets — Cutting Words reaction and bonus skills.",
+            mapOf(3 to listOf(f("Cutting Words", "Spend Bardic Inspiration as a reaction to subtract from an enemy's roll.")))
+        ),
+        SubclassSpec(
+            "College of Valor", "Bard",
+            "Skald and warrior — medium armor/shields and Combat Inspiration.",
+            mapOf(3 to listOf(f("Combat Inspiration", "Inspiration die can add to weapon damage or AC as a reaction.")))
+        ),
+        // Cleric (L1)
+        SubclassSpec(
+            "Life Domain", "Cleric",
+            "Supreme healer — boosted healing spells and Preserve Life Channel Divinity.",
+            mapOf(
+                1 to listOf(f("Disciple of Life", "Healing spells restore an extra 2 + spell level HP.")),
+                2 to listOf(f("Channel Divinity: Preserve Life", "Restore 5 × level HP once per short rest."))
+            )
+        ),
+        SubclassSpec(
+            "Light Domain", "Cleric",
+            "Radiant protector — Warding Flare reaction and fire domain spells.",
+            mapOf(
+                1 to listOf(f("Warding Flare", "Impose disadvantage on an attacker within 30 ft (WIS mod/long rest).")),
+                2 to listOf(f("Channel Divinity: Radiance of the Dawn", "2d10 + level radiant damage around you (short rest)."))
+            )
+        ),
+        // Druid (L2)
+        SubclassSpec(
+            "Circle of the Land", "Druid",
+            "Mystic of the wild — recover expended spell slots on a short rest.",
+            mapOf(2 to listOf(f("Natural Recovery", "Recover spell slots on a short rest once per long rest.")))
+        ),
+        SubclassSpec(
+            "Circle of the Moon", "Druid",
+            "Fierce shapeshifter — bonus-action Combat Wild Shape (3×level temp HP) and slot healing (1d8/slot level).",
+            mapOf(2 to listOf(f("Combat Wild Shape", "Shift as a bonus action (3 × level temp HP) and spend a slot to heal 1d8 per slot level.")))
+        ),
+        // Fighter (L3)
+        SubclassSpec(
+            "Champion", "Fighter",
+            "Pure martial excellence — score critical hits on a natural 19 or 20.",
+            mapOf(3 to listOf(f("Improved Critical", "Weapon attacks score a critical hit on a roll of 19 or 20.")))
+        ),
+        SubclassSpec(
+            "Battle Master", "Fighter",
+            "Tactical commander — 4 Superiority Dice (d8, short rest) for Precision & Trip maneuvers.",
+            mapOf(3 to listOf(f("Combat Superiority", "4d8 Superiority Dice per short rest for Precision Attack and Trip Attack.")))
+        ),
+        // Monk (L3)
+        SubclassSpec(
+            "Way of the Open Hand", "Monk",
+            "Master of unarmed combat — Flurry of Blows can knock foes prone.",
+            mapOf(3 to listOf(f("Open Hand Technique", "Flurry of Blows strikes can knock the target prone (DEX save).")))
+        ),
+        SubclassSpec(
+            "Way of Shadow", "Monk",
+            "Ninja of the dark — spend Ki to cloak yourself in shadow for Stealth advantage.",
+            mapOf(3 to listOf(f("Shadow Arts", "Spend 2 Ki to veil yourself in darkness / Stealth advantage.")))
+        ),
+        // Paladin (L3)
+        SubclassSpec(
+            "Oath of Devotion", "Paladin",
+            "Shining exemplar — Sacred Weapon adds +CHA modifier to weapon attack rolls.",
+            mapOf(3 to listOf(f("Sacred Weapon", "Add CHA modifier to attack rolls for 1 minute (short rest).")))
+        ),
+        SubclassSpec(
+            "Oath of Vengeance", "Paladin",
+            "Relentless hunter — Vow of Enmity grants advantage on attacks against a foe.",
+            mapOf(3 to listOf(f("Vow of Enmity", "Bonus action for advantage on attacks against a target (short rest).")))
+        ),
+        // Ranger (L3)
+        SubclassSpec(
+            "Hunter", "Ranger",
+            "Deadly skirmisher — Colossus Slayer deals +1d8 extra damage once/turn to injured foes.",
+            mapOf(3 to listOf(f("Colossus Slayer", "Once per turn, deal +1d8 weapon damage to a creature below its max HP.")))
+        ),
+        SubclassSpec(
+            "Gloom Stalker", "Ranger",
+            "Shadow ambusher — +WIS to initiative and an extra +1d8 strike on Round 1.",
+            mapOf(3 to listOf(f("Dread Ambusher", "+WIS to initiative and +1d8 bonus damage on your first-round attack.")))
+        ),
+        // Rogue (L3)
+        SubclassSpec(
+            "Assassin", "Rogue",
+            "Lethal infiltrator — advantage and automatic critical hits on Round 1 / hidden openers.",
+            mapOf(3 to listOf(f("Assassinate", "Advantage on Round 1 / hidden attacks; hits on surprised or hidden openers auto-crit.")))
+        ),
+        SubclassSpec(
+            "Thief", "Rogue",
+            "Nimble opportunist — Fast Hands lets you use potions/items as a bonus action.",
+            mapOf(3 to listOf(f("Fast Hands", "Use a potion, item, or object interaction as a Cunning Action bonus action.")))
+        ),
+        // Sorcerer (L1)
+        SubclassSpec(
+            "Draconic Bloodline", "Sorcerer",
+            "Innate draconic resilience — +1 max HP per level and natural AC 13 + DEX.",
+            mapOf(1 to listOf(f("Draconic Resilience", "+1 HP per level and unarmored AC equals 13 + DEX modifier.")))
+        ),
+        SubclassSpec(
+            "Wild Magic", "Sorcerer",
+            "Chaotic surge — Tides of Chaos grants advantage on an attack, ability check, or save.",
+            mapOf(1 to listOf(f("Tides of Chaos", "Gain advantage on one attack roll, ability check, or saving throw (long rest).")))
+        ),
+        // Warlock (L1)
+        SubclassSpec(
+            "The Fiend", "Warlock",
+            "Infernal resilience — gain CHA mod + level temp HP whenever you reduce a foe to 0 HP.",
+            mapOf(1 to listOf(f("Dark One's Blessing", "Gain max(1, CHA mod + level) temp HP on killing a hostile creature.")))
+        ),
+        SubclassSpec(
+            "The Great Old One", "Warlock",
+            "Eldritch mind — telepathic insight and Entropic Ward reaction.",
+            mapOf(1 to listOf(f("Awakened Mind", "Telepathic communication and psychic defense (Entropic Ward at L6).")))
+        ),
+        // Wizard (L2)
+        SubclassSpec(
+            "School of Evocation", "Wizard",
+            "Master of elemental blasts — Empowered Evocation adds +INT mod to evocation spell damage.",
+            mapOf(2 to listOf(f("Sculpt & Empower Evocation", "Protect allies from AoE blasts and add +INT mod to evocation damage.")))
+        ),
+        SubclassSpec(
+            "School of Abjuration", "Wizard",
+            "Arcane protector — Arcane Ward absorbs 2 × level + INT mod damage as temp HP.",
+            mapOf(2 to listOf(f("Arcane Ward", "Manifest a protective ward granting 2 × level + INT mod temp HP (long rest).")))
+        )
+    )
+
+    fun subclassesForClass(className: String): List<SubclassSpec> {
+        val resolved = CampaignAliasResolver.resolveClass(className).trim()
+        return SUBCLASSES.filter { it.className.equals(resolved, ignoreCase = true) }
+    }
+
+    fun findSubclass(className: String, subclassName: String): SubclassSpec? {
+        if (subclassName.isBlank()) return null
+        return subclassesForClass(className).firstOrNull {
+            it.name.equals(subclassName.trim(), ignoreCase = true) ||
+                it.name.contains(subclassName.trim(), ignoreCase = true)
+        }
+    }
+
     // --------------------------------------------------------------- LEVEL UP
     /**
-     * Applies one level to the sheet: average HP + CON mod (min 1), new spell slot maxes
-     * (used slots kept, clamped), hit dice, level. Returns the new sheet and a list of notes
-     * for the UI, including what still needs a manual choice (ASI, subclass, new features).
+     * Applies one level to the sheet with explicit player choices (HP roll/average, Subclass,
+     * ASI or Feat, and Expertise), then recalculates all derived bonuses (attacks, skills, saves).
      */
-    fun levelUp(sheet: CharacterSheet): Pair<CharacterSheet, List<String>> {
+    fun applyLevelUpWithChoices(
+        sheet: CharacterSheet,
+        choices: LevelUpChoices = LevelUpChoices()
+    ): Pair<CharacterSheet, List<String>> {
         if (sheet.level >= 20) return sheet to listOf("Already level 20.")
         val cls = findClass(sheet.cls)
         val newLevel = sheet.level + 1
         val notes = mutableListOf<String>()
 
+        // 1. Apply ASI bonuses first so a CON bump immediately increases HP!
+        var newAbilities = sheet.abilities.toMutableList()
+        if (newAbilities.size < 6) newAbilities = MutableList(6) { i -> sheet.abilities.getOrElse(i) { 10 } }
+        val prevConMod = sheet.mod(2)
+        if (choices.asiBonuses.isNotEmpty()) {
+            for ((abIdx, delta) in choices.asiBonuses) {
+                if (abIdx in 0..5 && delta > 0) {
+                    newAbilities[abIdx] = (newAbilities[abIdx] + delta).coerceAtMost(20)
+                    notes.add("${ABILITY_NAMES[abIdx]} +$delta (now ${newAbilities[abIdx]})")
+                }
+            }
+        }
+        val newConMod = Math.floorDiv(newAbilities[2] - 10, 2)
+        val retroConHp = ((newConMod - prevConMod).coerceAtLeast(0)) * sheet.level
+
+        // 2. Feat selection
+        var newFeats = sheet.feats
+        var newSpeed = sheet.speed
+        var featHpBonus = 0
+        val featName = choices.chosenFeat?.trim().orEmpty()
+        if (featName.isNotBlank() && newFeats.none { it.equals(featName, ignoreCase = true) }) {
+            newFeats = newFeats + featName
+            notes.add("Feat: $featName")
+            if (featName.equals("Tough", ignoreCase = true)) {
+                featHpBonus += newLevel * 2
+            } else if (featName.equals("Mobile", ignoreCase = true)) {
+                newSpeed += 10
+            }
+        } else if (newFeats.any { it.equals("Tough", ignoreCase = true) }) {
+            featHpBonus += 2
+        }
+
+        // 3. Subclass selection
+        val finalSubclass = choices.chosenSubclass?.trim()?.takeIf { it.isNotBlank() } ?: sheet.subclass
+        if (finalSubclass.isNotBlank() && !finalSubclass.equals(sheet.subclass, ignoreCase = true)) {
+            notes.add("Subclass: $finalSubclass")
+        }
+
+        // 4. HP gain (including Draconic Resilience +1/lvl)
         val die = cls?.hitDie ?: 8
-        val hpGain = (die / 2 + 1 + sheet.mod(2)).coerceAtLeast(1)
+        val baseRoll = choices.hpRollOverride?.coerceIn(1, die) ?: (die / 2 + 1)
+        val isDraconic = finalSubclass.equals("Draconic Bloodline", ignoreCase = true)
+        val draconicBonus = if (isDraconic) {
+            if (sheet.subclass.equals("Draconic Bloodline", ignoreCase = true)) 1 else newLevel
+        } else 0
+        val hpGain = (baseRoll + newConMod).coerceAtLeast(1) + retroConHp + featHpBonus + draconicBonus
         notes.add("HP +$hpGain")
 
+        // 5. Draconic unarmored AC check
+        val newDexMod = Math.floorDiv(newAbilities[1] - 10, 2)
+        val newAc = if (isDraconic) maxOf(sheet.ac, 13 + newDexMod) else sheet.ac
+
+        // 6. Spell slots
         val newMax = slotsFor(sheet.cls, newLevel)
         val newUsed = sheet.slotsUsed.mapIndexed { i, used -> used.coerceAtMost(newMax[i]) }
         if (newMax != sheet.slotsMax) notes.add("Spell slots updated")
 
+        // 7. Proficiency bonus notification
+        val oldProf = sheet.profBonus
+        val newProf = 2 + (newLevel - 1) / 4
+        if (newProf > oldProf) notes.add("Proficiency Bonus +$newProf")
+
+        // 8. Expertise
+        var newExpertise = sheet.expertiseSkills
+        if (choices.chosenExpertise.isNotEmpty()) {
+            val added = choices.chosenExpertise.filter { sk -> newExpertise.none { it.equals(sk, ignoreCase = true) } }
+            if (added.isNotEmpty()) {
+                newExpertise = newExpertise + added
+                notes.add("Expertise: ${added.joinToString(", ")}")
+            }
+        }
+
+        // 9. New class & subclass features
         if (cls != null) {
             cls.featuresAt(newLevel).forEach { notes.add("New feature: ${it.name}") }
-            if (newLevel in cls.asiLevels) notes.add("Ability Score Improvement available (choose manually)")
-        } else {
-            notes.add("Class not recognized: features and slots not updated")
+        }
+        findSubclass(sheet.cls, finalSubclass)?.featuresByLevel?.get(newLevel)?.forEach {
+            notes.add("Subclass feature: ${it.name}")
         }
 
         val leveled = sheet.copy(
             level = newLevel,
             hpMax = sheet.hpMax + hpGain,
-            hp = sheet.hp + hpGain,
+            hp = (sheet.hp + hpGain).coerceAtMost(sheet.hpMax + hpGain),
+            ac = newAc,
+            speed = newSpeed,
+            abilities = newAbilities,
             slotsMax = newMax,
             slotsUsed = newUsed,
-            hitDiceMax = newLevel
-        )
+            hitDiceMax = newLevel,
+            feats = newFeats,
+            subclass = finalSubclass,
+            expertiseSkills = newExpertise
+        ).recalculateDerivedStats()
         return leveled to notes
     }
+
+    /**
+     * Backward-compatible zero-choice level up delegating to [applyLevelUpWithChoices].
+     */
+    fun levelUp(sheet: CharacterSheet): Pair<CharacterSheet, List<String>> =
+        applyLevelUpWithChoices(sheet, LevelUpChoices())
 }

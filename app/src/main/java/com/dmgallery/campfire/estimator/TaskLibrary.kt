@@ -49,11 +49,10 @@ object TaskLibrary {
 
     fun rateForTrade(trade: String, effects: AnswerEffects = AnswerEffects()): Double {
         val canonical = canonicalTradeKey(trade)
-        // 1. Per-trade override wins first (if > 0)
+        // 1. Per-trade override wins first (if > 0). No single job-wide rate override:
+        //    each trade is always priced by its own trade rate.
         effects.takeoff["${TakeoffKeys.LABOR_RATE}.$canonical"]?.takeIf { it > 0.0 }?.let { return it }
-        // 2. Job-wide / profile default hourly rate override (if > 0)
-        effects.takeoff[TakeoffKeys.LABOR_RATE]?.takeIf { it > 0.0 }?.let { return it }
-        // 3. Built-in per-trade defaults
+        // 2. Built-in per-trade defaults
         return when (canonical) {
             "mechanic" -> EstimatorDefaults.RATE_MECHANIC
             "electrician" -> EstimatorDefaults.RATE_ELECTRICIAN

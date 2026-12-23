@@ -69,7 +69,59 @@ data class PlaceJournalItem(
     val lockedReason: String = ""
 )
 
+data class UnattachedClueJournalItem(
+    val id: String,
+    val title: String,
+    val text: String,
+    val locationName: String = ""
+)
+
+data class VisitedPlaceJournalItem(
+    val id: String,
+    val name: String,
+    val description: String,
+    val controllingFaction: String = "",
+    val peopleLastSeen: List<String> = emptyList(),
+    val recentNotes: List<String> = emptyList()
+)
+
 object DndJournal {
+
+    private val RUMOR_TAG_SUFFIX_REGEX = Regex(
+        "\\s*\\((?:urgent\\s+rumor|developing\\s+rumor|rumor)\\)\\s*$",
+        RegexOption.IGNORE_CASE
+    )
+    private val META_EPISODE_REGEX = Regex("\\bepisodes\\b", RegexOption.IGNORE_CASE)
+    private val META_EPISODE_SINGULAR_REGEX = Regex("\\bepisode\\b", RegexOption.IGNORE_CASE)
+    private val META_SEASON_REGEX = Regex("\\bseasons\\b", RegexOption.IGNORE_CASE)
+    private val META_SEASON_SINGULAR_REGEX = Regex("\\bseason\\b", RegexOption.IGNORE_CASE)
+    private val META_ARC_REGEX = Regex("\\barcs\\b", RegexOption.IGNORE_CASE)
+    private val META_ARC_SINGULAR_REGEX = Regex("\\barc\\b", RegexOption.IGNORE_CASE)
+    private val META_ACT_REGEX = Regex("\\bacts\\b", RegexOption.IGNORE_CASE)
+    private val META_ACT_SINGULAR_REGEX = Regex("\\bact\\b", RegexOption.IGNORE_CASE)
+    private val META_AGENDA_REGEX = Regex("\\bagendas\\b", RegexOption.IGNORE_CASE)
+    private val META_AGENDA_SINGULAR_REGEX = Regex("\\bagenda\\b", RegexOption.IGNORE_CASE)
+
+    /**
+     * Strips meta terminology (`episode`, `season`, `arc`, `act`, `agenda`) and urgency-countdown tags
+     * from player-facing journal text so the journal reads strictly like an adventurer's own notes.
+     */
+    fun scrubPlayerMetaTerms(raw: String): String {
+        if (raw.isBlank()) return ""
+        return raw
+            .replace(RUMOR_TAG_SUFFIX_REGEX, "")
+            .replace(META_EPISODE_REGEX, "ventures")
+            .replace(META_EPISODE_SINGULAR_REGEX, "venture")
+            .replace(META_SEASON_REGEX, "campaigns")
+            .replace(META_SEASON_SINGULAR_REGEX, "campaign")
+            .replace(META_ARC_REGEX, "leads")
+            .replace(META_ARC_SINGULAR_REGEX, "lead")
+            .replace(META_ACT_REGEX, "deeds")
+            .replace(META_ACT_SINGULAR_REGEX, "move")
+            .replace(META_AGENDA_REGEX, "plans")
+            .replace(META_AGENDA_SINGULAR_REGEX, "plan")
+            .trim()
+    }
 
     private val PRESENT_SPLIT_REGEX = Regex("[,;&]|\\s+and\\s+", RegexOption.IGNORE_CASE)
 

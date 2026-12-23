@@ -8,8 +8,6 @@ data class ContractorProfile(
     val address: String = DEFAULT_ADDRESS,
     val contactLine: String = DEFAULT_CONTACT,
     val disclaimer: String = DEFAULT_DISCLAIMER,
-    /** Contractor's default hourly labor rate ($/hr). 0.0 means use built-in per-trade defaults. */
-    val defaultHourlyRate: Double = 0.0,
     /** Optional per-trade hourly rate overrides keyed by canonical trade (e.g. "carpenter", "painter", "plumber"). */
     val tradeRateOverrides: Map<String, Double> = emptyMap(),
     /** Optional default markup rate as decimal (e.g. 0.15 for 15%). 0.0 = no default markup. */
@@ -29,14 +27,12 @@ data class ContractorProfile(
         private const val KEY_ADDRESS = "address"
         private const val KEY_CONTACT = "contact_line"
         private const val KEY_DISCLAIMER = "disclaimer"
-        private const val KEY_DEFAULT_RATE = "default_hourly_rate"
         private const val KEY_TRADE_RATES = "trade_rate_overrides_json"
         private const val KEY_DEFAULT_MARKUP_PCT = "default_markup_pct"
         private const val KEY_DEFAULT_TAX_PCT = "default_tax_pct"
 
         fun load(context: Context): ContractorProfile {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val rate = prefs.getFloat(KEY_DEFAULT_RATE, 0f).toDouble().takeIf { it > 0.0 } ?: 0.0
             val markupPct = prefs.getFloat(KEY_DEFAULT_MARKUP_PCT, 0f).toDouble().takeIf { it > 0.0 } ?: 0.0
             val taxPct = prefs.getFloat(KEY_DEFAULT_TAX_PCT, 0f).toDouble().takeIf { it > 0.0 } ?: 0.0
             val overrides = mutableMapOf<String, Double>()
@@ -55,7 +51,6 @@ data class ContractorProfile(
                 address = prefs.getString(KEY_ADDRESS, DEFAULT_ADDRESS) ?: DEFAULT_ADDRESS,
                 contactLine = prefs.getString(KEY_CONTACT, DEFAULT_CONTACT) ?: DEFAULT_CONTACT,
                 disclaimer = prefs.getString(KEY_DISCLAIMER, DEFAULT_DISCLAIMER) ?: DEFAULT_DISCLAIMER,
-                defaultHourlyRate = rate,
                 tradeRateOverrides = overrides,
                 defaultMarkupPct = markupPct,
                 defaultTaxPct = taxPct
@@ -73,7 +68,6 @@ data class ContractorProfile(
                 .putString(KEY_ADDRESS, profile.address.trim())
                 .putString(KEY_CONTACT, profile.contactLine.trim())
                 .putString(KEY_DISCLAIMER, profile.disclaimer.trim())
-                .putFloat(KEY_DEFAULT_RATE, profile.defaultHourlyRate.coerceAtLeast(0.0).toFloat())
                 .putString(KEY_TRADE_RATES, overridesObj.toString())
                 .putFloat(KEY_DEFAULT_MARKUP_PCT, profile.defaultMarkupPct.coerceIn(0.0, 1.0).toFloat())
                 .putFloat(KEY_DEFAULT_TAX_PCT, profile.defaultTaxPct.coerceIn(0.0, 0.5).toFloat())

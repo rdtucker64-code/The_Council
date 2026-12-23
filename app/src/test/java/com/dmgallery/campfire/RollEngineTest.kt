@@ -248,20 +248,11 @@ class RollEngineTest {
         val progress = ClueTracker.renderClueProgress(afterFound)
         assertTrue(progress.contains("Fuse Key"))
 
-        // Escape clock counts turns and triggers wave on stage change
-        val initialFields = mapOf(
-            "Clock" to "Stage 1 (Turn 0): Breach; Stage 2 (Turn 3): Wave 1 [WAVE]; Stage 3 (Turn 6): Wave 2 [WAVE]",
-            "Current stage" to "Stage 1 (Turn 0): Breach",
-            "Turn counter" to "2",
-            "Turns per stage" to "3",
-            "Wave enemy" to "Zombie x2"
+        val stages = EscapeClockManager.parseStages(
+            "Stage 1 (Turn 0): Breach; Stage 2 (Turn 3): Wave 1 [WAVE]; Stage 3 (Turn 6): Wave 2 [WAVE]"
         )
-        val tickUpdate = EscapeClockManager.advanceTurns(initialFields, ticks = 1)
-        assertNotNull(tickUpdate)
-        assertEquals(3, tickUpdate!!.turnCounter)
-        assertTrue("Moving from turn 2 to turn 3 with 3 turns/stage must advance stage and trigger wave", tickUpdate.stageAdvanced)
-        assertEquals("Stage 2 (Turn 3): Wave 1 [WAVE]", tickUpdate.currentStageText)
-        assertEquals("Zombie x2", tickUpdate.waveEnemy)
+        assertEquals(3, stages.size)
+        assertEquals("Stage 2 (Turn 3): Wave 1 [WAVE]", stages[1])
     }
 
     @Test

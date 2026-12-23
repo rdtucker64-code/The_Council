@@ -5,6 +5,7 @@ import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.google.ai.edge.litertlm.ToolSet
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -39,8 +40,9 @@ class KbTools(
     private val onNoteRenamed: (String, String) -> Unit = { _, _ -> }
 ) : ToolSet {
 
+    @Volatile
     private var lastResults: List<KbEntryEntity> = emptyList()
-    val turnModifiedNotes: MutableSet<String> = mutableSetOf()
+    val turnModifiedNotes: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
     fun clearTurnModifiedNotes() {
         turnModifiedNotes.clear()
@@ -51,6 +53,7 @@ class KbTools(
     }
 
     companion object {
+        private val writeLock = Any()
         val VALID_CATEGORIES = KbUtils.VALID_CATEGORIES
 
         fun upsertNote(
@@ -59,26 +62,32 @@ class KbTools(
             rawCategory: String,
             rawTitle: String,
             facts: String,
-            extraData: Map<String, String> = emptyMap()
-        ): Pair<Boolean, String> {
+            extraData: Map<String, String> = emptyMap(),
+            replacesText: String = ""
+        ): Pair<Boolean, String> = synchronized(writeLock) {
             val cleanTitle = rawTitle.trim()
             if (cleanTitle.isBlank()) {
-                return false to "A title is required."
+                return@synchronized false to "A title is required."
             }
 
             val cleanCategory = KbUtils.mapCategory(rawCategory)
 
             val allNotes = runBlocking(Dispatchers.IO) { dao.getAllForKb(kbId) }
-            val existing = KbUtils.findExistingNote(allNotes, cleanTitle)
+            val existing = KbUtils.findBestMatchingNote(allNotes, cleanTitle, cleanCategory)
 
             // When a title matches an existing note in another category, keep the existing category
             val finalCategory = existing?.topic ?: cleanCategory
 
             val isProjectNote = finalCategory.equals("User Projects", ignoreCase = true)
-            val oldBody = if (isProjectNote && existing != null && !KbUtils.isMarkdown(existing.content)) {
+            val rawOldBody = if (isProjectNote && existing != null && !KbUtils.isMarkdown(existing.content)) {
                 KbUtils.formatProjectFactsAsMarkdown(existing.content)
             } else {
                 existing?.content.orEmpty()
+            }
+            val oldBody = if (replacesText.isNotBlank() && rawOldBody.isNotBlank()) {
+                KbUtils.removeReplacedLines(rawOldBody, replacesText)
+            } else {
+                rawOldBody
             }
             val newBody = if (isProjectNote) {
                 KbUtils.formatProjectFactsAsMarkdown(facts)
@@ -101,7 +110,7 @@ class KbTools(
                     extraData = extraData
                 )
             }
-            return true to (existing?.title ?: cleanTitle)
+            true to (existing?.title ?: cleanTitle)
         }
     }
 

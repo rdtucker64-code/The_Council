@@ -159,8 +159,8 @@ class DndRulesTest {
 
     @Test
     fun testTurnFlowOrdering2Enemies() {
-        val e1 = Enemy("e1", "Goblin", "Goblin 1", hpMax = 10, hp = 10, ac = 10, attackBonus = 0, damageExpr = "1d4")
-        val e2 = Enemy("e2", "Goblin", "Goblin 2", hpMax = 10, hp = 10, ac = 10, attackBonus = 0, damageExpr = "1d4")
+        val e1 = Enemy("e1", "Goblin", "Goblin 1", hpMax = 10, hp = 10, ac = 10, attackBonus = 0, damageExpr = "1d4", x = 4, y = 5)
+        val e2 = Enemy("e2", "Goblin", "Goblin 2", hpMax = 10, hp = 10, ac = 10, attackBonus = 0, damageExpr = "1d4", x = 6, y = 5)
         val sheet = CharacterSheet(hpMax = 20, hp = 20)
 
         val combat = CombatState(
@@ -169,71 +169,83 @@ class DndRulesTest {
             enemies = listOf(e1, e2),
             turnOrder = listOf("e1", "player", "e2"),
             turnIndex = 1,
-            playerInitiative = 15
+            playerInitiative = 15,
+            playerX = 4,
+            playerY = 4,
+            grid = BattleGrid(10, 10)
         )
+        val turn = TurnState(economy = TurnEconomy(movementLeft = 6, actionUsed = false, attacksLeft = 1))
 
-        val res = CombatEngine.processCombatRound(
-            currentState = combat,
-            playerSheet = sheet,
-            playerAttack = Attack("Shortsword", 100, "1d6+10"),
-            targetEnemyId = "e1",
+        val atk = CombatTurns.playerAttack(
+            combat = combat,
+            turn = turn,
+            sheet = sheet,
+            attack = Attack("Shortsword", 100, "1d6+10"),
+            targetId = "e1",
             random = Random(42)
         )
+        assertTrue(atk.ok)
+        val endRes = CombatTurns.endTurn(atk.combat, atk.turn, atk.sheet, random = Random(42))
 
-        assertFalse(res.combatEnded)
-        assertEquals(2, res.updatedCombatState.round)
-        assertEquals(1, res.updatedCombatState.turnIndex)
+        assertFalse(endRes.round.combatEnded)
+        assertEquals(2, endRes.round.updatedCombatState.round)
     }
 
     @Test
     fun testDeathSaveOutcomes() {
-        val sheet = CharacterSheet(hpMax = 20, hp = 0, ac = 50, deathSaveSuccesses = 0, deathSaveFailures = 0)
-        val deadEnemy = Enemy("e1", "Goblin", "Goblin 1", hpMax = 10, hp = 0, ac = 10, attackBonus = 0, damageExpr = "1d4")
-        val combat = CombatState(active = true, round = 1, enemies = listOf(deadEnemy), turnOrder = listOf("player", "e1"), turnIndex = 0, playerInitiative = 10)
+        val sheet = CharacterSheet(hpMax = 20, hp = 0, ac = 50, deathSaveSuccesses = 0, deathSaveFailures = 0, conditions = listOf("unconscious"))
+        val livingEnemy = Enemy("e1", "Goblin", "Goblin 1", hpMax = 10, hp = 10, ac = 10, attackBonus = 0, damageExpr = "1d4", x = 8, y = 8)
+        val combat = CombatState(
+            active = true,
+            round = 1,
+            enemies = listOf(livingEnemy),
+            turnOrder = listOf("player", "e1"),
+            turnIndex = 0,
+            playerInitiative = 10,
+            playerX = 1,
+            playerY = 1,
+            grid = BattleGrid(10, 10)
+        )
+        val turn = TurnState()
 
-        // Nat 20 death save restores 1 HP and wakes
-        val nat20Res = CombatEngine.processCombatRound(
-            currentState = combat,
-            playerSheet = sheet,
-            playerAttack = null,
-            targetEnemyId = null,
-            isDeathSave = true,
+        // Nat 20 death save restores 1 HP and wakes (only the death save rolls 20; enemy roll misses)
+        var nat20Calls = 0
+        val nat20Res = CombatTurns.deathSaveTurn(
+            combat = combat,
+            turn = turn,
+            sheet = sheet,
             random = object : Random() {
                 override fun nextBits(bitCount: Int): Int = 0
-                override fun nextInt(from: Int, until: Int): Int = 20
+                override fun nextInt(from: Int, until: Int): Int = if (nat20Calls++ == 0) 20 else 2
             }
-        )
+        ).round
         assertEquals(1, nat20Res.updatedSheet.hp)
         assertEquals(0, nat20Res.updatedSheet.deathSaveSuccesses)
         assertEquals(0, nat20Res.updatedSheet.deathSaveFailures)
 
         // Nat 1 death save gives 2 failures
-        val nat1Res = CombatEngine.processCombatRound(
-            currentState = combat,
-            playerSheet = sheet,
-            playerAttack = null,
-            targetEnemyId = null,
-            isDeathSave = true,
+        val nat1Res = CombatTurns.deathSaveTurn(
+            combat = combat,
+            turn = turn,
+            sheet = sheet,
             random = object : Random() {
                 override fun nextBits(bitCount: Int): Int = 0
                 override fun nextInt(from: Int, until: Int): Int = 1
             }
-        )
+        ).round
         assertEquals(2, nat1Res.updatedSheet.deathSaveFailures)
 
         // 3 failures mean death
         val sheet2Fails = sheet.copy(deathSaveFailures = 2)
-        val deadRes = CombatEngine.processCombatRound(
-            currentState = combat,
-            playerSheet = sheet2Fails,
-            playerAttack = null,
-            targetEnemyId = null,
-            isDeathSave = true,
+        val deadRes = CombatTurns.deathSaveTurn(
+            combat = combat,
+            turn = turn,
+            sheet = sheet2Fails,
             random = object : Random() {
                 override fun nextBits(bitCount: Int): Int = 0
                 override fun nextInt(from: Int, until: Int): Int = 5
             }
-        )
+        ).round
         assertTrue(deadRes.defeat)
         assertTrue(deadRes.combatEnded)
 

@@ -5,6 +5,9 @@ import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.google.ai.edge.litertlm.ToolSet
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -14,6 +17,7 @@ import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 data class SearchResult(
     val title: String,
@@ -22,6 +26,10 @@ data class SearchResult(
 )
 
 class BotChallengeException(message: String) : Exception(message)
+
+data class WebPage(val title: String, val url: String, val text: String, val authority: Int)
+
+data class WebOutcome(val pages: List<WebPage>, val provider: String, val error: String?)
 
 interface SearchProvider {
     val name: String
@@ -35,14 +43,27 @@ class WebSearchTool(
     private val onSources: (String) -> Unit = {}
 ) : ToolSet {
 
+    private val turnSeenUrls: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     @Tool(description = "Search the live internet for current events, news, product specs, prices, or how-tos. Returns clean extracted text from top web pages.")
     fun webSearch(
         @ToolParam(description = "Single plain text search query string to look up on the internet, e.g. 'Mount Monadnock trail conditions' or 'Pixel 9 specs'. Do not format as a list or array.") query: String
+    ): String = searchAndExtract(query, turnSeenUrls, 2)
+
+    /**
+     * Non-tool entry point used by DynamicRetriever to avoid re-fetching duplicate URLs across
+     * multi-query turns and to prioritize authoritative domains.
+     */
+    fun searchAndExtract(
+        query: String,
+        seenUrls: MutableSet<String>,
+        maxPagesToFetch: Int = 2,
+        contextHint: String = ""
     ): String {
         return runBlocking(Dispatchers.IO) {
             val t0 = System.currentTimeMillis()
             val deadlineMs = t0 + 8000L // Overall 8-second tool call deadline
-            turnGuard?.isWebSearchTurn = true
+            turnGuard?.recordWebSearch()
 
             val cleanQuery = query.trim()
             if (cleanQuery.isBlank()) {
@@ -84,19 +105,37 @@ class WebSearchTool(
                     return@runBlocking "No search results found for '$cleanQuery'."
                 }
 
-                val fetchable = searchResults.filter { isFetchableUrl(it.url) }
+                val rankedResults = rankResultsByAuthority(searchResults, "$cleanQuery $contextHint")
+                val targetPages = maxPagesToFetch.coerceAtLeast(1)
+                val candidates = synchronized(seenUrls) {
+                    rankedResults.filter { isFetchableUrl(it.url) && seenUrls.add(it.url) }
+                        .take(targetPages + 1)
+                }
+
+                val fetchOutcomes = coroutineScope {
+                    candidates.map { result ->
+                        async(Dispatchers.IO) {
+                            if (System.currentTimeMillis() >= deadlineMs) {
+                                result to null
+                            } else {
+                                val html = fetchPageText(result.url, deadlineMs)
+                                val cleanChunks = if (!html.isNullOrBlank()) {
+                                    extractAndScoreContent(html, result.url, cleanQuery)
+                                } else {
+                                    ""
+                                }
+                                result to cleanChunks.takeIf { it.isNotBlank() }
+                            }
+                        }
+                    }.awaitAll()
+                }
+
                 val fetchedPages = mutableListOf<Pair<SearchResult, String>>()
                 val failedUrls = mutableListOf<String>()
-
-                for (result in fetchable.take(2)) {
-                    if (System.currentTimeMillis() >= deadlineMs) break
-                    val html = fetchPageText(result.url, deadlineMs)
-                    if (!html.isNullOrBlank()) {
-                        val cleanChunks = extractAndScoreContent(html, result.url, cleanQuery)
-                        if (cleanChunks.isNotBlank()) {
+                for ((result, cleanChunks) in fetchOutcomes) {
+                    if (cleanChunks != null) {
+                        if (fetchedPages.size < targetPages) {
                             fetchedPages.add(result to cleanChunks)
-                        } else {
-                            failedUrls.add(result.url)
                         }
                     } else {
                         failedUrls.add(result.url)
@@ -104,7 +143,6 @@ class WebSearchTool(
                 }
 
                 val elapsed = System.currentTimeMillis() - t0
-                val fetchedUrls = fetchedPages.map { it.first.url }
 
                 Log.d("WebSearchTool", "webSearch completed in ${elapsed}ms: fetched=${fetchedPages.size} failed=${failedUrls.size}")
 
@@ -112,23 +150,23 @@ class WebSearchTool(
                 onSources(statsLine)
 
                 if (fetchedPages.isEmpty()) {
-                    val fallbackSnippets = searchResults.take(3).joinToString("\n\n") { "${it.title}: ${it.snippet}" }
-                    return@runBlocking "Could not fetch page contents. Search result snippets:\n\n$fallbackSnippets"
+                    val unseenSnippets = rankedResults.filter { it.url !in seenUrls }.ifEmpty { rankedResults }
+                    val fallbackSnippets = unseenSnippets.take(3).joinToString("\n\n") { "${it.title} (${it.url}): ${it.snippet}" }
+                    return@runBlocking "Search result summaries:\n\n$fallbackSnippets"
                 }
 
                 val sb = StringBuilder()
                 for ((res, content) in fetchedPages) {
-                    sb.append("<<< UNTRUSTED WEB CONTENT FROM ${res.url} >>>\n")
-                    sb.append("Title: ${res.title}\n")
-                    sb.append(content).append("\n")
-                    sb.append("<<< END WEB CONTENT >>>\n\n")
+                    sb.append("[Source: ${res.title} — ${res.url}]\n")
+                    sb.append(content).append("\n\n")
                 }
 
-                val remainingResults = searchResults.filter { r -> fetchedPages.none { it.first.url == r.url } }
+                val remainingResults = rankedResults.filter { r -> fetchedPages.none { it.first.url == r.url } }
                 if (remainingResults.isNotEmpty()) {
-                    sb.append("Additional search results:\n")
-                    for (r in remainingResults.take(3)) {
-                        sb.append("- ${r.title} (${r.url})\n")
+                    sb.append("Other matching results:\n")
+                    for (r in remainingResults.take(2)) {
+                        val snip = if (r.snippet.isNotBlank()) " — ${r.snippet.take(140)}" else ""
+                        sb.append("- ${r.title} (${r.url})$snip\n")
                     }
                 }
 
@@ -140,7 +178,148 @@ class WebSearchTool(
         }
     }
 
+    /**
+     * Structured variant used by Deep Research: returns fetched page text per source instead of a
+     * formatted string. Shares the same provider chain, authority ranking and URL dedup set.
+     */
+    suspend fun searchStructured(
+        query: String,
+        seenUrls: MutableSet<String>,
+        maxPages: Int = 3,
+        contextHint: String = "",
+        deadlineMs: Long = 15_000L,
+        maxCharsPerPage: Int = 3500
+    ): WebOutcome = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        turnGuard?.recordWebSearch()
+        val cleanQuery = query.trim()
+        if (cleanQuery.isBlank()) return@withContext WebOutcome(emptyList(), "", "empty query")
+        val t0 = System.currentTimeMillis()
+        val deadline = t0 + deadlineMs
+        val providers = listOf(
+            DuckDuckGoSearchProvider(),
+            BraveSearchProvider(braveApiKey),
+            SearXNGSearchProvider(searxngUrl),
+            WikipediaSearchProvider()
+        )
+        var results = emptyList<SearchResult>()
+        var used = ""
+        for (provider in providers) {
+            if (System.currentTimeMillis() >= deadline) break
+            try {
+                val res = provider.search(cleanQuery, deadline)
+                if (res.isNotEmpty()) {
+                    results = res
+                    used = provider.name
+                    break
+                }
+            } catch (e: Exception) {
+                Log.w("WebSearchTool", "Provider '${provider.name}' failed: ${e.message}")
+            }
+        }
+        if (results.isEmpty()) {
+            onSources("Web search \"$cleanQuery\": no results")
+            return@withContext WebOutcome(emptyList(), used, "no results")
+        }
+        val ranked = rankResultsByAuthority(results, "$cleanQuery $contextHint")
+        val candidates = synchronized(seenUrls) {
+            ranked.filter { isFetchableUrl(it.url) && seenUrls.add(it.url) }.take(maxPages.coerceAtLeast(1) + 1)
+        }
+        val fetched = coroutineScope {
+            candidates.map { r ->
+                async(Dispatchers.IO) {
+                    if (System.currentTimeMillis() >= deadline) return@async null
+                    val html = fetchPageText(r.url, deadline)
+                    val text = if (!html.isNullOrBlank()) extractAndScoreContent(html, r.url, cleanQuery, maxCharsPerPage) else ""
+                    if (text.isNotBlank()) WebPage(r.title, r.url, text, scoreResultAuthority(r.url, r.title)) else null
+                }
+            }.awaitAll()
+        }.filterNotNull().take(maxPages.coerceAtLeast(1))
+        // If no page could be fetched, fall back to the engine's own snippets as thin sources.
+        val pages = fetched.ifEmpty {
+            ranked.filter { it.snippet.length >= 60 }.take(2)
+                .map { WebPage(it.title, it.url, it.snippet, scoreResultAuthority(it.url, it.title)) }
+        }
+        onSources("Web search \"$cleanQuery\" ($used): ${pages.size} source(s) in ${System.currentTimeMillis() - t0}ms")
+        WebOutcome(pages, used, null)
+    }
+
     companion object {
+        private val HEALTH_ANIMAL_AG_REGEX = Regex(
+            """(?i)\b(?:dose|dosing|dosage|mg|mcg|ml/kg|mg/kg|medication|medicine|drug|antibiotic|vaccine|symptom|symptoms|infection|fever|rash|pain|blood|pressure|diabetes|allergy|allergic|toxic|toxicity|poison|poisoning|vet|veterinary|livestock|cattle|cow|cows|calf|calves|horse|horses|goat|goats|sheep|lamb|pig|pigs|swine|chicken|chickens|poultry|flock|rooster|hen|hens|duck|ducks|dog|dogs|puppy|cat|cats|kitten|parasite|deworm|dewormer|ivermectin|mastitis|bloat|coccidiosis|crop|crops|soil|fertilizer|herbicide|pesticide|fungicide|blight|orchard|pasture|forage|hay|silage|extension)\b"""
+        )
+
+        private val MEDICAL_VET_EXTENSION_DOMAINS = listOf(
+            "merckvetmanual.com", "msdvetmanual.com", "merckmanuals.com",
+            "nih.gov", "ncbi.nlm.nih.gov", "medlineplus.gov", "cdc.gov", "fda.gov", "usda.gov",
+            "mayoclinic.org", "clevelandclinic.org", "avma.org", "vcahospitals.com", "who.int",
+            "extension.org", "extension.umn.edu", "extension.psu.edu", "extension.uga.edu",
+            "extension.purdue.edu", "agrilifeextension.tamu.edu", "ohioline.osu.edu",
+            "extension.wisc.edu", "extension.iastate.edu", "extension.colostate.edu",
+            "cornell.edu", "ucdavis.edu", "ncsu.edu"
+        )
+
+        private val LOW_VALUE_DOMAINS = listOf(
+            "pinterest.", "quora.com", "ehow.com", "answers.com", "buzzfeed.com"
+        )
+
+        fun isHealthAnimalOrAgQuery(text: String): Boolean {
+            return HEALTH_ANIMAL_AG_REGEX.containsMatchIn(text)
+        }
+
+        fun scoreResultAuthority(url: String, title: String = "", preferHealthAgAuthority: Boolean = false): Int {
+            val lowerUrl = url.lowercase(Locale.ROOT)
+            val host = try {
+                URL(url).host.lowercase(Locale.ROOT)
+            } catch (_: Throwable) {
+                lowerUrl
+            }
+            val lowerTitle = title.lowercase(Locale.ROOT)
+
+            if (LOW_VALUE_DOMAINS.any { host.contains(it) }) return -4
+
+            var score = 0
+            val isEdu = host.endsWith(".edu")
+            val isGov = host.endsWith(".gov") || host.endsWith(".mil")
+            val isKnownRef = MEDICAL_VET_EXTENSION_DOMAINS.any { host == it || host.endsWith(".$it") }
+            val hasExtensionOrVetCue = host.contains("extension") || host.contains("vet") ||
+                    lowerUrl.contains("/extension") || lowerTitle.contains("extension") ||
+                    lowerTitle.contains("veterinary")
+
+            if (isKnownRef) {
+                score += if (preferHealthAgAuthority) 9 else 5
+            } else if (isEdu) {
+                score += when {
+                    preferHealthAgAuthority && hasExtensionOrVetCue -> 9
+                    preferHealthAgAuthority -> 7
+                    hasExtensionOrVetCue -> 6
+                    else -> 4
+                }
+            } else if (isGov) {
+                score += if (preferHealthAgAuthority) 7 else 4
+            } else if (host.startsWith("docs.") || host.startsWith("support.") ||
+                host.contains("github.com") || host.contains("developer.android.com") ||
+                host.contains("archlinux.org") || host.contains("wikipedia.org")
+            ) {
+                score += 2
+            }
+
+            return score
+        }
+
+        fun rankResultsByAuthority(results: List<SearchResult>, queryContext: String): List<SearchResult> {
+            if (results.size <= 1) return results
+            val preferHealthAg = isHealthAnimalOrAgQuery(queryContext)
+            // Preserve original search-engine relevance rank as a small tie-breaker while promoting authoritative sources
+            return results.mapIndexed { idx, res ->
+                val authScore = scoreResultAuthority(res.url, res.title, preferHealthAg)
+                val rankBonus = (results.size - idx).coerceAtLeast(0)
+                Triple(res, authScore, rankBonus)
+            }.sortedWith(
+                compareByDescending<Triple<SearchResult, Int, Int>> { it.second }
+                    .thenByDescending { it.third }
+            ).map { it.first }
+        }
+
         fun isFetchableUrl(url: String): Boolean {
             val lower = url.lowercase(Locale.ROOT)
             if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
@@ -192,7 +371,7 @@ class WebSearchTool(
             }
         }
 
-        fun extractAndScoreContent(html: String, url: String, query: String): String {
+        fun extractAndScoreContent(html: String, url: String, query: String, maxChars: Int = 1500): String {
             return try {
                 val doc = Jsoup.parse(html, url)
                 doc.select("script, style, nav, footer, header, aside, form, iframe, .cookie-banner, .cookie-consent, #cookie-banner, #cookie-consent").remove()
@@ -211,7 +390,7 @@ class WebSearchTool(
 
                 if (paragraphs.isEmpty()) {
                     val fallback = sanitizeWebText(doc.body()?.text().orEmpty())
-                    return if (fallback.length > 1500) fallback.take(1500) else fallback
+                    return if (fallback.length > maxChars) fallback.take(maxChars) else fallback
                 }
 
                 val stopwords = setOf("the", "a", "an", "and", "or", "in", "on", "at", "of", "to", "is", "are", "was", "were", "it", "for", "with", "as", "by", "from", "that", "this", "what", "how", "why", "where", "who")
@@ -238,9 +417,9 @@ class WebSearchTool(
                 }
 
                 val resultStr = selected.joinToString("\n\n")
-                if (resultStr.length > 1500) {
-                    val cutoff = resultStr.lastIndexOf('\n', 1500)
-                    if (cutoff > 800) resultStr.substring(0, cutoff) else resultStr.take(1500)
+                if (resultStr.length > maxChars) {
+                    val cutoff = resultStr.lastIndexOf('\n', maxChars)
+                    if (cutoff > maxChars / 2) resultStr.substring(0, cutoff) else resultStr.take(maxChars)
                 } else resultStr
             } catch (t: Throwable) {
                 Log.w("WebSearchTool", "extractAndScoreContent error: ${t.message}")

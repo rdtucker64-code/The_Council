@@ -65,6 +65,13 @@ android {
     }
     testOptions {
         unitTests.isReturnDefaultValues = true
+        unitTests.all {
+            it.javaLauncher.set(
+                javaToolchains.launcherFor {
+                    languageVersion.set(org.gradle.jvm.toolchain.JavaLanguageVersion.of(25))
+                }
+            )
+        }
     }
     packaging {
         jniLibs {
@@ -133,7 +140,7 @@ dependencies {
     androidTestImplementation(libs.androidx.junit)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.18.0")
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.21.0")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("io.coil-kt:coil-compose:2.6.0")
     implementation("org.kiwix.kiwixlib:kiwixlib:11.0.0")

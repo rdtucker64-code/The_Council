@@ -91,68 +91,6 @@ object NameGenerator {
 
         return TRADITIONS[rand.nextInt(TRADITIONS.size)]
     }
-
-    fun generateRoster(
-        namingStyle: String,
-        customHeroName: String?,
-        skin: CampaignSkin,
-        template: CampaignTemplate,
-        seed: Long = System.currentTimeMillis()
-    ): CampaignRoster {
-        val rand = Random(seed)
-        val tradition = selectTradition(namingStyle, rand)
-
-        val usedFirstNames = mutableSetOf<String>()
-        val usedSurnames = mutableSetOf<String>()
-
-        val firstNamesPool = tradition.firstNames.shuffled(rand).filter { it !in BLACKLISTED_NAMES }.toMutableList()
-        val surnamesPool = tradition.surnames.shuffled(rand).filter { it !in BLACKLISTED_NAMES }.toMutableList()
-
-        val heroFirst = if (!customHeroName.isNullOrBlank()) {
-            customHeroName.trim().substringBefore(" ")
-        } else {
-            firstNamesPool.removeAt(0).also { usedFirstNames.add(it) }
-        }
-
-        val npcNames = mutableMapOf<String, Pair<String, String>>()
-        for (slot in template.npcs) {
-            val fn = firstNamesPool.firstOrNull { it !in usedFirstNames } ?: "Npc${usedFirstNames.size + 1}"
-            firstNamesPool.remove(fn)
-            usedFirstNames.add(fn)
-
-            val sn = surnamesPool.firstOrNull { it !in usedSurnames } ?: "Vane${usedSurnames.size + 1}"
-            surnamesPool.remove(sn)
-            usedSurnames.add(sn)
-
-            npcNames[slot.slotId] = fn to sn
-        }
-
-        val placePrefixes = listOf("Old", "High", "Sunken", "Iron", "Shadow", "Whispering", "Grim", "Silent", "Lost", "Silver")
-        val placeNouns = listOf("Keep", "Vault", "Crossing", "Haven", "Hollow", "Spire", "Manor", "Gate", "Refuge", "Sanctum")
-
-        val placeNames = mutableMapOf<String, String>()
-        val usedPlaces = mutableSetOf<String>()
-
-        for ((idx, slot) in template.places.withIndex()) {
-            val pref = placePrefixes[(idx * 2) % placePrefixes.size]
-            val noun = placeNouns[(idx * 3 + rand.nextInt(3)) % placeNouns.size]
-            var placeName = "$pref $noun"
-
-            if (placeName in usedPlaces) {
-                placeName = "${tradition.style} $noun ${idx + 1}"
-            }
-
-            usedPlaces.add(placeName)
-            placeNames[slot.slotId] = placeName
-        }
-
-        return CampaignRoster(
-            tradition = tradition.style,
-            heroName = customHeroName?.ifBlank { null } ?: heroFirst,
-            npcNamesBySlot = npcNames,
-            placeNamesBySlot = placeNames
-        )
-    }
 }
 
 object NameSanitizer {

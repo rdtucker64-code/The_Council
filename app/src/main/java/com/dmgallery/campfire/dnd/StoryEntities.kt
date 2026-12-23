@@ -46,7 +46,11 @@ data class LocationEntity(
     val kbEntryId: String = "",
     val autoCreated: Boolean = false,
     val baseDescription: String = "",
-    val layoutNotes: String = ""
+    val layoutNotes: String = "",
+    val worldX: Int = 0,
+    val worldY: Int = 0,
+    val terrain: String = "",
+    val dangerLevel: Int = 1
 )
 
 @Entity(
@@ -80,12 +84,19 @@ data class NpcEntity(
     val lastSeenDay: Int = 0,
     val metState: String = "UNKNOWN", // UNKNOWN, HEARD_OF, MET
     val attitude: Int = 0,            // -10 to 10
-    val status: String = "ALIVE",      // ALIVE, DEAD, MISSING
+    val status: String = "ALIVE",      // ALIVE, DEAD, MISSING, DETAINED
     val role: String = "",
     val settlementId: String = "",
     val personality: String = "",
     val motivation: String = ""
-)
+) {
+    /**
+     * True when this NPC can appear in the current scene and be spoken to (`ALIVE` or `DETAINED`).
+     * Roaming, routines, ally dispatch, and companion pickers remain `ALIVE`-only.
+     */
+    fun isPresentAndTalkable(): Boolean =
+        status.equals("ALIVE", ignoreCase = true) || status.equals("DETAINED", ignoreCase = true)
+}
 
 @Entity(
     tableName = "faction",
@@ -141,7 +152,8 @@ data class QuestStepEntity(
     val triggerType: String = "MANUAL",  // VISIT_LOCATION, MEET_NPC, HAVE_ITEM, CLUE_FOUND, FLAG, MANUAL
     val triggerRef: String = "",
     val routes: String = "[]",
-    val carryItem: String? = null
+    val carryItem: String? = null,
+    val playerText: String = ""
 )
 
 @Entity(
@@ -165,7 +177,8 @@ data class ClueEntity(
     val triggerSkill: String = "",     // e.g. Investigation, Perception
     val triggerDc: Int = 0,
     val plainSight: Boolean = false,
-    val active: Boolean = true
+    val active: Boolean = true,
+    val anchorObjectId: String = ""
 ) {
     /** Derived from [status]; never stored separately in SQLite. */
     val found: Boolean

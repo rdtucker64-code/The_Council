@@ -167,10 +167,9 @@ class CampaignBuilderTest {
         val heroPrompt = BuilderPrompts.hero(openWorldPlan)
 
         assertTrue(heroPrompt.contains("an ordinary level 1 person"))
-        assertTrue(heroPrompt.contains("NO tragic backstory"))
-        assertTrue(heroPrompt.contains("NO secret heritage"))
-        assertTrue(heroPrompt.contains("NO destiny"))
-        assertTrue(heroPrompt.contains("not special or chosen"))
+        assertTrue(heroPrompt.contains("practical trade"))
+        assertTrue(heroPrompt.contains("modest personal want"))
+        assertTrue(heroPrompt.contains("ordinary everyday starting life"))
 
         // Standard non-open-world hero prompt uses default HERO string
         val standardPlan = BuildPlan(length = "Short arc", structure = "adventure")
@@ -583,10 +582,10 @@ class CampaignBuilderTest {
         val highFantasyRelPrompt = BuilderPrompts.religions(shortArcPlan, "Genre: High fantasy\nSetting: Kingdom of Valoria")
         assertTrue(highFantasyRelPrompt.contains("large established churches"))
         assertTrue(highFantasyRelPrompt.contains("small cult sects"))
-        assertTrue(highFantasyRelPrompt.contains("CAN actively interact with the world"))
+        assertTrue(highFantasyRelPrompt.contains("can actively intervene"))
 
         val realWorldRelPrompt = BuilderPrompts.religions(shortArcPlan, "Genre: Western / Real-World\nSetting: Arizona 1880")
-        assertTrue(realWorldRelPrompt.contains("MUST NOT physically interact with or appear in the world"))
+        assertTrue(realWorldRelPrompt.contains("rather than physical divine appearances"))
 
         // 4. One-shot story prompt features leveled combats/encounters with rewards and punishments
         val oneShotStoryPrompt = BuilderPrompts.story(oneShotPlan)

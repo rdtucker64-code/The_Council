@@ -124,12 +124,21 @@ fun EstimateReviewScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Total: ", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            Text(
-                                Money.fmt(presentation.totals.grandTotal),
-                                style = MaterialTheme.typography.headlineSmall,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                            if (presentation.hasUnmeasuredLines) {
+                                Text(
+                                    "Needs measurements",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            } else {
+                                Text(
+                                    Money.fmt(presentation.totals.grandTotal),
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                         // Quick pencil to adjust markup/total
                         IconButton(
@@ -171,12 +180,17 @@ fun EstimateReviewScreen(
                         }
                         Button(
                             onClick = { showApproveDialog = true },
+                            enabled = !presentation.hasUnmeasuredLines,
                             modifier = Modifier
                                 .weight(1.6f)
                                 .height(48.dp),
                             shape = RoundedCornerShape(24.dp)
                         ) {
-                            Text("Approve Quote", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text(
+                                if (presentation.hasUnmeasuredLines) "Measurements Needed" else "Approve Quote",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = if (presentation.hasUnmeasuredLines) 13.sp else 15.sp
+                            )
                         }
                     }
                 }
@@ -257,6 +271,18 @@ fun EstimateReviewScreen(
             }
 
             // ─── Warnings / Gaps ────────────────────────────────────────────
+            if (presentation.hasUnmeasuredLines) {
+                item {
+                    BannerCard(
+                        title = "Measurements needed before approving quote",
+                        items = presentation.unmeasuredDescriptions.map {
+                            "$it — tap item to enter quantity"
+                        },
+                        container = MaterialTheme.colorScheme.errorContainer,
+                        onContainer = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                }
+            }
             if (warnings.isNotEmpty()) {
                 item {
                     BannerCard(
@@ -375,12 +401,21 @@ fun EstimateReviewScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text("Grand total", fontWeight = FontWeight.ExtraBold, style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                Money.fmt(presentation.totals.grandTotal),
-                                fontWeight = FontWeight.ExtraBold,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                            if (presentation.hasUnmeasuredLines) {
+                                Text(
+                                    "Blocked — measurements needed",
+                                    fontWeight = FontWeight.ExtraBold,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            } else {
+                                Text(
+                                    Money.fmt(presentation.totals.grandTotal),
+                                    fontWeight = FontWeight.ExtraBold,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                     }
                 }
@@ -654,6 +689,7 @@ private fun PhaseSectionCard(
                                     val subText = when {
                                         line.owned -> "${trim(line.qty)} ${line.unit} · Owned (excluded from total)"
                                         line.excludeFromTotal -> "${trim(line.qty)} ${line.unit} · Excluded from total"
+                                        line.needsMeasurement -> "Qty needed (${line.unit}) × ${Money.fmt(line.materialUnitCost)}"
                                         isLabor -> "${trim(line.qty)} ${line.unit} × ${Money.fmt(line.laborUnitCost)}"
                                         else -> "${trim(line.qty)} ${line.unit} × ${Money.fmt(line.materialUnitCost)}" +
                                             if (line.laborTotal > 0) " + ${Money.fmt(line.laborTotal)} labour" else ""
@@ -661,27 +697,51 @@ private fun PhaseSectionCard(
                                     Text(
                                         subText,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = if (line.needsMeasurement) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
 
+                                val isClientSuppliedLine = line.description.contains("client supplied", ignoreCase = true)
                                 val needsPrice = !isLabor && !line.owned && !line.excludeFromTotal &&
-                                    line.materialUnitCost <= 0.0 && !line.description.contains("client supplied", ignoreCase = true)
-                                if (needsPrice) {
-                                    Text(
-                                        "⚠ Price needed",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.padding(end = 4.dp)
-                                    )
-                                } else if (line.confidence < 0.6) {
-                                    Text(
-                                        "check price",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.padding(end = 4.dp)
-                                    )
+                                    line.materialUnitCost <= 0.0 && !isClientSuppliedLine
+                                val showUnverified = !isLabor && !line.owned && !line.excludeFromTotal &&
+                                    !isClientSuppliedLine && line.priceUnverified
+                                when {
+                                    line.needsMeasurement -> {
+                                        Text(
+                                            "⚠ Needs measurement",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.padding(end = 4.dp)
+                                        )
+                                    }
+                                    needsPrice -> {
+                                        Text(
+                                            "⚠ Price needed",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.padding(end = 4.dp)
+                                        )
+                                    }
+                                    showUnverified -> {
+                                        Text(
+                                            "⚠ Unverified, confirm price",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.padding(end = 4.dp)
+                                        )
+                                    }
+                                    line.confidence < 0.6 -> {
+                                        Text(
+                                            "check price",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.padding(end = 4.dp)
+                                        )
+                                    }
                                 }
 
                                 Text(
@@ -1022,7 +1082,9 @@ private fun LineEditDialog(
                         materialTotal = Money.round(q * (1.0 + w) * mu),
                         laborTotal = Money.round(lt),
                         source = LineSource.MANUAL,
-                        confidence = 1.0
+                        confidence = 1.0,
+                        needsMeasurement = if (q > 0.0) false else line.needsMeasurement,
+                        priceUnverified = if (mu > 0.0) false else line.priceUnverified
                     )
                 )
             }) { Text("SAVE") }

@@ -134,7 +134,9 @@ object EstimateMath {
         val showItemizedLines: Boolean,
         val feesAsShown: List<FeeRow>,
         val rolledUpHiddenFees: Double,
-        val totals: EstimateTotals
+        val totals: EstimateTotals,
+        val hasUnmeasuredLines: Boolean = false,
+        val unmeasuredDescriptions: List<String> = emptyList()
     )
 
     data class PresentedPhase(
@@ -186,13 +188,19 @@ object EstimateMath {
                 .map { FeeRow(it.label, it.computedAmount) }
         }
 
+        val unmeasured = lines
+            .filter { it.needsMeasurement && !it.owned && !it.excludeFromTotal }
+            .map { LineNamer.clean(it.description) }
+
         return QuotePresentation(
             mode = mode,
             phases = phases,
             showItemizedLines = mode == DisplayMode.ITEMIZED,
             feesAsShown = feesAsShown,
             rolledUpHiddenFees = rolledUp,
-            totals = totals
+            totals = totals,
+            hasUnmeasuredLines = unmeasured.isNotEmpty(),
+            unmeasuredDescriptions = unmeasured
         )
     }
 

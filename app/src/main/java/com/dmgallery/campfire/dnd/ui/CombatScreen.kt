@@ -50,11 +50,13 @@ fun CombatScreen(
             title = { Text("Combat in Progress") },
             text = { Text("You cannot leave combat until it is resolved. You must either defeat all enemies, successfully flee from the fight, or conclude the encounter.") },
             confirmButton = {
+                val isDown = (vm.sheet?.hp ?: 1) <= 0
                 Button(
                     onClick = {
                         showFleeDialog = false
                         vm.performFlee()
-                    }
+                    },
+                    enabled = !vm.busy && !isDown
                 ) {
                     Text("Attempt Flee")
                 }

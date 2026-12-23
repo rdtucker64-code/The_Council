@@ -1119,6 +1119,64 @@ fun StandaloneGameReviewScreen(
             }
         }
 
+        // Chess Council Coach Bubble at the top of Game Review
+        val reviewMood = currentPlyAnalysis?.classification.toCoachMood()
+        val bubbleHeadline = if (currentPlyAnalysis != null) {
+            val moveNum = (currentPlyAnalysis.ply + 1) / 2
+            val dots = if (currentPlyAnalysis.ply % 2 != 0) "." else "..."
+            val evalStr = String.format(Locale.US, "%+.2f", currentPlyAnalysis.evalAfterCp / 100.0f)
+            "${currentPlyAnalysis.classification.symbol} $moveNum$dots ${currentPlyAnalysis.moveSan} is ${currentPlyAnalysis.classification.displayName.lowercase()}, $evalStr"
+        } else {
+            "Step through your moves or jump to a key moment."
+        }
+        val bubbleBody = when {
+            vm.coachExplanationText.isNotBlank() -> vm.coachExplanationText
+            currentPlyAnalysis != null && isPlayerPly -> "Tap Explain to hear Chess Council's breakdown of this move."
+            currentPlyAnalysis != null -> "Opponent's move. Step forward to review your response."
+            else -> "Ready to review when you are."
+        }
+        ChessCouncilBubble(
+            mood = reviewMood,
+            headline = bubbleHeadline,
+            bodyText = bubbleBody,
+            isThinking = vm.isCoachThinking,
+            classification = currentPlyAnalysis?.classification,
+            footer = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (vm.currentAnalysis != null) {
+                        OutlinedButton(
+                            onClick = { vm.jumpToNextKeyMoment() },
+                            shape = RoundedCornerShape(0.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("Next Key Moment", style = MaterialTheme.typography.labelSmall)
+                        }
+                    } else {
+                        Spacer(Modifier.width(1.dp))
+                    }
+
+                    if (currentPlyAnalysis != null && isPlayerPly) {
+                        Button(
+                            onClick = { vm.explainCurrentMoveWithGemma(chatVm) },
+                            enabled = !vm.isCoachThinking,
+                            shape = RoundedCornerShape(0.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            if (vm.isCoachThinking) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            } else {
+                                Text("Explain Move", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+        )
+
         // Interactive Chessboard with Evaluation Bar
         BoxWithConstraints(
             modifier = Modifier.fillMaxWidth(),
@@ -1160,13 +1218,6 @@ fun StandaloneGameReviewScreen(
                 plyAnalysis = currentPlyAnalysis
             )
         }
-
-        // Coach Explanation Card (Explain button only shown on the player's moves)
-        CoachExplanationCard(
-            vm = vm,
-            chatVm = chatVm,
-            showExplainButton = (currentPlyAnalysis != null && isPlayerPly)
-        )
     }
 }
 
@@ -1406,6 +1457,147 @@ fun ClassificationCountColumn(label: String, plies: List<PlyAnalysis>) {
         Text("? Mistakes: $mistakeCount", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFF9800))
         if (missCount > 0) Text("❌ Misses: $missCount", style = MaterialTheme.typography.labelSmall, color = Color(0xFFE91E63))
         Text("?? Blunders: $blunderCount", style = MaterialTheme.typography.labelSmall, color = Color(0xFFF44336))
+    }
+}
+
+enum class CoachMood {
+    GRAVE,      // Blunders
+    PATIENT,    // Inaccuracies, Mistakes, Misses, Hint nudges
+    SURPRISED,  // Great / Brilliant moves
+    PROUD       // Best, Excellent, Good, Book, Neutral
+}
+
+fun MoveClassification?.toCoachMood(): CoachMood = when (this) {
+    MoveClassification.BLUNDER -> CoachMood.GRAVE
+    MoveClassification.INACCURACY, MoveClassification.MISTAKE, MoveClassification.MISS -> CoachMood.PATIENT
+    MoveClassification.BRILLIANT, MoveClassification.GREAT -> CoachMood.SURPRISED
+    MoveClassification.BEST, MoveClassification.EXCELLENT, MoveClassification.GOOD, MoveClassification.BOOK, null -> CoachMood.PROUD
+}
+
+@Composable
+fun ChessCouncilAvatar(
+    mood: CoachMood,
+    modifier: Modifier = Modifier
+) {
+    val drawableRes = when (mood) {
+        CoachMood.GRAVE -> R.drawable.coach_council_grave
+        CoachMood.PATIENT -> R.drawable.coach_council_patient
+        CoachMood.SURPRISED -> R.drawable.coach_council_surprised
+        CoachMood.PROUD -> R.drawable.coach_council_proud
+    }
+    val borderColor = when (mood) {
+        CoachMood.GRAVE -> Color(0xFFF44336)
+        CoachMood.PATIENT -> Color(0xFFFF9800)
+        CoachMood.SURPRISED -> Color(0xFF4CAF50)
+        CoachMood.PROUD -> MaterialTheme.colorScheme.primary
+    }
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(6.dp),
+        color = Color(0xFF141522),
+        border = BorderStroke(1.5.dp, borderColor.copy(alpha = 0.85f))
+    ) {
+        androidx.compose.foundation.Image(
+            painter = androidx.compose.ui.res.painterResource(id = drawableRes),
+            contentDescription = "Chess Council ($mood)",
+            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+}
+
+@Composable
+fun ChessCouncilBubble(
+    mood: CoachMood,
+    headline: String,
+    bodyText: String,
+    isThinking: Boolean = false,
+    classification: MoveClassification? = null,
+    modifier: Modifier = Modifier,
+    footer: (@Composable () -> Unit)? = null
+) {
+    val accentColor = classification?.let { Color(it.colorHex) } ?: MaterialTheme.colorScheme.primary
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        ChessCouncilAvatar(
+            mood = mood,
+            modifier = Modifier.size(64.dp)
+        )
+
+        Surface(
+            modifier = Modifier.weight(1f),
+            shape = RoundedCornerShape(4.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f))
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "CHESS COUNCIL",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (classification != null) {
+                        Surface(
+                            shape = RoundedCornerShape(2.dp),
+                            color = accentColor
+                        ) {
+                            Text(
+                                text = "${classification.symbol} ${classification.displayName}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.Black,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (headline.isNotBlank()) {
+                    Text(
+                        text = headline,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                if (isThinking && bodyText.isBlank()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Chess Council is thinking...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else if (bodyText.isNotBlank()) {
+                    Text(
+                        text = bodyText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                if (footer != null) {
+                    Spacer(Modifier.height(2.dp))
+                    footer()
+                }
+            }
+        }
     }
 }
 

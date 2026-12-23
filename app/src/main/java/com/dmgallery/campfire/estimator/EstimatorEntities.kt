@@ -353,7 +353,11 @@ data class EstimateLineEntity(
     /** Contractor already owns this tool/consumable; listed for clarity but contributes $0 to total. */
     val owned: Boolean = false,
     /** Explicitly excluded from totals (e.g. owned tool, optional/suggested item). */
-    val excludeFromTotal: Boolean = false
+    val excludeFromTotal: Boolean = false,
+    /** Quantity was unknown in scope; blocks final quote approval and grand total until measured. */
+    val needsMeasurement: Boolean = false,
+    /** Unit price was not matched in the contractor's receipt cost book; must be confirmed. */
+    val priceUnverified: Boolean = false
 ) {
     /** @Ignore is required — Room would otherwise reject a computed property in an @Entity. */
     @get:Ignore

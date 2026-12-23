@@ -67,12 +67,13 @@ object EngineLock {
  * Default implementation over `ChatViewModel.ensureEngine()`.
  *
  * Reuses the exact pattern the app already uses in `askChessCoach`:
- *   engine.createConversation(config) → sendMessageAsync(...).collect { }
+ *   engine.createConversation(config) → sendMessageStream(...).collect { }
  * with a fresh conversation per pass so context never accumulates across passes.
  */
 class CampfireLlmSession(
-    private val engineProvider: suspend () -> com.google.ai.edge.litertlm.Engine,
+    private val engineProvider: suspend (Boolean) -> com.google.ai.edge.litertlm.Engine,
 ) : LlmSession {
+
 
     override suspend fun generate(
         system: String,
@@ -85,7 +86,8 @@ class CampfireLlmSession(
         EngineLock.mutex.withLock {
             var tempConv: Conversation? = null
             try {
-                val engine = engineProvider()
+                val hasImage = (imagePath != null) && File(imagePath).exists()
+                val engine = engineProvider(hasImage)
                 tempConv = engine.createConversation(
                     ConversationConfig(
                         systemInstruction = Contents.of(system),
@@ -99,11 +101,11 @@ class CampfireLlmSession(
                     )
                 )
 
-                val message: Contents = if ((imagePath != null) && File(imagePath).exists()) {
+                val message: Contents = if (hasImage) {
                     // Image MUST precede text. Requires the engine to have been built
                     // with visionBackend = Backend.GPU() and maxNumImages > 0.
                     Contents.of(
-                        Content.ImageFile(imagePath),
+                        Content.ImageFile(imagePath!!),
                         Content.Text(user)
                     )
                 } else {
@@ -111,7 +113,7 @@ class CampfireLlmSession(
                 }
 
                 val sb = StringBuilder()
-                tempConv.sendMessageAsync(message).collect { chunk -> sb.append(chunk.toString()) }
+                tempConv.sendMessageStream(message).collect { chunk -> sb.append(chunk.toString()) }
                 sb.toString()
             } catch (t: Throwable) {
                 Log.e("Estimator", "LLM pass failed: ${t.message}", t)

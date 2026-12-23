@@ -143,22 +143,33 @@ class CombatEngineTest {
     @Test
     fun testCombatEndsOnLastEnemyDeadAndPlayer0Hp() {
         val sheet = CharacterSheet(hpMax = 20, hp = 20)
-        val enemy = Enemy("e1", "Goblin", "Goblin", hpMax = 1, hp = 1, ac = 10, attackBonus = 0, damageExpr = "1d4")
-        val combat = CombatState(active = true, round = 1, enemies = listOf(enemy), turnOrder = emptyList(), turnIndex = 0, playerInitiative = null)
-
+        val enemy = Enemy("e1", "Goblin", "Goblin", hpMax = 1, hp = 1, ac = 10, attackBonus = 0, damageExpr = "1d4", x = 4, y = 5)
+        val combat = CombatState(
+            active = true,
+            round = 1,
+            enemies = listOf(enemy),
+            turnOrder = listOf("player", "e1"),
+            turnIndex = 0,
+            playerInitiative = 15,
+            playerX = 4,
+            playerY = 4,
+            grid = BattleGrid(10, 10)
+        )
+        val turn = TurnState(economy = TurnEconomy(movementLeft = 6, actionUsed = false, attacksLeft = 1))
         val playerAtk = Attack("Shortsword", 100, "1d6+10")
 
-        val roundRes = CombatEngine.processCombatRound(
-            currentState = combat,
-            playerSheet = sheet,
-            playerAttack = playerAtk,
-            targetEnemyId = "e1",
+        val outcome = CombatTurns.playerAttack(
+            combat = combat,
+            turn = turn,
+            sheet = sheet,
+            attack = playerAtk,
+            targetId = "e1",
             random = Random(42)
         )
 
-        assertTrue(roundRes.combatEnded)
-        assertTrue(roundRes.victory)
-        assertFalse(roundRes.updatedCombatState.active)
+        assertTrue(outcome.ok)
+        assertTrue(outcome.combatOver)
+        assertTrue(outcome.combat.enemies.all { it.isDown })
     }
 
     @Test

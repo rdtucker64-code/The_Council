@@ -153,7 +153,8 @@ data class CombatRoundResult(
     val fled: Boolean = false,
     val dmCombatMessage: String,
     val logSummary: String,
-    val lootReward: LootReward? = null
+    val lootReward: LootReward? = null,
+    val moveAnimations: List<ActorMoveAnimation> = emptyList()
 )
 
 data class CombatState(
@@ -165,7 +166,8 @@ data class CombatState(
     val playerInitiative: Int?,
     val playerX: Int = BattleMap.DEFAULT_PLAYER_X,
     val playerY: Int = BattleMap.DEFAULT_PLAYER_Y,
-    val grid: BattleGrid = BattleGrid()
+    val grid: BattleGrid = BattleGrid(),
+    val playerElevatedObjectId: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("active", active)
@@ -177,6 +179,7 @@ data class CombatState(
         put("playerX", playerX)
         put("playerY", playerY)
         put("grid", grid.toJson())
+        if (playerElevatedObjectId.isNotBlank()) put("playerElevatedObjectId", playerElevatedObjectId)
     }
 
     companion object {
@@ -200,7 +203,8 @@ data class CombatState(
                 playerInitiative = if (o.has("playerInitiative")) o.optInt("playerInitiative") else null,
                 playerX = o.optInt("playerX", BattleMap.DEFAULT_PLAYER_X).coerceIn(0, g.width - 1),
                 playerY = o.optInt("playerY", BattleMap.DEFAULT_PLAYER_Y).coerceIn(0, g.height - 1),
-                grid = g
+                grid = g,
+                playerElevatedObjectId = o.optString("playerElevatedObjectId", "")
             )
         }
     }
@@ -273,15 +277,14 @@ object CombatEngine {
             }
 
         val tpl = EnemyTemplates.find(defaultName)
-        val defaultStats = AttackDetector.defaultEnemyStats(defaultName, level)
         val extraLevels = (level - 1).coerceAtLeast(0)
         val roleHpStep = when (tpl.role) {
             "elite" -> 8
             "brute", "tough" -> 6
             else -> 4
         }
-        val scaledDefaultHp = if (extraLevels > 0) defaultStats.first + extraLevels * roleHpStep else defaultStats.first
-        val scaledDefaultAc = if (extraLevels > 0) (defaultStats.second + extraLevels / 3).coerceAtMost(19) else defaultStats.second
+        val scaledDefaultHp = if (extraLevels > 0) tpl.hp + extraLevels * roleHpStep else tpl.hp
+        val scaledDefaultAc = if (extraLevels > 0) (tpl.ac + extraLevels / 3).coerceAtMost(19) else tpl.ac
         val hp = hpMatch?.groupValues?.get(1)?.toIntOrNull() ?: scaledDefaultHp
         val ac = acMatch?.groupValues?.get(1)?.toIntOrNull() ?: scaledDefaultAc
 
@@ -343,13 +346,15 @@ object CombatEngine {
         mode: RollMode = RollMode.NORMAL,
         random: Random = Random.Default,
         targetConditions: List<ActiveCondition> = emptyList(),
-        isMelee: Boolean = true
+        isMelee: Boolean = true,
+        critThreshold: Int = 20,
+        forceAutoCritOnHit: Boolean = false
     ): AttackResolution {
         val d20 = DiceRoller.rollD20(attackBonus, mode, random)
-        val isNat20 = d20.kept == 20
+        val isNatCrit = d20.kept >= critThreshold.coerceIn(2, 20)
         val isNat1 = d20.kept == 1
-        val isHit = if (isNat20) true else if (isNat1) false else (d20.total >= targetAc)
-        val isCrit = isNat20 || (isHit && RulesEngine.isAutoCrit(targetConditions, isMelee))
+        val isHit = if (isNatCrit) true else if (isNat1) false else (d20.total >= targetAc)
+        val isCrit = isNatCrit || (isHit && (forceAutoCritOnHit || RulesEngine.isAutoCrit(targetConditions, isMelee)))
 
         val damageResult = if (isHit) {
             parseAndRollDamage(damageExpr, isCrit, random)
@@ -375,187 +380,6 @@ object CombatEngine {
             targetHpBefore = targetHp,
             targetHpAfter = hpAfter,
             targetHpMax = targetHpMax
-        )
-    }
-
-    fun processCombatRound(
-        currentState: CombatState,
-        playerSheet: CharacterSheet,
-        playerAttack: Attack?,
-        targetEnemyId: String?,
-        customPlayerAction: String? = null,
-        isDeathSave: Boolean = false,
-        mode: RollMode = RollMode.NORMAL,
-        random: Random = Random.Default
-    ): CombatRoundResult {
-        var currentSheet = playerSheet
-        val updatedEnemies = currentState.enemies.map { it.copy() }.toMutableList()
-        var playerAttackRes: AttackResolution? = null
-        val enemyAttackResList = mutableListOf<AttackResolution>()
-        val dmPieces = mutableListOf<String>()
-        val logPieces = mutableListOf<String>()
-
-        // 1. Player Turn
-        if (isDeathSave || customPlayerAction == "Death save") {
-            val d20 = DiceRoller.rollD20(0, mode, random)
-            when {
-                d20.kept == 20 -> {
-                    currentSheet = currentSheet.copy(hp = 1, deathSaveSuccesses = 0, deathSaveFailures = 0)
-                        .withoutCondition("unconscious")
-                    dmPieces.add("You rolled a natural 20 on your death save! You recover 1 HP and regain consciousness.")
-                    logPieces.add("🌟 Natural 20 death save! Recovered 1 HP.")
-                }
-                d20.kept == 1 -> {
-                    val fails = currentSheet.deathSaveFailures + 2
-                    currentSheet = currentSheet.copy(deathSaveFailures = fails)
-                    if (fails >= 3) {
-                        dmPieces.add("You rolled a natural 1 on your death save (2 failures) and succumbed to your injuries.")
-                        logPieces.add("💀 Natural 1 death save! You died.")
-                    } else {
-                        dmPieces.add("You rolled a natural 1 on your death save (2 failures).")
-                        logPieces.add("💔 Natural 1 death save! ($fails/3 failures)")
-                    }
-                }
-                d20.kept >= 10 -> {
-                    val succ = currentSheet.deathSaveSuccesses + 1
-                    currentSheet = currentSheet.copy(deathSaveSuccesses = succ)
-                    if (succ >= 3) {
-                        dmPieces.add("You succeeded on a death save and stabilized.")
-                        logPieces.add("💚 Death save success ($succ/3). You stabilized.")
-                    } else {
-                        dmPieces.add("You succeeded on a death save.")
-                        logPieces.add("💚 Death save success ($succ/3)")
-                    }
-                }
-                else -> {
-                    val fails = currentSheet.deathSaveFailures + 1
-                    currentSheet = currentSheet.copy(deathSaveFailures = fails)
-                    if (fails >= 3) {
-                        dmPieces.add("You failed a death save and succumbed to your injuries.")
-                        logPieces.add("💀 Death save failure! You died.")
-                    } else {
-                        dmPieces.add("You failed a death save.")
-                        logPieces.add("💔 Death save failure ($fails/3)")
-                    }
-                }
-            }
-        } else if (customPlayerAction != null) {
-            dmPieces.add(customPlayerAction)
-            logPieces.add("✨ $customPlayerAction")
-        } else if (playerAttack != null && targetEnemyId != null) {
-            val targetIndex = updatedEnemies.indexOfFirst { it.id == targetEnemyId && !it.isDown }
-            val enemyToAttack = if (targetIndex >= 0) updatedEnemies[targetIndex] else updatedEnemies.firstOrNull { !it.isDown }
-
-            if (enemyToAttack != null) {
-                val atkRes = resolveAttack(
-                    attackerName = playerSheet.name,
-                    targetName = enemyToAttack.label,
-                    attackBonus = playerAttack.bonus,
-                    targetAc = enemyToAttack.ac,
-                    damageExpr = playerAttack.damage,
-                    targetHp = enemyToAttack.hp,
-                    targetHpMax = enemyToAttack.hpMax,
-                    mode = mode,
-                    random = random
-                )
-                playerAttackRes = atkRes
-                val idx = updatedEnemies.indexOfFirst { it.id == enemyToAttack.id }
-                if (idx >= 0) {
-                    updatedEnemies[idx] = updatedEnemies[idx].copy(hp = atkRes.targetHpAfter)
-                }
-
-                val desc = enemyDescriptor(atkRes.targetHpAfter, enemyToAttack.hpMax)
-                if (atkRes.isHit) {
-                    dmPieces.add("You hit ${enemyToAttack.label}, he is $desc.")
-                    logPieces.add("⚔️ You hit ${enemyToAttack.label} with ${playerAttack.name} for ${atkRes.damageResult?.total ?: 0} dmg ($desc)")
-                } else {
-                    dmPieces.add("You miss ${enemyToAttack.label}.")
-                    logPieces.add("🛡️ You missed ${enemyToAttack.label} with ${playerAttack.name}")
-                }
-            }
-        }
-
-        val playerDead = currentSheet.deathSaveFailures >= 3
-        val allEnemiesDead = updatedEnemies.all { it.isDown }
-
-        // 2. Enemy Turns (if player is not dead and enemies are alive and player is not stabilized)
-        if (!playerDead && !allEnemiesDead && currentSheet.deathSaveSuccesses < 3) {
-            for (enemy in updatedEnemies.filter { !it.isDown }) {
-                val eRes = resolveAttack(
-                    attackerName = enemy.label,
-                    targetName = playerSheet.name,
-                    attackBonus = enemy.attackBonus,
-                    targetAc = currentSheet.ac,
-                    damageExpr = enemy.damageExpr,
-                    targetHp = currentSheet.hp,
-                    targetHpMax = currentSheet.hpMax,
-                    mode = RollMode.NORMAL,
-                    random = random
-                )
-                enemyAttackResList.add(eRes)
-
-                if (eRes.isHit) {
-                    if (currentSheet.hp == 0) {
-                        val fails = currentSheet.deathSaveFailures + (if (eRes.isCrit) 2 else 1)
-                        currentSheet = currentSheet.copy(deathSaveFailures = fails)
-                        if (fails >= 3) {
-                            dmPieces.add("${enemy.label} strikes you while down! You have succumbed to your injuries.")
-                            logPieces.add("💀 ${enemy.label} hit you while down! You died.")
-                            break
-                        } else {
-                            dmPieces.add("${enemy.label} hits you while down! ($fails/3 failed saves).")
-                            logPieces.add("💥 ${enemy.label} hit you while down! ($fails/3 failed saves)")
-                        }
-                    } else {
-                        val dmg = eRes.damageResult?.total ?: 0
-                        currentSheet = currentSheet.withHpChange(-dmg)
-                        if (currentSheet.hp == 0) {
-                            currentSheet = currentSheet.withCondition("unconscious")
-                            dmPieces.add("${enemy.label} hits you for $dmg damage! You fall unconscious at 0 HP.")
-                            logPieces.add("💥 ${enemy.label} hit you for $dmg dmg (0 HP, down!)")
-                        } else {
-                            val pDesc = playerDescriptor(currentSheet.hp, currentSheet.hpMax)
-                            dmPieces.add("${enemy.label} hits you. You are $pDesc.")
-                            logPieces.add("💥 ${enemy.label} hit you for $dmg dmg (${currentSheet.hp}/${currentSheet.hpMax} HP)")
-                        }
-                    }
-                } else {
-                    dmPieces.add("${enemy.label} misses you.")
-                    logPieces.add("🛡️ ${enemy.label} missed you")
-                }
-
-                if (currentSheet.deathSaveFailures >= 3) {
-                    break
-                }
-            }
-        }
-
-        val victory = updatedEnemies.all { it.isDown }
-        val defeat = currentSheet.deathSaveFailures >= 3
-        val ended = victory || defeat
-
-        val loot = if (victory) DndRules.rollLoot(updatedEnemies, currentSheet.level, random) else null
-
-        val nextRound = if (ended) currentState.round else currentState.round + 1
-        val nextCombatState = if (ended) CombatState.EMPTY else currentState.copy(
-            round = nextRound,
-            enemies = updatedEnemies,
-            turnIndex = currentState.turnOrder.indexOf("player").let { if (it >= 0) it else 0 }
-        )
-
-        val dmCombatMessage = "[COMBAT] " + dmPieces.joinToString(" ")
-
-        return CombatRoundResult(
-            playerAttack = playerAttackRes,
-            enemyAttacks = enemyAttackResList,
-            updatedCombatState = nextCombatState,
-            updatedSheet = currentSheet,
-            combatEnded = ended,
-            victory = victory,
-            defeat = defeat,
-            dmCombatMessage = dmCombatMessage,
-            logSummary = logPieces.joinToString("\n"),
-            lootReward = loot
         )
     }
 
@@ -629,17 +453,31 @@ object CombatEngine {
         namedNpcList: List<String> = emptyList(),
         sceneLocation: String = "Battlefield",
         sceneDescription: String = "",
-        playerLevel: Int = 1
+        playerLevel: Int = 1,
+        existingRoomGrid: BattleGrid? = null,
+        initialPlayerX: Int? = null,
+        initialPlayerY: Int? = null,
+        initialPlayerElevatedObjectId: String = "",
+        knownNpcPositions: Map<String, GridPos> = emptyMap()
     ): CombatState {
         val existingEnemies = currentState.enemies.toMutableList()
         val isAlreadyActive = currentState.active
-        val battleGrid = if (isAlreadyActive) {
-            currentState.grid
-        } else {
-            BattleMap.generateForScene(sceneLocation, sceneDescription)
+        val battleGrid = when {
+            isAlreadyActive -> currentState.grid
+            existingRoomGrid != null -> existingRoomGrid
+            else -> BattleMap.generateForScene(sceneLocation, sceneDescription)
         }
-        val playerX = if (isAlreadyActive) currentState.playerX else BattleMap.DEFAULT_PLAYER_X
-        val playerY = if (isAlreadyActive) currentState.playerY else BattleMap.DEFAULT_PLAYER_Y
+        val playerX = when {
+            isAlreadyActive -> currentState.playerX
+            initialPlayerX != null -> initialPlayerX.coerceIn(0, battleGrid.width - 1)
+            else -> BattleMap.DEFAULT_PLAYER_X.coerceIn(0, battleGrid.width - 1)
+        }
+        val playerY = when {
+            isAlreadyActive -> currentState.playerY
+            initialPlayerY != null -> initialPlayerY.coerceIn(0, battleGrid.height - 1)
+            else -> BattleMap.DEFAULT_PLAYER_Y.coerceIn(0, battleGrid.height - 1)
+        }
+        val playerElevatedId = if (isAlreadyActive) currentState.playerElevatedObjectId else initialPlayerElevatedObjectId
 
         val occupiedPositions = mutableSetOf(GridPos(playerX, playerY))
         existingEnemies.filter { !it.isDown }.forEach { occupiedPositions.add(GridPos(it.x, it.y)) }
@@ -649,14 +487,14 @@ object CombatEngine {
             val baseName = rawBaseName.trim()
             val cleanBaseName = baseName.lowercase().replace(Regex("\\s+\\d+$"), "")
 
-            val isAlreadyPresent = existingEnemies.any {
+            val isNamedCharacter = namedNpcList.any { it.equals(baseName, ignoreCase = true) } ||
+                    !AttackDetector.isGenericCreature(baseName)
+
+            val existingSameTypeCount = existingEnemies.count {
                 val existingClean = it.baseName.lowercase().replace(Regex("\\s+\\d+$"), "")
                 existingClean == cleanBaseName
             }
-            if (isAlreadyPresent) continue
-
-            val isNamedCharacter = namedNpcList.any { it.equals(baseName, ignoreCase = true) } ||
-                    !AttackDetector.isGenericCreature(baseName)
+            if (isNamedCharacter && existingSameTypeCount > 0) continue
 
             val allowedCount = if (isNamedCharacter) 1 else requestedCount
 
@@ -664,10 +502,27 @@ object CombatEngine {
                 ?: parseNpcStats("", baseName, playerLevel)
 
             for (i in 1..allowedCount) {
-                val label = if (allowedCount > 1) "$baseName $i" else baseName
+                val num = existingSameTypeCount + i
+                val label = if (allowedCount > 1 || existingSameTypeCount > 0) "$baseName $num" else baseName
                 val eInitRoll = random.nextInt(1, 21)
                 val spawnIdx = existingEnemies.size + newEnemies.size
-                val spawnPos = BattleMap.pickSpawnPosition(battleGrid, spawnIdx, occupiedPositions)
+                // Reuse the NPC's actual standing tile on the room map when fighting someone already in the room!
+                val knownRoomPos = if (i == 1) {
+                    knownNpcPositions[cleanBaseName]
+                        ?: knownNpcPositions[baseName.lowercase()]
+                        ?: knownNpcPositions.entries.firstOrNull { (k, _) ->
+                            k.length >= 3 && (cleanBaseName.contains(k) || k.contains(cleanBaseName))
+                        }?.value
+                } else null
+                val spawnPos = if (knownRoomPos != null &&
+                    battleGrid.inBounds(knownRoomPos.x, knownRoomPos.y) &&
+                    knownRoomPos !in occupiedPositions &&
+                    battleGrid.tileAt(knownRoomPos.x, knownRoomPos.y).passable
+                ) {
+                    knownRoomPos
+                } else {
+                    BattleMap.pickSpawnPosition(battleGrid, spawnIdx, occupiedPositions)
+                }
                 occupiedPositions.add(spawnPos)
                 val newEnemy = Enemy(
                     id = java.util.UUID.randomUUID().toString(),
@@ -715,7 +570,8 @@ object CombatEngine {
                 playerInitiative = pTotalInit,
                 playerX = playerX,
                 playerY = playerY,
-                grid = battleGrid
+                grid = battleGrid,
+                playerElevatedObjectId = playerElevatedId
             )
         }
     }

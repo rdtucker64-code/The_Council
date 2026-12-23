@@ -75,7 +75,7 @@ object ReminderStore {
         }
         val tempFile = File(context.filesDir, "$FILE_NAME.tmp")
         tempFile.writeText(array.toString())
-        tempFile.renameTo(file)
+        java.nio.file.Files.move(tempFile.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
     }
 
     fun add(context: Context, item: ReminderItem) = synchronized(LOCK) {

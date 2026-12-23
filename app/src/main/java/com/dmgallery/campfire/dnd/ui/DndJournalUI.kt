@@ -7,6 +7,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -43,17 +46,52 @@ fun DndJournalScreen(
     storyPeople: List<NpcJournalItem>? = null,
     activeCrawl: ActiveCrawlState? = null,
     worldChangesAndRumors: List<WorldChangeAndRumorItem> = emptyList(),
+    unattachedClues: List<UnattachedClueJournalItem> = emptyList(),
+    visitedPlaces: List<VisitedPlaceJournalItem> = emptyList(),
     onPinQuest: (String) -> Unit = {},
     mapSnapshot: TieredMapSnapshot? = null,
-    onTravelToLocation: (TieredMapNode) -> Unit = {}
+    onTravelToLocation: (TieredMapNode) -> Unit = {},
+    chatMessages: List<ChatMessage> = emptyList(),
+    tabUnreads: Map<String, Int> = emptyMap(),
+    onTabSelected: (String) -> Unit = {},
+    onSpeak: (text: String, speakerName: String) -> Unit = { _, _ -> },
+    isSpeakingText: (String) -> Boolean = { false },
+    onStopSpeaking: () -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedTab by rememberSaveable { mutableStateOf(0) }
-    val clampedTab = selectedTab.coerceIn(0, 2)
+    val clampedTab = selectedTab.coerceIn(0, 3)
+
+    val tabKeys = remember {
+        listOf(
+            JournalTabCounts.TAB_QUESTS to "Notes",
+            JournalTabCounts.TAB_PEOPLE to "People",
+            JournalTabCounts.TAB_MAP to "Places",
+            JournalTabCounts.TAB_LOG to "Log"
+        )
+    }
+
+    LaunchedEffect(clampedTab) {
+        onTabSelected(tabKeys[clampedTab].first)
+    }
 
     val quests = storyQuests ?: remember(entries) { DndJournal.extractQuests(entries) }
     val metNpcs = storyPeople ?: remember(entries) { DndJournal.extractMetNpcs(entries) }
     val worldMap = remember(entries) { WorldMap.buildLayout(entries) }
+    val resolvedVisitedPlaces = if (visitedPlaces.isNotEmpty()) {
+        visitedPlaces
+    } else {
+        remember(entries) {
+            DndJournal.extractPlaces(entries).map { p ->
+                VisitedPlaceJournalItem(
+                    id = p.id,
+                    name = p.name,
+                    description = p.description,
+                    peopleLastSeen = p.peopleLastSeen
+                )
+            }
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -72,7 +110,7 @@ fun DndJournalScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "📖 Campaign Journal",
+                    "📖 Adventurer's Journal",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
@@ -83,11 +121,24 @@ fun DndJournalScreen(
             }
 
             TabRow(selectedTabIndex = clampedTab) {
-                listOf("Quests", "People", "Map").forEachIndexed { i, title ->
+                tabKeys.forEachIndexed { i, (key, title) ->
+                    val unread = tabUnreads[key] ?: 0
                     Tab(
                         selected = clampedTab == i,
                         onClick = { selectedTab = i },
-                        text = { Text(title, style = MaterialTheme.typography.labelMedium) }
+                        text = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(title, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                if (unread > 0) {
+                                    Badge {
+                                        Text(if (unread > 99) "99+" else "$unread")
+                                    }
+                                }
+                            }
+                        }
                     )
                 }
             }
@@ -98,9 +149,117 @@ fun DndJournalScreen(
                     .weight(1f)
             ) {
                 when (clampedTab) {
-                    0 -> JournalQuestsTab(quests, activeCrawl = activeCrawl, onPinQuest = onPinQuest)
+                    0 -> JournalQuestsTab(
+                        quests = quests,
+                        activeCrawl = activeCrawl,
+                        unattachedClues = unattachedClues,
+                        worldChangesAndRumors = worldChangesAndRumors,
+                        onPinQuest = onPinQuest
+                    )
                     1 -> JournalPeopleTab(metNpcs)
-                    else -> JournalMapTab(worldMap, snapshot = mapSnapshot, onTravelToLocation = onTravelToLocation)
+                    2 -> JournalVisitedAndMapTab(
+                        visitedPlaces = resolvedVisitedPlaces,
+                        layout = worldMap,
+                        snapshot = mapSnapshot,
+                        onTravelToLocation = onTravelToLocation
+                    )
+                    else -> JournalLogTab(
+                        messages = chatMessages,
+                        onSpeak = onSpeak,
+                        isSpeakingText = isSpeakingText,
+                        onStopSpeaking = onStopSpeaking
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun JournalLogTab(
+    messages: List<ChatMessage>,
+    onSpeak: (text: String, speakerName: String) -> Unit = { _, _ -> },
+    isSpeakingText: (String) -> Boolean = { false },
+    onStopSpeaking: () -> Unit = {}
+) {
+    val grouped = remember(messages.size, messages.lastOrNull()?.text, messages.lastOrNull()?.stats) {
+        groupDndMessages(messages, isDndMode = true)
+    }
+    if (grouped.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(
+                "No adventure log entries yet.",
+                color = MaterialTheme.colorScheme.outline,
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+        return
+    }
+    val listState = rememberLazyListState()
+    LaunchedEffect(grouped.size) {
+        if (grouped.isNotEmpty()) {
+            listState.scrollToItem(grouped.lastIndex)
+        }
+    }
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(vertical = 6.dp)
+    ) {
+        items(grouped) { chatItem ->
+            when (chatItem) {
+                is DndChatItem.CombatGroup -> {
+                    CollapsibleCombatLogCard(sessionGroup = chatItem.sessionGroup)
+                }
+                is DndChatItem.SingleMessage -> {
+                    val m = chatItem.message
+                    val parsed = remember(m.text) { DmReplyParser.parse(m.text) }
+                    val isRoll = m.text.contains("[ROLL]") && m.fromUser
+                    val archived = if (!m.fromUser && m.stats == "ConversationCard") {
+                        remember(m.text) { com.dmgallery.campfire.dnd.ui.ArchivedConversationPayload.fromJsonString(m.text) }
+                    } else null
+
+                    when {
+                        isRoll -> {
+                            val rollPart = "[ROLL]" + m.text.substringAfter("[ROLL]")
+                            RollCardView(cardText = rollPart, showDc = DndConfig.SHOW_DC)
+                        }
+                        archived != null -> {
+                            com.dmgallery.campfire.dnd.ui.ArchivedConversationCard(
+                                payload = archived,
+                                onSpeak = onSpeak,
+                                isSpeakingText = isSpeakingText,
+                                onStopSpeaking = onStopSpeaking
+                            )
+                        }
+                        else -> {
+                            val display = if (!m.fromUser) parsed.narration.ifBlank { m.text } else m.text
+                            if (display.isNotBlank()) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (m.fromUser) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                                    },
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Text(
+                                            text = if (m.fromUser) "You" else "Narrator",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (m.fromUser) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+                                        )
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(text = display, style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -111,11 +270,13 @@ fun DndJournalScreen(
 fun JournalQuestsTab(
     quests: List<QuestJournalItem>,
     activeCrawl: ActiveCrawlState? = null,
+    unattachedClues: List<UnattachedClueJournalItem> = emptyList(),
+    worldChangesAndRumors: List<WorldChangeAndRumorItem> = emptyList(),
     onPinQuest: (String) -> Unit = {}
 ) {
-    if (quests.isEmpty() && activeCrawl == null) {
+    if (quests.isEmpty() && activeCrawl == null && unattachedClues.isEmpty() && worldChangesAndRumors.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("No quests yet", color = MaterialTheme.colorScheme.outline, style = MaterialTheme.typography.bodyMedium)
+            Text("No notes or leads recorded yet.", color = MaterialTheme.colorScheme.outline, style = MaterialTheme.typography.bodyMedium)
         }
     } else {
         Column(
@@ -135,28 +296,14 @@ fun JournalQuestsTab(
                         modifier = Modifier.padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "⚔️ Active Crawl: ${activeCrawl.siteName}",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f)
-                            ) {
-                                Text(
-                                    activeCrawl.entryState.name.replace('_', ' '),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
                         Text(
-                            "Target Room: ${activeCrawl.targetRoomName} • ${activeCrawl.objectiveText}",
+                            "⚔️ ${activeCrawl.siteName}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Text(
+                            "${activeCrawl.targetRoomName} • ${activeCrawl.objectiveText}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onTertiaryContainer
                         )
@@ -209,33 +356,9 @@ fun JournalQuestsTab(
                             }
                         }
 
-                        if (quest.currentBeatType.isNotBlank() || quest.entryOrComplicationBadge.isNotBlank()) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                if (quest.currentBeatType.isNotBlank()) {
-                                    Surface(shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                                        Text(
-                                            quest.currentBeatType.replace('_', ' '),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
-                                if (quest.entryOrComplicationBadge.isNotBlank()) {
-                                    Surface(shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.errorContainer) {
-                                        Text(
-                                            quest.entryOrComplicationBadge,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onErrorContainer,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
                         if (!quest.worldOutcomeSummary.isNullOrBlank()) {
                             Text(
-                                "World Outcome: ${quest.worldOutcomeSummary}",
+                                quest.worldOutcomeSummary,
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.secondary
@@ -244,24 +367,20 @@ fun JournalQuestsTab(
 
                         if (quest.giverName.isNotBlank() || quest.targetPlaceName.isNotBlank()) {
                             val details = listOfNotNull(
-                                quest.giverName.takeIf { it.isNotBlank() }?.let { "Giver: $it" },
-                                quest.targetPlaceName.takeIf { it.isNotBlank() }?.let { "Target: $it" }
+                                quest.giverName.takeIf { it.isNotBlank() }?.let { "From: $it" },
+                                quest.targetPlaceName.takeIf { it.isNotBlank() }?.let { "Where: $it" }
                             ).joinToString(" • ")
                             Text(details, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
                         }
 
-                        if (quest.deadlineSummary.isNotBlank()) {
-                            Text("⏳ ${quest.deadlineSummary}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
-                        }
-
-                        if (quest.goal.isNotBlank()) {
+                        val goalDuplicatesStep = quest.steps.any { it.text.trim().equals(quest.goal.trim(), ignoreCase = true) }
+                        if (quest.goal.isNotBlank() && !goalDuplicatesStep) {
                             Text(
-                                "Goal: ${quest.goal}",
+                                quest.goal,
                                 style = MaterialTheme.typography.bodyMedium
                             )
                         }
 
-                        // Always-visible Briefing block right under the goal, above the steps
                         val briefing = quest.briefing
                         if (briefing != null) {
                             Surface(
@@ -274,7 +393,7 @@ fun JournalQuestsTab(
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Text(
-                                        "Briefing",
+                                        "Notes",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer
@@ -283,22 +402,14 @@ fun JournalQuestsTab(
                                         Text("Target: ${briefing.target}", style = MaterialTheme.typography.bodySmall)
                                     }
                                     if (briefing.exitOrRendezvous.isNotBlank()) {
-                                        Text("Exit / Rendezvous: ${briefing.exitOrRendezvous}", style = MaterialTheme.typography.bodySmall)
+                                        Text("Rendezvous: ${briefing.exitOrRendezvous}", style = MaterialTheme.typography.bodySmall)
                                     }
                                     if (briefing.successCondition.isNotBlank()) {
-                                        Text("Success: ${briefing.successCondition}", style = MaterialTheme.typography.bodySmall)
-                                    }
-                                    if (quest.liveRuleSummary.isNotBlank()) {
-                                        Text(
-                                            quest.liveRuleSummary,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
+                                        Text("Goal: ${briefing.successCondition}", style = MaterialTheme.typography.bodySmall)
                                     }
                                     if (briefing.crew.isNotEmpty()) {
                                         Text(
-                                            "Crew: " + briefing.crew.joinToString(" • ") { "${it.name} (${it.jobSummary})" },
+                                            "Companions: " + briefing.crew.joinToString(" • ") { "${it.name} (${it.jobSummary})" },
                                             style = MaterialTheme.typography.bodySmall
                                         )
                                     }
@@ -306,7 +417,7 @@ fun JournalQuestsTab(
                                         briefing.planSteps.forEach { ps ->
                                             val icon = if (ps.completed) "✅" else "▸"
                                             Text(
-                                                "$icon ${ps.stepIndex}. ${ps.text}",
+                                                "$icon ${ps.text}",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 fontWeight = if (!ps.completed) FontWeight.Medium else FontWeight.Normal
                                             )
@@ -316,15 +427,8 @@ fun JournalQuestsTab(
                             }
                         }
 
-                        // Every step in order with checkmark for completed and highlight for active
                         if (quest.steps.isNotEmpty()) {
                             Spacer(Modifier.height(4.dp))
-                            Text(
-                                "Steps:",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.outline
-                            )
                             quest.steps.forEach { step ->
                                 val isDone = step.status == "DONE"
                                 val isActive = step.status == "ACTIVE"
@@ -334,24 +438,16 @@ fun JournalQuestsTab(
 
                                 Column(modifier = Modifier.padding(start = 4.dp, top = 2.dp)) {
                                     Text(
-                                        "$checkPrefix${step.idx}. ${step.text}",
+                                        "$checkPrefix${step.text}",
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = textWeight,
                                         color = textColor
                                     )
-                                    if (isActive && step.routes.isNotEmpty()) {
-                                        Text(
-                                            "Routes: ${step.routes.joinToString(" OR ")}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.tertiary,
-                                            modifier = Modifier.padding(start = 16.dp, top = 1.dp)
-                                        )
-                                    }
                                 }
                             }
                         } else if (quest.nextStep.isNotBlank()) {
                             Text(
-                                "Next step: ${quest.nextStep}",
+                                quest.nextStep,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.primary
@@ -360,7 +456,7 @@ fun JournalQuestsTab(
 
                         if (quest.rewardSummary.isNotBlank()) {
                             Spacer(Modifier.height(2.dp))
-                            Text("🏆 Reward: ${quest.rewardSummary}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.SemiBold)
+                            Text("🏆 Promised: ${quest.rewardSummary}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.SemiBold)
                         }
 
                         if (quest.clues.isNotEmpty()) {
@@ -374,6 +470,63 @@ fun JournalQuestsTab(
                             quest.clues.forEach { clue ->
                                 Text("• $clue", style = MaterialTheme.typography.bodySmall)
                             }
+                        }
+                    }
+                }
+            }
+
+            if (unattachedClues.isNotEmpty()) {
+                Text(
+                    "Clues Found",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        unattachedClues.forEach { clue ->
+                            val wherePart = if (clue.locationName.isNotBlank()) " (${clue.locationName})" else ""
+                            Text(
+                                "• ${clue.title}$wherePart: ${clue.text}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (worldChangesAndRumors.isNotEmpty()) {
+                Text(
+                    "Heard & Witnessed",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+                worldChangesAndRumors.forEach { item ->
+                    val isRumor = item.kind == "RUMOR"
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isRumor) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+                        else MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                if (isRumor) "🗣️ ${item.title}" else "🌍 ${item.title}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(item.detail, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -557,6 +710,127 @@ fun JournalPeopleTab(npcs: List<NpcJournalItem>) {
                 TextButton(onClick = { selectedNpc = null }) { Text("Close") }
             }
         )
+    }
+}
+
+@Composable
+fun JournalVisitedAndMapTab(
+    visitedPlaces: List<VisitedPlaceJournalItem>,
+    layout: WorldMapLayout,
+    snapshot: TieredMapSnapshot? = null,
+    onTravelToLocation: (TieredMapNode) -> Unit = {}
+) {
+    var showMap by rememberSaveable { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = !showMap,
+                onClick = { showMap = false },
+                label = { Text("Places Visited (${visitedPlaces.size})", style = MaterialTheme.typography.labelSmall) }
+            )
+            FilterChip(
+                selected = showMap,
+                onClick = { showMap = true },
+                label = { Text("Travel Map", style = MaterialTheme.typography.labelSmall) }
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        ) {
+            if (showMap) {
+                JournalMapTab(
+                    layout = layout,
+                    snapshot = snapshot,
+                    onTravelToLocation = onTravelToLocation
+                )
+            } else if (visitedPlaces.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        "No places visited yet.",
+                        color = MaterialTheme.colorScheme.outline,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    visitedPlaces.forEach { place ->
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        place.name,
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (place.controllingFaction.isNotBlank()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer
+                                        ) {
+                                            Text(
+                                                place.controllingFaction,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (place.description.isNotBlank()) {
+                                    Text(place.description, style = MaterialTheme.typography.bodyMedium)
+                                }
+
+                                if (place.peopleLastSeen.isNotEmpty()) {
+                                    Text(
+                                        "Seen here: ${place.peopleLastSeen.joinToString(", ")}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+
+                                if (place.recentNotes.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            "Notes:",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.outline
+                                        )
+                                        place.recentNotes.forEach { note ->
+                                            Text("• $note", style = MaterialTheme.typography.bodySmall)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -777,7 +1051,7 @@ fun JournalMapTab(
                             if (node.poiNames.isNotEmpty()) {
                                 Text("POIs: ${node.poiNames.joinToString(" • ")}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
                             }
-                            if (node.reachableFromCurrent) {
+                            if (node.reachableFromCurrent && activeGraph.tier == MapTier.WORLD && activeGraph.nodes.size >= 2) {
                                 val timeLabel = if (node.travelMinutesFromCurrent >= 60) "${node.travelMinutesFromCurrent / 60}h ${node.travelMinutesFromCurrent % 60}m" else "${node.travelMinutesFromCurrent}m"
                                 OutlinedButton(
                                     onClick = { onTravelToLocation(node) },

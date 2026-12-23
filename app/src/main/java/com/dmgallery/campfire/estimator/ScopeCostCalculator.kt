@@ -321,8 +321,9 @@ object ScopeCostCalculator {
             }
         }
 
-        // 4. SALVAGED / REUSED Check (task-level or phase-wide)
-        val isTaskSalvaged = desc.contains("salvage") || desc.contains("reinstall") || desc.contains("reuse") || desc.contains("keep") || desc.contains("existing") || desc.contains("repurpose") || desc.contains("reinstalled")
+        // 4. SALVAGED / REUSED Check (task-level or phase-wide — never match bare "existing" like "into existing rough openings")
+        val isTaskSalvaged = desc.contains("salvage") || desc.contains("reinstall") || desc.contains("reuse") ||
+            desc.contains("keep existing") || desc.contains("repurpose") || desc.contains("reinstalled")
         val isSalvagedOrReused = isTaskSalvaged || isPhaseSalvaged || contextLower.contains("reinstall baseboard") || contextLower.contains("salvage baseboard")
 
         if (isSalvagedOrReused && (Phases.isFinishFlooring(phaseId, item.description) || phase == Phases.FINISH_CARPENTRY || desc.contains("baseboard") || desc.contains("trim"))) {

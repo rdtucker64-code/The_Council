@@ -17,13 +17,17 @@ data class TurnResult(
     val npcInitiatedApproach: String? = null,
     val npcInitiatedOpeningLine: String? = null,
     val debugPrompt: String = "",
-    val npcInitiatedDebugPrompt: String = ""
+    val npcInitiatedDebugPrompt: String = "",
+    val combatEnemyCount: Int = 1,
+    val combatExtraEnemies: List<Pair<String, Int>> = emptyList(),
+    val episodeMessages: List<String> = emptyList()
 )
 
 class TurnEngine(
     val storyRepository: StoryRepository,
     private val clueDirector: ClueDirector = ClueDirector(pityThreshold = 2),
-    private val actionClassifier: ActionClassifier = ActionClassifier()
+    private val actionClassifier: ActionClassifier = ActionClassifier(),
+    private val roomMapDao: RoomMapDao? = null
 ) {
     /**
      * Validates a proposed entity expansion (Clarified Design gate):
@@ -57,7 +61,7 @@ class TurnEngine(
         // Gate 2: Assign next ID & save
         return when (type.uppercase()) {
             "LOCATION" -> {
-                val newRosterId = "P${existingLocs.size + 1}"
+                val newRosterId = StoryRepository.nextRosterId("P", existingLocs.map { it.rosterId })
                 val newEntity = LocationEntity(
                     id = "${campaignId}_$newRosterId",
                     campaignId = campaignId,
@@ -72,7 +76,7 @@ class TurnEngine(
                 true
             }
             "NPC" -> {
-                val newRosterId = "N${existingNpcs.size + 1}"
+                val newRosterId = StoryRepository.nextRosterId("N", existingNpcs.map { it.rosterId })
                 val newEntity = NpcEntity(
                     id = "${campaignId}_$newRosterId",
                     campaignId = campaignId,
@@ -92,7 +96,81 @@ class TurnEngine(
         }
     }
 
+    private suspend fun clearActiveRoomMapIdOnMove(dao: StoryDao, campaignId: String) {
+        val stNow = dao.getState(campaignId) ?: return
+        val flNow = runCatching { JSONObject(stNow.flags) }.getOrDefault(JSONObject())
+        NestedFlagsCodec.setActiveRoomMapId(flNow, null)
+        dao.saveState(stNow.copy(flags = flNow.toString()))
+    }
+
+    private suspend fun resolveRoomLayoutNotesForTurn(
+        dao: StoryDao,
+        campaignId: String,
+        locId: String,
+        activeSkin: CampaignSkin,
+        fallbackNotes: String
+    ): String {
+        val rmd = roomMapDao ?: return fallbackNotes
+        val curLocEntity = dao.getLocations(campaignId).firstOrNull { it.id == locId }
+        if (DndTownMapGenerator.isSettlementOrTownLocation(curLocEntity)) {
+            DndTownMapGenerator.resolveOrCreateTownMaps(
+                campaignId = campaignId,
+                settlementLocation = curLocEntity,
+                roomMapDao = rmd,
+                storyDao = dao,
+                skin = activeSkin
+            )
+        } else {
+            DndRoomService.resolveOrCreateRoomMap(
+                campaignId = campaignId,
+                location = curLocEntity,
+                floorIndex = 0,
+                roomMapDao = rmd,
+                storyDao = dao,
+                skin = activeSkin
+            )
+        }
+        return dao.getLocations(campaignId).firstOrNull { it.id == locId }?.layoutNotes ?: fallbackNotes
+    }
+
     suspend fun executeTurn(
+        campaignId: String,
+        playerInput: String,
+        skin: CampaignSkin? = null,
+        isPlayProfile: Boolean = true,
+        roster: CampaignRoster? = null,
+        sheet: CharacterSheet? = null,
+        recentExchangeSummary: String = "",
+        rollRandom: kotlin.random.Random = kotlin.random.Random.Default,
+        llmSummarize: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null,
+        llmGenerate: suspend (systemPrompt: String, userPrompt: String) -> String
+    ): TurnResult {
+        val result = executeTurnInternal(
+            campaignId = campaignId,
+            playerInput = playerInput,
+            skin = skin,
+            isPlayProfile = isPlayProfile,
+            roster = roster,
+            sheet = sheet,
+            recentExchangeSummary = recentExchangeSummary,
+            rollRandom = rollRandom,
+            llmSummarize = llmSummarize,
+            llmGenerate = llmGenerate
+        )
+        val drained = EpisodeRunner.drainPendingMessages(storyRepository, campaignId)
+        val pendingEnc = EpisodeRunner.drainPendingEncounter(storyRepository, campaignId)
+        var finalResult = if (drained.isEmpty()) result else result.copy(episodeMessages = drained)
+        if (pendingEnc != null && !finalResult.combatTriggered) {
+            finalResult = finalResult.copy(
+                combatTriggered = true,
+                encounterEnemyRole = pendingEnc.enemyRole,
+                combatEnemyCount = pendingEnc.enemyCount
+            )
+        }
+        return finalResult
+    }
+
+    private suspend fun executeTurnInternal(
         campaignId: String,
         playerInput: String,
         skin: CampaignSkin? = null,
@@ -127,7 +205,7 @@ class TurnEngine(
         var exits = connectedLocIds.mapNotNull { id -> locMap[id]?.let { id to it.name } }
 
         var presentNpcs = npcs.filter {
-            it.status == "ALIVE" &&
+            it.isPresentAndTalkable() &&
             (it.lastSeenLocationId == locId || (it.lastSeenLocationId.isBlank() && it.homeLocationId == locId))
         }
         var presentNpcPairs = presentNpcs.map { it.id to it.name }
@@ -175,7 +253,8 @@ class TurnEngine(
                         ?: voiceTypes[(abs(npc.id.hashCode()) + idx) % voiceTypes.size]
                 }
                 val exposed = isNpcExposedByClue(npc)
-                val safeRole = if (containsSecretLeak(npc.role, exposed)) "Guarded patron" else npc.role
+                val publicRole = NestedFlagsCodec.getNpcProfile(flagsObj, npc.id)?.publicRole?.takeIf { it.isNotBlank() } ?: npc.role
+                val safeRole = if (containsSecretLeak(publicRole, exposed)) "Guarded patron" else publicRole
                 val safePersonality = if (containsSecretLeak(npc.personality, exposed)) "Watchful and quiet." else npc.personality
                 val safeMotivation = if (containsSecretLeak(npc.motivation, exposed)) "" else npc.motivation
 
@@ -214,11 +293,14 @@ class TurnEngine(
         val activeSteps = if (focusedQuest != null) allSteps.filter { it.questId == focusedQuest.id }.sortedBy { it.idx } else emptyList()
         val currentStep = activeSteps.firstOrNull { it.status == "ACTIVE" || it.status == "PENDING" }
         val currentBeatMeta = currentStep?.let { BeatMetaSpec.fromRoutesColumn(it.routes) }
-        val sceneGoal = activeCrawl?.objectiveText ?: currentStep?.text ?: "Explore $locName."
+        val sceneGoal = activeCrawl?.objectiveText
+            ?: currentStep?.playerText?.takeIf { it.isNotBlank() }
+            ?: currentStep?.let { PlayerSafeView.sanitizeObjective(it.text, locName) }
+            ?: "Explore $locName."
 
         // 1. Action Classification & Mechanical Outcome
         val worldNpcLocations = npcs
-            .filter { it.status == "ALIVE" }
+            .filter { it.isPresentAndTalkable() }
             .map { npc ->
                 WorldNpcLocation(
                     id = npc.id,
@@ -230,6 +312,7 @@ class TurnEngine(
         val navigableLocations = locations
             .filter { it.id != curLoc?.parentId }
             .map { it.id to it.name }
+        val activeEpisode = NestedFlagsCodec.getActiveEpisode(flagsObj)
         val classified = actionClassifier.classify(
             playerInput = playerInput,
             currentLocationExits = exits,
@@ -237,7 +320,8 @@ class TurnEngine(
             pois = pois,
             allWorldNpcs = worldNpcLocations,
             allLocations = navigableLocations,
-            currentLocationId = locId
+            currentLocationId = locId,
+            suppressAccuseRoll = EpisodeRunner.hasAccuseRule(activeEpisode)
         )
 
         val actionText = playerInput
@@ -250,11 +334,39 @@ class TurnEngine(
         var newLocationId = locId
         val convState = NestedFlagsCodec.getConversationState(flagsObj)
         val lowerAction = actionText.lowercase()
-        val oneShotClock = NestedFlagsCodec.getOneShotClock(flagsObj)
-        val oneShotActive = oneShotClock != null
         val npcSpokeLastTurn = recentExchangeSummary.contains('"') ||
-            convState.lastConversationSummary.isNotBlank() ||
-            (oneShotActive && oneShotClock?.turnsElapsed == 0)
+            convState.lastConversationSummary.isNotBlank()
+
+        // Pending formal accusation confirmation runs FIRST (before rest/wait, Bucket 5, idle, and ally order)
+        val pendingAccuseResult = PlayerInputRouter.tryHandlePendingFormalAccusation(
+            repo = storyRepository,
+            campaignId = campaignId,
+            actionText = actionText,
+            locName = locName,
+            sheet = sheet
+        )
+        if (pendingAccuseResult != null) return pendingAccuseResult
+
+        // Pending closed-circle start confirmation also runs before rest/wait and before LLM
+        val pendingStartResult = PlayerInputRouter.tryHandlePendingEpisodeStart(
+            repo = storyRepository,
+            campaignId = campaignId,
+            actionText = actionText,
+            locId = locId,
+            locName = locName
+        )
+        if (pendingStartResult != null) return pendingStartResult
+
+        val restOrPotionResult = tryHandleRestWaitOrPotion(
+            campaignId = campaignId,
+            actionText = actionText,
+            state = state,
+            curLoc = curLoc,
+            flagsObj = flagsObj,
+            sheet = sheet,
+            rollRandom = rollRandom
+        )
+        if (restOrPotionResult != null) return restOrPotionResult
 
         val routed = PlayerInputRouter.routeTopOfTurn(
             repo = storyRepository,
@@ -281,17 +393,29 @@ class TurnEngine(
                 locId = locId,
                 locName = locName,
                 routed = routed,
-                oneShotClock = oneShotClock,
-                sheet = sheet
+                sheet = sheet,
+                rollRandom = rollRandom
             )
         }
+
+        // Deterministic condition-gated Rule.actionKeywords & lock-action matching (after ORDER_ALLY, before conversation/rolls/LLM)
+        val epActionResult = tryHandleEpisodeKeywordOrLockAction(
+            campaignId = campaignId,
+            actionText = actionText,
+            locId = locId,
+            locName = locName,
+            presentNpcs = presentNpcs,
+            convState = convState,
+            activeEpisode = activeEpisode,
+            sheet = sheet,
+            rollRandom = rollRandom
+        )
+        if (epActionResult != null) return epActionResult
 
         val convFastResult = tryHandleConversationFastPath(
             campaignId = campaignId,
             actionText = actionText,
             lowerAction = lowerAction,
-            oneShotActive = oneShotActive,
-            oneShotId = oneShotClock?.oneShotId.orEmpty(),
             forceConversationNpc = routed.forceConversationNpc,
             npcSpokeLastTurn = npcSpokeLastTurn,
             classified = classified,
@@ -309,13 +433,13 @@ class TurnEngine(
         } else null
 
         var justMoved = false
+        var previousLocationIdForHook: String? = null
         var destWasVisitedBeforeMove = false
         var roadCombatTriggered = false
         var roadEncounterEnemy: String? = null
         val activeQuestIdsNow = allQuests.filter { it.status == "ACTIVE" }.map { it.id }.toSet()
 
-        val passiveObservation = oneShotActive && OneShotEngine.isPassiveObservationOrWait(actionText)
-        val actionLooksLikeSearch = !classified.isMovementIntent && !classified.isAttackIntent && !passiveObservation && (
+        val actionLooksLikeSearch = !classified.isMovementIntent && !classified.isAttackIntent && (
             classified.skill in listOf("Investigation", "Perception", "Insight", "Survival", "Arcana") ||
                 Regex("\\b(search|inspect|examine|check|look\\s+around|look\\s+at|investigate|booth|hatch|board|clue|clues|eavesdrop|listen|overhear|study|read|pry)\\b", RegexOption.IGNORE_CASE)
                     .containsMatchIn(actionText)
@@ -343,41 +467,25 @@ class TurnEngine(
             return false
         }
 
-        val (matchedTriggerRecord, oneShotDcOverride) = if (oneShotActive) {
-            OneShotEngine.selectMatchedTriggerRecord(
-                actionText = actionText,
-                classifiedSkill = classified.skill,
-                actionLooksLikeSearch = actionLooksLikeSearch,
-                classifiedRequiresRoll = classified.requiresRoll,
-                candidates = hiddenTriggerRecordsAtLoc,
-                pois = pois,
-                oneShotActive = true,
-                sheet = sheet,
-                flagsObj = flagsObj,
-                allClues = allCluesNow
-            )
-        } else {
-            val rec = if (actionLooksLikeSearch || classified.requiresRoll) {
-                hiddenTriggerRecordsAtLoc.firstOrNull { c ->
-                    c.plainSight || skillMatchesTrigger(classified.skill, c.triggerSkill)
-                }
-            } else null
-            rec to rec?.triggerDc?.takeIf { it > 0 }
+        val matchedTriggerRecord = if (actionLooksLikeSearch || classified.requiresRoll) {
+            hiddenTriggerRecordsAtLoc.firstOrNull { c ->
+                c.plainSight || skillMatchesTrigger(classified.skill, c.triggerSkill)
+            }
+        } else null
+        val effectiveDcOverride: Int? = matchedTriggerRecord?.triggerDc?.takeIf { it > 0 }
+
+        // Item 5a: If the player is inspecting an already-FOUND clue/item (in this room or carried) and no hidden clue matched,
+        // describe its full text and what it proves instead of re-rolling or replaying discovery.
+        if (matchedTriggerRecord == null && actionLooksLikeSearch) {
+            findInspectedFoundClueResult(allCluesNow, locId, sheet, lowerAction)?.let { return it }
         }
 
-        val isSteamHazardAction = oneShotActive && curLoc?.rosterId == "L7" &&
-            matchedTriggerRecord == null &&
-            !classified.isMovementIntent && !classified.isAttackIntent &&
-            Regex("\\b(steam|pipes|pipe|valve)\\b").containsMatchIn(lowerAction)
-
         val effectiveRollSkill: String? = when {
-            isSteamHazardAction -> "Acrobatics"
             classified.requiresRoll && classified.skill != null -> classified.skill
             matchedTriggerRecord != null && !matchedTriggerRecord.plainSight ->
                 matchedTriggerRecord.triggerSkill.ifBlank { "Investigation" }
             else -> null
         }
-        val effectiveDcOverride: Int? = if (isSteamHazardAction) 12 else oneShotDcOverride
 
         if (effectiveRollSkill != null) {
             val res = RollEngine.modifierFor(sheet, effectiveRollSkill)
@@ -401,7 +509,18 @@ class TurnEngine(
             } else {
                 effectiveDcOverride
             }
-            val rollRes = RollEngine.roll(res, classified.difficulty, rollMode, random = rollRandom, dcOverride = finalDcOverride)
+            val rollKey = matchedTriggerRecord?.rosterId?.takeIf { it.isNotBlank() } ?: effectiveRollSkill.lowercase()
+            val rollRes = RollEngine.resolveAndReport(
+                repo = storyRepository,
+                campaignId = campaignId,
+                rollKey = rollKey,
+                resolved = res,
+                difficulty = classified.difficulty,
+                mode = rollMode,
+                random = rollRandom,
+                dcOverride = finalDcOverride,
+                sheet = sheet
+            )
             isSuccess = rollRes.success
             lastRollOutcomeTier = rollRes.outcomeTier
             rollStats = RollEngine.resultMessage(rollRes)
@@ -409,6 +528,16 @@ class TurnEngine(
             outcomeText = if (rollRes.success) {
                 "Succeeded on $effectiveRollSkill check (${rollRes.outcomeTier.name}).$helpSuffix"
             } else {
+                val lowerSkill = effectiveRollSkill.lowercase()
+                if (lowerSkill.contains("stealth") || lowerSkill.contains("sleight") || lowerSkill.contains("thieves")) {
+                    NpcGossipEngine.recordRoomEvent(
+                        repo = storyRepository,
+                        campaignId = campaignId,
+                        locationId = locId,
+                        kind = SecretKind.FAILED_STEALTH_OR_THEFT,
+                        summary = "Someone was spotted trying to sneak or pilfer in $locName."
+                    )
+                }
                 "Failed on $effectiveRollSkill check (${rollRes.outcomeTier.name}).$helpSuffix"
             }
             if (classified.isAttackIntent) {
@@ -433,12 +562,7 @@ class TurnEngine(
             )
         } else if (classified.isMovementIntent && classified.targetId != null) {
             val destLoc = locMap[classified.targetId]
-            val enteredArr = flagsObj.optJSONArray("enteredLocIds")
-            destWasVisitedBeforeMove = if (oneShotActive && enteredArr != null) {
-                (0 until enteredArr.length()).any { enteredArr.optString(it) == classified.targetId }
-            } else {
-                destLoc?.visited == true
-            }
+            destWasVisitedBeforeMove = destLoc?.visited == true
             val travelRes = TieredMapEngine.travelToLocation(storyRepository, campaignId, classified.targetId, activeSkin)
             if (!travelRes.moved) {
                 val destName = destLoc?.name ?: travelRes.toName.ifBlank { "there" }
@@ -460,18 +584,12 @@ class TurnEngine(
                 else -> "Arrived at ${destLoc?.name ?: travelRes.toName}."
             }
             if (travelRes.moved) {
+                previousLocationIdForHook = locId
                 newLocationId = classified.targetId
                 justMoved = newLocationId != locId
                 activeConvNpcId = null
                 metNpcIdForBeat = null
-                if (oneShotActive && enteredArr != null && !destWasVisitedBeforeMove) {
-                    val stNow = dao.getState(campaignId) ?: state
-                    val flNow = runCatching { JSONObject(stNow.flags) }.getOrDefault(JSONObject())
-                    val arrNow = flNow.optJSONArray("enteredLocIds") ?: org.json.JSONArray()
-                    arrNow.put(newLocationId)
-                    flNow.put("enteredLocIds", arrNow)
-                    dao.saveState(stNow.copy(flags = flNow.toString()))
-                }
+                if (justMoved) clearActiveRoomMapIdOnMove(dao, campaignId)
                 if (travelRes.roadEncounter.triggered) {
                     roadCombatTriggered = true
                     roadEncounterEnemy = travelRes.roadEncounter.enemyName
@@ -488,7 +606,7 @@ class TurnEngine(
                 exits = connectedLocIds.mapNotNull { id -> locMap[id]?.let { id to it.name } }
                 pois = parsePoisClean(destLoc?.pointsOfInterest.orEmpty())
                 presentNpcs = freshNpcs.filter {
-                    it.status == "ALIVE" &&
+                    it.isPresentAndTalkable() &&
                     (it.lastSeenLocationId == locId || (it.lastSeenLocationId.isBlank() && it.homeLocationId == locId))
                 }
                 presentNpcPairs = presentNpcs.map { it.id to it.name }
@@ -519,6 +637,11 @@ class TurnEngine(
             val curFlags = runCatching { JSONObject(curSt.flags) }.getOrDefault(JSONObject())
             NestedFlagsCodec.setActiveConversationNpcId(curFlags, activeConvNpcObj?.id)
             dao.saveState(curSt.copy(flags = curFlags.toString()))
+        }
+
+        // Resolve/persist saved room/town layout & sync LocationEntity.layoutNotes BEFORE narration runs
+        if (roomMapDao != null) {
+            locLayoutNotes = resolveRoomLayoutNotesForTurn(dao, campaignId, locId, activeSkin, locLayoutNotes)
         }
 
         // 2. Discovery & Roll Handling (Step 3c)
@@ -574,7 +697,6 @@ class TurnEngine(
             lowerAction = lowerAction,
             turnsInLoc = turnsInLoc,
             turnsSinceReveal = turnsSinceReveal,
-            oneShotActive = oneShotActive,
             matchedTriggerRecord = matchedTriggerRecord,
             isSuccess = isSuccess,
             outcomeTier = lastRollOutcomeTier,
@@ -610,62 +732,33 @@ class TurnEngine(
         )
         // Room 1 plain-sight pointer & helpful "nothing hidden here" next-room guidance
         if (isInvestigatingAction && matchedTriggerRecord == null && revealLine == null) {
-            val matchedPoi = pois.firstOrNull { poi ->
-                poi.lowercase().split(Regex("[^a-z0-9]+")).any { w -> w.length >= 4 && lowerAction.contains(w) }
-            }
-            val spot = matchedPoi ?: locName
-            val skillLabel = classified.skill ?: "search"
-            val nextRoomName = pickNextHelpfulRoomName(
-                currentLocId = locId,
+            outcomeText = buildEmptySearchOutcome(
+                dao = dao,
+                campaignId = campaignId,
+                locId = locId,
+                locName = locName,
+                curLoc = curLoc,
+                pois = pois,
+                lowerAction = lowerAction,
+                skillLabel = classified.skill ?: "search",
                 exits = exits,
                 locations = locations,
-                allClues = dao.getClues(campaignId),
-                allNpcs = npcs,
+                npcs = npcs,
                 flagsObj = flagsObj
             )
-            if (oneShotActive && oneShotClock?.oneShotId == DebugOneShotId.GILDED_PADDLEWHEEL.name && curLoc?.rosterId == "L1") {
-                val ownersOfficeAvailable = exits.any { it.second.equals("Owner's Office", ignoreCase = true) }
-                val targetRoom = if (ownersOfficeAvailable) "Owner's Office" else (nextRoomName ?: "Owner's Office")
-                outcomeText = "Plain-sight pointer at $spot: nothing hidden in the Pilot House itself, but the ship's deck log and speaking-tube chart point straight down to the $targetRoom (where Cornelius Vane's body was found) and the crew decks below. Narrate this lead clearly without inventing items or NPC dialogue."
-            } else {
-                val nextHint = if (!nextRoomName.isNullOrBlank()) {
-                    " You might check the $nextRoomName next."
-                } else ""
-                outcomeText = "Search ($skillLabel) at $spot — nothing hidden here.$nextHint Narrate that nothing is hidden here and note the suggested room to try next; do NOT invent items, gold, clues, or NPC dialogue."
-            }
         }
 
-        val isExplicitTimePass = Regex("\\b(wait|rest|pass\\s+time|linger|bide\\s+my\\s+time|wait\\s+for|let\\s+time\\s+pass)\\b", RegexOption.IGNORE_CASE)
-            .containsMatchIn(actionText)
-        val shouldTickOneShotClock = justMoved || actionLooksLikeSearch || isExplicitTimePass
-        // Non-OneShot single time advance for non-movement search/wait (movement already advanced time inside TieredMapEngine.travelToLocation)
-        if (!oneShotActive && !justMoved && (actionLooksLikeSearch || isExplicitTimePass)) {
-            val advReason = if (actionLooksLikeSearch) "search" else "exploration"
-            storyRepository.advanceTime(campaignId, advReason)
-        }
-
-        val oneShotHook = if (oneShotActive) {
-            OneShotEngine.evaluateTurnHooks(
-                repo = storyRepository,
-                campaignId = campaignId,
-                actionText = actionText,
-                classified = classified,
-                rollSkill = effectiveRollSkill,
-                isSuccess = isSuccess,
-                didUnlockClueThisTurn = revealedClueEntityId != null,
-                sheet = sheet,
-                tickClock = shouldTickOneShotClock
-            )
-        } else OneShotTurnHookResult()
-
-        if (!oneShotHook.outcomeOverride.isNullOrBlank()) {
-            outcomeText = oneShotHook.outcomeOverride
-        } else if (oneShotHook.outcomeNotes.isNotEmpty()) {
-            outcomeText = "$outcomeText ${oneShotHook.outcomeNotes.joinToString(" ")}"
-        }
-        if (!oneShotHook.revealOverride.isNullOrBlank() && revealLine == null) {
-            revealLine = oneShotHook.revealOverride
-        }
+        val hookOutcome = evaluateClockAndHooks(
+            campaignId = campaignId,
+            actionText = actionText,
+            classified = classified,
+            justMoved = justMoved,
+            actionLooksLikeSearch = actionLooksLikeSearch,
+            outcomeTextIn = outcomeText,
+            revealLineIn = revealLine
+        )
+        outcomeText = hookOutcome.outcomeText
+        revealLine = hookOutcome.revealLine
 
         // Strict Step 3(b) context filtering: ONLY this location's event log and active plain-sight / already-found records
         val locationEventTexts = dao.getLocationEvents(campaignId, locId)
@@ -712,8 +805,8 @@ class TurnEngine(
             else -> sceneGoal
         }
 
-        // 2-turn pacing nudge when an unfound clue is present here and hasn't unlocked yet (disabled in One-Shot mode; bell nudges handle pacing)
-        val pacingNudge = if (!oneShotActive && turnsInLoc >= 2 && hasEligible && revealLine == null) {
+        // 2-turn pacing nudge when an unfound clue is present here and hasn't unlocked yet
+        val pacingNudge = if (turnsInLoc >= 2 && hasEligible && revealLine == null) {
             val anchor = pois.firstOrNull() ?: presentNpcNames.firstOrNull() ?: locName
             "Draw attention naturally toward $anchor so you notice a concrete lead."
         } else null
@@ -726,10 +819,11 @@ class TurnEngine(
             recentExchangeSummary.takeIf { it.isNotBlank() }
         ).joinToString("\n")
         if (convState.lastConversationSummary.isNotBlank()) {
-            val stNow = dao.getState(campaignId) ?: state
-            val flNow = runCatching { JSONObject(stNow.flags) }.getOrDefault(JSONObject())
-            NestedFlagsCodec.setConversationState(flNow, convState.copy(lastConversationSummary = ""))
-            dao.saveState(stNow.copy(flags = flNow.toString()))
+            storyRepository.updateStateFlags(campaignId, createIfMissing = false) { stNow, flNow ->
+                val curConv = NestedFlagsCodec.getConversationState(flNow)
+                NestedFlagsCodec.setConversationState(flNow, curConv.copy(lastConversationSummary = ""))
+                stNow
+            }
         }
 
         // Only include POIs on the narration scene card when the player explicitly looks around
@@ -741,7 +835,6 @@ class TurnEngine(
             dao = dao,
             state = state,
             campaignId = campaignId,
-            oneShotActive = oneShotActive,
             npcs = npcs,
             focusedQuest = focusedQuest,
             actionText = actionText,
@@ -750,7 +843,7 @@ class TurnEngine(
             locDesc = locDesc,
             beatNpcs = beatNpcs,
             revealLine = revealLine,
-            worldClockEvent = oneShotHook.worldClockEvent,
+            worldClockEvent = hookOutcome.worldClockEvent,
             pois = if (isLookingAround) pois else emptyList(),
             safeSceneFocus = safeSceneFocus,
             parentArcSummary = parentArcSummary,
@@ -791,7 +884,7 @@ class TurnEngine(
             turnsInLoc = turnsInLoc,
             transfersThisTurn = transfersThisTurn,
             beatOutcomeStatusEmpty = beatOutcome.statusMessages.isEmpty(),
-            oneShotHook = oneShotHook,
+            worldClockEvent = hookOutcome.worldClockEvent,
             activeSkin = activeSkin,
             roster = roster,
             sheet = sheet,
@@ -829,7 +922,7 @@ class TurnEngine(
         turnsInLoc: Int,
         transfersThisTurn: List<String>,
         beatOutcomeStatusEmpty: Boolean,
-        oneShotHook: OneShotTurnHookResult,
+        worldClockEvent: String?,
         activeSkin: CampaignSkin,
         roster: CampaignRoster?,
         sheet: CharacterSheet?,
@@ -855,15 +948,14 @@ class TurnEngine(
             !hasNewEventsSinceLastVisit &&
             revealLine == null &&
             transfersThisTurn.isEmpty() &&
-            beatOutcomeStatusEmpty &&
-            oneShotHook.outcomeOverride.isNullOrBlank()
+            beatOutcomeStatusEmpty
 
         val fullDebugPrompt: String
         val rawReply: String
         if (isRepeatQuietTravel) {
             val baseTemplate = formatRepeatTravelTemplate(locName, presentNpcs)
-            rawReply = if (!oneShotHook.worldClockEvent.isNullOrBlank()) {
-                "$baseTemplate\n\n[${oneShotHook.worldClockEvent}]"
+            rawReply = if (!worldClockEvent.isNullOrBlank()) {
+                "$baseTemplate\n\n[$worldClockEvent]"
             } else {
                 baseTemplate
             }
@@ -874,6 +966,13 @@ class TurnEngine(
             val sysPrompt = PromptAssembler.buildNarratorSystemPrompt("serious", activeSkin, canonHint)
             val turnPrompt = PromptAssembler.buildNarratorTurnPrompt(beat)
             fullDebugPrompt = "=== SYSTEM PROMPT (NARRATION) ===\n$sysPrompt\n\n=== TURN PROMPT ===\n$turnPrompt"
+            val allCluesNow = dao.getClues(campaignId)
+            val secretIndex = SecretIndex(
+                PlayerSafeView.secretStringsForCampaign(
+                    entries = storyRepository.getKbEntries(campaignId),
+                    unfoundClues = allCluesNow.filter { !it.found }
+                )
+            )
             val firstReply = llmGenerate(sysPrompt, turnPrompt)
             rawReply = applyNarrationRuntimeGuard(
                 firstReply = firstReply,
@@ -886,14 +985,16 @@ class TurnEngine(
                 locations = locations,
                 npcs = npcs,
                 presentNpcs = presentNpcs,
-                allClues = dao.getClues(campaignId),
+                allClues = allCluesNow,
                 actionText = actionText,
                 outcomeText = outcomeText,
                 revealLine = revealLine,
-                worldClockEvent = oneShotHook.worldClockEvent,
+                worldClockEvent = worldClockEvent,
                 recentExchangeSummary = mergedRecentExchange,
                 transfersThisTurn = transfersThisTurn,
                 visibleCluesAndItems = visibleCluesAndItems,
+                secretIndex = secretIndex,
+                flagsObj = flagsMutable,
                 llmGenerate = llmGenerate
             )
         }
@@ -906,10 +1007,9 @@ class TurnEngine(
             cleanedText
         }
 
-        val effectiveCombatTriggered = classified.isAttackIntent || roadCombatTriggered || oneShotHook.triggerCombat
+        val effectiveCombatTriggered = classified.isAttackIntent || roadCombatTriggered
         val encounterEnemyRole = when {
             roadCombatTriggered -> roadEncounterEnemy ?: activeSkin.defaultMinionName()
-            oneShotHook.triggerCombat && !oneShotHook.combatEnemyRole.isNullOrBlank() -> oneShotHook.combatEnemyRole
             classified.isAttackIntent -> {
                 val matchedNpc = presentNpcs.firstOrNull()
                 if (matchedNpc != null) {
@@ -921,7 +1021,7 @@ class TurnEngine(
             else -> null
         }
 
-        val initOut = if (!effectiveCombatTriggered && oneShotHook.oneShotResult == null) {
+        val initOut = if (!effectiveCombatTriggered) {
             tryResolveNpcInitiation(
                 dao = dao,
                 state = state,
@@ -950,7 +1050,9 @@ class TurnEngine(
             npcInitiatedApproach = initOut.approachLine,
             npcInitiatedOpeningLine = initOut.openingLine,
             debugPrompt = fullDebugPrompt,
-            npcInitiatedDebugPrompt = initOut.debugPrompt
+            npcInitiatedDebugPrompt = initOut.debugPrompt,
+            combatEnemyCount = 1,
+            combatExtraEnemies = emptyList()
         )
     }
 
@@ -961,6 +1063,94 @@ class TurnEngine(
         val triggerTransfers: List<String>,
         val outcomeText: String
     )
+
+    private data class ClockAndHookOutcome(
+        val worldClockEvent: String?,
+        val outcomeText: String,
+        val revealLine: String?
+    )
+
+    private fun findInspectedFoundClueResult(
+        allCluesNow: List<ClueEntity>,
+        locId: String,
+        sheet: CharacterSheet?,
+        lowerAction: String
+    ): TurnResult? {
+        val foundCluesAvailable = allCluesNow.filter { c ->
+            c.found && (c.locationId == locId || sheet?.inventory?.any { inv -> inv.name.equals(c.title, ignoreCase = true) } == true)
+        }
+        val inspectStopWords = setOf("clue", "item", "note", "from", "with", "that", "this", "look", "check", "inspect", "examine", "read", "study", "search", "open")
+        val inspectedFoundClue = foundCluesAvailable.firstOrNull { c ->
+            val titleLower = c.title.lowercase()
+            lowerAction.contains(titleLower) ||
+                titleLower.split(Regex("[^a-z0-9]+"))
+                    .filter { it.length >= 4 && it !in inspectStopWords }
+                    .any { tok -> Regex("\\b${Regex.escape(tok)}\\b").containsMatchIn(lowerAction) }
+        } ?: return null
+        val provesLine = if (inspectedFoundClue.pointsTo.isNotBlank()) {
+            " It points directly to ${inspectedFoundClue.pointsTo}."
+        } else ""
+        return TurnResult(
+            narrationText = "${inspectedFoundClue.title}: ${inspectedFoundClue.text}$provesLine",
+            rollCardStats = "",
+            combatTriggered = false,
+            encounterEnemyRole = null,
+            revealedClue = null,
+            interactionMode = ChatInteractionMode.NARRATION
+        )
+    }
+
+    private suspend fun buildEmptySearchOutcome(
+        dao: StoryDao,
+        campaignId: String,
+        locId: String,
+        locName: String,
+        curLoc: LocationEntity?,
+        pois: List<String>,
+        lowerAction: String,
+        skillLabel: String,
+        exits: List<Pair<String, String>>,
+        locations: List<LocationEntity>,
+        npcs: List<NpcEntity>,
+        flagsObj: JSONObject
+    ): String {
+        val matchedPoi = pois.firstOrNull { poi ->
+            poi.lowercase().split(Regex("[^a-z0-9]+")).any { w -> w.length >= 4 && lowerAction.contains(w) }
+        }
+        val spot = matchedPoi ?: locName
+        val nextRoomName = pickNextHelpfulRoomName(
+            currentLocId = locId,
+            exits = exits,
+            locations = locations,
+            allClues = dao.getClues(campaignId),
+            allNpcs = npcs,
+            flagsObj = flagsObj
+        )
+        val nextHint = if (!nextRoomName.isNullOrBlank()) " You might check the $nextRoomName next." else ""
+        return "Search ($skillLabel) at $spot — nothing hidden here.$nextHint Narrate that nothing is hidden here and note the suggested room to try next; do NOT invent items, gold, clues, or NPC dialogue."
+    }
+
+    private suspend fun evaluateClockAndHooks(
+        campaignId: String,
+        actionText: String,
+        classified: ClassifiedAction,
+        justMoved: Boolean,
+        actionLooksLikeSearch: Boolean,
+        outcomeTextIn: String,
+        revealLineIn: String?
+    ): ClockAndHookOutcome {
+        val isExplicitWaitAction = !classified.isMovementIntent && !classified.isAttackIntent &&
+            Regex("^\\s*(?:i\\s+)?(?:wait|wait\\s+(?:until|for)\\s+(?:the\\s+)?(?:next\\s+)?(?:bell|act|hour|shift|patrol|round|turn)|pass\\s+(?:the\\s+)?time|bide\\s+my\\s+time)\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(actionText)
+        val isExplicitTimePass = isExplicitWaitAction || Regex("\\b(wait|rest|pass\\s+time|linger|bide\\s+my\\s+time|wait\\s+for|let\\s+time\\s+pass)\\b", RegexOption.IGNORE_CASE)
+            .containsMatchIn(actionText)
+
+        if (!justMoved && (actionLooksLikeSearch || isExplicitTimePass)) {
+            val advReason = if (actionLooksLikeSearch) "search" else "exploration"
+            storyRepository.advanceTime(campaignId, advReason, allowInterruptions = true)
+        }
+        return ClockAndHookOutcome(worldClockEvent = null, outcomeText = outcomeTextIn, revealLine = revealLineIn)
+    }
 
     private data class NpcInitOutcome(
         val convNpcName: String?,
@@ -974,7 +1164,6 @@ class TurnEngine(
         dao: StoryDao,
         state: StoryStateEntity,
         campaignId: String,
-        oneShotActive: Boolean,
         npcs: List<NpcEntity>,
         focusedQuest: QuestEntity?,
         actionText: String,
@@ -998,38 +1187,78 @@ class TurnEngine(
         locationEventTexts: List<String>,
         visibleCluesAndItems: List<String>
     ): Beat {
-        val latestFlagsForBeat = runCatching { JSONObject((dao.getState(campaignId) ?: state).flags) }.getOrDefault(JSONObject())
-        val latestClockForTime = NestedFlagsCodec.getOneShotClock(latestFlagsForBeat)
-        val clockTimeText = OneShotEngine.formatClockTimeText(latestClockForTime)
+        val latestStateForBeat = dao.getState(campaignId) ?: state
+        val latestFlagsForBeat = runCatching { JSONObject(latestStateForBeat.flags) }.getOrDefault(JSONObject())
+        val clockTimeText = "Day ${latestStateForBeat.day}, ${WorldClockEngine.phaseDescriptor(latestStateForBeat.minuteOfDay)}"
         val allCluesForBeat = dao.getClues(campaignId)
         val foundCluesDistinct = allCluesForBeat
-            .filter { it.found }
+            .filter { it.status.equals("FOUND", ignoreCase = true) }
+            .sortedByDescending { it.locationId == latestStateForBeat.currentLocationId }
             .distinctBy { it.route.removePrefix("GROUP:").ifBlank { it.title } }
-        val foundClueSummaries = foundCluesDistinct.map { "${it.title} (${it.text.take(80)})" }
-        val evidenceProgress = if (oneShotActive && latestClockForTime?.oneShotId == DebugOneShotId.GILDED_PADDLEWHEEL.name) {
-            val hardCount = foundCluesDistinct
-                .map { it.route.removePrefix("GROUP:").ifBlank { it.rosterId.substringBefore("_") } }
-                .toSet()
-                .count { it in setOf("C2", "C3", "C4", "C5", "C7") }
-            "$hardCount of 3 hard evidence pieces gathered (2 minimum to press charges)"
-        } else ""
-        val allJournalNotes = NestedFlagsCodec.getAllNpcJournalNotes(latestFlagsForBeat).flatMap { (nId, notesList) ->
-            val nName = npcs.firstOrNull { it.id == nId }?.name ?: "Note"
-            notesList.map { "$nName: $it" }
+        val foundClueSummaries = foundCluesDistinct.map { c ->
+            val proves = c.pointsTo.trim()
+            if (proves.isNotBlank()) "${c.title}: ${c.text} (Proves: $proves)" else "${c.title}: ${c.text}"
         }
-        val lockoutNotice = if (NestedFlagsCodec.isAuthorityAccessLocked(latestFlagsForBeat)) {
-            "Owner's Office and Purser's Office are locked by Captain Odell — apologize or show him real evidence in the Pilot House to lift the lockout."
-        } else ""
-        val latestLeadStep = focusedQuest?.let { fq ->
-            dao.getStepsForQuest(fq.id).lastOrNull { it.status == "ACTIVE" && it.rosterId.startsWith("LEAD_") }?.text
+        val evidenceProgress = ""
+        val lockoutNotice = ""
+        val presentNpcIds = beatNpcs.map { it.id }.toSet()
+        val presentNpcNamesLower = beatNpcs.map { it.name.lowercase() }
+        val incompleteSteps = focusedQuest?.let { fq ->
+            dao.getStepsForQuest(fq.id)
+                .filter { it.idx >= 0 && !it.rosterId.equals("BRIEFING", ignoreCase = true) && (it.status == "ACTIVE" || it.status == "PENDING") }
+                .sortedBy { it.idx }
+        }.orEmpty()
+        val stepForPresentNpc = incompleteSteps.lastOrNull { step ->
+            val t = step.text.lowercase()
+            presentNpcNamesLower.any { nm ->
+                t.contains(nm) || nm.split(" ").any { tok -> tok.length >= 4 && t.contains(tok) }
+            }
         }
-        val enrichedSceneGoal = latestLeadStep ?: safeSceneFocus
+        val latestLeadStep = incompleteSteps.lastOrNull { it.rosterId.startsWith("LEAD_") }
+        val enrichedSceneGoal = (stepForPresentNpc ?: latestLeadStep)?.let { step ->
+            step.playerText.takeIf { it.isNotBlank() } ?: PlayerSafeView.sanitizeObjective(step.text, locName)
+        } ?: safeSceneFocus
+
+        // Scope KNOWN FACTS per turn (deduplicated):
+        // 1) Notes for NPCs present in the current room
+        // 2) Facts tied to the current quest step
+        // 3) Found clues in the current room
+        val allJournalMap = NestedFlagsCodec.getAllNpcJournalNotes(latestFlagsForBeat)
+        val stepKeywords = enrichedSceneGoal.lowercase()
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 4 && it !in setOf("that", "this", "with", "from", "into", "about", "find", "check", "look", "need", "your", "have", "them", "they") }
+            .toSet()
+        val scopedFacts = buildList {
+            val seen = LinkedHashSet<String>()
+            fun addUnique(line: String) {
+                val clean = line.trim()
+                if (clean.isNotBlank() && seen.add(clean.lowercase())) add(clean)
+            }
+            for ((nId, notesList) in allJournalMap) {
+                if (nId in presentNpcIds) {
+                    val nName = npcs.firstOrNull { it.id == nId }?.name ?: "Note"
+                    notesList.takeLast(2).forEach { addUnique("$nName: $it") }
+                }
+            }
+            val allWorldFacts = (NestedFlagsCodec.getWorldFacts(latestFlagsForBeat) + recentWorldFacts).distinct()
+            for (fact in allWorldFacts.reversed()) {
+                val fl = fact.lowercase()
+                val matchesPresentNpc = presentNpcNamesLower.any { nm -> fl.contains(nm) }
+                val matchesStep = stepKeywords.isNotEmpty() && stepKeywords.any { kw -> fl.contains(kw) }
+                if (matchesPresentNpc || matchesStep) {
+                    addUnique(fact)
+                }
+            }
+            for (c in allCluesForBeat.filter { it.status.equals("FOUND", ignoreCase = true) && it.locationId == latestStateForBeat.currentLocationId }) {
+                addUnique("Found here — ${c.title}: ${c.text}")
+            }
+        }
         val allyBellActions = NestedFlagsCodec.getLastBellAllyActions(latestFlagsForBeat)
         if (allyBellActions.isNotEmpty()) {
-            val stClear = dao.getState(campaignId) ?: state
-            val flClear = runCatching { JSONObject(stClear.flags) }.getOrDefault(JSONObject())
-            NestedFlagsCodec.setLastBellAllyActions(flClear, emptyList())
-            dao.saveState(stClear.copy(flags = flClear.toString()))
+            storyRepository.updateStateFlags(campaignId, createIfMissing = false) { stClear, flClear ->
+                NestedFlagsCodec.setLastBellAllyActions(flClear, emptyList())
+                stClear
+            }
         }
 
         return BeatDirector.assembleBeat(
@@ -1045,7 +1274,7 @@ class TurnEngine(
             sceneGoal = enrichedSceneGoal,
             parentArcSummary = parentArcSummary,
             crawlStatusLine = crawlStatusLine,
-            recentWorldFacts = recentWorldFacts,
+            recentWorldFacts = scopedFacts,
             recentExchangeSummary = mergedRecentExchange,
             includeLocationScenery = includeLocationScenery,
             transfersThisTurn = transfersThisTurn,
@@ -1057,9 +1286,10 @@ class TurnEngine(
             clockTimeText = clockTimeText,
             foundClueSummaries = foundClueSummaries,
             evidenceProgress = evidenceProgress,
-            journalNotes = allJournalNotes,
+            journalNotes = emptyList(),
             lockoutNotice = lockoutNotice,
-            allyBellActions = allyBellActions
+            allyBellActions = allyBellActions,
+            sceneMoodLine = EpisodeRunner.sceneMoodLine(NestedFlagsCodec.getActiveEpisode(latestFlagsForBeat))
         )
     }
 
@@ -1069,12 +1299,10 @@ class TurnEngine(
         locId: String,
         locName: String,
         routed: RouterInterceptResult,
-        oneShotClock: OneShotClockState?,
-        sheet: CharacterSheet?
+        sheet: CharacterSheet?,
+        rollRandom: kotlin.random.Random = kotlin.random.Random.Default
     ): TurnResult {
         val allyId = routed.orderedAllyId.orEmpty()
-        val currentTurn = oneShotClock?.turnsElapsed ?: 0
-        val currentBell = oneShotClock?.lastBellAnnounced ?: 0
         val orderOutcome = if (routed.isAllyHelp) {
             AllyBriefingEngine.handlePlayerHelpsAlly(
                 repo = storyRepository,
@@ -1082,7 +1310,7 @@ class TurnEngine(
                 allyId = allyId,
                 jobHint = routed.allyJobHint,
                 currentLocationId = locId,
-                currentBell = currentBell
+                currentBell = 0
             )
         } else {
             AllyBriefingEngine.handleAllyOrder(
@@ -1091,43 +1319,18 @@ class TurnEngine(
                 allyId = allyId,
                 jobHint = routed.allyJobHint,
                 currentLocationId = locId,
-                currentTurn = currentTurn,
-                currentBell = currentBell
+                currentTurn = 0,
+                currentBell = 0,
+                sheet = sheet,
+                random = rollRandom
             )
         }
 
-        var clockEventText: String? = null
         if (orderOutcome.costsTurn) {
-            if (oneShotClock != null) {
-                val hook = OneShotEngine.evaluateTurnHooks(
-                    repo = storyRepository,
-                    campaignId = campaignId,
-                    actionText = actionText,
-                    classified = ClassifiedAction(
-                        requiresRoll = false,
-                        skill = null,
-                        difficulty = Difficulty.MEDIUM,
-                        isAttackIntent = false,
-                        isMovementIntent = false,
-                        targetId = null
-                    ),
-                    rollSkill = null,
-                    isSuccess = orderOutcome.accepted,
-                    didUnlockClueThisTurn = false,
-                    sheet = sheet,
-                    tickClock = true
-                )
-                clockEventText = hook.worldClockEvent
-            } else {
-                storyRepository.advanceTime(campaignId, "exploration")
-            }
+            storyRepository.advanceTime(campaignId, "exploration", allowInterruptions = true)
         }
 
-        val narration = if (!clockEventText.isNullOrBlank()) {
-            "${orderOutcome.message}\n\n[$clockEventText]"
-        } else {
-            orderOutcome.message
-        }
+        val narration = orderOutcome.message
         val tag = if (routed.isAllyHelp) "ALLY HELP" else "ORDER ALLY"
         return TurnResult(
             narrationText = narration,
@@ -1167,12 +1370,12 @@ class TurnEngine(
             .firstOrNull { it.id in unfoundClueLocs }
             ?.let { return it.name }
 
-        // 3. Reachable room with an NPC who still has unrevealed gated facts
+        // 3. Reachable room with a present, talkable NPC who still has unrevealed gated facts
         val npcWithFacts = allNpcs.firstOrNull { n ->
             val nLoc = n.lastSeenLocationId.ifBlank { n.homeLocationId }
             val revealed = NestedFlagsCodec.getNpcRevealedFacts(flagsObj, n.id)
             val gated = NestedFlagsCodec.getNpcGatedFacts(flagsObj, n.id)
-            nLoc in reachableIds && gated.any { it.revealCondition != null && it.id !in revealed }
+            n.isPresentAndTalkable() && nLoc in reachableIds && gated.any { it.revealCondition != null && it.id !in revealed }
         }
         if (npcWithFacts != null) {
             val nLoc = npcWithFacts.lastSeenLocationId.ifBlank { npcWithFacts.homeLocationId }
@@ -1194,7 +1397,6 @@ class TurnEngine(
         lowerAction: String,
         turnsInLoc: Int,
         turnsSinceReveal: Int,
-        oneShotActive: Boolean,
         matchedTriggerRecord: ClueEntity?,
         isSuccess: Boolean,
         outcomeTier: RollOutcomeTier? = null,
@@ -1227,10 +1429,16 @@ class TurnEngine(
                     )
                     " (Near miss — success at a cost: ${consequence?.narrative ?: "you draw unwanted attention while uncovering the lead"})"
                 } else ""
-                if (oneShotActive || matchedTriggerRecord.route.startsWith("GROUP:", ignoreCase = true)) {
+                if (matchedTriggerRecord.route.startsWith("GROUP:", ignoreCase = true)) {
                     val code = matchedTriggerRecord.route.removePrefix("GROUP:").ifBlank { matchedTriggerRecord.id }
-                    val unlocked = NpcConversationEngine.unlockClueGroupOrId(storyRepository, campaignId, code, sheet, locName)
-                        ?: matchedTriggerRecord.copy(status = "FOUND", foundDay = state.day)
+                    val unlocked = NpcConversationEngine.unlockClueGroupOrId(
+                        repo = storyRepository,
+                        campaignId = campaignId,
+                        clueCodeOrId = code,
+                        sheet = sheet,
+                        sourceLabel = locName,
+                        preferredClueId = matchedTriggerRecord.id
+                    ) ?: matchedTriggerRecord
                     revealedClueEntityId = unlocked.id
                     revealedClue = TrackedClue(unlocked.title, unlocked.text, unlocked.locationId, unlocked.route, unlocked.pointsTo, found = true)
                     if (unlocked.recordType.equals("ITEM", ignoreCase = true) && sheet != null &&
@@ -1241,13 +1449,14 @@ class TurnEngine(
                     val foundSpot = pois.firstOrNull { poi ->
                         poi.lowercase().split(Regex("[^a-z0-9]+")).any { w -> w.length >= 4 && lowerAction.contains(w) }
                     } ?: pois.firstOrNull() ?: locName
-                    revealLine = "Found at $foundSpot$nearMissCostNote: ${unlocked.title} — ${unlocked.text}"
+                    val provesNote = if (unlocked.pointsTo.isNotBlank()) " (Proves: ${unlocked.pointsTo})" else ""
+                    revealLine = "Found at $foundSpot$nearMissCostNote: ${unlocked.title} — ${unlocked.text}$provesNote"
                     if (isNearMiss) {
                         outcomeText = "Near miss on ${effectiveRollSkill ?: "search"} check ($rollStats) — you still uncover the lead at a cost$nearMissCostNote."
                     }
                 } else {
-                    val updatedRec = matchedTriggerRecord.copy(status = "FOUND", foundDay = state.day)
-                    dao.saveClue(updatedRec)
+                    val updatedRec = storyRepository.markClueFound(campaignId, matchedTriggerRecord.id)
+                        ?: matchedTriggerRecord
                     revealedClueEntityId = updatedRec.id
                     revealedClue = TrackedClue(updatedRec.title, updatedRec.text, updatedRec.locationId, updatedRec.route, updatedRec.pointsTo, found = true)
                     dao.saveLocationEvent(
@@ -1270,19 +1479,13 @@ class TurnEngine(
                         }
                     }
                     val foundSpot = pois.firstOrNull() ?: locName
-                    revealLine = "Found at $foundSpot$nearMissCostNote: ${updatedRec.title} — ${updatedRec.text}"
+                    val provesNote = if (updatedRec.pointsTo.isNotBlank()) " (Proves: ${updatedRec.pointsTo})" else ""
+                    revealLine = "Found at $foundSpot$nearMissCostNote: ${updatedRec.title} — ${updatedRec.text}$provesNote"
                     if (isNearMiss) {
                         outcomeText = "Near miss on ${effectiveRollSkill ?: "search"} check ($rollStats) — you still uncover the lead at a cost$nearMissCostNote."
                     }
                 }
             } else {
-                if (oneShotActive) {
-                    val stFail = dao.getState(campaignId) ?: state
-                    val flFail = runCatching { JSONObject(stFail.flags) }.getOrDefault(JSONObject())
-                    val key = "failedSearch_${matchedTriggerRecord.id}"
-                    flFail.put(key, flFail.optInt(key, 0) + 1)
-                    dao.saveState(stFail.copy(flags = flFail.toString()))
-                }
                 // Plain fail where a clue exists: NEVER a dead end — give a named alternative route!
                 val allCluesForAlt = dao.getClues(campaignId)
                 val sibling = allCluesForAlt.firstOrNull {
@@ -1326,8 +1529,8 @@ class TurnEngine(
                 revealedClue = clueEval.eligibleClue
                 val matchingEntity = legacyClueEntities.firstOrNull { it.title == clueEval.eligibleClue.title }
                 if (matchingEntity != null) {
-                    dao.saveClue(matchingEntity.copy(status = "FOUND", foundDay = state.day))
-                    revealedClueEntityId = matchingEntity.id
+                    val markedEntity = storyRepository.markClueFound(campaignId, matchingEntity.id) ?: matchingEntity
+                    revealedClueEntityId = markedEntity.id
                     dao.saveLocationEvent(
                         LocationEventEntity(
                             id = java.util.UUID.randomUUID().toString(),
@@ -1453,21 +1656,27 @@ class TurnEngine(
         recentExchangeSummary: String,
         transfersThisTurn: List<String>,
         visibleCluesAndItems: List<String>,
+        secretIndex: SecretIndex? = null,
+        flagsObj: JSONObject = JSONObject(),
         llmGenerate: suspend (systemPrompt: String, userPrompt: String) -> String
     ): String {
         val allowedLower = buildString {
             append(locName).append(' ')
             append(locDesc).append(' ')
             append(locLayoutNotes).append(' ')
-            presentNpcs.forEach { append(it.name).append(' ').append(it.role).append(' ') }
+            presentNpcs.forEach { npc ->
+                val publicRole = NestedFlagsCodec.getNpcProfile(flagsObj, npc.id)
+                    ?.publicRole?.takeIf { it.isNotBlank() } ?: npc.role
+                append(npc.name).append(' ').append(publicRole).append(' ')
+            }
             append(actionText).append(' ')
             append(outcomeText).append(' ')
             append(revealLine.orEmpty()).append(' ')
             append(worldClockEvent.orEmpty()).append(' ')
-            append(recentExchangeSummary).append(' ')
             transfersThisTurn.forEach { append(it).append(' ') }
             visibleCluesAndItems.forEach { append(it).append(' ') }
         }.lowercase()
+        val allowedSet = setOf(allowedLower)
 
         val presentIds = presentNpcs.map { it.id }.toSet()
         val forbiddenTerms = mutableListOf<String>()
@@ -1506,9 +1715,11 @@ class TurnEngine(
 
         fun findViolations(text: String): List<String> {
             val lower = text.lowercase()
-            return forbiddenTerms.filter { term ->
+            val termHits = forbiddenTerms.filter { term ->
                 Regex("\\b${Regex.escape(term.lowercase())}\\b").containsMatchIn(lower)
-            }.distinct()
+            }
+            val secretHits = secretIndex?.findLeakedSnippets(text, allowedSet).orEmpty()
+            return (termHits + secretHits).distinct()
         }
 
         fun hasSpokenNpcDialogue(text: String): Boolean {
@@ -1561,8 +1772,6 @@ class TurnEngine(
         campaignId: String,
         actionText: String,
         lowerAction: String,
-        oneShotActive: Boolean,
-        oneShotId: String,
         forceConversationNpc: NpcEntity?,
         npcSpokeLastTurn: Boolean,
         classified: ClassifiedAction,
@@ -1587,14 +1796,6 @@ class TurnEngine(
         val activeConvNpc = convState.activeNpcId
             ?.takeIf { convState.mode == ChatInteractionMode.CONVERSATION }
             ?.let { id -> presentNpcs.firstOrNull { it.id == id } }
-
-        // In Batch 1 One-Shots (#2-#5), climax actions resolve in narration mode (#1 formal/informal split is handled by PlayerInputRouter)
-        if (oneShotActive && oneShotId != DebugOneShotId.GILDED_PADDLEWHEEL.name && OneShotEngine.isAccusationAction(actionText)) {
-            if (activeConvNpc != null) {
-                NpcConversationEngine.exitConversation(storyRepository, campaignId, llmSummarize)
-            }
-            return null
-        }
 
         if (activeConvNpc != null && !classified.isMovementIntent && !classified.isAttackIntent) {
             val switchedNpc = (forceConversationNpc ?: findExplicitSwitchNpc(presentNpcs))?.takeIf { it.id != activeConvNpc.id }
@@ -1625,9 +1826,31 @@ class TurnEngine(
         }
 
         if (!classified.isMovementIntent && !classified.isAttackIntent) {
+            val allNpcsNow = storyRepository.storyDao.getNpcs(campaignId)
+            val allLocsNow = storyRepository.storyDao.getLocations(campaignId)
+            val looksLikeTalkOrAddress = forceConversationNpc == null && (
+                NpcConversationEngine.PLAYER_START_REGEX.containsMatchIn(lowerAction) ||
+                    actionText.contains('?') ||
+                    actionText.contains('"') ||
+                    Regex("\\b(hi|hey|hello|talk|speak|ask|greet|tell|hey\\s+there|excuse\\s+me)\\b", RegexOption.IGNORE_CASE).containsMatchIn(lowerAction)
+                )
+            if (looksLikeTalkOrAddress) {
+                val absent = NpcConversationEngine.detectAbsentNamedNpc(actionText, presentNpcs, allNpcsNow, allLocsNow)
+                if (absent != null) {
+                    val (absentNpc, absentLocName) = absent
+                    return TurnResult(
+                        narrationText = "${absentNpc.name} isn't here — they're in $absentLocName.",
+                        rollCardStats = "",
+                        combatTriggered = false,
+                        encounterEnemyRole = null,
+                        revealedClue = null,
+                        interactionMode = ChatInteractionMode.NARRATION
+                    )
+                }
+            }
             val startNpc = when {
                 forceConversationNpc != null -> forceConversationNpc
-                else -> NpcConversationEngine.detectPlayerStartConversation(actionText, presentNpcs, npcSpokeLastTurn)
+                else -> NpcConversationEngine.detectPlayerStartConversation(actionText, presentNpcs, npcSpokeLastTurn, allNpcsNow)
                     ?: classified.targetId?.let { tid -> presentNpcs.firstOrNull { it.id == tid } }
             }
             if (startNpc != null) {
@@ -1667,4 +1890,321 @@ class TurnEngine(
         }
         return null
     }
+
+    private suspend fun tryHandleRestWaitOrPotion(
+        campaignId: String,
+        actionText: String,
+        state: StoryStateEntity,
+        curLoc: LocationEntity?,
+        flagsObj: JSONObject,
+        sheet: CharacterSheet?,
+        rollRandom: kotlin.random.Random
+    ): TurnResult? {
+        val restWaitCmd = WorldClockEngine.parseChatRestOrWait(actionText, state.minuteOfDay)
+        if (restWaitCmd != null) {
+            val policy = WorldClockEngine.getRestPolicy(flagsObj)
+            when (restWaitCmd) {
+                is WorldClockEngine.ParsedChatTimeAction.ShortRest,
+                is WorldClockEngine.ParsedChatTimeAction.LongRest -> {
+                    val isLong = restWaitCmd is WorldClockEngine.ParsedChatTimeAction.LongRest
+                    val elig = WorldClockEngine.checkRestEligibility(
+                        flagsObj = flagsObj,
+                        day = state.day,
+                        minuteOfDay = state.minuteOfDay,
+                        isLongRest = isLong
+                    )
+                    if (!elig.allowed) {
+                        return TurnResult(
+                            narrationText = elig.blockReason,
+                            rollCardStats = "",
+                            combatTriggered = false,
+                            encounterEnemyRole = null,
+                            revealedClue = null,
+                            interactionMode = ChatInteractionMode.NARRATION,
+                            debugPrompt = "=== TEMPLATE (REST DISALLOWED, 0 LLM CALLS) ==="
+                        )
+                    }
+                    val adv = storyRepository.advanceTime(
+                        campaignId = campaignId,
+                        reason = if (isLong) "long_rest" else "short_rest",
+                        allowInterruptions = true,
+                        checkDangerEncounter = elig.mode == RestPolicyMode.DANGER_CHECK,
+                        random = rollRandom
+                    )
+                    if (adv.interrupted) {
+                        val hasCombat = !adv.spawnedEnemyRole.isNullOrBlank()
+                        val msg = "Your ${if (isLong) "long" else "short"} rest is interrupted after ${WorldClockEngine.formatDuration(adv.deltaMinutes)}! ${adv.interruptionMessage}"
+                        return TurnResult(
+                            narrationText = msg,
+                            rollCardStats = "",
+                            combatTriggered = hasCombat,
+                            encounterEnemyRole = adv.spawnedEnemyRole,
+                            revealedClue = null,
+                            interactionMode = ChatInteractionMode.NARRATION,
+                            debugPrompt = "=== TEMPLATE (REST INTERRUPTED, 0 LLM CALLS) ===",
+                            combatEnemyCount = adv.spawnedEnemyCount.coerceAtLeast(1)
+                        )
+                    }
+                    val curSheet = storyRepository.getCharacterSheet(campaignId) ?: sheet
+                    val summaryText = if (curSheet != null) {
+                        val summary = if (isLong) {
+                            curSheet.longRestDetailed()
+                        } else {
+                            val autoDice = if (curSheet.hp < curSheet.hpMax && curSheet.hitDiceUsed < curSheet.level) 1 else 0
+                            curSheet.shortRestDetailed(autoDice, rollRandom)
+                        }
+                        storyRepository.saveCharacterSheet(campaignId, summary.updatedSheet)
+                        if (isLong) storyRepository.recordLongRestCompleted(campaignId)
+                        summary.toDisplayString(isLongRest = isLong)
+                    } else {
+                        if (isLong) {
+                            storyRepository.recordLongRestCompleted(campaignId)
+                            "Long rest complete."
+                        } else {
+                            "Short rest complete."
+                        }
+                    }
+                    val phaseLine = "It is now Day ${adv.newDay}, ${adv.phaseDescriptor}."
+                    val evNote = if (adv.counterNotes.isNotEmpty()) " ${adv.counterNotes.joinToString(" ")}" else ""
+                    return TurnResult(
+                        narrationText = "$summaryText $phaseLine$evNote",
+                        rollCardStats = summaryText,
+                        combatTriggered = false,
+                        encounterEnemyRole = null,
+                        revealedClue = null,
+                        interactionMode = ChatInteractionMode.NARRATION,
+                        debugPrompt = "=== TEMPLATE (${if (isLong) "LONG" else "SHORT"} REST, 0 LLM CALLS) ==="
+                    )
+                }
+                is WorldClockEngine.ParsedChatTimeAction.Wait -> {
+                    val adv = storyRepository.advanceTime(
+                        campaignId = campaignId,
+                        reason = "wait",
+                        minutesOverride = restWaitCmd.minutes,
+                        allowInterruptions = true,
+                        checkDangerEncounter = policy.shortRestMode == RestPolicyMode.DANGER_CHECK,
+                        random = rollRandom
+                    )
+                    val durText = WorldClockEngine.formatDuration(adv.deltaMinutes)
+                    if (adv.interrupted) {
+                        val hasCombat = !adv.spawnedEnemyRole.isNullOrBlank()
+                        return TurnResult(
+                            narrationText = "After waiting $durText, you are interrupted! ${adv.interruptionMessage}",
+                            rollCardStats = "",
+                            combatTriggered = hasCombat,
+                            encounterEnemyRole = adv.spawnedEnemyRole,
+                            revealedClue = null,
+                            interactionMode = ChatInteractionMode.NARRATION,
+                            debugPrompt = "=== TEMPLATE (WAIT INTERRUPTED, 0 LLM CALLS) ===",
+                            combatEnemyCount = adv.spawnedEnemyCount.coerceAtLeast(1)
+                        )
+                    }
+                    val phaseLine = "It is now Day ${adv.newDay}, ${adv.phaseDescriptor}."
+                    val evNote = if (adv.counterNotes.isNotEmpty()) " ${adv.counterNotes.joinToString(" ")}" else ""
+                    return TurnResult(
+                        narrationText = "You wait for $durText. $phaseLine$evNote",
+                        rollCardStats = "",
+                        combatTriggered = false,
+                        encounterEnemyRole = null,
+                        revealedClue = null,
+                        interactionMode = ChatInteractionMode.NARRATION,
+                        debugPrompt = "=== TEMPLATE (WAIT, 0 LLM CALLS) ==="
+                    )
+                }
+            }
+        }
+
+        if (Regex("\\b(drink|use|quaff|sip|take)\\b.*\\b(healing\\s+potion|potion\\s+of\\s+healing|potion)\\b", RegexOption.IGNORE_CASE).containsMatchIn(actionText)) {
+            val curSheet = storyRepository.getCharacterSheet(campaignId) ?: sheet
+            val potionItem = curSheet?.inventory?.firstOrNull {
+                it.name.equals("Potion of Healing", ignoreCase = true) || it.name.contains("healing potion", ignoreCase = true)
+            }
+            if (curSheet == null || potionItem == null || potionItem.qty <= 0) {
+                return TurnResult(
+                    narrationText = "You pat your pockets, but you have no healing potions left.",
+                    rollCardStats = "",
+                    combatTriggered = false,
+                    encounterEnemyRole = null,
+                    revealedClue = null,
+                    interactionMode = ChatInteractionMode.NARRATION,
+                    debugPrompt = "=== TEMPLATE (NO POTION LEFT, 0 LLM CALLS) ==="
+                )
+            }
+            val healRoll = rollRandom.nextInt(1, 5) + rollRandom.nextInt(1, 5) + 2 // 2d4+2
+            val beforeHp = curSheet.hp
+            val updatedSheet = curSheet.withHpChange(healRoll).withItemRemoved(potionItem.name, 1)
+            storyRepository.saveCharacterSheet(campaignId, updatedSheet)
+            val actualHeal = updatedSheet.hp - beforeHp
+            val remainingQty = updatedSheet.inventory.firstOrNull { it.name.equals(potionItem.name, ignoreCase = true) }?.qty ?: 0
+            storyRepository.advanceTime(campaignId, "exploration", allowInterruptions = true)
+            val fullMsg = "You drink a ${potionItem.name}, restoring $actualHeal HP (rolled 2d4+2 = $healRoll; HP ${updatedSheet.hp}/${updatedSheet.hpMax}, $remainingQty left)."
+            return TurnResult(
+                narrationText = fullMsg,
+                rollCardStats = "Potion of Healing: 2d4+2 = $healRoll (+$actualHeal HP)",
+                combatTriggered = false,
+                encounterEnemyRole = null,
+                revealedClue = null,
+                interactionMode = ChatInteractionMode.NARRATION,
+                debugPrompt = "=== TEMPLATE (HEALING POTION, 0 LLM CALLS) ==="
+            )
+        }
+        return null
+    }
+
+    private suspend fun tryHandleEpisodeKeywordOrLockAction(
+        campaignId: String,
+        actionText: String,
+        locId: String,
+        locName: String,
+        presentNpcs: List<NpcEntity>,
+        convState: ConversationModeState,
+        activeEpisode: EpisodeRuntimeState?,
+        sheet: CharacterSheet?,
+        rollRandom: kotlin.random.Random
+    ): TurnResult? {
+        if (activeEpisode == null || activeEpisode.completed) {
+            val matchedSeason = SeasonEngine.findMatchingSeasonLeadAtLocation(
+                repo = storyRepository,
+                campaignId = campaignId,
+                locationId = locId,
+                actionText = actionText
+            )
+            if (matchedSeason != null) {
+                if (convState.mode == ChatInteractionMode.CONVERSATION) {
+                    NpcConversationEngine.exitConversation(storyRepository, campaignId, null)
+                }
+                val startOutcome = SeasonEngine.activateSeasonLead(
+                    repo = storyRepository,
+                    campaignId = campaignId,
+                    seasonId = matchedSeason.seasonId
+                )
+                if (startOutcome != null) {
+                    val replyText = if (startOutcome.awaitingConfirmation) {
+                        startOutcome.confirmationPrompt
+                    } else {
+                        val skel = startOutcome.startedRuntime?.skeletonId?.let { BuiltInEpisodeSkeletons.byId(it) }
+                        startOutcome.startedRuntime?.filledTexts?.get(skel?.hookField?.id)
+                            ?.takeIf { it.length >= 12 }
+                            ?: "You commit to following the lead right away."
+                    }
+                    return TurnResult(
+                        narrationText = replyText,
+                        rollCardStats = "",
+                        combatTriggered = false,
+                        encounterEnemyRole = null,
+                        revealedClue = null,
+                        activeConversationNpcName = null,
+                        speakerName = null,
+                        interactionMode = ChatInteractionMode.NARRATION,
+                        debugPrompt = "=== LEAD ACTIVATION (0 LLM CALLS) ===\nLocation: $locName\nAction: $actionText"
+                    )
+                }
+            }
+        }
+        val matchedKw = EpisodeRunner.findMatchingKeywordRule(
+            repo = storyRepository,
+            campaignId = campaignId,
+            rawText = actionText,
+            presentNpcs = presentNpcs,
+            sheet = sheet
+        )
+        if (matchedKw != null) {
+            val kwRes = EpisodeRunner.dispatch(
+                repo = storyRepository,
+                campaignId = campaignId,
+                event = EpisodeEvent.PlayerAction(
+                    actionTag = matchedKw.rule.triggerFilter,
+                    targetSlot = matchedKw.resolvedTargetSlot,
+                    rawText = actionText,
+                    matchedRuleId = matchedKw.rule.ruleId
+                ),
+                sheet = sheet
+            )
+            if (matchedKw.rule.ruleId in kwRes.firedRuleIds) {
+                if (convState.mode == ChatInteractionMode.CONVERSATION) {
+                    NpcConversationEngine.exitConversation(storyRepository, campaignId, null)
+                }
+                val summary = EpisodeRunner.summarizeKeywordRuleEffects(matchedKw.rule, activeEpisode)
+                return TurnResult(
+                    narrationText = summary,
+                    rollCardStats = "",
+                    combatTriggered = !kwRes.spawnedEnemyRole.isNullOrBlank(),
+                    encounterEnemyRole = kwRes.spawnedEnemyRole,
+                    revealedClue = null,
+                    activeConversationNpcName = null,
+                    speakerName = null,
+                    interactionMode = ChatInteractionMode.NARRATION,
+                    debugPrompt = "=== EPISODE KEYWORD RULE (${matchedKw.rule.ruleId}, 0 LLM CALLS) ===\nLocation: $locName\nAction: $actionText",
+                    combatEnemyCount = kwRes.spawnedEnemyCount.coerceAtLeast(1)
+                )
+            }
+        }
+
+        val lockAction = EpisodeRunner.findMatchingLocationLockAction(
+            repo = storyRepository,
+            campaignId = campaignId,
+            rawText = actionText,
+            currentLocationId = locId,
+            sheet = sheet
+        )
+        if (lockAction != null) {
+            val resolvedLock = RollEngine.modifierFor(sheet, lockAction.skill)
+            val lockRoll = RollEngine.resolveAndReport(
+                repo = storyRepository,
+                campaignId = campaignId,
+                rollKey = lockAction.rollKey,
+                resolved = resolvedLock,
+                difficulty = Difficulty.MEDIUM,
+                mode = RollMode.NORMAL,
+                random = rollRandom,
+                dcOverride = lockAction.dc,
+                sheet = sheet
+            )
+            val lockText = if (lockRoll.success) {
+                "You pick the lock on ${lockAction.locationName}."
+            } else {
+                NpcGossipEngine.recordRoomEvent(
+                    repo = storyRepository,
+                    campaignId = campaignId,
+                    locationId = locId,
+                    kind = SecretKind.FAILED_STEALTH_OR_THEFT,
+                    summary = "Someone was caught tampering with the lock to ${lockAction.locationName}."
+                )
+                "You fail to pick the lock on ${lockAction.locationName}."
+            }
+            return TurnResult(
+                narrationText = lockText,
+                rollCardStats = RollEngine.resultMessage(lockRoll),
+                combatTriggered = false,
+                encounterEnemyRole = null,
+                revealedClue = null,
+                activeConversationNpcName = null,
+                speakerName = null,
+                interactionMode = ChatInteractionMode.NARRATION,
+                debugPrompt = "=== EPISODE LOCK CHECK (${lockAction.ruleId}, 0 LLM CALLS) ===\nLocation: $locName\nAction: $actionText\nRoll: ${lockAction.skill} ${lockRoll.total} vs DC ${lockRoll.dc}"
+            )
+        }
+        return null
+    }
+
+    private suspend fun handleLostMovementLoop(
+        campaignId: String,
+        @Suppress("UNUSED_PARAMETER") actionText: String,
+        @Suppress("UNUSED_PARAMETER") classified: ClassifiedAction,
+        locName: String,
+        @Suppress("UNUSED_PARAMETER") sheet: CharacterSheet?,
+        @Suppress("UNUSED_PARAMETER") rollRandom: kotlin.random.Random
+    ): TurnResult {
+        storyRepository.advanceTime(campaignId, "exploration")
+        return TurnResult(
+            narrationText = "You're Lost — every turn loops right back to $locName! Try 'get my bearings' (Survival DC 12) or find a map or guide.",
+            rollCardStats = "",
+            combatTriggered = false,
+            encounterEnemyRole = null,
+            revealedClue = null,
+            interactionMode = ChatInteractionMode.NARRATION,
+            debugPrompt = "=== TEMPLATE (LOST MOVEMENT LOOP, 0 LLM CALLS) ===\nLocation: $locName"
+        )
+    }
+
 }

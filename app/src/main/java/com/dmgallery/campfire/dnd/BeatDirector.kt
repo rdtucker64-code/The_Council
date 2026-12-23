@@ -37,7 +37,8 @@ data class Beat(
     val evidenceProgress: String = "",
     val journalNotes: List<String> = emptyList(),
     val lockoutNotice: String = "",
-    val allyBellActions: List<String> = emptyList()
+    val allyBellActions: List<String> = emptyList(),
+    val sceneMoodLine: String = ""
 )
 
 object BeatDirector {
@@ -69,7 +70,8 @@ object BeatDirector {
         evidenceProgress: String = "",
         journalNotes: List<String> = emptyList(),
         lockoutNotice: String = "",
-        allyBellActions: List<String> = emptyList()
+        allyBellActions: List<String> = emptyList(),
+        sceneMoodLine: String = ""
     ): Beat {
         return Beat(
             playerAction = playerAction,
@@ -98,7 +100,8 @@ object BeatDirector {
             evidenceProgress = evidenceProgress,
             journalNotes = journalNotes,
             lockoutNotice = lockoutNotice,
-            allyBellActions = allyBellActions
+            allyBellActions = allyBellActions,
+            sceneMoodLine = sceneMoodLine
         )
     }
 }

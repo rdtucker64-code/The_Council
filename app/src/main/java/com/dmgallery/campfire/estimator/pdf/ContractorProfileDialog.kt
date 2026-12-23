@@ -24,14 +24,6 @@ fun ContractorProfileDialog(
     var address by remember { mutableStateOf(initial.address) }
     var contactLine by remember { mutableStateOf(initial.contactLine) }
     var disclaimer by remember { mutableStateOf(initial.disclaimer) }
-    var defaultRateStr by remember {
-        mutableStateOf(
-            if (initial.defaultHourlyRate > 0.0) {
-                if (initial.defaultHourlyRate % 1.0 == 0.0) initial.defaultHourlyRate.toInt().toString()
-                else initial.defaultHourlyRate.toString()
-            } else ""
-        )
-    }
     var defaultMarkupStr by remember {
         mutableStateOf(if (initial.defaultMarkupPct > 0.0) "${com.dmgallery.campfire.estimator.Money.round(initial.defaultMarkupPct * 100.0)}" else "")
     }
@@ -45,6 +37,8 @@ fun ContractorProfileDialog(
             "painter" to "Painter",
             "drywall" to "Drywall",
             "roofer" to "Roofing",
+            "tile" to "Tile",
+            "hvac" to "HVAC",
             "laborer" to "Labor / Demo / Cleanup",
             "plumber" to "Plumbing",
             "electrician" to "Electrical"
@@ -104,16 +98,6 @@ fun ContractorProfileDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                OutlinedTextField(
-                    value = defaultRateStr,
-                    onValueChange = { defaultRateStr = it },
-                    label = { Text("Default Hourly Labor Rate ($/hr)") },
-                    placeholder = { Text("Blank = built-in per-trade defaults") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -170,7 +154,6 @@ fun ContractorProfileDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val parsedDefaultRate = defaultRateStr.trim().toDoubleOrNull()?.takeIf { it > 0.0 } ?: 0.0
                     val parsedMarkupPct = defaultMarkupStr.trim().toDoubleOrNull()?.takeIf { it > 0.0 }?.let { (it / 100.0).coerceIn(0.0, 1.0) } ?: 0.0
                     val parsedTaxPct = defaultTaxStr.trim().toDoubleOrNull()?.takeIf { it > 0.0 }?.let { (it / 100.0).coerceIn(0.0, 0.5) } ?: 0.0
                     val parsedTradeRates = tradeRateInputs.mapNotNull { (k, v) ->
@@ -182,7 +165,6 @@ fun ContractorProfileDialog(
                         address = address.ifBlank { ContractorProfile.DEFAULT_ADDRESS },
                         contactLine = contactLine.ifBlank { ContractorProfile.DEFAULT_CONTACT },
                         disclaimer = disclaimer.ifBlank { ContractorProfile.DEFAULT_DISCLAIMER },
-                        defaultHourlyRate = parsedDefaultRate,
                         tradeRateOverrides = parsedTradeRates,
                         defaultMarkupPct = parsedMarkupPct,
                         defaultTaxPct = parsedTaxPct

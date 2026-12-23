@@ -243,7 +243,9 @@ data class CalcLine(
     val confidence: Double = 0.75,
     val source: String = LineSource.CALCULATOR,
     val owned: Boolean = false,
-    val excludeFromTotal: Boolean = false
+    val excludeFromTotal: Boolean = false,
+    val searchTerm: String? = null,
+    val needsMeasurement: Boolean = false
 ) {
     val materialTotal: Double get() = if (owned || excludeFromTotal) 0.0 else Money.round(qty * (1.0 + wastePct) * materialUnitCost)
     val laborTotal: Double get() = if (owned || excludeFromTotal) 0.0 else Money.round(qty * laborUnitCost)

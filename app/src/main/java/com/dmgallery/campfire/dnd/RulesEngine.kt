@@ -213,7 +213,7 @@ object RulesEngine {
     ): Pair<Boolean, String> {
         val stealthEntry = sheet.skills.firstOrNull { it.name.equals("Stealth", ignoreCase = true) }
         val mod = stealthEntry?.mod ?: sheet.mod(1)
-        val rollRes = RollEngine.roll(ResolvedRoll("Stealth", mod, RollSource.SHEET_SKILL), Difficulty.MEDIUM, RollMode.NORMAL, random)
+        val rollRes = RollEngine.resolveSync(ResolvedRoll("Stealth", mod, RollSource.SHEET_SKILL), Difficulty.MEDIUM, RollMode.NORMAL, random)
 
         val highestEnemyPP = enemies.filter { !it.isDown }
             .map { it.passivePerception }

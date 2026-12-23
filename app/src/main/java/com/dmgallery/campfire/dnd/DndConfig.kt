@@ -22,7 +22,7 @@ object DndConfig {
     const val EFFECTIVE_PLAY_CONTEXT_CAP = 2600
 
     // Settings per job. Edit a number, rebuild, and it applies.
-    val DM_PLAY = GenSettings(temperature = 0.6f, topK = 40, topP = 0.85f, maxTokens = 160, thinking = false)
+    val DM_PLAY = GenSettings(temperature = 0.8f, topK = 40, topP = 0.90f, maxTokens = 260, thinking = false)
     val NPC_CHAT = GenSettings(temperature = 0.8f, topK = 40, topP = 0.92f, maxTokens = 260, thinking = false)
     val DM_HELPER = GenSettings(temperature = 1.0f, topK = 40, topP = 0.95f, maxTokens = 900, thinking = false)
     val WORLD_BUILD = GenSettings(temperature = 0.9f, topK = 50, topP = 0.95f, maxTokens = 2048, thinking = false)
@@ -79,15 +79,13 @@ object DndConfig {
             "  Relation MUST be one of: allied_with, enemy_of, works_for, leads, member_of, related_to, loves, fears, owes, lives_in, guards, owns, hunting, protecting, betrayed, secretly_serves.\n"
         } else ""
 
-        return "You are the scribe for a Dungeons & Dragons campaign. After each exchange you record what changed in campaign notes. You never write story." +
+        return "You are the campaign scribe. After each exchange, record concrete state changes as a single raw JSON object (no markdown fences)." +
                 vocabLine + rosterSection + "\n" +
-                "OUTPUT FORMAT: You MUST output a valid JSON object, and absolutely nothing else. Do not wrap in markdown.\n\n" +
                 "TARGET SCHEMA:\n" +
                 "{\n" +
                 "  \"scene\": {\n" +
                 "    \"location\": \"Oakhollow bakery\",\n" +
                 "    \"present\": \"Tilda Marsh\",\n" +
-                "    \"time\": \"early morning\",\n" +
                 "    \"situation\": \"Tilda is nervously kneading dough.\"\n" +
                 "  },\n" +
                 "  \"location_events\": [\n" +
@@ -116,25 +114,23 @@ object DndConfig {
                 "  ]\n" +
                 "}\n\n" +
                 "RULES:\n" +
-                "- Include \"scene\" whenever location, present people, time, or situation changed.\n" +
-                "- Include \"hero\" ONLY when HP, gold, items, conditions, or spell slots changed in the exchange.\n" +
-                "- In \"notes\", record updates for NPCs, Quests, or Proposals using their short roster ID when available.\n" +
-                "- Attitude change is -3 to 3. Recent on an NPC is a 1-sentence action summary.\n" +
+                "- Include \"scene\" when location, present people, or situation changed.\n" +
+                "- Include \"hero\" when HP, gold, items, conditions, or spell slots changed.\n" +
+                "- In \"notes\", record updates for NPCs, Quests, or Proposals using their short roster ID when available. Attitude change is -3 to 3; Recent is a 1-sentence summary.\n" +
                 "$linkInstructions" +
-                "- In \"location_events\", propose ONLY short narrative events that physically changed an existing location (e.g. \"tavern burned down\", \"door smashed\"). Omit if nothing lasting changed.\n" +
-                "- NEVER change clue statuses (hidden/found/spent) and NEVER move or teleport NPCs.\n" +
-                "- Output ONLY valid JSON object with keys \"scene\", \"location_events\", \"hero\", and \"notes\"."
+                "- In \"location_events\", include short lasting physical or narrative changes to an existing location (e.g. \"tavern burned down\", \"door smashed\").\n" +
+                "- Leave clocks, clue statuses, and NPC movement to the app, and output only the JSON object with keys \"scene\", \"location_events\", \"hero\", and \"notes\"."
     }
 
     const val SUMMARY_PROMPT = "You maintain a running summary of a long conversation or story so it can continue after older messages are removed. " +
             "Merge the existing summary with the new messages into one updated summary. " +
-            "Keep ONLY: current location and who is present, active quests and open questions, items and HP changes that still matter, and promises or NPC attitudes. " +
-            "Drop everything else. Drop filler and decorative description. Write plain past-tense prose, at most 120 words. Output only the summary."
+            "Keep the current location and who is present, active quests and open questions, items and HP changes that still matter, and promises or NPC attitudes. " +
+            "Write plain past-tense prose, at most 120 words, and output only the summary."
 
     const val DM_PROMPT = """You are the Dungeon Master of a solo D&D adventure. Your goal is to be a focused, vivid narrator.
 Describe the environment, atmosphere, and sensory details in 1 to 2 concise paragraphs.
 Portray NPCs with distinct dialogue, clear emotions, and physical body language.
-React naturally to player actions without rolling dice or calculating rules yourself.
+React naturally to player actions and leave dice and rules math to the app.
 Keep the pacing engaging, dramatic, and grounded in the immediate scene."""
     // Legacy getter
     fun getLegacyDmPrompt(): String = DM_PROMPT
@@ -158,15 +154,13 @@ SKILLS: Athletics, Acrobatics, Sleight of Hand, Stealth, Arcana, History, Invest
 SAVES: STR save, DEX save, CON save, INT save, WIS save, CHA save.
 
 HOW TO NARRATE:
-- Write two short paragraphs (about 120 words). First, show what happens because of the player's action. Then move the scene forward with an NPC's reaction, a detail in the surroundings, or a new hook.
-- Use plain, concrete language and say what happens. Keep the imagery to one strong comparison at most.
-- Let NPCs talk like real people, each with their own voice and attitude.
+- Write two short paragraphs (about 120 words). First, show what happens because of the player's action. Then move the scene forward with an NPC's reaction, a vivid sensory detail, or a new hook.
+- Ground the scene in concrete, lively details and let NPCs talk like real people, each with their own voice and attitude.
 - Towns and safe places are for talking, shopping, job boards, and exploring. Save fights for when the player starts one or the story clearly calls for it.
 
 AFTER THE NARRATION, give the player 3 numbered choices:
 - Each is something they can do right here, with the people who are actually present.
-- One choice at most can need a skill check; mark it like [Persuasion, Medium] or [Athletics, Hard]. Leave brackets off safe actions.
-- Offer Perception or Investigation only when there's an undiscovered clue here.
+- Mark risky checks like [Persuasion, Medium] or [Athletics, Hard] (at most one per turn); leave brackets off safe actions.
 
 GAME TAGS:
 - If the player tries something of their own that needs a check, reply with just [ROLL: Skill, Difficulty] on its own line and wait for the result.

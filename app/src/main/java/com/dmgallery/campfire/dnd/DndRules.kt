@@ -411,9 +411,23 @@ object DndRules {
         }
     }
 
-    fun featuresForClassAndLevel(clsName: String, level: Int): List<FeatureRule> {
+    fun bardicInspirationDie(level: Int): Int = when {
+        level >= 15 -> 12
+        level >= 10 -> 10
+        level >= 5 -> 8
+        else -> 6
+    }
+
+    fun featuresForClassAndLevel(
+        clsName: String,
+        level: Int,
+        subclass: String = "",
+        abilities: List<Int> = emptyList()
+    ): List<FeatureRule> {
         val c = CampaignAliasResolver.resolveClass(clsName).trim().lowercase()
+        val sub = subclass.trim().lowercase()
         val features = mutableListOf<FeatureRule>()
+        fun abMod(idx: Int): Int = Math.floorDiv(abilities.getOrElse(idx) { 10 } - 10, 2)
 
         if (c.contains("rogue")) {
             if (level >= 1) {
@@ -421,10 +435,16 @@ object DndRules {
                 features.add(FeatureRule("Sneak Attack", "Rogue", 1, "Deal +${diceCount}d6 extra damage once/turn with finesse or ranged weapon when you have advantage.", isAutomated = true))
             }
             if (level >= 2) {
-                features.add(FeatureRule("Cunning Action", "Rogue", 2, "Bonus action to Hide in combat.", isAutomated = true))
+                features.add(FeatureRule("Cunning Action", "Rogue", 2, "Bonus action to Hide, Dash, or Disengage in combat.", isAutomated = true))
+            }
+            if (level >= 3 && sub.contains("assassin")) {
+                features.add(FeatureRule("Assassinate", "Rogue", 3, "Advantage on Round 1 / hidden attacks; hits auto-crit on Round 1 or from hiding.", isAutomated = true))
+            }
+            if (level >= 3 && sub.contains("thief")) {
+                features.add(FeatureRule("Fast Hands", "Rogue", 3, "Use a potion or object interaction as a bonus action.", isAutomated = true))
             }
             if (level >= 5) {
-                features.add(FeatureRule("Uncanny Dodge", "Rogue", 5, "Half damage from an attack you can see (reaction).", isAutomated = false))
+                features.add(FeatureRule("Uncanny Dodge", "Rogue", 5, "Halve damage from an attack you can see (reaction).", isAutomated = true))
             }
         }
 
@@ -433,7 +453,15 @@ object DndRules {
                 features.add(FeatureRule("Second Wind", "Fighter", 1, "Heal 1d10 + level once per short/long rest as bonus action.", isAutomated = true, usesMax = 1, resetOn = "short"))
             }
             if (level >= 2) {
-                features.add(FeatureRule("Action Surge", "Fighter", 2, "Gain 1 extra action in your turn once per short/long rest.", isAutomated = true, usesMax = 1, resetOn = "short"))
+                features.add(FeatureRule("Action Surge", "Fighter", 2, "Gain 1 extra action in your turn once per short/long rest.", isAutomated = true, usesMax = if (level >= 17) 2 else 1, resetOn = "short"))
+            }
+            if (level >= 3 && sub.contains("champion")) {
+                features.add(FeatureRule("Improved Critical", "Fighter", 3, "Weapon attacks score a critical hit on a roll of 19 or 20.", isAutomated = true))
+            }
+            if (level >= 3 && sub.contains("battle master")) {
+                val diceMax = if (level >= 15) 6 else if (level >= 7) 5 else 4
+                features.add(FeatureRule("Precision Attack", "Fighter", 3, "Spend a Superiority Die (+1d8) to boost your next attack roll (short rest).", isAutomated = true, usesMax = diceMax, resetOn = "short"))
+                features.add(FeatureRule("Trip Attack", "Fighter", 3, "Spend a Superiority Die (+1d8 damage & knock prone on failed STR save, short rest).", isAutomated = true, usesMax = diceMax, resetOn = "short"))
             }
             if (level >= 5) {
                 features.add(FeatureRule("Extra Attack", "Fighter", 5, "Two attacks per attack action.", isAutomated = true))
@@ -449,7 +477,21 @@ object DndRules {
                     level >= 3 -> 3
                     else -> 2
                 }
-                features.add(FeatureRule("Rage", "Barbarian", 1, "Gain +2 melee damage, resistance to bludgeoning, piercing, slashing for 10 rounds.", isAutomated = true, usesMax = rages, resetOn = "long"))
+                val rageDmg = when {
+                    level >= 16 -> 4
+                    level >= 9 -> 3
+                    else -> 2
+                }
+                features.add(FeatureRule("Rage", "Barbarian", 1, "Gain +$rageDmg melee damage and damage resistance for 10 rounds.", isAutomated = true, usesMax = rages, resetOn = "long"))
+            }
+            if (level >= 2) {
+                features.add(FeatureRule("Reckless Attack", "Barbarian", 2, "Gain advantage on STR melee attacks this turn; enemies get advantage against you until your next turn.", isAutomated = true))
+            }
+            if (level >= 3 && sub.contains("berserker")) {
+                features.add(FeatureRule("Frenzy", "Barbarian", 3, "Make a bonus-action melee weapon attack while raging.", isAutomated = true))
+            }
+            if (level >= 3 && sub.contains("totem")) {
+                features.add(FeatureRule("Totem Spirit: Bear", "Barbarian", 3, "While raging, resist all damage except psychic.", isAutomated = true))
             }
             if (level >= 5) {
                 features.add(FeatureRule("Extra Attack", "Barbarian", 5, "Two attacks per attack action.", isAutomated = true))
@@ -461,7 +503,13 @@ object DndRules {
                 features.add(FeatureRule("Lay on Hands", "Paladin", 1, "Heal 5 HP per paladin level once per long rest.", isAutomated = true, usesMax = level, resetOn = "long"))
             }
             if (level >= 2) {
-                features.add(FeatureRule("Divine Smite", "Paladin", 2, "Expend a spell slot to deal +2d8 radiant damage on melee hit.", isAutomated = true))
+                features.add(FeatureRule("Divine Smite", "Paladin", 2, "Expend a spell slot to deal +2d8 radiant damage on next melee hit.", isAutomated = true))
+            }
+            if (level >= 3 && sub.contains("devotion")) {
+                features.add(FeatureRule("Sacred Weapon", "Paladin", 3, "Add +CHA modifier to attack rolls (short rest).", isAutomated = true, usesMax = 1, resetOn = "short"))
+            }
+            if (level >= 3 && sub.contains("vengeance")) {
+                features.add(FeatureRule("Vow of Enmity", "Paladin", 3, "Bonus action for advantage on attacks against a foe (short rest).", isAutomated = true, usesMax = 1, resetOn = "short"))
             }
             if (level >= 5) {
                 features.add(FeatureRule("Extra Attack", "Paladin", 5, "Two attacks per attack action.", isAutomated = true))
@@ -469,36 +517,91 @@ object DndRules {
         }
 
         if (c.contains("ranger")) {
+            if (level >= 2) {
+                features.add(FeatureRule("Hunter's Mark", "Ranger", 2, "Bonus action (concentration, 1st-level slot): deal +1d6 extra weapon damage on hits.", isAutomated = true))
+            }
+            if (level >= 3 && sub.contains("hunter")) {
+                features.add(FeatureRule("Colossus Slayer", "Ranger", 3, "Once per turn, deal +1d8 extra damage to an injured foe.", isAutomated = true))
+            }
+            if (level >= 3 && sub.contains("gloom")) {
+                features.add(FeatureRule("Dread Ambusher", "Ranger", 3, "+WIS to initiative and +1d8 extra damage on your Round 1 strike.", isAutomated = true))
+            }
             if (level >= 5) {
                 features.add(FeatureRule("Extra Attack", "Ranger", 5, "Two attacks per attack action.", isAutomated = true))
             }
         }
 
+        if (c.contains("monk")) {
+            if (level >= 2) {
+                features.add(FeatureRule("Flurry of Blows", "Monk", 2, "Spend 1 Ki + bonus action for an extra unarmed strike (short rest).", isAutomated = true, usesMax = level, resetOn = "short"))
+                features.add(FeatureRule("Patient Defense", "Monk", 2, "Spend 1 Ki + bonus action to Dodge (short rest).", isAutomated = true, usesMax = level, resetOn = "short"))
+                features.add(FeatureRule("Step of the Wind", "Monk", 2, "Spend 1 Ki + bonus action to Dash or Disengage (short rest).", isAutomated = true, usesMax = level, resetOn = "short"))
+            }
+            if (level >= 3 && sub.contains("open hand")) {
+                features.add(FeatureRule("Open Hand Technique", "Monk", 3, "Flurry of Blows can knock foes prone.", isAutomated = true))
+            }
+            if (level >= 3 && sub.contains("shadow")) {
+                features.add(FeatureRule("Shadow Arts", "Monk", 3, "Spend Ki to cloak yourself in shadow (Hide/Stealth advantage).", isAutomated = true, usesMax = level, resetOn = "short"))
+            }
+            if (level >= 5) {
+                features.add(FeatureRule("Extra Attack", "Monk", 5, "Two attacks per attack action.", isAutomated = true))
+            }
+        }
+
         if (c.contains("cleric")) {
-            if (level >= 1) {
+            if (level >= 1 && (sub.isBlank() || sub.contains("life"))) {
                 features.add(FeatureRule("Disciple of Life", "Cleric", 1, "Healing spells restore an additional 2 + spell level HP.", isAutomated = true))
             }
+            if (level >= 1 && sub.contains("light")) {
+                val flareUses = abMod(4).coerceAtLeast(1)
+                features.add(FeatureRule("Warding Flare", "Cleric", 1, "Reaction: impose disadvantage on an attacker ($flareUses/long rest).", isAutomated = true, usesMax = flareUses, resetOn = "long"))
+            }
             if (level >= 2) {
-                features.add(FeatureRule("Channel Divinity: Preserve Life", "Cleric", 2, "Heal allies for 5 x level HP once per short rest.", isAutomated = true, usesMax = 1, resetOn = "short"))
+                val cdUses = if (level >= 18) 3 else if (level >= 6) 2 else 1
+                features.add(FeatureRule("Channel Divinity: Preserve Life", "Cleric", 2, "Heal for 5 × level HP (short rest).", isAutomated = true, usesMax = cdUses, resetOn = "short"))
             }
         }
 
         if (c.contains("bard")) {
             if (level >= 1) {
-                features.add(FeatureRule("Bardic Inspiration", "Bard", 1, "Grant inspiration die (1d6) once per short rest.", isAutomated = true, usesMax = 3, resetOn = "short"))
+                val die = bardicInspirationDie(level)
+                val uses = if (abilities.size >= 6) abMod(5).coerceAtLeast(1) else 3
+                val reset = if (level >= 5) "short" else "long"
+                features.add(FeatureRule("Bardic Inspiration", "Bard", 1, "Bonus action: grant 1d$die inspiration die to add to your next attack/check/save ($uses/$reset rest).", isAutomated = true, usesMax = uses, resetOn = reset))
+            }
+            if (level >= 2) {
+                features.add(FeatureRule("Jack of All Trades", "Bard", 2, "Add half proficiency bonus to non-proficient ability checks and initiative.", isAutomated = true))
             }
         }
 
         if (c.contains("druid")) {
             if (level >= 2) {
-                features.add(FeatureRule("Wild Shape", "Druid", 2, "Transform into beast gaining temp HP (4 x level) twice per short rest.", isAutomated = true, usesMax = 2, resetOn = "short"))
-                features.add(FeatureRule("Natural Recovery", "Druid", 2, "Regain spell slots on short rest once per long rest.", isAutomated = true, usesMax = 1, resetOn = "long"))
+                val tempFormula = if (sub.contains("moon")) "3 × level" else "2 × level"
+                features.add(FeatureRule("Wild Shape", "Druid", 2, "Shift into beast form gaining $tempFormula temp HP twice per short rest.", isAutomated = true, usesMax = 2, resetOn = "short"))
+                if (sub.contains("moon")) {
+                    features.add(FeatureRule("Combat Wild Shape: Heal", "Druid", 2, "Bonus action: expend a 1st-level spell slot to heal 1d8 HP while shifted.", isAutomated = true))
+                }
+                if (sub.isBlank() || sub.contains("land")) {
+                    features.add(FeatureRule("Natural Recovery", "Druid", 2, "Regain a spell slot on short rest once per long rest.", isAutomated = true, usesMax = 1, resetOn = "long"))
+                }
+            }
+        }
+
+        if (c.contains("sorcerer")) {
+            if (level >= 1 && sub.contains("wild")) {
+                features.add(FeatureRule("Tides of Chaos", "Sorcerer", 1, "Gain advantage on one attack, check, or save (long rest).", isAutomated = true, usesMax = 1, resetOn = "long"))
+            }
+            if (level >= 2) {
+                features.add(FeatureRule("Quickened Spell", "Sorcerer", 2, "Spend 2 Sorcery Points to cast a spell as a bonus action (long rest).", isAutomated = true, usesMax = (level / 2).coerceAtLeast(1), resetOn = "long"))
             }
         }
 
         if (c.contains("warlock")) {
             if (level >= 1) {
-                features.add(FeatureRule("Hex", "Warlock", 1, "Deal +1d6 necrotic damage on hits.", isAutomated = true))
+                features.add(FeatureRule("Hex", "Warlock", 1, "Bonus action (concentration, 1st-level slot): deal +1d6 necrotic damage on hits.", isAutomated = true))
+            }
+            if (level >= 1 && sub.contains("fiend")) {
+                features.add(FeatureRule("Dark One's Blessing", "Warlock", 1, "Gain CHA mod + level temp HP when reducing a hostile creature to 0 HP.", isAutomated = true))
             }
             if (level >= 2) {
                 features.add(FeatureRule("Eldritch Invocations", "Warlock", 2, "Add CHA modifier to Eldritch Blast damage.", isAutomated = true))
@@ -509,6 +612,12 @@ object DndRules {
             if (level >= 1) {
                 features.add(FeatureRule("Arcane Recovery", "Wizard", 1, "Regain expended spell slots equal to half Wizard level once per long rest.", isAutomated = true, usesMax = 1, resetOn = "long"))
             }
+            if (level >= 2 && sub.contains("abjuration")) {
+                features.add(FeatureRule("Arcane Ward", "Wizard", 2, "Manifest a protective ward granting 2 × level + INT mod temp HP (long rest).", isAutomated = true, usesMax = 1, resetOn = "long"))
+            }
+            if (level >= 2 && sub.contains("evocation")) {
+                features.add(FeatureRule("Empowered Evocation", "Wizard", 2, "Add +INT modifier to evocation spell damage.", isAutomated = true))
+            }
         }
 
         return features
@@ -516,10 +625,8 @@ object DndRules {
 
     val OUT_OF_SCOPE_RULES = listOf(
         "Grapple and Shove" to "Contested Athletics vs Athletics/Acrobatics to restrain or knock prone.",
-        "Spell concentration" to "CON save when taking damage to maintain active concentration spells.",
         "Exhaustion" to "6-tier cumulative exhaustion penalties.",
-        "Multiclassing" to "Combining levels across multiple base classes.",
-        "Subclass features" to "Archetype-specific features beyond core class features."
+        "Multiclassing" to "Combining levels across multiple base classes."
     )
 
     val XP_THRESHOLDS = listOf(

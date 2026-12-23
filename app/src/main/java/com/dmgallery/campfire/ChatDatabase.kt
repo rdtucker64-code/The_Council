@@ -182,6 +182,8 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         SettlementEntity::class,
         ShopEntity::class,
         JobEntity::class,
+        RoomMapEntity::class,
+        TroopEntity::class,
         // ── nudges & brief (v27) ──
         PersonalProjectEntity::class,
         TodoItemEntity::class,
@@ -190,7 +192,7 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         BriefFeedEntity::class,
         BriefEntity::class
     ],
-    version = 30
+    version = 34
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao
@@ -209,6 +211,8 @@ abstract class ChatDatabase : RoomDatabase() {
     abstract fun settlementDao(): SettlementDao
     abstract fun shopDao(): ShopDao
     abstract fun jobDao(): JobDao
+    abstract fun roomMapDao(): RoomMapDao
+    abstract fun troopDao(): TroopDao
 
     // ── estimator ──
     abstract fun projectDao(): ProjectDao
@@ -639,5 +643,25 @@ val MIGRATION_29_30 = object : Migration(29, 30) {
     override suspend fun migrate(connection: SQLiteConnection) {
         connection.execSQL("ALTER TABLE `estimate_lines` ADD COLUMN `owned` INTEGER NOT NULL DEFAULT 0")
         connection.execSQL("ALTER TABLE `estimate_lines` ADD COLUMN `excludeFromTotal` INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+val MIGRATION_32_33 = object : Migration(32, 33) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE `location` ADD COLUMN `worldX` INTEGER NOT NULL DEFAULT 0")
+        connection.execSQL("ALTER TABLE `location` ADD COLUMN `worldY` INTEGER NOT NULL DEFAULT 0")
+        connection.execSQL("ALTER TABLE `location` ADD COLUMN `terrain` TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE `location` ADD COLUMN `dangerLevel` INTEGER NOT NULL DEFAULT 1")
+        connection.execSQL("ALTER TABLE `quest_step` ADD COLUMN `playerText` TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE `clue` ADD COLUMN `anchorObjectId` TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE `room_maps` ADD COLUMN `siteId` TEXT NOT NULL DEFAULT ''")
+        connection.execSQL("ALTER TABLE `room_maps` ADD COLUMN `spaceKind` TEXT NOT NULL DEFAULT 'ROOM'")
+    }
+}
+
+val MIGRATION_33_34 = object : Migration(33, 34) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE `estimate_lines` ADD COLUMN `needsMeasurement` INTEGER NOT NULL DEFAULT 0")
+        connection.execSQL("ALTER TABLE `estimate_lines` ADD COLUMN `priceUnverified` INTEGER NOT NULL DEFAULT 0")
     }
 }

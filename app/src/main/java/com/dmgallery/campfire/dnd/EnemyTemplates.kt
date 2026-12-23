@@ -62,6 +62,12 @@ object EnemyTemplates {
             speedSpaces = 6,
             role = "tough"
         ),
+        EnemyTemplate(
+            "Thug", 11, 32, "Mace", 4, "1d6+2 bludgeoning", 0,
+            rangedAttackName = "Heavy Crossbow", rangedAttackBonus = 2, rangedDamageExpr = "1d10 piercing", rangedRangeSpaces = 10,
+            speedSpaces = 6,
+            role = "brute"
+        ),
         EnemyTemplate("Commoner", 10, 4, "Club", 2, "1d4 bludgeoning", 0, speedSpaces = 6, role = "minion"),
         EnemyTemplate(
             "Ogre", 11, 59, "Greatclub", 6, "2d8+4 bludgeoning", -1,

@@ -314,6 +314,8 @@ fun CharacterSheetPanel(
     onNoSlotsNotice: (level: Int) -> Unit = {},
     onShortRest: (hitDiceToSpend: Int) -> Unit = {},
     onLongRest: () -> Unit = {},
+    onWait: (minutes: Int) -> Unit = {},
+    onOpenLevelUp: () -> Unit = {},
     onUseFeature: (FeatureRule) -> Unit = {},
     onUseFeatureOption: (FeatureRule, String) -> Unit = { f, _ -> onUseFeature(f) }
 ) {
@@ -341,18 +343,26 @@ fun CharacterSheetPanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    val subPart = if (sheet.subclass.isNotBlank()) " (${sheet.subclass})" else ""
                     val bgPart = if (sheet.background.isNotBlank()) " • ${sheet.background}" else ""
                     Text(
-                        "${sheet.name} • ${sheet.race.ifBlank { "Human" }} ${sheet.cls.ifBlank { "Hero" }}$bgPart, Lvl ${sheet.level}",
+                        "${sheet.name} • ${sheet.race.ifBlank { "Human" }} ${sheet.cls.ifBlank { "Hero" }}$subPart$bgPart, Lvl ${sheet.level}",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
                     val sheetCurrency = CampaignAliasResolver.getActiveSkin()?.formatCurrencyCompact(sheet.gold) ?: "${sheet.gold}gp"
                     Text(
-                        "HP ${sheet.hp}/${sheet.hpMax} · AC ${sheet.ac} · ${sheet.speed}ft · $sheetCurrency · XP ${sheet.xp}",
+                        "HP ${sheet.hp}/${sheet.hpMax} · AC ${sheet.ac} · Prof +${sheet.profBonus} · ${sheet.speed}ft · $sheetCurrency · XP ${sheet.xp}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (sheet.concentrationSpell.isNotBlank()) {
+                        Text(
+                            "Concentrating: ${sheet.concentrationSpell}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary
+                        )
+                    }
                     if (sheet.faction.isNotBlank() || sheet.faith.isNotBlank()) {
                         val aff = listOfNotNull(
                             sheet.faction.takeIf { it.isNotBlank() }?.let { "Faction: $it" },
@@ -370,6 +380,16 @@ fun CharacterSheetPanel(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
+                    }
+                }
+                val canLevelUp = DndRules.levelForXp(sheet.xp) > sheet.level || vm.pendingLevelUp != null
+                if (canLevelUp && enabled && !inCombat) {
+                    Button(
+                        onClick = onOpenLevelUp,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.padding(end = 4.dp)
+                    ) {
+                        Text("Level Up!", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                     }
                 }
                 IconButton(onClick = onDismiss) {
@@ -434,7 +454,8 @@ fun CharacterSheetPanel(
                         onDropItem = onDropItem,
                         onAddItem = { dialog = "item" },
                         onShortRestClick = { dialog = "short_rest" },
-                        onLongRestClick = { dialog = "long_rest_confirm" }
+                        onLongRestClick = { dialog = "long_rest_confirm" },
+                        onWaitClick = { dialog = "wait" }
                     )
                     else -> {
                         var journalSubTab by rememberSaveable { mutableStateOf(0) }
@@ -445,22 +466,49 @@ fun CharacterSheetPanel(
                         var storyQuests by remember { mutableStateOf<List<QuestJournalItem>?>(null) }
                         var storyPeople by remember { mutableStateOf<List<NpcJournalItem>?>(null) }
                         var activeCrawl by remember { mutableStateOf<ActiveCrawlState?>(null) }
+                        var worldRumors by remember { mutableStateOf<List<WorldChangeAndRumorItem>>(emptyList()) }
+                        var unattachedClues by remember { mutableStateOf<List<UnattachedClueJournalItem>>(emptyList()) }
+                        var visitedPlaces by remember { mutableStateOf<List<VisitedPlaceJournalItem>>(emptyList()) }
                         var mapSnapshot by remember { mutableStateOf<TieredMapSnapshot?>(null) }
                         var pinVersion by remember { mutableStateOf(0) }
 
-                        LaunchedEffect(vm.currentCampaignId, entries.size, vm.sheet, pinVersion) {
+                        LaunchedEffect(
+                            vm.currentCampaignId,
+                            entries.size,
+                            vm.sheet,
+                            vm.messages.size,
+                            vm.activeRoomMap?.locationId,
+                            vm.hudClockText,
+                            vm.journalUnreadCount,
+                            pinVersion
+                        ) {
                             val cid = vm.currentCampaignId ?: return@LaunchedEffect
                             storyQuests = vm.storyRepository.getJournalQuests(cid)
                             storyPeople = vm.storyRepository.getJournalPeople(cid)
                             activeCrawl = vm.storyRepository.getActiveCrawlState(cid)
+                            worldRumors = vm.storyRepository.getJournalWorldChangesAndRumors(cid)
+                            unattachedClues = vm.storyRepository.getJournalUnattachedFoundClues(cid)
+                            visitedPlaces = vm.storyRepository.getJournalVisitedPlaces(cid)
                             mapSnapshot = vm.storyRepository.getTieredMapSnapshot(cid)
                         }
                         val quests = storyQuests ?: remember(entries) { DndJournal.extractQuests(entries) }
                         val metNpcs = storyPeople ?: remember(entries) { DndJournal.extractMetNpcs(entries) }
+                        val resolvedVisitedPlaces = visitedPlaces.ifEmpty {
+                            remember(entries) {
+                                DndJournal.extractPlaces(entries).map { p ->
+                                    VisitedPlaceJournalItem(
+                                        id = p.id,
+                                        name = p.name,
+                                        description = p.description,
+                                        peopleLastSeen = p.peopleLastSeen
+                                    )
+                                }
+                            }
+                        }
 
                         Column(modifier = Modifier.fillMaxSize()) {
                             TabRow(selectedTabIndex = clampedSubTab) {
-                                listOf("Quests", "People", "Map").forEachIndexed { j, subTitle ->
+                                listOf("Notes", "People", "Places").forEachIndexed { j, subTitle ->
                                     Tab(
                                         selected = clampedSubTab == j,
                                         onClick = { journalSubTab = j },
@@ -473,6 +521,8 @@ fun CharacterSheetPanel(
                                     0 -> JournalQuestsTab(
                                         quests = quests,
                                         activeCrawl = activeCrawl,
+                                        unattachedClues = unattachedClues,
+                                        worldChangesAndRumors = worldRumors,
                                         onPinQuest = { qId ->
                                             val cid = vm.currentCampaignId
                                             if (cid != null) {
@@ -484,12 +534,17 @@ fun CharacterSheetPanel(
                                         }
                                     )
                                     1 -> JournalPeopleTab(metNpcs)
-                                    else -> JournalMapTab(
+                                    else -> JournalVisitedAndMapTab(
+                                        visitedPlaces = resolvedVisitedPlaces,
                                         layout = worldMap,
                                         snapshot = mapSnapshot,
                                         onTravelToLocation = { node ->
                                             onDismiss()
-                                            vm.send("Head to ${node.name}.")
+                                            if (vm.canUseOverlandTravel) {
+                                                vm.openTravelOverlay(node.id)
+                                            } else {
+                                                vm.send("Head to ${node.name}.")
+                                            }
                                         }
                                     )
                                 }
@@ -526,10 +581,10 @@ fun CharacterSheetPanel(
         }
         "short_rest" -> {
             val unusedDice = (sheet.hitDiceMax - sheet.hitDiceUsed).coerceAtLeast(0)
-            var countToSpend by remember { mutableStateOf(if (unusedDice > 0) 1 else 0) }
+            var countToSpend by remember { mutableStateOf(if (unusedDice > 0 && sheet.hp < sheet.hpMax) 1 else 0) }
             AlertDialog(
                 onDismissRequest = { dialog = "" },
-                title = { Text("Short Rest") },
+                title = { Text("Short Rest (1 hour)") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Hit dice available: $unusedDice / ${sheet.hitDiceMax}")
@@ -538,8 +593,8 @@ fun CharacterSheetPanel(
                                 Text("Spend hit dice: $countToSpend")
                                 Spacer(Modifier.width(12.dp))
                                 OutlinedButton(
-                                    onClick = { countToSpend = (countToSpend - 1).coerceAtLeast(1) },
-                                    enabled = countToSpend > 1
+                                    onClick = { countToSpend = (countToSpend - 1).coerceAtLeast(0) },
+                                    enabled = countToSpend > 0
                                 ) { Text("-") }
                                 Spacer(Modifier.width(4.dp))
                                 OutlinedButton(
@@ -548,7 +603,11 @@ fun CharacterSheetPanel(
                                 ) { Text("+") }
                             }
                         } else {
-                            Text("No hit dice available to spend.", color = MaterialTheme.colorScheme.error)
+                            Text(
+                                "No hit dice left — resting still recovers short-rest class features (and Warlock Pact slots).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 },
@@ -557,9 +616,8 @@ fun CharacterSheetPanel(
                         onClick = {
                             dialog = ""
                             onDismiss()
-                            onShortRest(countToSpend)
-                        },
-                        enabled = unusedDice > 0 && countToSpend in 1..unusedDice
+                            onShortRest(countToSpend.coerceIn(0, unusedDice))
+                        }
                     ) { Text("Rest") }
                 },
                 dismissButton = {
@@ -570,14 +628,64 @@ fun CharacterSheetPanel(
         "long_rest_confirm" -> {
             AlertDialog(
                 onDismissRequest = { dialog = "" },
-                title = { Text("Long Rest") },
-                text = { Text("Take a 8-hour long rest? This restores full HP, all spell slots, resets death saves, and recovers up to half your hit dice.") },
+                title = { Text("Long Rest (8 hours)") },
+                text = { Text("Take an 8-hour long rest? Restores full HP, all spell slots, class features, clears 1 exhaustion, and recovers half your hit dice. (Once per 24 hours; may be interrupted by events or danger.)") },
                 confirmButton = {
                     Button(onClick = {
                         dialog = ""
                         onDismiss()
                         onLongRest()
                     }) { Text("Confirm Long Rest") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { dialog = "" }) { Text("Cancel") }
+                }
+            )
+        }
+        "wait" -> {
+            val presets = listOf(15 to "15 min", 60 to "1 hour", 120 to "2 hours", 240 to "4 hours", 480 to "8 hours")
+            var selectedMinutes by remember { mutableStateOf(60) }
+            AlertDialog(
+                onDismissRequest = { dialog = "" },
+                title = { Text("Wait / Pass Time") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Choose how long to wait (max 8 hours). Scheduled world events or local danger may interrupt you.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            presets.take(3).forEach { (mins, label) ->
+                                FilterChip(
+                                    selected = selectedMinutes == mins,
+                                    onClick = { selectedMinutes = mins },
+                                    label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            presets.drop(3).forEach { (mins, label) ->
+                                FilterChip(
+                                    selected = selectedMinutes == mins,
+                                    onClick = { selectedMinutes = mins },
+                                    label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        dialog = ""
+                        onDismiss()
+                        onWait(selectedMinutes)
+                    }) { Text("Wait") }
                 },
                 dismissButton = {
                     TextButton(onClick = { dialog = "" }) { Text("Cancel") }
@@ -636,8 +744,8 @@ fun SheetSkillsTab(
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             ABILITY_NAMES.forEachIndexed { i, name ->
-                val isProf = sheet.saveProfs.any { it.equals(name, ignoreCase = true) }
-                val saveMod = sheet.mod(i) + if (isProf) sheet.profBonus else 0
+                val isProf = sheet.isSaveProficient(i)
+                val saveMod = sheet.saveModifier(i)
                 val dot = if (isProf) "●" else "○"
 
                 Card(
@@ -685,10 +793,16 @@ fun SheetSkillsTab(
                     color = MaterialTheme.colorScheme.primary
                 )
                 skillList.forEach { skillName ->
-                    val entry = sheet.skills.firstOrNull { it.name.equals(skillName, ignoreCase = true) }
-                    val mod = entry?.mod ?: abilityMod
-                    val isListed = entry != null
-                    val dot = if (isListed) "●" else "○"
+                    val isExp = sheet.expertiseSkills.any { it.equals(skillName, ignoreCase = true) }
+                    val isProf = sheet.skills.any { it.name.equals(skillName, ignoreCase = true) }
+                    val mod = sheet.skillModifier(skillName)
+                    val isListed = isExp || isProf
+                    val dot = when {
+                        isExp -> "◆"
+                        isProf -> "●"
+                        sheet.hasJackOfAllTrades() -> "◐"
+                        else -> "○"
+                    }
 
                     Surface(
                         modifier = Modifier
@@ -777,8 +891,8 @@ fun SheetAttacksTab(
     val allAttacks = remember(sheet.attacks, sheet.inventory, sheet.abilities, sheet.level) {
         DndRules.resolveAllPlayerAttacks(sheet)
     }
-    val features = remember(sheet.cls, sheet.level) {
-        DndRules.featuresForClassAndLevel(sheet.cls, sheet.level)
+    val features = remember(sheet.cls, sheet.level, sheet.subclass, sheet.abilities) {
+        DndRules.featuresForClassAndLevel(sheet.cls, sheet.level, sheet.subclass, sheet.abilities)
     }
 
     Column(
@@ -1013,7 +1127,8 @@ fun SheetItemsTab(
     onDropItem: (ItemEntry) -> Unit,
     onAddItem: () -> Unit = {},
     onShortRestClick: () -> Unit = {},
-    onLongRestClick: () -> Unit = {}
+    onLongRestClick: () -> Unit = {},
+    onWaitClick: () -> Unit = {}
 ) {
     var selectedItem by remember { mutableStateOf<ItemEntry?>(null) }
 
@@ -1028,17 +1143,25 @@ fun SheetItemsTab(
             Text("Money: $curLong", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(
                 onClick = onShortRestClick,
                 enabled = enabled && !inCombat,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                 modifier = Modifier.weight(1f)
-            ) { Text("Short rest") }
+            ) { Text("Short rest", maxLines = 1) }
             OutlinedButton(
                 onClick = onLongRestClick,
                 enabled = enabled && !inCombat,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                 modifier = Modifier.weight(1f)
-            ) { Text("Long rest") }
+            ) { Text("Long rest", maxLines = 1) }
+            OutlinedButton(
+                onClick = onWaitClick,
+                enabled = enabled && !inCombat,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                modifier = Modifier.weight(0.8f)
+            ) { Text("Wait", maxLines = 1) }
         }
 
         HorizontalDivider(Modifier.padding(vertical = 4.dp))
@@ -1109,8 +1232,8 @@ fun SheetFeaturesTab(
     enabled: Boolean = true,
     onUseFeature: (FeatureRule) -> Unit = {}
 ) {
-    val features = remember(sheet.cls, sheet.level) {
-        DndRules.featuresForClassAndLevel(sheet.cls, sheet.level)
+    val features = remember(sheet.cls, sheet.level, sheet.subclass, sheet.abilities) {
+        DndRules.featuresForClassAndLevel(sheet.cls, sheet.level, sheet.subclass, sheet.abilities)
     }
 
     Column(
@@ -1320,6 +1443,218 @@ fun SpellsTabPreview() {
         spells = listOf(SpellEntry("Fire Bolt", 0), SpellEntry("Cure Wounds", 1), SpellEntry("Mage Armor", 1))
     )
     MaterialTheme { Surface { SheetSpellsTab(sheet = sheet, onCastSpell = {}) } }
+}
+
+@Composable
+fun LevelUpDialog(
+    sheet: CharacterSheet,
+    onDismiss: () -> Unit,
+    onConfirm: (DndData.LevelUpChoices) -> Unit
+) {
+    val nextLevel = (sheet.level + 1).coerceAtMost(20)
+    val cls = DndData.findClass(sheet.cls)
+    val hitDie = cls?.hitDie ?: 8
+    val avgGain = ((hitDie / 2 + 1) + sheet.mod(2)).coerceAtLeast(1)
+    val newProf = 2 + (nextLevel - 1) / 4
+
+    val needsSubclass = sheet.subclass.isBlank() && nextLevel >= DndData.subclassUnlockLevel(sheet.cls)
+    val availableSubclasses = remember(sheet.cls) { DndData.subclassesForClass(sheet.cls) }
+    val isAsiLevel = nextLevel in (cls?.asiLevels ?: listOf(4, 8, 12, 16, 19))
+    val expertiseGrant = DndData.expertiseGrantCountAt(sheet.cls, nextLevel)
+    val eligibleExpertiseSkills = remember(sheet.skills, sheet.expertiseSkills) {
+        sheet.skills.map { it.name }.filter { sk ->
+            sheet.expertiseSkills.none { it.equals(sk, ignoreCase = true) }
+        }
+    }
+
+    val defaultPrimaryAb = when (cls?.name) {
+        "Rogue", "Ranger", "Monk" -> 1
+        "Wizard" -> 3
+        "Cleric", "Druid" -> 4
+        "Bard", "Sorcerer", "Warlock", "Paladin" -> 5
+        else -> 0
+    }
+    var rollHp by remember { mutableStateOf(false) }
+    var chosenSubclass by remember { mutableStateOf(availableSubclasses.firstOrNull()?.name.orEmpty()) }
+    var asiMode by remember { mutableStateOf(0) } // 0 = +2 one stat, 1 = +1/+1 two stats, 2 = Feat
+    var asiPrimaryIdx by remember { mutableStateOf(defaultPrimaryAb) }
+    var asiSecondaryIdx by remember { mutableStateOf(if (defaultPrimaryAb == 2) 0 else 2) }
+    var chosenFeat by remember { mutableStateOf(DndData.CORE_FEATS.firstOrNull { !sheet.hasFeat(it.name) }?.name.orEmpty()) }
+    var chosenExpertise by remember { mutableStateOf(eligibleExpertiseSkills.take(expertiseGrant)) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("Level Up to Level $nextLevel!", fontWeight = FontWeight.Bold)
+                if (newProf > sheet.profBonus) {
+                    Text(
+                        "Proficiency Bonus increases to +$newProf",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // 1. HP Increase
+                Text("Hit Points (d$hitDie + CON ${signed(sheet.mod(2))})", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !rollHp,
+                        onClick = { rollHp = false },
+                        label = { Text("Average (+$avgGain HP)") }
+                    )
+                    FilterChip(
+                        selected = rollHp,
+                        onClick = { rollHp = true },
+                        label = { Text("Roll 1d$hitDie") }
+                    )
+                }
+
+                // 2. Subclass selection
+                if (needsSubclass && availableSubclasses.isNotEmpty()) {
+                    HorizontalDivider()
+                    Text("Choose Subclass", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    availableSubclasses.forEach { sub ->
+                        val selected = chosenSubclass == sub.name
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { chosenSubclass = sub.name },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(sub.name, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                                Text(sub.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+
+                // 3. ASI / Feat selection
+                if (isAsiLevel) {
+                    HorizontalDivider()
+                    Text("Ability Score Improvement or Feat", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(selected = asiMode == 0, onClick = { asiMode = 0 }, label = { Text("+2 Stat") })
+                        FilterChip(selected = asiMode == 1, onClick = { asiMode = 1 }, label = { Text("+1 / +1") })
+                        FilterChip(selected = asiMode == 2, onClick = { asiMode = 2 }, label = { Text("Feat") })
+                    }
+                    when (asiMode) {
+                        0 -> {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                ABILITY_NAMES.forEachIndexed { idx, abName ->
+                                    val score = sheet.abilities.getOrElse(idx) { 10 }
+                                    FilterChip(
+                                        selected = asiPrimaryIdx == idx,
+                                        onClick = { asiPrimaryIdx = idx },
+                                        enabled = score < 20,
+                                        label = { Text("$abName $score", style = MaterialTheme.typography.labelSmall) }
+                                    )
+                                }
+                            }
+                        }
+                        1 -> {
+                            Text("First +1:", style = MaterialTheme.typography.labelSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                ABILITY_NAMES.forEachIndexed { idx, abName ->
+                                    FilterChip(
+                                        selected = asiPrimaryIdx == idx,
+                                        onClick = { asiPrimaryIdx = idx },
+                                        label = { Text(abName, style = MaterialTheme.typography.labelSmall) }
+                                    )
+                                }
+                            }
+                            Text("Second +1:", style = MaterialTheme.typography.labelSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                                ABILITY_NAMES.forEachIndexed { idx, abName ->
+                                    FilterChip(
+                                        selected = asiSecondaryIdx == idx,
+                                        onClick = { asiSecondaryIdx = idx },
+                                        enabled = idx != asiPrimaryIdx,
+                                        label = { Text(abName, style = MaterialTheme.typography.labelSmall) }
+                                    )
+                                }
+                            }
+                        }
+                        else -> {
+                            DndData.CORE_FEATS.filter { !sheet.hasFeat(it.name) }.forEach { feat ->
+                                val selected = chosenFeat == feat.name
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { chosenFeat = feat.name },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                    border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                ) {
+                                    Column(modifier = Modifier.padding(8.dp)) {
+                                        Text(feat.name, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                                        Text(feat.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Expertise selection
+                if (expertiseGrant > 0 && eligibleExpertiseSkills.isNotEmpty()) {
+                    HorizontalDivider()
+                    Text("Choose $expertiseGrant Expertise Skill(s) (2× Prof)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    eligibleExpertiseSkills.forEach { sk ->
+                        val isSelected = sk in chosenExpertise
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = {
+                                chosenExpertise = if (isSelected) {
+                                    chosenExpertise - sk
+                                } else if (chosenExpertise.size < expertiseGrant) {
+                                    chosenExpertise + sk
+                                } else {
+                                    chosenExpertise.drop(1) + sk
+                                }
+                            },
+                            label = { Text(sk) }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val asiDelta = when {
+                        !isAsiLevel -> emptyMap()
+                        asiMode == 0 -> mapOf(asiPrimaryIdx to 2)
+                        asiMode == 1 -> mapOf(asiPrimaryIdx to 1, asiSecondaryIdx to 1)
+                        else -> emptyMap()
+                    }
+                    onConfirm(
+                        DndData.LevelUpChoices(
+                            hpRollOverride = if (rollHp) kotlin.random.Random.nextInt(1, hitDie + 1) else null,
+                            chosenSubclass = if (needsSubclass) chosenSubclass else null,
+                            asiBonuses = asiDelta,
+                            chosenFeat = if (isAsiLevel && asiMode == 2) chosenFeat else null,
+                            chosenExpertise = if (expertiseGrant > 0) chosenExpertise else emptyList()
+                        )
+                    )
+                }
+            ) { Text("Confirm Level $nextLevel") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @Preview

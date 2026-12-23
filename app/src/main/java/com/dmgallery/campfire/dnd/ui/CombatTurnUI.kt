@@ -1,8 +1,6 @@
 package com.dmgallery.campfire
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -14,24 +12,22 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 
 @Composable
-private fun EconomyPip(label: String, available: Boolean, note: String = "") {
+fun EconomyPip(label: String, available: Boolean, note: String = "") {
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = if (available) MaterialTheme.colorScheme.primaryContainer
         else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
     ) {
         Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (available) "●" else "○", style = MaterialTheme.typography.labelMedium)
+            Text(if (available) "*" else "o", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelMedium)
             Spacer(Modifier.width(4.dp))
             Text(
                 label + note,
@@ -44,7 +40,7 @@ private fun EconomyPip(label: String, available: Boolean, note: String = "") {
 }
 
 @Composable
-private fun TurnBtn(text: String, enabled: Boolean, onClick: () -> Unit) {
+fun TurnBtn(text: String, enabled: Boolean, onClick: () -> Unit) {
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
@@ -118,7 +114,7 @@ private fun CombatantRow(
 }
 
 @Composable
-private fun PickDialog(
+fun PickDialog(
     title: String,
     subtitle: String = "",
     options: List<Pair<String, () -> Unit>>,
@@ -153,13 +149,286 @@ private fun PickDialog(
     )
 }
 
-private fun tokenLabelForEnemy(enemy: Enemy, index: Int): String {
-    val first = enemy.label.trim().firstOrNull { it.isLetter() }?.uppercaseChar() ?: 'E'
-    val numMatch = Regex("(\\d+)$").find(enemy.label.trim())
-    return if (numMatch != null) {
-        "$first${numMatch.groupValues[1]}"
-    } else {
-        "$first${index + 1}"
+/**
+ * Out-of-combat walkable room map panel mounted in ActiveChatScreen for non-one-shot D&D campaigns.
+ * Shares the exact same [BattleMapView] and room layout that combat runs on when a fight starts.
+ */
+@Composable
+fun RoomWalkMapPanel(
+    vm: ChatViewModel,
+    modifier: Modifier = Modifier
+) {
+    val room = vm.activeRoomMap ?: return
+    if (vm.combatState.active) return
+
+    var selectedNpc by remember { mutableStateOf<MapNpcToken?>(null) }
+    var selectedTroop by remember { mutableStateOf<TroopEntity?>(null) }
+    var selectedFurniture by remember { mutableStateOf<Pair<FurnitureObject, GridPos>?>(null) }
+    var selectedExit by remember { mutableStateOf<MapExit?>(null) }
+    var showSelfMenu by remember { mutableStateOf(false) }
+
+    val inExpandedConv = !vm.activeConversationNpcName.isNullOrBlank() && vm.conversationCardExpanded
+
+    Column(modifier = modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+        BattleMapView(
+            grid = room.grid,
+            playerX = room.playerX,
+            playerY = room.playerY,
+            playerElevatedObjectId = room.playerElevatedObjectId,
+            enemies = emptyList(),
+            allies = vm.turnState.allies,
+            npcs = room.npcs,
+            exits = room.exits,
+            troops = if (room.roomType.startsWith("TOWN_", ignoreCase = true)) vm.activeTownTroops else emptyList(),
+            isCombatActive = false,
+            moveAnimations = vm.mapMoveAnimations,
+            animationNonce = vm.mapAnimationNonce,
+            userExpanded = vm.walkMapExpanded,
+            onToggleExpanded = { vm.walkMapExpanded = !vm.walkMapExpanded },
+            isConversationExpanded = inExpandedConv,
+            interactionEnabled = !vm.busy && !vm.conversationBusy,
+            floorIndex = room.floorIndex,
+            roomType = room.roomType,
+            isDashEnabled = vm.walkDashEnabled,
+            onToggleDash = { vm.walkDashEnabled = !vm.walkDashEnabled },
+            onTapTarget = { target ->
+                when (target) {
+                    is MapTapTarget.Ground -> {
+                        vm.walkPlayerOnRoomMap(target.gridX, target.gridY)
+                    }
+                    is MapTapTarget.NpcToken -> {
+                        selectedNpc = target.npc
+                    }
+                    is MapTapTarget.TroopToken -> {
+                        selectedTroop = target.troop
+                    }
+                    is MapTapTarget.Furniture -> {
+                        selectedFurniture = target.furniture to GridPos(target.gridX, target.gridY)
+                    }
+                    is MapTapTarget.ExitTile -> {
+                        selectedExit = target.exit
+                    }
+                    is MapTapTarget.Self -> {
+                        showSelfMenu = true
+                    }
+                    is MapTapTarget.EnemyToken -> Unit
+                }
+            }
+        )
+
+        if (vm.walkMapMessage.isNotBlank() && vm.walkMapExpanded && !inExpandedConv) {
+            Text(
+                text = vm.walkMapMessage,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+        }
+    }
+
+    selectedNpc?.let { npc ->
+        val distFt = BattleMap.distanceFeet(room.playerX, room.playerY, npc.x, npc.y, room.grid.feetPerSquare)
+        val roleTail = if (npc.roleHint.isNotBlank()) " · ${npc.roleHint}" else ""
+        PickDialog(
+            title = "${npc.name} [${npc.renderedAscii}]",
+            subtitle = "Position (${npc.x}, ${npc.y}) · ${distFt}ft away$roleTail",
+            options = listOf(
+                "Talk to ${npc.name}" to {
+                    selectedNpc = null
+                    vm.walkToAndTalkToNpcOnRoomMap(npc)
+                },
+                "Examine ${npc.name}" to {
+                    selectedNpc = null
+                    vm.walkMapMessage = "${npc.name} stands at (${npc.x}, ${npc.y})${if (npc.roleHint.isNotBlank()) " (${npc.roleHint})" else ""}."
+                },
+                "Attack ${npc.name} (Start Fight Here)" to {
+                    selectedNpc = null
+                    vm.attackNpcOnRoomMap(npc)
+                }
+            ),
+            onDismiss = { selectedNpc = null }
+        )
+    }
+
+    selectedTroop?.let { troop ->
+        val distFt = BattleMap.distanceFeet(room.playerX, room.playerY, troop.x, troop.y, room.grid.feetPerSquare)
+        val sideLabel = if (troop.isAllied) "Allied Formation" else "Hostile Force"
+        val opts = buildList {
+            if (troop.isAllied) {
+                add(
+                    (if (troop.playerAttached) "Detach from ${troop.name}" else "Join ${troop.name}") to {
+                        selectedTroop = null
+                        vm.toggleAttachToTroopOnTownMap(troop)
+                    }
+                )
+                add(
+                    "March to ${troop.name} (${troop.x}, ${troop.y})" to {
+                        selectedTroop = null
+                        vm.walkPlayerOnRoomMap(troop.x, troop.y)
+                    }
+                )
+            } else {
+                add(
+                    "Engage ${troop.name} (Zoom In -> Wave 1)" to {
+                        selectedTroop = null
+                        vm.engageEnemyTroopOnTownMap(troop)
+                    }
+                )
+            }
+            add(
+                "Inspect Roster (${troop.mix().formatSummary()})" to {
+                    selectedTroop = null
+                    vm.walkMapMessage = "${troop.name} ${troop.asciiBadge()}: ${troop.mix().formatSummary()} at (${troop.x}, ${troop.y})."
+                }
+            )
+        }
+        PickDialog(
+            title = "${troop.name} ${troop.asciiBadge()}",
+            subtitle = "$sideLabel · ${troop.poolCount} units · ${troop.footprintDim()}x${troop.footprintDim()} · ${distFt}ft away",
+            options = opts,
+            onDismiss = { selectedTroop = null }
+        )
+    }
+
+    selectedFurniture?.let { (obj, tapPos) ->
+        val distFt = BattleMap.distanceFeet(room.playerX, room.playerY, tapPos.x, tapPos.y, room.grid.feetPerSquare)
+        val options = mutableListOf<Pair<String, () -> Unit>>()
+        if (obj.interactable) {
+            options.add(
+                "${obj.interactionVerb}: ${obj.name}" to {
+                    selectedFurniture = null
+                    vm.interactWithFurnitureOnRoomMap(obj, sendSearchToChat = false)
+                }
+            )
+            options.add(
+                "Search ${obj.name} thoroughly (Ask DM / Roll)" to {
+                    selectedFurniture = null
+                    vm.interactWithFurnitureOnRoomMap(obj, sendSearchToChat = true)
+                }
+            )
+        }
+        if (obj.climbable && room.playerElevatedObjectId != obj.id) {
+            options.add(
+                "Climb onto ${obj.name} (DC ${obj.climbDc}, +extra move)" to {
+                    selectedFurniture = null
+                    vm.climbFurnitureOnRoomMap(obj, tapPos.x, tapPos.y)
+                }
+            )
+        }
+        if (!obj.blocksMovement && !(room.playerX == tapPos.x && room.playerY == tapPos.y)) {
+            options.add(
+                "Walk onto square (${tapPos.x}, ${tapPos.y})" to {
+                    selectedFurniture = null
+                    vm.walkPlayerOnRoomMap(tapPos.x, tapPos.y)
+                }
+            )
+        }
+        PickDialog(
+            title = "${obj.name} [${obj.asciiTag}]",
+            subtitle = "Size: ${obj.widthFeet}x${obj.depthFeet}ft · Pos (${tapPos.x}, ${tapPos.y}) · ${distFt}ft away" +
+                if (obj.grantsCover) " · Grants Cover" else "",
+            options = options,
+            onDismiss = { selectedFurniture = null }
+        )
+    }
+
+    selectedExit?.let { exit ->
+        val exitSubtitle = if (exit.kind == MapExitKind.WINDOW && exit.sourceFloorIndex > 0) {
+            "Floor ${exit.sourceFloorIndex + 1} window (${exit.x}, ${exit.y}) · Climbing out risks ${exit.sourceFloorIndex}d6 fall damage (DC 12 Acrobatics for half)"
+        } else {
+            "Exit at (${exit.x}, ${exit.y})"
+        }
+        val exitOpts = buildList {
+            add(
+                "${exit.kind.defaultVerb}: ${exit.label}" to {
+                    selectedExit = null
+                    vm.stepThroughMapExit(exit)
+                }
+            )
+            if (exit.kind != MapExitKind.WINDOW) {
+                add(
+                    "Walk to exit (${exit.x}, ${exit.y})" to {
+                        selectedExit = null
+                        vm.walkPlayerOnRoomMap(exit.x, exit.y)
+                    }
+                )
+            }
+        }
+        PickDialog(
+            title = "${exit.label} [${exit.kind.asciiGlyph}]",
+            subtitle = exitSubtitle,
+            options = exitOpts,
+            onDismiss = { selectedExit = null }
+        )
+    }
+
+    if (showSelfMenu) {
+        val selfOpts = mutableListOf<Pair<String, () -> Unit>>()
+        val exitHere = room.exits.firstOrNull { it.x == room.playerX && it.y == room.playerY }
+        if (exitHere != null) {
+            selfOpts.add(
+                "${exitHere.kind.defaultVerb}: ${exitHere.label} [${exitHere.kind.asciiGlyph}]" to {
+                    showSelfMenu = false
+                    vm.stepThroughMapExit(exitHere)
+                }
+            )
+        }
+        val smallHere = room.grid.objectsAt(room.playerX, room.playerY).filter { !it.blocksMovement && it.interactable }
+        for (obj in smallHere) {
+            selfOpts.add(
+                "${obj.interactionVerb}: ${obj.name} [${obj.asciiTag}]" to {
+                    showSelfMenu = false
+                    vm.interactWithFurnitureOnRoomMap(obj, sendSearchToChat = false)
+                }
+            )
+        }
+        val elevObj = room.grid.objectById(room.playerElevatedObjectId)
+        if (elevObj != null) {
+            val stepDownSquare = listOf(
+                GridPos(room.playerX, room.playerY + 1),
+                GridPos(room.playerX, room.playerY - 1),
+                GridPos(room.playerX + 1, room.playerY),
+                GridPos(room.playerX - 1, room.playerY)
+            ).firstOrNull { room.grid.isPassable(it.x, it.y) && room.npcs.none { n -> n.x == it.x && n.y == it.y } }
+            if (stepDownSquare != null) {
+                selfOpts.add(
+                    "Step down from ${elevObj.name} to (${stepDownSquare.x}, ${stepDownSquare.y})" to {
+                        showSelfMenu = false
+                        vm.walkPlayerOnRoomMap(stepDownSquare.x, stepDownSquare.y)
+                    }
+                )
+            }
+        }
+        val attachedHere = vm.activeTownTroops.firstOrNull { it.playerAttached && it.isActive() }
+        if (attachedHere != null) {
+            selfOpts.add(
+                "Detach from ${attachedHere.name} ${attachedHere.asciiBadge()}" to {
+                    showSelfMenu = false
+                    vm.toggleAttachToTroopOnTownMap(attachedHere)
+                }
+            )
+        }
+        if (room.roomType.startsWith("TOWN_", ignoreCase = true) && vm.activeTownTroops.none { it.isActive() }) {
+            selfOpts.add(
+                "Muster Skirmish Troops (Test Town Battle)" to {
+                    showSelfMenu = false
+                    vm.spawnTownSkirmishTroopsOnActiveMap()
+                }
+            )
+        }
+        selfOpts.add(
+            "Look around room (Ask DM)" to {
+                showSelfMenu = false
+                vm.send("I look around ${room.locationName}.")
+            }
+        )
+        PickDialog(
+            title = "${vm.sheet?.name ?: "You"} (@ at ${room.playerX}, ${room.playerY})",
+            subtitle = if (elevObj != null) "Standing on ${elevObj.name} (+1 high ground in combat)" else "Standing on open floor",
+            options = selfOpts,
+            onDismiss = { showSelfMenu = false }
+        )
     }
 }
 
@@ -175,22 +444,45 @@ fun CombatTurnPanel(vm: ChatViewModel) {
     val enabled = !vm.busy
     val downed = sheet.hp <= 0
     val canStart = enabled && !downed && econ.canStartAction
+    val scaleFt = combat.grid.feetPerSquare
 
     var expanded by rememberSaveable { mutableStateOf(true) }
     var dialog by remember { mutableStateOf("") }
     var selectedTile by remember { mutableStateOf<GridPos?>(null) }
     var selectedEnemyId by remember { mutableStateOf<String?>(null) }
+    var selectedFurniture by remember { mutableStateOf<Pair<FurnitureObject, GridPos>?>(null) }
+    var targetingAoeSpell by remember { mutableStateOf<SpellEntry?>(null) }
 
-    val features = remember(sheet.cls, sheet.level) {
-        DndRules.featuresForClassAndLevel(sheet.cls, sheet.level)
-            .filter { it.name in setOf("Second Wind", "Action Surge", "Rage", "Cunning Action") }
+    val features = remember(sheet.cls, sheet.level, sheet.subclass, sheet.abilities) {
+        val automated = setOf(
+            "Second Wind", "Action Surge", "Rage", "Reckless Attack", "Frenzy",
+            "Cunning Action", "Fast Hands", "Lay on Hands", "Divine Smite",
+            "Sacred Weapon", "Vow of Enmity", "Channel Divinity: Preserve Life",
+            "Channel Divinity: Radiance of the Dawn", "Bardic Inspiration", "Cutting Words",
+            "Wild Shape", "Combat Wild Shape: Heal", "Natural Recovery", "Arcane Recovery",
+            "Arcane Ward", "Hex", "Hunter's Mark", "Flurry of Blows", "Patient Defense",
+            "Step of the Wind", "Precision Attack", "Trip Attack", "Tides of Chaos", "Quickened Spell"
+        )
+        DndRules.featuresForClassAndLevel(sheet.cls, sheet.level, sheet.subclass, sheet.abilities)
+            .filter { it.name in automated }
     }
 
-    val blockedTiles = remember(combat.enemies, turn.allies, combat.playerX, combat.playerY) {
+    val blockedTiles = remember(combat.enemies, turn.allies) {
         val set = mutableSetOf<GridPos>()
         combat.enemies.filter { !it.isDown }.forEach { set.add(GridPos(it.x, it.y)) }
         turn.allies.filter { !it.isDown }.forEach { set.add(GridPos(it.x, it.y)) }
         set
+    }
+
+    // Single-pass distance field for OSRS menu cost lookups (0 per-cell searches!)
+    val playerDistanceField = remember(combat.grid, combat.playerX, combat.playerY, blockedTiles, combat.playerElevatedObjectId) {
+        BattleMap.computeDistanceField(
+            grid = combat.grid,
+            startX = combat.playerX,
+            startY = combat.playerY,
+            blocked = blockedTiles,
+            elevatedObjectId = combat.playerElevatedObjectId
+        )
     }
 
     fun standard(kind: String) {
@@ -201,8 +493,18 @@ fun CombatTurnPanel(vm: ChatViewModel) {
     fun nameOf(id: String): String = when {
         id == "player" -> "You (@)"
         else -> combat.enemies.firstOrNull { it.id == id }?.label
-            ?: turn.allies.firstOrNull { it.id == id }?.let { "🤝 ${it.label}" }
+            ?: turn.allies.firstOrNull { it.id == id }?.let { "Ally: ${it.label}" }
             ?: id
+    }
+
+    val aoeTargetRule = targetingAoeSpell?.let { DndRules.findSpellRule(it.name) }
+    val density = LocalDensity.current
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+    val bodyExpanded = expanded && !isImeVisible
+    val nonCombatantNpcs = remember(vm.activeRoomMap?.npcs, combat.enemies) {
+        vm.activeRoomMap?.npcs.orEmpty().filter { npc ->
+            combat.enemies.none { !it.isDown && it.label.equals(npc.name, ignoreCase = true) }
+        }
     }
 
     Surface(
@@ -213,7 +515,7 @@ fun CombatTurnPanel(vm: ChatViewModel) {
     ) {
         Column(
             modifier = Modifier
-                .heightIn(max = 520.dp)
+                .heightIn(max = if (isImeVisible) 64.dp else 440.dp)
                 .verticalScroll(rememberScrollState())
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -222,49 +524,52 @@ fun CombatTurnPanel(vm: ChatViewModel) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f).clickable { expanded = !expanded }) {
                     Text(
-                        "⚔️ Round ${combat.round} · ${combat.grid.locationName} ${if (expanded) "▾" else "▸"}",
+                        "Combat Round ${combat.round} · ${combat.grid.locationName} ${if (bodyExpanded) "[-]" else "[+]"}",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
-                    Text(
-                        "Tap ground to Move / AoE · Tap enemy to Attack / Cast · Tap @ for Self",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f)
-                    )
+                    if (!isImeVisible) {
+                        val activeEng = vm.activeTroopEngagement
+                        val waveSub = if (activeEng != null) {
+                            val alPool = vm.activeTownTroops.firstOrNull { it.id == activeEng.alliedTroopId }?.poolCount ?: 0
+                            val enPool = vm.activeTownTroops.firstOrNull { it.id == activeEng.enemyTroopId }?.poolCount ?: 0
+                            "[WAVE ${activeEng.waveNumber}] Allied Pool: $alPool · Enemy Pool: $enPool · Flee=Return"
+                        } else {
+                            "Tap foe=Attack · Tap ground=Move/AoE · Tap [bed]/[dsk]=Climb/Cover · Drag=Pan"
+                        }
+                        Text(
+                            waveSub,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = if (activeEng != null) FontFamily.Monospace else null,
+                            color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                        )
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (downed) {
-                        val canYield = EnemyLethalityClassifier.canSparePlayer(
-                            enemies = combat.enemies,
-                            isClimax = false,
-                            entryState = CrawlEntryState.NORMAL,
-                            factions = emptyList()
-                        )
-                        if (canYield) {
-                            OutlinedButton(
-                                onClick = { vm.performYieldAtZeroHp() },
-                                enabled = enabled,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                            ) { Text("🏳️ Yield", fontWeight = FontWeight.Bold) }
-                        }
+                    if (downed && vm.canYieldCurrentFight) {
+                        OutlinedButton(
+                            onClick = { vm.performYieldAtZeroHp() },
+                            enabled = enabled,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) { Text("Yield", fontWeight = FontWeight.Bold) }
                     }
                     Button(
                         onClick = { if (downed) vm.performDeathSave() else vm.endPlayerTurn() },
                         enabled = enabled,
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
-                    ) { Text(if (downed) "🎲 Death Save" else "End Turn ▶", fontWeight = FontWeight.Bold) }
+                    ) { Text(if (downed) "Death Save" else "End Turn >", fontWeight = FontWeight.Bold) }
                 }
             }
 
             // Action + Movement economy pips
-            Row(
+            if (!isImeVisible) Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 EconomyPip(
                     "Move",
                     econ.movementLeft > 0 && !downed,
-                    " ${econ.movementLeft * 5}/${econ.movementMax * 5}ft (${econ.movementLeft})"
+                    " ${econ.movementLeft * scaleFt}/${econ.movementMax * scaleFt}ft (${econ.movementLeft})"
                 )
                 val actionNote = buildString {
                     if (econ.attacksLeft > 0) append(" (${econ.attacksLeft} atk left)")
@@ -276,13 +581,17 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                     "Reaction", !econ.reactionUsed && !downed,
                     if (econ.readiedReaction.isNotEmpty() && !econ.reactionUsed) " (${econ.readiedReaction})" else ""
                 )
+                if (combat.playerElevatedObjectId.isNotBlank()) {
+                    val objName = combat.grid.objectById(combat.playerElevatedObjectId)?.name ?: "Elevated"
+                    EconomyPip("High Ground: $objName (+1 Atk)", true)
+                }
                 if (econ.dodging) EconomyPip("Dodging", true)
                 if (econ.disengaged) EconomyPip("Disengaged", true)
                 if (sheet.isRaging) EconomyPip("Raging", true, " (${sheet.rageRoundsLeft})")
                 if (econ.acBonus > 0) EconomyPip("AC +${econ.acBonus}", true)
             }
 
-            if (vm.turnMessage.isNotBlank()) {
+            if (vm.turnMessage.isNotBlank() && !isImeVisible) {
                 Text(
                     vm.turnMessage,
                     style = MaterialTheme.typography.labelMedium,
@@ -291,118 +600,77 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                 )
             }
 
-            if (expanded) {
-                // OSRS-Style Interactive ASCII Battlemap Grid
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = Color(0xFF14181D),
-                    border = BorderStroke(1.dp, Color(0xFF3A4452)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        for (y in 0 until combat.grid.height) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                for (x in 0 until combat.grid.width) {
-                                    val isPlayer = x == combat.playerX && y == combat.playerY
-                                    val enemyIdx = combat.enemies.indexOfFirst { !it.isDown && it.x == x && it.y == y }
-                                    val enemyHere = if (enemyIdx >= 0) combat.enemies[enemyIdx] else null
-                                    val allyIdx = turn.allies.indexOfFirst { !it.isDown && it.x == x && it.y == y }
-                                    val allyHere = if (allyIdx >= 0) turn.allies[allyIdx] else null
-                                    val tile = combat.grid.tileAt(x, y)
-
-                                    val pathCost = if (!isPlayer && enemyHere == null && allyHere == null && tile.passable && econ.movementLeft > 0) {
-                                        val p = BattleMap.findPath(combat.grid, combat.playerX, combat.playerY, x, y, blockedTiles)
-                                        if (p.reachable) p.totalCost else 999
-                                    } else 999
-                                    val isReachableNow = pathCost <= econ.movementLeft
-
-                                    val bgColor = when {
-                                        isPlayer -> Color(0xFF1B5E20)
-                                        enemyHere != null -> Color(0xFFB71C1C)
-                                        allyHere != null -> Color(0xFF0D47A1)
-                                        !tile.passable -> Color(0xFF2C3038)
-                                        isReachableNow -> Color(0xFF1E3329)
-                                        tile == TileType.COVER -> Color(0xFF3E3524)
-                                        tile == TileType.DIFFICULT -> Color(0xFF282438)
-                                        else -> Color(0xFF1C222B)
-                                    }
-                                    val borderColor = when {
-                                        isPlayer -> Color(0xFF66BB6A)
-                                        enemyHere != null -> Color(0xFFEF5350)
-                                        allyHere != null -> Color(0xFF42A5F5)
-                                        isReachableNow -> Color(0xFF2E5741)
-                                        else -> Color(0xFF2B3340)
-                                    }
-                                    val cellText = when {
-                                        isPlayer -> "@"
-                                        enemyHere != null -> tokenLabelForEnemy(enemyHere, enemyIdx)
-                                        allyHere != null -> "A${allyIdx + 1}"
-                                        else -> tile.glyph.toString()
-                                    }
-                                    val textColor = when {
-                                        isPlayer -> Color(0xFFA5D6A7)
-                                        enemyHere != null -> Color(0xFFFFCDD2)
-                                        allyHere != null -> Color(0xFFBBDEFB)
-                                        !tile.passable -> Color(0xFF78909C)
-                                        tile == TileType.COVER -> Color(0xFFFFE082)
-                                        tile == TileType.DIFFICULT -> Color(0xFFB39DDB)
-                                        isReachableNow -> Color(0xFF81C784)
-                                        else -> Color(0xFF90A4AE)
-                                    }
-
-                                    Box(
-                                        modifier = Modifier
-                                            .size(30.dp)
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(bgColor)
-                                            .border(1.dp, borderColor, RoundedCornerShape(4.dp))
-                                            .clickable(enabled = enabled && !downed) {
-                                                when {
-                                                    isPlayer -> {
-                                                        dialog = "self"
-                                                    }
-                                                    enemyHere != null -> {
-                                                        selectedEnemyId = enemyHere.id
-                                                        dialog = "enemy_menu"
-                                                    }
-                                                    else -> {
-                                                        selectedTile = GridPos(x, y)
-                                                        dialog = "ground_menu"
-                                                    }
-                                                }
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = cellText,
-                                            color = textColor,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp,
-                                            textAlign = TextAlign.Center
-                                        )
-                                    }
-                                }
+            if (bodyExpanded) {
+                // Shared Two-Layer Scrollable ASCII BattleMapView
+                BattleMapView(
+                    grid = combat.grid,
+                    playerX = combat.playerX,
+                    playerY = combat.playerY,
+                    playerElevatedObjectId = combat.playerElevatedObjectId,
+                    enemies = combat.enemies,
+                    allies = turn.allies,
+                    npcs = nonCombatantNpcs,
+                    exits = vm.activeRoomMap?.exits.orEmpty(),
+                    isCombatActive = true,
+                    movementBudgetSpaces = econ.movementLeft,
+                    aoeTargetingSpellName = targetingAoeSpell?.name,
+                    aoeRangeSpaces = aoeTargetRule?.rangeSpaces ?: 12,
+                    moveAnimations = vm.mapMoveAnimations,
+                    animationNonce = vm.mapAnimationNonce,
+                    userExpanded = true,
+                    onToggleExpanded = { expanded = !expanded },
+                    interactionEnabled = enabled && !downed,
+                    onCancelAoeTargeting = { targetingAoeSpell = null },
+                    onTapTarget = { target ->
+                        val pendingAoe = targetingAoeSpell
+                        if (pendingAoe != null) {
+                            val (tx, ty) = when (target) {
+                                is MapTapTarget.Ground -> target.gridX to target.gridY
+                                is MapTapTarget.EnemyToken -> target.enemy.x to target.enemy.y
+                                is MapTapTarget.Furniture -> target.gridX to target.gridY
+                                is MapTapTarget.ExitTile -> target.exit.x to target.exit.y
+                                is MapTapTarget.NpcToken -> target.npc.x to target.npc.y
+                                is MapTapTarget.TroopToken -> target.troop.x to target.troop.y
+                                is MapTapTarget.Self -> combat.playerX to combat.playerY
                             }
+                            targetingAoeSpell = null
+                            vm.doTurnAction { s ->
+                                CombatTurns.castAoeSpellOnGround(vm.combatState, vm.turnState, s, pendingAoe, tx, ty)
+                            }
+                            return@BattleMapView
                         }
 
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "@ You (${combat.playerX},${combat.playerY}) · E# Enemy · . Open · = Cover (+2 AC) · ~ Difficult · # Wall",
-                            color = Color(0xFFB0BEC5),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 10.sp,
-                            textAlign = TextAlign.Center
-                        )
+                        when (target) {
+                            is MapTapTarget.Self -> {
+                                dialog = "self"
+                            }
+                            is MapTapTarget.EnemyToken -> {
+                                selectedEnemyId = target.enemy.id
+                                dialog = "enemy_menu"
+                            }
+                            is MapTapTarget.Furniture -> {
+                                selectedFurniture = target.furniture to GridPos(target.gridX, target.gridY)
+                                dialog = "furniture_menu"
+                            }
+                            is MapTapTarget.Ground -> {
+                                selectedTile = GridPos(target.gridX, target.gridY)
+                                dialog = "ground_menu"
+                            }
+                            is MapTapTarget.ExitTile -> {
+                                selectedTile = GridPos(target.exit.x, target.exit.y)
+                                dialog = "ground_menu"
+                            }
+                            is MapTapTarget.NpcToken -> {
+                                selectedTile = GridPos(target.npc.x, target.npc.y)
+                                dialog = "ground_menu"
+                            }
+                            is MapTapTarget.TroopToken -> {
+                                selectedTile = GridPos(target.troop.x, target.troop.y)
+                                dialog = "ground_menu"
+                            }
+                        }
                     }
-                }
+                )
 
                 // Turn order
                 Row(
@@ -435,9 +703,9 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                         TurnBtn("Dash", canStart) { standard("Dash") }
                         TurnBtn("Disengage", canStart) { standard("Disengage") }
                         TurnBtn("Hide", canStart) { standard("Hide") }
-                        TurnBtn("💨 Flee", canStart) { vm.performFlee() }
-                        TurnBtn("🧪 Item", canStart) { dialog = "item" }
-                        if (sheet.spells.isNotEmpty()) TurnBtn("✨ Spells", enabled) { dialog = "spell" }
+                        TurnBtn("Flee", canStart) { vm.performFlee() }
+                        TurnBtn("Item", canStart) { dialog = "item" }
+                        if (sheet.spells.isNotEmpty()) TurnBtn("Spells", enabled) { dialog = "spell" }
                         for (f in features) {
                             val usesLeft = if (f.usesMax > 0) f.usesMax - (sheet.featureUses[f.name] ?: 0) else -1
                             val label = f.name + if (usesLeft >= 0) " ($usesLeft)" else ""
@@ -451,21 +719,21 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                                 else vm.doTurnAction { s -> CombatTurns.useFeature(vm.combatState, vm.turnState, s, f.name) }
                             }
                         }
-                        TurnBtn("↩️ Reaction", enabled && !econ.reactionUsed && econ.readiedReaction.isEmpty()) { dialog = "reaction" }
-                        TurnBtn("🤝 + Companion", enabled) { dialog = "companion" }
+                        TurnBtn("Reaction", enabled && !econ.reactionUsed && econ.readiedReaction.isEmpty()) { dialog = "reaction" }
+                        TurnBtn("+ Companion", enabled) { dialog = "companion" }
                     }
                 }
 
                 // Combatants list (also clickable to open the OSRS enemy menu!)
                 HorizontalDivider()
                 combat.enemies.forEachIndexed { idx, en ->
-                    val dist = BattleMap.distanceFeet(combat.playerX, combat.playerY, en.x, en.y)
+                    val dist = BattleMap.distanceFeet(combat.playerX, combat.playerY, en.x, en.y, scaleFt)
                     val arms = buildString {
                         append(en.attackName)
                         if (en.hasRangedAttack) append(" / ${en.rangedAttackName}")
                     }
                     CombatantRow(
-                        tokenTag = tokenLabelForEnemy(en, idx),
+                        tokenTag = asciiTokenForEnemy(en, idx),
                         name = "${en.label} (${en.x},${en.y})",
                         ac = en.ac,
                         hp = en.hp,
@@ -473,8 +741,10 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                         weaponSummary = arms,
                         distanceFeet = dist,
                         onTapToken = {
-                            selectedEnemyId = en.id
-                            dialog = "enemy_menu"
+                            if (enabled && !downed) {
+                                selectedEnemyId = en.id
+                                dialog = "enemy_menu"
+                            }
                         },
                         onAdjust = { d -> vm.updateEnemyHp(en.id, d) }
                     )
@@ -482,7 +752,7 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                 turn.allies.forEachIndexed { idx, al ->
                     CombatantRow(
                         tokenTag = "A${idx + 1}",
-                        name = "🤝 ${al.label} (${al.x},${al.y})",
+                        name = "Ally: ${al.label} (${al.x},${al.y})",
                         ac = al.ac,
                         hp = al.hp,
                         hpMax = al.hpMax
@@ -499,7 +769,7 @@ fun CombatTurnPanel(vm: ChatViewModel) {
         }
     }
 
-    // ---- OSRS-Style Tile & Token Menus ----
+    // ---- OSRS-Style Tile, Furniture & Token Menus ----
     when (dialog) {
         "ground_menu" -> {
             val pos = selectedTile
@@ -508,23 +778,23 @@ fun CombatTurnPanel(vm: ChatViewModel) {
             } else {
                 val tile = combat.grid.tileAt(pos.x, pos.y)
                 val distSpaces = BattleMap.chebyshevDistance(combat.playerX, combat.playerY, pos.x, pos.y)
-                val pathRes = BattleMap.findPath(combat.grid, combat.playerX, combat.playerY, pos.x, pos.y, blockedTiles)
+                val pathRes = playerDistanceField.reconstructPathTo(pos.x, pos.y)
                 val aoeSpells = DndRules.aoeSpellsForGround(sheet, distSpaces)
                 val options = mutableListOf<Pair<String, () -> Unit>>()
 
-                if (tile.passable && pathRes.reachable) {
+                if (combat.grid.isPassableForMover(pos.x, pos.y, combat.playerElevatedObjectId) && pathRes.reachable) {
                     if (pathRes.totalCost <= econ.movementLeft) {
                         options.add(
-                            "🥾 Walk here (${pathRes.totalCost * 5} ft / ${pathRes.totalCost} move)" to {
+                            "Walk here (${pathRes.totalCost * scaleFt} ft / ${pathRes.totalCost} move)" to {
                                 dialog = ""
                                 vm.doTurnAction { s ->
                                     CombatTurns.movePlayer(vm.combatState, vm.turnState, s, pos.x, pos.y)
                                 }
                             }
                         )
-                    } else if (econ.canStartAction && pathRes.totalCost <= econ.movementLeft + (sheet.speed / 5).coerceAtLeast(1)) {
+                    } else if (econ.canStartAction && pathRes.totalCost <= econ.movementLeft + (sheet.speed / scaleFt).coerceAtLeast(1)) {
                         options.add(
-                            "💨 Dash & Walk here (${pathRes.totalCost * 5} ft — uses Action + Move)" to {
+                            "Dash & Walk here (${pathRes.totalCost * scaleFt} ft — uses Action + Move)" to {
                                 dialog = ""
                                 vm.doTurnAction { s ->
                                     val dashed = CombatTurns.takeAction(vm.combatState, vm.turnState, s, "Dash")
@@ -537,13 +807,25 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                     }
                 }
 
+                val climbableHere = combat.grid.climbableObjectAt(pos.x, pos.y)
+                if (climbableHere != null && distSpaces <= 1 && combat.playerElevatedObjectId != climbableHere.id) {
+                    options.add(
+                        "Climb onto ${climbableHere.name} (DC ${climbableHere.climbDc})" to {
+                            dialog = ""
+                            vm.doTurnAction { s ->
+                                CombatTurns.climbFurniture(vm.combatState, vm.turnState, s, pos.x, pos.y)
+                            }
+                        }
+                    )
+                }
+
                 if (econ.actionAvailable) {
                     for (sp in aoeSpells) {
                         val rule = DndRules.findSpellRule(sp.name)
-                        val radiusFt = (rule?.aoeRadiusSpaces ?: 1) * 5
+                        val radiusFt = (rule?.aoeRadiusSpaces ?: 1) * scaleFt
                         val slotTag = if (sp.level == 0) "cantrip" else "L${sp.level} slot"
                         options.add(
-                            "💥 Cast ${sp.name} here ($slotTag · ${radiusFt}ft radius)" to {
+                            "Cast ${sp.name} here ($slotTag · ${radiusFt}ft radius)" to {
                                 dialog = ""
                                 vm.doTurnAction { s ->
                                     CombatTurns.castAoeSpellOnGround(vm.combatState, vm.turnState, s, sp, pos.x, pos.y)
@@ -555,7 +837,92 @@ fun CombatTurnPanel(vm: ChatViewModel) {
 
                 PickDialog(
                     title = "${tile.label} (${pos.x}, ${pos.y})",
-                    subtitle = "Distance: $distSpaces ${if (distSpaces == 1) "space" else "spaces"} (${distSpaces * 5} ft) · Move left: ${econ.movementLeft * 5} ft",
+                    subtitle = "Distance: $distSpaces ${if (distSpaces == 1) "space" else "spaces"} (${distSpaces * scaleFt} ft) · Move left: ${econ.movementLeft * scaleFt} ft",
+                    options = options,
+                    onDismiss = { dialog = "" }
+                )
+            }
+        }
+
+        "furniture_menu" -> {
+            val pair = selectedFurniture
+            if (pair == null) {
+                dialog = ""
+            } else {
+                val (obj, tapPos) = pair
+                val distSpaces = BattleMap.chebyshevDistance(combat.playerX, combat.playerY, tapPos.x, tapPos.y)
+                val options = mutableListOf<Pair<String, () -> Unit>>()
+
+                if (obj.climbable && combat.playerElevatedObjectId != obj.id) {
+                    if (distSpaces <= 1) {
+                        options.add(
+                            "Climb onto ${obj.name} (DC ${obj.climbDc}, +1 extra move)" to {
+                                dialog = ""
+                                vm.doTurnAction { s ->
+                                    CombatTurns.climbFurniture(vm.combatState, vm.turnState, s, tapPos.x, tapPos.y)
+                                }
+                            }
+                        )
+                    } else if (econ.movementLeft > 0) {
+                        val adjSteps = BattleMap.moveTowardsSteps(
+                            grid = combat.grid,
+                            startX = combat.playerX,
+                            startY = combat.playerY,
+                            targetX = tapPos.x,
+                            targetY = tapPos.y,
+                            maxSpaces = econ.movementLeft,
+                            blocked = blockedTiles,
+                            stopAdjacent = true,
+                            elevatedObjectId = combat.playerElevatedObjectId
+                        )
+                        if (adjSteps.isNotEmpty()) {
+                            val adj = adjSteps.last()
+                            options.add(
+                                "Move beside ${obj.name} (${adj.x}, ${adj.y})" to {
+                                    dialog = ""
+                                    vm.doTurnAction { s ->
+                                        CombatTurns.movePlayer(vm.combatState, vm.turnState, s, adj.x, adj.y)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if (!obj.blocksMovement && !(combat.playerX == tapPos.x && combat.playerY == tapPos.y)) {
+                    val pathRes = playerDistanceField.reconstructPathTo(tapPos.x, tapPos.y)
+                    if (pathRes.reachable && pathRes.totalCost <= econ.movementLeft) {
+                        options.add(
+                            "Move onto square (${tapPos.x}, ${tapPos.y}) (${pathRes.totalCost * scaleFt} ft)" to {
+                                dialog = ""
+                                vm.doTurnAction { s ->
+                                    CombatTurns.movePlayer(vm.combatState, vm.turnState, s, tapPos.x, tapPos.y)
+                                }
+                            }
+                        )
+                    }
+                }
+
+                if ((obj.interactable || obj.grantsCover) && distSpaces <= 1) {
+                    val label = if (obj.grantsCover && obj.blocksMovement) {
+                        "Take Cover / ${obj.interactionVerb} (${obj.name})"
+                    } else {
+                        "${obj.interactionVerb}: ${obj.name}"
+                    }
+                    options.add(
+                        label to {
+                            dialog = ""
+                            vm.doTurnAction { s ->
+                                CombatTurns.interactWithFurniture(vm.combatState, vm.turnState, s, obj.id)
+                            }
+                        }
+                    )
+                }
+
+                PickDialog(
+                    title = "${obj.name} [${obj.asciiTag}] (${obj.widthFeet}x${obj.depthFeet}ft)",
+                    subtitle = "Square (${tapPos.x}, ${tapPos.y}) · ${distSpaces * scaleFt} ft away" +
+                        if (obj.grantsCover) " · Low Cover (+2 AC)" else "",
                     options = options,
                     onDismiss = { dialog = "" }
                 )
@@ -571,19 +938,23 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                 val validAttacks = DndRules.resolvePlayerAttacksForDistance(sheet, distSpaces)
                 val validSpells = DndRules.spellsForEnemyAtDistance(sheet, distSpaces)
                 val options = mutableListOf<Pair<String, () -> Unit>>()
+                val elevBonus = BattleMap.elevationAttackBonus(
+                    attackerElevated = combat.playerElevatedObjectId.isNotBlank(),
+                    targetElevated = combat.grid.climbableObjectAt(foe.x, foe.y) != null
+                )
 
                 val rangeCategory = when {
-                    distSpaces == 1 -> "Adjacent Melee Range (5 ft)"
-                    distSpaces == 2 -> "Close / Reach / Ranged (10 ft)"
-                    else -> "Ranged Distance (${distSpaces * 5} ft / $distSpaces spaces)"
+                    distSpaces == 1 -> "Adjacent Melee Range ($scaleFt ft)"
+                    distSpaces == 2 -> "Close / Reach / Ranged (${scaleFt * 2} ft)"
+                    else -> "Ranged Distance (${distSpaces * scaleFt} ft / $distSpaces spaces)"
                 }
 
                 if (econ.actionAvailable) {
                     for (atk in validAttacks) {
-                        val icon = if (distSpaces == 1) "⚔️" else "🏹"
                         val atkType = if (distSpaces == 1) "Melee" else "Ranged"
+                        val bonusTag = signed(atk.bonus + elevBonus) + if (elevBonus > 0) " [high ground]" else ""
                         options.add(
-                            "$icon $atkType Attack: ${atk.name} (${signed(atk.bonus)}, ${atk.damage})" to {
+                            "$atkType Attack: ${atk.name} ($bonusTag, ${atk.damage})" to {
                                 dialog = ""
                                 vm.doTurnAction { s ->
                                     CombatTurns.playerAttack(vm.combatState, vm.turnState, s, atk, foe.id)
@@ -606,7 +977,7 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                         }
                         val slotTag = if (sp.level == 0) "cantrip" else "L${sp.level}"
                         options.add(
-                            "✨ $spellType: ${sp.name} ($slotTag)" to {
+                            "$spellType: ${sp.name} ($slotTag)" to {
                                 dialog = ""
                                 vm.doTurnAction { s ->
                                     if (rule?.isAoe == true) {
@@ -620,9 +991,9 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                     }
                 }
 
-                // If enemy is not adjacent, offer a quick option to move adjacent if reachable!
+                // Offer quick option to step adjacent if reachable
                 if (distSpaces > 1 && econ.movementLeft > 0) {
-                    val adjTile = BattleMap.moveTowards(
+                    val adjSteps = BattleMap.moveTowardsSteps(
                         grid = combat.grid,
                         startX = combat.playerX,
                         startY = combat.playerY,
@@ -630,16 +1001,18 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                         targetY = foe.y,
                         maxSpaces = econ.movementLeft,
                         blocked = blockedTiles,
-                        stopAdjacent = true
+                        stopAdjacent = true,
+                        elevatedObjectId = combat.playerElevatedObjectId
                     )
-                    if (adjTile.x != combat.playerX || adjTile.y != combat.playerY) {
-                        val path = BattleMap.findPath(combat.grid, combat.playerX, combat.playerY, adjTile.x, adjTile.y, blockedTiles)
+                    if (adjSteps.isNotEmpty()) {
+                        val adjTile = adjSteps.last()
+                        val path = playerDistanceField.reconstructPathTo(adjTile.x, adjTile.y)
                         if (path.reachable && path.totalCost <= econ.movementLeft) {
                             val reachesMelee = BattleMap.chebyshevDistance(adjTile.x, adjTile.y, foe.x, foe.y) == 1
                             val moveLabel = if (reachesMelee) {
-                                "🥾 Move adjacent to ${foe.label} (${path.totalCost * 5} ft)"
+                                "Move adjacent to ${foe.label} (${path.totalCost * scaleFt} ft)"
                             } else {
-                                "🥾 Move closer to ${foe.label} -> (${adjTile.x}, ${adjTile.y}) (${path.totalCost * 5} ft)"
+                                "Move closer to ${foe.label} -> (${adjTile.x}, ${adjTile.y}) (${path.totalCost * scaleFt} ft)"
                             }
                             options.add(
                                 moveLabel to {
@@ -664,11 +1037,20 @@ fun CombatTurnPanel(vm: ChatViewModel) {
 
         "self" -> {
             val selfOptions = mutableListOf<Pair<String, () -> Unit>>()
+            val smallObjsHere = combat.grid.objectsAt(combat.playerX, combat.playerY).filter { !it.blocksMovement && it.interactable }
+            for (obj in smallObjsHere) {
+                selfOptions.add(
+                    "${obj.interactionVerb}: ${obj.name} [${obj.asciiTag}]" to {
+                        dialog = ""
+                        vm.doTurnAction { s -> CombatTurns.interactWithFurniture(vm.combatState, vm.turnState, s, obj.id) }
+                    }
+                )
+            }
             if (canStart) {
-                selfOptions.add("🛡️ Dodge (Action)" to { dialog = ""; standard("Dodge") })
-                selfOptions.add("💨 Dash (+${sheet.speed} ft movement, Action)" to { dialog = ""; standard("Dash") })
-                selfOptions.add("↪️ Disengage (No opportunity attacks, Action)" to { dialog = ""; standard("Disengage") })
-                selfOptions.add("🫥 Hide (Stealth check, Action)" to { dialog = ""; standard("Hide") })
+                selfOptions.add("Dodge (Action)" to { dialog = ""; standard("Dodge") })
+                selfOptions.add("Dash (+${sheet.speed} ft movement, Action)" to { dialog = ""; standard("Dash") })
+                selfOptions.add("Disengage (No opportunity attacks, Action)" to { dialog = ""; standard("Disengage") })
+                selfOptions.add("Hide (Stealth check, Action)" to { dialog = ""; standard("Hide") })
             }
             for (sp in sheet.spells) {
                 val rule = DndRules.findSpellRule(sp.name)
@@ -677,7 +1059,7 @@ fun CombatTurnPanel(vm: ChatViewModel) {
                     val ok = if (isBonus) !econ.bonusUsed else econ.actionAvailable
                     if (ok) {
                         selfOptions.add(
-                            "💚 Cast ${sp.name} (${if (isBonus) "Bonus" else "Action"})" to {
+                            "Cast ${sp.name} (${if (isBonus) "Bonus" else "Action"})" to {
                                 dialog = ""
                                 vm.doTurnAction { s -> CombatTurns.castSpell(vm.combatState, vm.turnState, s, sp, null) }
                             }
@@ -688,7 +1070,7 @@ fun CombatTurnPanel(vm: ChatViewModel) {
             for (item in sheet.inventory.filter { DndRules.findConsumableRule(it.name) != null }) {
                 if (canStart) {
                     selfOptions.add(
-                        "🧪 Use ${item.name} (x${item.qty}, Action)" to {
+                        "Use ${item.name} (x${item.qty}, Action)" to {
                             dialog = ""
                             vm.doTurnAction { s -> CombatTurns.useItem(vm.combatState, vm.turnState, s, item) }
                         }
@@ -697,7 +1079,7 @@ fun CombatTurnPanel(vm: ChatViewModel) {
             }
             PickDialog(
                 title = "${sheet.name} (@ at ${combat.playerX}, ${combat.playerY})",
-                subtitle = "HP ${sheet.hp}/${sheet.hpMax} · AC ${sheet.ac + econ.acBonus} · Move ${econ.movementLeft * 5}/${econ.movementMax * 5} ft",
+                subtitle = "HP ${sheet.hp}/${sheet.hpMax} · AC ${sheet.ac + econ.acBonus} · Move ${econ.movementLeft * scaleFt}/${econ.movementMax * scaleFt} ft",
                 options = selfOptions,
                 onDismiss = { dialog = "" }
             )
@@ -718,24 +1100,24 @@ fun CombatTurnPanel(vm: ChatViewModel) {
             val livingFoes = combat.enemies.filter { !it.isDown }
             PickDialog(
                 title = "Cast a spell",
-                subtitle = "Tip: You can also tap an enemy or ground tile directly to cast!",
+                subtitle = "Select an AoE spell to tap where it lands on the map, or cast directly:",
                 options = sheet.spells.sortedBy { it.level }.map { sp ->
                     val rule = DndRules.findSpellRule(sp.name)
                     val tag = when {
-                        rule?.isAoe == true -> "AoE"
-                        rule?.isMeleeSpell == true -> "Melee 5ft"
+                        rule?.isAoe == true -> "AoE — tap ground to aim"
+                        rule?.isMeleeSpell == true -> "Melee ${scaleFt}ft"
                         rule?.isHealing == true -> "Heal"
-                        else -> "${(rule?.rangeSpaces ?: 12) * 5}ft"
+                        else -> "${(rule?.rangeSpaces ?: 12) * scaleFt}ft"
                     }
                     "${sp.name} (${if (sp.level == 0) "cantrip" else "L${sp.level}"} · $tag)" to {
                         dialog = ""
-                        val target = livingFoes.minByOrNull {
-                            BattleMap.chebyshevDistance(combat.playerX, combat.playerY, it.x, it.y)
-                        }
-                        vm.doTurnAction { s ->
-                            if (rule?.isAoe == true && target != null) {
-                                CombatTurns.castAoeSpellOnGround(vm.combatState, vm.turnState, s, sp, target.x, target.y)
-                            } else {
+                        if (rule?.isAoe == true) {
+                            targetingAoeSpell = sp
+                        } else {
+                            val target = livingFoes.minByOrNull {
+                                BattleMap.chebyshevDistance(combat.playerX, combat.playerY, it.x, it.y)
+                            }
+                            vm.doTurnAction { s ->
                                 CombatTurns.castSpell(vm.combatState, vm.turnState, s, sp, target?.id)
                             }
                         }

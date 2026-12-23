@@ -128,7 +128,19 @@ import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingMode
 import com.google.ai.edge.litertlm.ThinkingConfig
+import com.dmgallery.campfire.research.DeepResearchOrchestrator
+import com.dmgallery.campfire.research.EvidencePacker
+import com.dmgallery.campfire.research.RawSource
+import com.dmgallery.campfire.research.ReportComposer
+import com.dmgallery.campfire.research.ResearchContext
+import com.dmgallery.campfire.research.ResearchDepth
+import com.dmgallery.campfire.research.ResearchProgress
+import com.dmgallery.campfire.research.ResearchResult
+import com.dmgallery.campfire.research.ResearchSearchBackend
+import com.dmgallery.campfire.research.ResearchStore
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -148,6 +160,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -160,14 +173,9 @@ import org.json.JSONObject
 const val MODEL_FILE = "gemma-4-E2B-it.litertlm"
 const val KB_TEST_ENABLED = true
 const val GENERAL_KB_ID = "general"
-const val SYSTEM_PROMPT = "You are the Council, a friendly, knowledgeable assistant. " +
-        "Talk the way a sharp friend who really knows the subject would: warm, natural, and to the point. " +
-        "Lead with the answer, then add the details that actually help, like specific numbers, steps, or a quick example. " +
-        "Use everyday language and let your sentences flow; save bullet points for steps or lists that genuinely need them. " +
-        "When something comes from a source, weave it in casually (\"the FDA says...\"). When you're less sure, say so the way a person would (\"I think\", \"roughly\", \"worth double-checking\"). " +
-        "If an important detail is missing, give your best answer anyway and ask one quick follow-up. " +
-        "If there's a useful heads-up or gotcha, mention it briefly at the end. " +
-        "Always answer from what you know right now."
+const val SYSTEM_PROMPT = AssistantPromptAssembler.DEFAULT_SYSTEM_PROMPT
+private const val ASSISTANT_STALL_TIMEOUT_MS = 120_000L
+private class StallTimeoutException(message: String) : CancellationException(message)
 
 enum class AppScreen {
     HOME,
@@ -238,12 +246,28 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     val characterDao = database.characterDao()
     val voiceEngine = CampfireVoiceEngine(app)
     val storyDao = database.storyDao()
+    val roomMapDao = database.roomMapDao()
+    val troopDao = database.troopDao()
     val playerStateDao = database.playerStateDao()
     val settlementDao = database.settlementDao()
     val shopDao = database.shopDao()
     val jobDao = database.jobDao()
 
     var activePlayerState by mutableStateOf<PlayerStateEntity?>(null)
+        internal set
+    var activeRoomMap by mutableStateOf<ActiveRoomMapState?>(null)
+        internal set
+    var activeTownTroops by mutableStateOf<List<TroopEntity>>(emptyList())
+        internal set
+    var activeTroopEngagement by mutableStateOf<TroopEngagementState?>(null)
+        internal set
+    var walkMapExpanded by mutableStateOf(true)
+    var walkDashEnabled by mutableStateOf(false)
+    var walkMapMessage by mutableStateOf("")
+        internal set
+    var mapMoveAnimations by mutableStateOf<List<ActorMoveAnimation>>(emptyList())
+        internal set
+    var mapAnimationNonce by mutableStateOf(0L)
         internal set
     var activeSettlements by mutableStateOf<List<SettlementEntity>>(emptyList())
         internal set
@@ -256,15 +280,714 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         internal set
     var conversationBusy by mutableStateOf(false)
         internal set
-    var authorityLockoutBanner by mutableStateOf<String?>(null)
+    var dndOverlay by mutableStateOf<DndOverlay>(DndOverlay.None)
         internal set
+    var journalUnreadCount by mutableIntStateOf(0)
+        internal set
+    var journalTabUnreads by mutableStateOf<Map<String, Int>>(emptyMap())
+        internal set
+    var pendingPropRollTarget by mutableStateOf<Pair<FurnitureObject, PropRollRequest>?>(null)
+    var pendingExitLockTarget by mutableStateOf<Pair<MapExit, EpisodeRunner.LocationLockCheck>?>(null)
+    var pendingNpcRollTarget by mutableStateOf<NpcFactRollRequest?>(null)
+        internal set
+    var reputationToast by mutableStateOf<String?>(null)
+        internal set
+    var highlightExitsForFlee by mutableStateOf(false)
+    var activePursuerNpcIds by mutableStateOf<Set<String>>(emptySet())
+        internal set
+    var activeLocalPursuitSummary by mutableStateOf("")
+        internal set
+    var lastPlayerCombatRoll by mutableStateOf<CombatRollBadge?>(null)
+        internal set
+    var lastEnemyCombatRoll by mutableStateOf<CombatRollBadge?>(null)
+        internal set
+    var hudClockText by mutableStateOf("")
+        internal set
+    var hudObjectiveText by mutableStateOf("")
+        internal set
+    var activeTravelOriginId by mutableStateOf("")
+        internal set
+    var activeTravelNodes by mutableStateOf<List<LocationEntity>>(emptyList())
+        internal set
+    var activeTravelEdges by mutableStateOf<List<LocationEdgeEntity>>(emptyList())
+        internal set
+    var activeTravelQuestTargets by mutableStateOf<Set<String>>(emptySet())
+        internal set
+    var activeTravelProgress by mutableStateOf<TravelProgress?>(null)
+        internal set
+    var canUseOverlandTravel by mutableStateOf(false)
+        internal set
+    var showDmChatScreen by mutableStateOf(false)
+    internal val shownRecapCampaignIds = mutableSetOf<String>()
 
-    internal suspend fun refreshAuthorityLockoutBanner(cid: String) {
-        val st = storyDao.getState(cid)
-        val fl = runCatching { JSONObject(st?.flags.orEmpty()) }.getOrDefault(JSONObject())
-        authorityLockoutBanner = if (NestedFlagsCodec.isAuthorityAccessLocked(fl)) {
-            "🔒 Owner's Office & Purser's Office are locked by Captain Josiah Odell. Return to the Pilot House and apologize or show him real evidence to lift the lockout."
-        } else null
+    fun refreshHudStatus(campaignId: String? = currentCampaignId) {
+        val cid = campaignId ?: return
+        scope.launch {
+            runCatching {
+                val st = storyDao.getState(cid) ?: return@runCatching
+                val fl = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
+                val hh = (st.minuteOfDay / 60) % 24
+                val mm = st.minuteOfDay % 60
+                val ss = fl.optInt(com.dmgallery.campfire.dnd.NpcRoutineEngine.FLAG_SUB_MINUTE_SECONDS, 0).coerceIn(0, 59)
+                val amPm = if (hh < 12) "AM" else "PM"
+                val h12 = when {
+                    hh == 0 -> 12
+                    hh > 12 -> hh - 12
+                    else -> hh
+                }
+                hudClockText = "Day ${st.day} · %d:%02d:%02d %s".format(h12, mm, ss, amPm)
+                val locationsForTravel = storyDao.getLocations(cid)
+                val worldRoots = locationsForTravel.count { it.parentId.isBlank() }
+                canUseOverlandTravel = worldRoots >= 2 && !EpisodeRunner.isClosedCircleCampaign(fl)
+                val briefing = NestedFlagsCodec.getOneShotBriefing(fl)
+                val briefingNext = AllyBriefingEngine.nextUncompletedStepText(briefing)
+                val pinnedId = NestedFlagsCodec.getPinnedQuestId(fl)
+                val allQuests = storyDao.getQuests(cid)
+                val activeQuest = allQuests.firstOrNull { it.id == pinnedId && (it.status == "ACTIVE" || it.status == "OFFERED") }
+                    ?: allQuests.firstOrNull { it.status == "ACTIVE" }
+                    ?: allQuests.firstOrNull { it.id == pinnedId && it.status != "HIDDEN" }
+                val activeStep = if (activeQuest != null) {
+                    storyDao.getQuestSteps(cid)
+                        .filter { it.questId == activeQuest.id }
+                        .sortedBy { it.idx }
+                        .firstOrNull { it.status == "ACTIVE" || it.status == "PENDING" }
+                } else null
+                val rawHudObj = briefingNext?.takeIf { it.isNotBlank() }
+                    ?: activeStep?.let { s ->
+                        s.playerText.ifBlank { PlayerSafeView.sanitizeObjective(s.text, activeRoomMap?.locationName.orEmpty()) }
+                    } ?: activeQuest?.title.orEmpty()
+                hudObjectiveText = DndJournal.scrubPlayerMetaTerms(rawHudObj)
+                val ending = NestedFlagsCodec.getOneShotResult(fl)
+                if (ending != null && dndOverlay is DndOverlay.None && !combatState.active) {
+                    dndOverlay = DndOverlay.Result(
+                        title = "${ending.status}: ${ending.endingId}",
+                        text = ending.summary
+                    )
+                }
+            }
+        }
+    }
+
+    internal suspend fun syncPlayerStateFromSheet(campaignId: String, updatedSheet: CharacterSheet) {
+        val existing = playerStateDao.getForCampaign(campaignId) ?: activePlayerState ?: return
+        val synced = existing.copy(
+            hpCurrent = updatedSheet.hp.coerceIn(0, updatedSheet.hpMax.coerceAtLeast(1)),
+            hpMax = updatedSheet.hpMax.coerceAtLeast(1),
+            armorClass = updatedSheet.ac,
+            goldGp = updatedSheet.gold.coerceAtLeast(0),
+            xp = updatedSheet.xp,
+            level = updatedSheet.level
+        )
+        playerStateDao.save(synced)
+        activePlayerState = synced
+    }
+
+    internal suspend fun appendAdventureLogEntry(userAction: String, narratorReply: String) {
+        val cid = currentChatId.takeIf { it.isNotBlank() } ?: return
+        val now = System.currentTimeMillis()
+        val uMsg = ChatMessage(fromUser = true, text = userAction)
+        val aMsg = ChatMessage(fromUser = false, text = narratorReply, stats = "PropInteraction")
+        withContext(Dispatchers.Main) {
+            messages.add(uMsg)
+            messages.add(aMsg)
+        }
+        messageDao.save(MessageEntity("u_${java.util.UUID.randomUUID()}", cid, fromUser = true, text = userAction, createdAt = now))
+        messageDao.save(MessageEntity("a_${java.util.UUID.randomUUID()}", cid, fromUser = false, text = narratorReply, stats = "PropInteraction", createdAt = now + 1))
+    }
+
+    internal suspend fun drainEpisodeMessagesToChat(campaignId: String): List<String> {
+        val chatId = currentChatId.takeIf { it.isNotBlank() }
+        val drained = if (chatId != null) {
+            EpisodeRunner.drainPendingMessages(storyRepository, campaignId) { msgs ->
+                val joined = msgs.joinToString("\n\n").trim()
+                if (joined.isBlank()) return@drainPendingMessages true
+                val now = System.currentTimeMillis()
+                val msgId = "ep_${java.util.UUID.randomUUID()}"
+                messageDao.save(
+                    MessageEntity(msgId, chatId, fromUser = false, text = joined, stats = "Episode", createdAt = now)
+                )
+                withContext(Dispatchers.Main) {
+                    messages.add(ChatMessage(fromUser = false, text = joined, stats = "Episode"))
+                }
+                true
+            }
+        } else emptyList()
+        val pendingEnc = EpisodeRunner.drainPendingEncounter(storyRepository, campaignId)
+        if (pendingEnc != null && !combatState.active) {
+            val role = pendingEnc.enemyRole
+            val count = pendingEnc.enemyCount
+            val statsMap = mapOf(role.lowercase() to CombatEngine.parseNpcStats("", role, sheet?.level ?: 1))
+            val locName = activeRoomMap?.locationName
+                ?: storyDao.getState(campaignId)?.currentLocationId?.let { locId ->
+                    storyDao.getLocations(campaignId).firstOrNull { it.id == locId }?.name
+                }.orEmpty()
+            withContext(Dispatchers.Main) {
+                beginOrUpdateCombatOnActiveMap(
+                    encounterPairs = listOf(role to count),
+                    npcStatsMap = statsMap,
+                    namedNpcList = emptyList(),
+                    sceneLocation = locName,
+                    sceneDescription = "Enemies rush into view."
+                )
+            }
+        }
+        return drained
+    }
+
+    internal suspend fun runPropNarratorFlavor(
+        campaignId: String,
+        locationName: String,
+        actionText: String,
+        outcomeSummary: String,
+        revealText: String? = null
+    ): String {
+        if (engine == null) return ""
+        return runCatching {
+            val skin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+            val canonHint = storyRepository.loadActiveCanon(campaignId).toCompactDigest(180)
+            val sysPrompt = PromptAssembler.buildNarratorSystemPrompt("serious", skin, canonHint)
+            val beat = BeatDirector.assembleBeat(
+                playerAction = actionText,
+                outcome = outcomeSummary,
+                locationName = locationName,
+                locationDescription = "",
+                presentNpcs = emptyList(),
+                revealText = revealText,
+                worldClockEvent = null,
+                exits = emptyList(),
+                pois = emptyList(),
+                sceneGoal = hudObjectiveText.ifBlank { "Explore $locationName." },
+                includeLocationScenery = false
+            )
+            val turnPrompt = PromptAssembler.buildNarratorTurnPrompt(beat)
+            val raw = runNarrationFlavorLlm(sysPrompt, turnPrompt)
+            val clean = BeatTextCleaner.clean(raw)
+            if (clean.length < 10) return@runCatching ""
+            val unfoundClues = storyDao.getClues(campaignId).filter { !it.found }
+            val secretIdx = SecretIndex(PlayerSafeView.secretStringsForCampaign(storyRepository.getKbEntries(campaignId), unfoundClues))
+            val allowed = setOf(locationName.lowercase(), actionText.lowercase(), outcomeSummary.lowercase(), revealText.orEmpty().lowercase())
+            if (secretIdx.findLeakedSnippets(clean, allowed).isNotEmpty()) "" else clean
+        }.getOrDefault("")
+    }
+
+    private suspend fun runNarrationFlavorLlm(sysPrompt: String, userPrompt: String): String {
+        return try {
+            var out = ""
+            LlmEngineQueue.runExclusive {
+                val e = ensureEngine()
+                conversation?.close()
+                conversation = null
+                kotlinx.coroutines.withTimeout(30000L) {
+                    e.createConversation(
+                        ConversationConfig(
+                            systemInstruction = Contents.of(sysPrompt),
+                            thinkingConfig = ThinkingConfig(enableThinking = false),
+                            samplerConfig = SamplerConfig(topK = 30, topP = 0.9, temperature = 0.6),
+                            maxOutputToken = 160
+                        )
+                    ).use { conv ->
+                        conv.sendMessageStream(userPrompt).collect { chunk -> out += chunk.toString() }
+                    }
+                }
+            }
+            out
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    fun performFreeActionOnMap(actionText: String) {
+        val clean = actionText.trim()
+        if (clean.isBlank() || busy) return
+        val beforeCount = messages.size
+        send(clean)
+        scope.launch {
+            while (busy) {
+                kotlinx.coroutines.delay(120L)
+            }
+            if (dndOverlay is DndOverlay.None &&
+                !combatState.active &&
+                activeConversationNpcName.isNullOrBlank() &&
+                messages.size > beforeCount
+            ) {
+                val latestReply = messages.lastOrNull { !it.fromUser }?.text.orEmpty()
+                if (latestReply.isNotBlank()) {
+                    dndOverlay = DndOverlay.Result(
+                        title = activeRoomMap?.locationName ?: "Outcome",
+                        text = DmReplyParser.parse(latestReply).narration.ifBlank { latestReply }
+                    )
+                }
+            }
+            refreshHudStatus()
+            refreshJournalUnreadBadge()
+        }
+    }
+
+    fun openTravelOverlay(targetLocationId: String? = null) {
+        if (busy || combatState.active) return
+        val cid = currentCampaignId ?: return
+        scope.launch {
+            runCatching {
+                storyRepository.ensureImported(cid)
+                val locations = storyDao.getLocations(cid)
+                val topLevel = locations.filter { it.parentId.isBlank() }
+                if (topLevel.size < 2) {
+                    canUseOverlandTravel = false
+                    return@runCatching
+                }
+                canUseOverlandTravel = true
+                val edges = storyDao.getEdges(cid)
+                val st = storyDao.getState(cid)
+                val flagsObj = runCatching { JSONObject(st?.flags.orEmpty()) }.getOrDefault(JSONObject())
+                if (EpisodeRunner.isClosedCircleCampaign(flagsObj)) {
+                    canUseOverlandTravel = false
+                    activeTravelProgress = null
+                    dndOverlay = DndOverlay.None
+                    walkMapMessage = "The case area is sealed. Use the doors to move between rooms and the street door to go outside."
+                    return@runCatching
+                }
+                val savedProgress = TravelProgress.fromJson(NestedFlagsCodec.getTravelProgressJson(flagsObj))
+                val curLocId = st?.currentLocationId.orEmpty()
+                val curLoc = locations.firstOrNull { it.id == curLocId }
+                val originWorld = curLoc?.parentId?.ifBlank { curLoc.id }
+                    ?: topLevel.firstOrNull()?.id.orEmpty()
+
+                val positioned = TieredMapEngine.ensureWorldCoordinates(locations, edges)
+                val activeQuests = storyDao.getQuests(cid).filter { it.status == "ACTIVE" }
+                val allSteps = storyDao.getQuestSteps(cid)
+                val qTargets = activeQuests.mapNotNull { q ->
+                    val step = allSteps.filter { it.questId == q.id }.sortedBy { it.idx }
+                        .firstOrNull { it.status == "ACTIVE" || it.status == "PENDING" }
+                    val rawTarget = step?.triggerRef?.takeIf { ref -> locations.any { it.id == ref } }
+                        ?: q.targetLocationId.takeIf { it.isNotBlank() }
+                        ?: return@mapNotNull null
+                    locations.firstOrNull { it.id == rawTarget }?.let { it.parentId.ifBlank { it.id } } ?: rawTarget
+                }.toSet()
+
+                activeTravelOriginId = originWorld
+                activeTravelNodes = positioned
+                activeTravelEdges = edges
+                activeTravelQuestTargets = qTargets
+                activeTravelProgress = savedProgress
+                dndOverlay = DndOverlay.Travel(targetLocationId = targetLocationId)
+            }
+        }
+    }
+
+    fun startTravelPlan(plan: TravelPlan) {
+        if (busy || combatState.active || !canUseOverlandTravel) return
+        activeTravelProgress = TravelProgress(plan = plan, currentLegIndex = 0, legProgressFraction = 0f)
+        advanceActiveTravelLeg()
+    }
+
+    fun advanceActiveTravelLeg() {
+        val cid = currentCampaignId ?: return
+        val prog = activeTravelProgress ?: return
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                val outcome = TieredMapEngine.advanceTravelLeg(storyRepository, cid, prog)
+                activeTravelProgress = outcome.progress
+                refreshHudStatus(cid)
+                drainEpisodeMessagesToChat(cid)
+                if (outcome.arrived) {
+                    activeTravelProgress = null
+                    val arrivedMap = resolveOrCreatePersistentRoomMap(
+                        campaignId = cid,
+                        storyRepository = storyRepository,
+                        roomMapDao = roomMapDao,
+                        campaignDao = campaignDao,
+                        floorIndex = 0
+                    )
+                    if (arrivedMap != null) {
+                        clearMapMoveAnimations()
+                        activeRoomMap = arrivedMap
+                        refreshActiveTownTroops(cid, arrivedMap)
+                    }
+                    dndOverlay = DndOverlay.Result("Arrived", outcome.message)
+                    walkMapMessage = outcome.message
+                    appendAdventureLogEntry("Travel to ${outcome.progress.plan.destId}", outcome.message)
+                    refreshJournalUnreadBadge(cid)
+                } else {
+                    walkMapMessage = outcome.message
+                }
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun resolvePendingTravelEncounter(action: String) {
+        val cid = currentCampaignId ?: return
+        val prog = activeTravelProgress ?: return
+        if (busy) return
+        if (action == "FIGHT") {
+            scope.launch {
+                val leg = prog.plan.legs.getOrNull(prog.currentLegIndex)
+                val enemies = prog.pendingEncounterEnemies.ifEmpty { listOf("Bandit", "Bandit") }
+                val skin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+                val encMap = com.dmgallery.campfire.dnd.RoomGenerator.generateOutdoorEncounterMap(
+                    campaignId = cid,
+                    title = prog.pendingEncounterTitle.ifBlank { "Road Ambush" },
+                    terrain = leg?.terrain.orEmpty(),
+                    enemyCount = enemies.size,
+                    skin = skin,
+                    seed = System.currentTimeMillis()
+                )
+                persistActiveRoomMapState(encMap)
+                val pairs = enemies.groupingBy { it }.eachCount().map { it.key to it.value }
+                val statsMap = pairs.associate { (name, _) ->
+                    name.lowercase() to CombatEngine.parseNpcStats("", name, sheet?.level ?: 1)
+                }
+                beginOrUpdateCombatOnActiveMap(
+                    encounterPairs = pairs,
+                    npcStatsMap = statsMap,
+                    namedNpcList = emptyList(),
+                    sceneLocation = encMap.locationName,
+                    sceneDescription = prog.pendingEncounterText
+                )
+            }
+            return
+        }
+        // CONTINUE or TALK
+        busy = true
+        scope.launch {
+            try {
+                val cleared = prog.copy(
+                    pausedForEncounter = false,
+                    pendingEncounterTitle = "",
+                    pendingEncounterText = "",
+                    pendingEncounterKind = "",
+                    pendingEncounterEnemies = emptyList()
+                )
+                val nextIdx = cleared.currentLegIndex + 1
+                if (nextIdx >= cleared.plan.legs.size) {
+                    TieredMapEngine.completeTravel(storyRepository, cid, cleared.plan.destId)
+                    activeTravelProgress = null
+                    val arrivedMap = resolveOrCreatePersistentRoomMap(
+                        campaignId = cid,
+                        storyRepository = storyRepository,
+                        roomMapDao = roomMapDao,
+                        campaignDao = campaignDao,
+                        floorIndex = 0
+                    )
+                    if (arrivedMap != null) {
+                        clearMapMoveAnimations()
+                        activeRoomMap = arrivedMap
+                        refreshActiveTownTroops(cid, arrivedMap)
+                    }
+                    val destName = activeTravelNodes.firstOrNull { it.id == cleared.plan.destId }?.name ?: "Destination"
+                    dndOverlay = DndOverlay.Result("Arrived at $destName", "You finish your journey without further trouble.")
+                } else {
+                    val nextProg = cleared.copy(currentLegIndex = nextIdx, legProgressFraction = 0f)
+                    activeTravelProgress = nextProg
+                    storyRepository.updateStateFlags(cid, createIfMissing = true) { st, flagsObj ->
+                        NestedFlagsCodec.setTravelProgressJson(flagsObj, nextProg.toJson())
+                        st
+                    }
+                    val outcome = TieredMapEngine.advanceTravelLeg(storyRepository, cid, nextProg)
+                    activeTravelProgress = outcome.progress
+                    if (outcome.arrived) {
+                        activeTravelProgress = null
+                        val arrivedMap = resolveOrCreatePersistentRoomMap(
+                            campaignId = cid,
+                            storyRepository = storyRepository,
+                            roomMapDao = roomMapDao,
+                            campaignDao = campaignDao,
+                            floorIndex = 0
+                        )
+                        if (arrivedMap != null) {
+                            activeRoomMap = arrivedMap
+                            refreshActiveTownTroops(cid, arrivedMap)
+                        }
+                        dndOverlay = DndOverlay.Result("Arrived", outcome.message)
+                    }
+                }
+                refreshHudStatus(cid)
+                drainEpisodeMessagesToChat(cid)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun turnBackTravel() {
+        val cid = currentCampaignId ?: return
+        activeTravelProgress = null
+        dndOverlay = DndOverlay.None
+        scope.launch {
+            storyRepository.updateStateFlags(cid, createIfMissing = true) { st, flagsObj ->
+                NestedFlagsCodec.setTravelProgressJson(flagsObj, null)
+                st
+            }
+            appendAdventureLogEntry("Turned back from the road", "You double back to the safety of your starting point.")
+            walkMapMessage = "Returned to origin."
+            refreshJournalUnreadBadge(cid)
+        }
+    }
+
+    fun makeCampDuringTravel() {
+        val cid = currentCampaignId ?: return
+        val prog = activeTravelProgress ?: return
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                storyRepository.advanceTime(cid, "short_rest")
+                sheet?.let { cur ->
+                    val heal = kotlin.math.max(2, cur.hpMax / 4)
+                    val healed = cur.withHpChange(heal)
+                    sheet = healed
+                    characterDao.save(CharacterEntity(cid, healed.toJson().toString(), System.currentTimeMillis()))
+                }
+                val rested = prog.copy(
+                    pausedForEncounter = false,
+                    pendingEncounterTitle = "",
+                    pendingEncounterText = "You pitch camp for an hour, catching your breath before hitting the trail.",
+                    pendingEncounterKind = ""
+                )
+                activeTravelProgress = rested
+                storyRepository.updateStateFlags(cid, createIfMissing = true) { st, flagsObj ->
+                    NestedFlagsCodec.setTravelProgressJson(flagsObj, rested.toJson())
+                    st
+                }
+                refreshHudStatus(cid)
+                drainEpisodeMessagesToChat(cid)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun stepThroughMapExitInCombat(exit: MapExit) {
+        if (busy || !combatState.active) return
+        val cid = currentCampaignId ?: return
+        val curSheet = sheet ?: return
+        val curRoom = activeRoomMap
+        if (curRoom == null || exit.destMapId.isBlank()) {
+            highlightExitsForFlee = false
+            performFlee()
+            return
+        }
+
+        busy = true
+        scope.launch {
+            try {
+                // 1. Opportunity Attacks from adjacent living foes unless player used Disengage!
+                var updatedSheet = curSheet
+                val oppLogs = ArrayList<String>()
+                if (!turnState.economy.disengaged) {
+                    for (foe in combatState.enemies) {
+                        if (foe.isDown) continue
+                        val dist = BattleMap.chebyshevDistance(combatState.playerX, combatState.playerY, foe.x, foe.y)
+                        if (dist <= 1) {
+                            val d20 = kotlin.random.Random.nextInt(1, 21)
+                            val rollTotal = d20 + foe.attackBonus
+                            val hit = d20 == 20 || (d20 != 1 && rollTotal >= updatedSheet.ac)
+                            if (hit) {
+                                val dmg = DiceRoller.rollDamage(foe.damageExpr, crit = (d20 == 20))?.total ?: 4
+                                updatedSheet = updatedSheet.withHpChange(-dmg)
+                                oppLogs.add("⚠️ ${foe.label} strikes as you flee ($dmg dmg)!")
+                                lastEnemyCombatRoll = CombatRollBadge(
+                                    actor = foe.label,
+                                    attackName = "${foe.attackName} OA",
+                                    rollText = rollTotal.toString(),
+                                    outcomeText = if (d20 == 20) "CRIT $dmg dmg" else "$dmg dmg",
+                                    isPlayer = false,
+                                    isHit = true
+                                )
+                            } else {
+                                oppLogs.add("↩️ ${foe.label} swings as you flee, but misses.")
+                                lastEnemyCombatRoll = CombatRollBadge(
+                                    actor = foe.label,
+                                    attackName = "${foe.attackName} OA",
+                                    rollText = rollTotal.toString(),
+                                    outcomeText = "Miss",
+                                    isPlayer = false,
+                                    isHit = false
+                                )
+                            }
+                        }
+                    }
+                    sheet = updatedSheet
+                    characterDao.save(CharacterEntity(cid, updatedSheet.toJson().toString(), System.currentTimeMillis()))
+                    if (updatedSheet.hp <= 0) {
+                        playerFallen = true
+                        highlightExitsForFlee = false
+                        turnMessage = "Struck down while breaking away! ${oppLogs.joinToString(" ")}"
+                        saveCombatAndTurnState(cid)
+                        return@launch
+                    }
+                }
+
+                // 2. Ensure destination space exists & traverse
+                val skin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+                if (roomMapDao.getById(exit.destMapId) == null) {
+                    val allLocs = storyDao.getLocations(cid)
+                    val destLoc = allLocs.firstOrNull {
+                        it.id == exit.destLocationId.ifBlank { curRoom.locationId }
+                    }
+                    com.dmgallery.campfire.dnd.DndRoomService.ensureLinkedSiteSpace(
+                        campaignId = cid,
+                        targetSpaceId = exit.destMapId,
+                        location = destLoc,
+                        roomMapDao = roomMapDao,
+                        storyDao = storyDao,
+                        skin = skin
+                    )
+                }
+                val traverseRes = com.dmgallery.campfire.dnd.DndRoomService.traverseMapExit(
+                    currentMap = curRoom,
+                    exit = exit,
+                    roomMapDao = roomMapDao,
+                    storyDao = storyDao,
+                    sheet = updatedSheet
+                )
+                val destMap = traverseRes.destinationMap
+                if (!traverseRes.moved || destMap == null) {
+                    highlightExitsForFlee = false
+                    performFlee()
+                    return@launch
+                }
+
+                // 3. Compute pursuit across spaces (SHORT / PERSISTENT / RELENTLESS)
+                val stNow = storyDao.getState(cid)
+                val flNow = runCatching { JSONObject(stNow?.flags.orEmpty()) }.getOrDefault(JSONObject())
+                val existingPursuit = ActivePursuit.fromJson(NestedFlagsCodec.getActivePursuitJson(flNow))
+                val npcs = storyDao.getNpcs(cid)
+                val npcByName = npcs.associateBy { it.name.lowercase() }
+                val npcById = npcs.associateBy { it.id }
+                val leavingSite = destMap.siteId != curRoom.siteId || destMap.locationId != curRoom.locationId
+                val pursuitRes = Pursuit.computeExitPursuit(
+                    livingEnemies = combatState.enemies.filter { !it.isDown },
+                    exitPos = GridPos(exit.x, exit.y),
+                    existingPursuit = existingPursuit,
+                    currentLocationId = curRoom.locationId,
+                    leavingSite = leavingSite,
+                    npcMeta = npcByName
+                )
+
+                // Restore routines for NPCs who gave up the chase
+                for (gaveUpId in pursuitRes.gaveUpNpcIds) {
+                    if (npcById.containsKey(gaveUpId)) {
+                        TieredMapEngine.unpinNpc(storyRepository, cid, gaveUpId)
+                    }
+                }
+                if (pursuitRes.gaveUpNpcIds.isNotEmpty()) {
+                    TieredMapEngine.evaluateNpcSchedules(storyRepository, cid, elapsedMinutesForNewTrips = 0)
+                }
+
+                // Queue hidden RELENTLESS world pursuers (never shown on HUD!)
+                val existingWorld = Pursuit.worldPursuersFromJson(NestedFlagsCodec.getWorldPursuersJson(flNow))
+                val mergedWorld = existingWorld + pursuitRes.newWorldPursuers
+                for (wp in pursuitRes.newWorldPursuers) {
+                    if (npcById.containsKey(wp.npcId) && destMap.locationId.isNotBlank()) {
+                        TieredMapEngine.requestNpcTravel(storyRepository, cid, wp.npcId, destMap.locationId, 0)
+                    }
+                }
+
+                storyRepository.movePlayerTo(cid, destMap.locationId) { st, flagsObj ->
+                    NestedFlagsCodec.setActivePursuitJson(
+                        flagsObj,
+                        if (pursuitRes.activePursuit.pursuers.isEmpty()) null else pursuitRes.activePursuit.toJson()
+                    )
+                    NestedFlagsCodec.setWorldPursuersJson(flagsObj, Pursuit.worldPursuersToJson(mergedWorld))
+                    NestedFlagsCodec.setActiveRoomMapId(flagsObj, destMap.mapId)
+                    st
+                }
+
+                clearMapMoveAnimations()
+                activeRoomMap = destMap
+                refreshActiveTownTroops(cid, destMap)
+                highlightExitsForFlee = false
+                activeLocalPursuitSummary = pursuitRes.localSummary
+                activePursuerNpcIds = pursuitRes.activePursuit.pursuers.map { it.npcId }.toSet()
+
+                if (pursuitRes.activePursuit.pursuers.isEmpty()) {
+                    combatState = CombatState.EMPTY
+                    turnState = TurnState(allies = turnState.allies)
+                    canYieldCurrentFight = false
+                    saveCombatAndTurnState(cid)
+                    val note = (oppLogs + "You slipped into ${destMap.locationName} and shook off your pursuers.").joinToString(" ")
+                    walkMapMessage = note
+                    dndOverlay = DndOverlay.Result("Escaped!", note)
+                    appendAdventureLogEntry("Fled to ${destMap.locationName}", note)
+                } else {
+                    combatState = combatState.copy(
+                        grid = destMap.grid,
+                        playerX = destMap.playerX,
+                        playerY = destMap.playerY,
+                        playerElevatedObjectId = destMap.playerElevatedObjectId,
+                        enemies = emptyList(),
+                        turnOrder = listOf("player") + turnState.allies.map { it.id },
+                        turnIndex = 0
+                    )
+                    turnState = TurnState(allies = turnState.allies)
+                    turnMessage = (oppLogs + pursuitRes.localSummary).joinToString(" ")
+                    saveCombatAndTurnState(cid)
+                }
+                refreshHudStatus(cid)
+                drainEpisodeMessagesToChat(cid)
+                refreshJournalUnreadBadge(cid)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun refreshJournalUnreadBadge(campaignId: String? = currentCampaignId) {
+        val cid = campaignId ?: return
+        scope.launch {
+            runCatching {
+                val st = storyDao.getState(cid) ?: return@runCatching
+                val flagsObj = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
+                val lastSeen = NestedFlagsCodec.getJournalLastSeen(flagsObj)
+                val chatId = currentChatId.takeIf { it.isNotBlank() }
+                val logCount = if (chatId != null) {
+                    messageDao.observeForChat(chatId).first().size
+                } else messages.size
+                val counts = JournalBadgeTracker.computeCounts(
+                    quests = storyDao.getQuests(cid),
+                    steps = storyDao.getQuestSteps(cid),
+                    clues = storyDao.getClues(cid),
+                    npcs = storyDao.getNpcs(cid),
+                    locations = storyDao.getLocations(cid),
+                    logMessageCount = logCount
+                )
+                val unreads = JournalBadgeTracker.computeUnreads(counts, lastSeen)
+                journalTabUnreads = unreads
+                journalUnreadCount = JournalBadgeTracker.totalUnread(unreads)
+            }
+        }
+    }
+
+    fun markJournalTabSeen(tabKey: String, campaignId: String? = currentCampaignId) {
+        val cid = campaignId ?: return
+        scope.launch {
+            runCatching {
+                val chatId = currentChatId.takeIf { it.isNotBlank() }
+                val logCount = if (chatId != null) {
+                    messageDao.observeForChat(chatId).first().size
+                } else messages.size
+                val counts = JournalBadgeTracker.computeCounts(
+                    quests = storyDao.getQuests(cid),
+                    steps = storyDao.getQuestSteps(cid),
+                    clues = storyDao.getClues(cid),
+                    npcs = storyDao.getNpcs(cid),
+                    locations = storyDao.getLocations(cid),
+                    logMessageCount = logCount
+                )
+                val seenVal = counts.countFor(tabKey)
+                storyRepository.updateStateFlags(cid) { st, fl ->
+                    NestedFlagsCodec.setJournalLastSeen(fl, tabKey, seenVal)
+                    st
+                }
+                val updated = journalTabUnreads.toMutableMap().apply { put(tabKey, 0) }
+                journalTabUnreads = updated
+                journalUnreadCount = JournalBadgeTracker.totalUnread(updated)
+            }
+        }
     }
 
     fun toggleConversationCardExpanded() {
@@ -337,7 +1060,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             maxOutputToken = 64
                         )
                     ).use { conv ->
-                        conv.sendMessageAsync(userPrompt).collect { chunk -> out += chunk.toString() }
+                        conv.sendMessageStream(userPrompt).collect { chunk -> out += chunk.toString() }
                     }
                 }
             }
@@ -349,40 +1072,89 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startConversationWithNpc(npcId: String, npcName: String) {
         val cid = currentCampaignId ?: return
+        val wasSleeping = activeRoomMap?.npcs?.firstOrNull { it.npcId == npcId }?.isSleeping == true
         scope.launch {
             val res = NpcConversationEngine.enterConversation(
                 repo = storyRepository,
                 campaignId = cid,
                 npcId = npcId,
-                sheet = sheet
+                sheet = sheet,
+                wokenFromSleep = wasSleeping
             )
             if (res.entered) {
+                if (wasSleeping) {
+                    activeRoomMap?.let { roomNow ->
+                        val updatedRoom = roomNow.copy(
+                            npcs = roomNow.npcs.map { if (it.npcId == npcId) it.copy(isSleeping = false) else it }
+                        )
+                        persistActiveRoomMapState(updatedRoom)
+                    }
+                }
                 conversationBubbles.clear()
                 activeConversationNpcName = res.npcName ?: npcName
                 conversationCardExpanded = true
+                dndOverlay = DndOverlay.Dialogue(npcId, res.npcName ?: npcName)
             }
         }
     }
 
-    fun sendConversationMessage(playerText: String) {
+    fun sendConversationMessage(
+        playerText: String,
+        rollResolution: NpcFactRollResolution? = null
+    ) {
         val cid = currentCampaignId ?: return
         val npcName = activeConversationNpcName ?: return
         val trimmed = playerText.trim()
         if (trimmed.isBlank() || conversationBusy) return
 
+        // If the player types a movement command while in the expanded conversation card, exit conversation and move cleanly.
+        val isMoveCommandInConv = rollResolution == null && Regex(
+            "^\\s*(?:i\\s+)?(?:go\\s+to|head\\s+(?:to|back\\s+to|for)|walk\\s+(?:to|back\\s+to|into)|move\\s+to|travel\\s+to|return\\s+to|enter\\s+the)\\b",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(trimmed)
+        if (isMoveCommandInConv) {
+            conversationBusy = true
+            scope.launch {
+                try {
+                    NpcConversationEngine.exitConversation(storyRepository, cid)
+                    activeConversationNpcName = null
+                    conversationCardExpanded = false
+                    conversationBubbles.clear()
+                } finally {
+                    conversationBusy = false
+                }
+                send(trimmed)
+            }
+            return
+        }
+
         conversationBusy = true
         conversationCardExpanded = true
-        conversationBubbles.add(com.dmgallery.campfire.dnd.ui.ConversationBubble(true, "You", trimmed))
+        if (rollResolution == null) {
+            conversationBubbles.add(com.dmgallery.campfire.dnd.ui.ConversationBubble(true, "You", trimmed))
+        } else {
+            val outcomeWord = if (rollResolution.success) "Success" else "Failed"
+            conversationBubbles.add(
+                com.dmgallery.campfire.dnd.ui.ConversationBubble(
+                    fromUser = true,
+                    speakerName = "Roll",
+                    text = "[${rollResolution.skill} ${rollResolution.total} vs DC ${rollResolution.dc} — $outcomeWord]"
+                )
+            )
+        }
         val replyIdx = conversationBubbles.size
         conversationBubbles.add(com.dmgallery.campfire.dnd.ui.ConversationBubble(false, npcName, "..."))
 
         scope.launch {
             try {
+                val beforeAttitude = storyDao.getNpcs(cid)
+                    .firstOrNull { it.name.equals(npcName, ignoreCase = true) }?.attitude
                 val convRes = NpcConversationEngine.handleConversationTurn(
                     repo = storyRepository,
                     campaignId = cid,
                     playerInput = trimmed,
                     sheet = sheet,
+                    rollResolution = rollResolution,
                     llmGenerate = { sysPrompt, turnPrompt ->
                         var rawOut = ""
                         LlmEngineQueue.runExclusive {
@@ -402,7 +1174,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                                         maxOutputToken = DndConfig.NPC_CHAT.maxTokens
                                     )
                                 ).use { conv ->
-                                    conv.sendMessageAsync(turnPrompt).collect { chunk ->
+                                    conv.sendMessageStream(turnPrompt).collect { chunk ->
                                         rawOut += chunk.toString()
                                         val partial = NpcConversationEngine.sanitizeNpcDialogue(rawOut)
                                         if (replyIdx < conversationBubbles.size) {
@@ -421,6 +1193,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     llmSummarize = { sys, user -> runShortSummaryLlm(sys, user) }
                 )
 
+                if (convRes.pendingRollGate != null) {
+                    if (replyIdx < conversationBubbles.size) {
+                        conversationBubbles.removeAt(replyIdx)
+                    }
+                    pendingNpcRollTarget = convRes.pendingRollGate
+                    return@launch
+                }
+
                 if (replyIdx < conversationBubbles.size) {
                     val displayLine = if (!convRes.endNotice.isNullOrBlank()) {
                         "${convRes.replyText}\n\n${convRes.endNotice}"
@@ -436,12 +1216,31 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
 
                 storyRepository.getCharacterSheet(cid)?.let { sheet = it }
-                refreshAuthorityLockoutBanner(cid)
+                val afterAttitude = storyDao.getNpcs(cid)
+                    .firstOrNull { it.name.equals(npcName, ignoreCase = true) }?.attitude
+                if (beforeAttitude != null && afterAttitude != null && afterAttitude != beforeAttitude) {
+                    val toastMsg = if (afterAttitude > beforeAttitude) {
+                        "$npcName warms up to you"
+                    } else {
+                        "$npcName seems more guarded"
+                    }
+                    reputationToast = toastMsg
+                    scope.launch {
+                        kotlinx.coroutines.delay(3000L)
+                        if (reputationToast == toastMsg) reputationToast = null
+                    }
+                }
+                if (convRes.worldTickedMinutes > 0) {
+                    stepBackgroundNpcsOnActiveMap(stepsPerNpc = 3)
+                }
 
                 if (convRes.endedConversation) {
                     val snapshotLines = conversationBubbles.toList()
                     activeConversationNpcName = null
                     conversationBubbles.clear()
+                    if (dndOverlay is DndOverlay.Dialogue) {
+                        dndOverlay = if (combatState.active) DndOverlay.Combat else DndOverlay.None
+                    }
                     archiveConversationCardToMainChat(
                         npcName = npcName,
                         summary = convRes.summaryForDm.ifBlank { convRes.endNotice.orEmpty() },
@@ -470,6 +1269,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val snapshotLines = conversationBubbles.toList()
         activeConversationNpcName = null
         conversationBubbles.clear()
+        if (dndOverlay is DndOverlay.Dialogue) {
+            dndOverlay = if (combatState.active) DndOverlay.Combat else DndOverlay.None
+        }
         scope.launch {
             val summary = storyRepository.clearActiveConversation(cid) { sys, user ->
                 runShortSummaryLlm(sys, user)
@@ -509,6 +1311,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     var playerFallen by mutableStateOf(false)
         internal set
     var showRetryCombatConfirmDialog by mutableStateOf(false)
+    var rollInFlight by mutableStateOf(false)
+        internal set
+    var pendingLoot by mutableStateOf<LootReward?>(null)
+        internal set
+    var pendingLevelUp by mutableStateOf<Int?>(null)
+        internal set
+    var canYieldCurrentFight by mutableStateOf(false)
+        internal set
 
 
 
@@ -885,7 +1695,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     /** Chat id for which document/OCR tools have been switched on (set when a file is attached). */
     var docToolsChatId: String? = null
     var pendingClarifyRequest by mutableStateOf<ChatClarifyRequest?>(null)
+    internal var nextSendFromClarifySheet: Boolean = false
     var pendingToolSuggestion by mutableStateOf<ToolSuggestion?>(null)
+
+    // --- Deep Research (in-chat) ---
+    var deepResearchArmed by mutableStateOf(false)
+    var researchDepth by mutableStateOf(ResearchDepth.STANDARD)
+    var researchProgress by mutableStateOf<ResearchProgress?>(null)
+    @Volatile private var researchConversation: Conversation? = null
+    private val researchStore by lazy { ResearchStore(getApplication<Application>().filesDir) }
     var pendingImageGenPrompt by mutableStateOf<Pair<String, String>?>(null)
     var ocrViewerAttachment by mutableStateOf<com.dmgallery.campfire.files.AttachedFileInfo?>(null)
 
@@ -907,6 +1725,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     var showSessionFactsDialog by mutableStateOf(false)
     internal val turnToolOutcomes: MutableList<ToolOutcome> =
         java.util.Collections.synchronizedList(mutableListOf())
+    internal val lastTurnActivityAtMs = java.util.concurrent.atomic.AtomicLong(0L)
     internal var lastTurnKiwixTools: KiwixTools? = null
 
     private data class ScribeQueueItem(
@@ -920,6 +1739,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private var idleScribeJob: Job? = null
 
     private fun recordToolSource(toolName: String, text: String) {
+        lastTurnActivityAtMs.set(System.currentTimeMillis())
         synchronized(kiwixSources) { kiwixSources.add(text) }
         turnToolOutcomes.add(ChatReplyGuard.classifyToolResult(toolName, text))
     }
@@ -978,7 +1798,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     ).use { scribeConv ->
                         kotlinx.coroutines.withTimeout(12000L) {
-                            scribeConv.sendMessageAsync(extractionPrompt).collect { chunk ->
+                            scribeConv.sendMessageStream(extractionPrompt).collect { chunk ->
                                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                                 rawOut += chunk.toString()
                             }
@@ -1066,7 +1886,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         e: Engine,
         userMessage: String,
         sessionNotes: String,
-        activeProfile: ProfileEntity?
+        activeProfile: ProfileEntity?,
+        recentContext: String = ""
     ): RetrievalResult {
         val app = getApplication<Application>()
         val smartSearchOn = activeProfile?.smartSearchEnabled == true || activeProfile?.kiwixEnabled == true
@@ -1081,6 +1902,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         )
         val hasCodeBook = codeBookTool.hasCodeBookInstalled()
         val webTool = if (webAccess) WebSearchTool(turnGuard = turnGuard) else null
+        val seenWebUrls = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        var webQueryCount = 0
         val kiwixTool = if (smartSearchOn) {
             KiwixTools(
                 context = app,
@@ -1089,6 +1912,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             ).also { lastTurnKiwixTools = it }
         } else null
 
+        val forcePushbackSearch = DynamicRetriever.isPushbackOrSpecificityDemand(userMessage)
         return DynamicRetriever.retrieve(
             userMessage = userMessage,
             sessionNotes = sessionNotes,
@@ -1096,6 +1920,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             webAccessEnabled = webAccess,
             isOnline = isDeviceOnline(),
             hasCodeBookInstalled = hasCodeBook,
+            recentContext = recentContext,
+            enableLlmRewriter = forcePushbackSearch,
+            forceSearch = forcePushbackSearch,
             codeBookSearch = { q ->
                 val zimFiles = CodeBookIndex.findCodeBookZimFiles(app, kiwixBookDao)
                 if (zimFiles.isEmpty()) null
@@ -1125,11 +1952,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             systemInstruction = Contents.of(DynamicRetriever.REWRITER_SYSTEM_PROMPT),
                             thinkingConfig = ThinkingConfig(enableThinking = false),
                             samplerConfig = SamplerConfig(20, 0.9, 0.1),
-                            maxOutputToken = 96
+                            maxOutputToken = 140
                         )
                     ).use { rwConv ->
                         kotlinx.coroutines.withTimeout(3500L) {
-                            rwConv.sendMessageAsync(rewriterPrompt).collect { chunk ->
+                            rwConv.sendMessageStream(rewriterPrompt).collect { chunk ->
                                 out += chunk.toString()
                             }
                         }
@@ -1142,7 +1969,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             },
             webSearch = { q ->
                 withContext(Dispatchers.IO) {
-                    webTool?.webSearch(q)
+                    webQueryCount++
+                    val pagesToFetch = if (webQueryCount == 1) 2 else 1
+                    webTool?.searchAndExtract(
+                        query = q,
+                        seenUrls = seenWebUrls,
+                        maxPagesToFetch = pagesToFetch,
+                        contextHint = "$userMessage $recentContext"
+                    )
                 }
             },
             kiwixSearch = { q ->
@@ -1158,6 +1992,169 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         )
+    }
+
+    private class ResearchPhaseOutcome(
+        val result: ResearchResult?,
+        val notice: String,
+        val ctxSize: Int,
+        val depth: ResearchDepth
+    )
+
+    private fun formatResearchProgress(p: ResearchProgress): String = buildString {
+        append("🔬 **Deep research** — ").append(p.describe()).append('\n')
+        p.subQuestions.forEach { append("\n- ").append(it) }
+        if (p.sourcesAccepted > 0) append("\n\nSources read so far: ").append(p.sourcesAccepted)
+        append("\n\n_").append((System.currentTimeMillis() - p.startedAtMs) / 1000).append("s elapsed • tap stop to cancel_")
+    }
+
+    /**
+     * Runs the research pipeline (plan, parallel gather, evidence extraction, gap check, packing).
+     * Each LLM sub-call takes the engine mutex individually so Stop stays responsive.
+     */
+    private suspend fun runDeepResearchPhase(
+        depth: ResearchDepth,
+        question: String,
+        chatId: String,
+        activeProfile: ProfileEntity?,
+        sessionNotes: String,
+        recentContext: String,
+        attachmentText: String,
+        onText: (String) -> Unit
+    ): ResearchPhaseOutcome {
+        val app = getApplication<Application>()
+        val online = isDeviceOnline()
+        val webEnabled = activeProfile?.webSearchEnabled == true && online
+        val kiwixEnabled = activeProfile?.smartSearchEnabled == true || activeProfile?.kiwixEnabled == true
+        val codeBookTool = CodeBookTool(context = app, bookDao = kiwixBookDao, currentUserPrompt = { question })
+        val codeBookEnabled = kiwixEnabled && codeBookTool.hasCodeBookInstalled() &&
+            CodeBookTool.looksLikeCodeBookQuery(question, question)
+        val ctx = ResearchContext(
+            question = question,
+            sessionNotes = sessionNotes,
+            recentContext = recentContext,
+            webEnabled = webEnabled,
+            kiwixEnabled = kiwixEnabled,
+            codeBookEnabled = codeBookEnabled,
+            attachmentText = attachmentText
+        )
+        val researchCtx = LlmEngineManager.clampContextToModel(
+            maxOf(8192, activeProfile?.contextWindowSize ?: 0).coerceAtMost(12288)
+        )
+        if (!ctx.canSearch) {
+            return ResearchPhaseOutcome(
+                null,
+                "Deep research needs Web Access or Smart Search enabled (and a connection for web) — answered normally.",
+                researchCtx, depth
+            )
+        }
+        val offlineNotice = if (!online && activeProfile?.webSearchEnabled == true) "Offline: researched using the offline library only." else ""
+
+        val thinkOn = (activeProfile?.thinkingEnabled ?: true) &&
+            (LlmEngineManager.activeModelCapabilities?.supportsThinking != false)
+        val sysTokens = SentencePieceTokenEstimator.countTokens(activeProfile?.systemPrompt ?: SYSTEM_PROMPT) +
+            SentencePieceTokenEstimator.countTokens(sessionNotes) + 500
+        val evidenceBudget = EvidencePacker.evidenceBudgetTokens(
+            contextWindow = researchCtx,
+            systemPromptTokens = sysTokens,
+            reportTokens = depth.reportTokens,
+            thinkingBudget = ResponseBudgetPolicy.desiredThinkingBudget(
+                depth.reportTokens, thinkOn, ResponseBudgetPolicy.BudgetMode.DEEP_RESEARCH_SYNTHESIS
+            ),
+            questionTokens = SentencePieceTokenEstimator.countTokens(question) + 40
+        )
+
+        val llm: suspend (String, String, Int) -> String = { system, prompt, maxTokens ->
+            engineMutex.withLock {
+                try { conversation?.close() } catch (_: Throwable) {}
+                conversation = null
+                val e = ensureEngine(ctxSize = researchCtx)
+                var out = ""
+                e.createConversation(
+                    ConversationConfig(
+                        systemInstruction = Contents.of(system),
+                        thinkingConfig = ThinkingConfig(enableThinking = false),
+                        samplerConfig = SamplerConfig(20, 0.9, 0.2),
+                        maxOutputToken = maxTokens
+                    )
+                ).use { c ->
+                    researchConversation = c
+                    try {
+                        kotlinx.coroutines.withTimeout(120_000L) {
+                            c.sendMessageStream(prompt).collect { chunk -> out += chunk.toString() }
+                        }
+                    } finally {
+                        researchConversation = null
+                    }
+                }
+                out.trim()
+            }
+        }
+
+        val webTool = if (webEnabled) WebSearchTool(turnGuard = turnGuard) else null
+        val kiwixTool = if (kiwixEnabled) {
+            KiwixTools(
+                context = app,
+                allowedCategories = activeProfile?.kiwixCategories.orEmpty().split(",").map { it.trim() }.filter { it.isNotBlank() },
+                bookDao = kiwixBookDao
+            )
+        } else null
+        val kiwixLock = kotlinx.coroutines.sync.Mutex() // KiwixTools keeps per-search state (lastHits)
+        val backend = object : ResearchSearchBackend {
+            override suspend fun web(query: String, seenUrls: MutableSet<String>, maxPages: Int, contextHint: String): List<RawSource> =
+                webTool?.searchStructured(query, seenUrls, maxPages, contextHint)?.pages
+                    ?.map { RawSource(it.title, it.url, it.text, it.authority) }.orEmpty()
+
+            override suspend fun kiwix(query: String): List<RawSource> {
+                val kt = kiwixTool ?: return emptyList()
+                return kiwixLock.withLock {
+                    withContext(Dispatchers.IO) {
+                        val candidates = kt.searchKiwixLibrary(query)
+                        if (!candidates.startsWith("Candidate articles:", ignoreCase = true)) emptyList()
+                        else {
+                            val article = kt.readKiwixArticle(1)
+                            val title = article.lineSequence().firstOrNull()?.trim('=', ' ').orEmpty().ifBlank { "Offline library" }
+                            listOf(RawSource("Offline library: $title", "", article, 3))
+                        }
+                    }
+                }
+            }
+
+            override suspend fun codeBook(query: String): List<RawSource> = withContext(Dispatchers.IO) {
+                val zimFiles = CodeBookIndex.findCodeBookZimFiles(app, kiwixBookDao)
+                if (zimFiles.isEmpty()) return@withContext emptyList()
+                val (cleaned, results) = CodeBookIndex.search(
+                    zimFiles = zimFiles,
+                    rawQuery = query,
+                    fallbackUserPrompt = question,
+                    context = app,
+                    maxResults = 5
+                )
+                if (results.isEmpty()) emptyList()
+                else listOf(RawSource("IRC Code Book: ${cleaned.cleanedQueryString.ifBlank { query.take(40) }}", "", codeBookTool.formatSearchResults(cleaned, results), 9))
+            }
+        }
+
+        val orchestrator = DeepResearchOrchestrator(
+            llm = llm,
+            backend = backend,
+            store = researchStore,
+            onProgress = { p ->
+                researchProgress = p
+                lastTurnActivityAtMs.set(System.currentTimeMillis())
+                onText(formatResearchProgress(p))
+            }
+        )
+        val result = try {
+            orchestrator.run(ctx, depth, evidenceBudget, chatId)
+        } finally {
+            researchProgress = null
+        }
+        val notice = when {
+            !result.hasEvidence -> "Deep research found no usable sources — answered normally."
+            else -> offlineNotice
+        }
+        return ResearchPhaseOutcome(result, notice, researchCtx, depth)
     }
 
     fun setPendingAttachment(uri: Uri) {
@@ -1229,7 +2226,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 maxOutputToken = s.maxTokens
             )
         ).use { c ->
-            c.sendMessageAsync(input).collect { out += it.toString() }
+            c.sendMessageStream(input).collect { out += it.toString() }
         }
         val newSummary = out.trim()
         if (newSummary.length < 40) return false
@@ -1246,8 +2243,21 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val e = engine ?: return
         if (chatId != currentChatId) return
         val history = messageDao.observeForChat(chatId).first()
+        val activeProf = activeChatProfileOverride ?: profileDao.getById(currentProfileId)
+        val activeCtx = if (currentCampaignId != null) {
+            DndConfig.CONTEXT_WINDOW
+        } else {
+            val reqCtx = (activeProf?.contextWindowSize ?: LlmEngineManager.DEFAULT_CONTEXT_WINDOW).coerceAtLeast(1024)
+            minOf(reqCtx, LlmEngineManager.loadedContextWindow.takeIf { it > 0 } ?: reqCtx)
+        }
         conversation?.close()
-        conversation = newConversation(e, history)
+        conversation = newConversation(
+            e = e,
+            history = history,
+            profileId = currentProfileId,
+            promptOverride = activeChatPromptOverride,
+            profileOverride = activeChatProfileOverride
+        )
 
         try {
             var rounds = 0
@@ -1255,7 +2265,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val chat = chatDao.getById(chatId) ?: break
                 val unsummarized = history.filter { it.createdAt > chat.summarizedUpTo }
                 val totalPromptEstimate = unsummarized.sumOf { it.text.length + 20 } + chat.summary.length + 1500
-                val summaryTriggerChars = (DndConfig.CONTEXT_WINDOW * 4 * 0.75).toInt()
+                val summaryTriggerChars = (activeCtx * 4 * 0.75).toInt()
                 if (totalPromptEstimate <= summaryTriggerChars) break
 
                 val keep = trimToBudget(unsummarized, (lastBudgetChars * DndConfig.SUMMARY_KEEP_RATIO).toInt())
@@ -1277,7 +2287,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (rounds > 0) {
                 conversation?.close()
-                conversation = newConversation(e, history)
+                conversation = newConversation(
+                    e = e,
+                    history = history,
+                    profileId = currentProfileId,
+                    promptOverride = activeChatPromptOverride,
+                    profileOverride = activeChatProfileOverride
+                )
             }
         } catch (t: Throwable) {
             android.util.Log.d("Context", "summary failed: ${t.message}")
@@ -1652,14 +2668,37 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         promptOverride: String? = null,
         profileOverride: ProfileEntity? = null,
         extraSystemContext: String = "",
-        gatedTools: Set<GatedTool> = emptySet()
+        gatedTools: Set<GatedTool> = emptySet(),
+        incomingTurnTokens: Int = 0,
+        budgetMode: ResponseBudgetPolicy.BudgetMode = ResponseBudgetPolicy.BudgetMode.ASSISTANT_CHAT,
+        responseTokensOverride: Int? = null,
+        contextWindowOverride: Int? = null
     ): Conversation {
-        val selectedProfile = profileOverride ?: (if (profileId.isNotBlank()) profiles.firstOrNull { it.id == profileId } ?: profileDao.getById(profileId) else null) ?: profileDao.getById("general")
+        val selectedProfile = profileOverride
+            ?: (if (profileId.isNotBlank()) profileDao.getById(profileId) ?: profiles.firstOrNull { it.id == profileId } else null)
+            ?: profileDao.getById("general")
         val campaign = currentCampaignId?.let { campaignDao.getById(it) }
         if (campaign != null) {
             CampaignAliasResolver.loadFromBuildState(campaign.id, campaign.buildState)
         }
         val toolKbId = campaign?.let { campaignKbId(it.id) } ?: GENERAL_KB_ID
+        val dnd = if (campaign != null) {
+            if (profileId == HELPER_PROFILE_ID) DndConfig.DM_HELPER else DndConfig.DM_PLAY
+        } else null
+        val modelCaps = LlmEngineManager.activeModelCapabilities
+        val rawThinkingEnabled = genSettingsOverride?.thinking ?: dnd?.thinking ?: selectedProfile?.thinkingEnabled ?: true
+        val thinkingEnabled = rawThinkingEnabled && (modelCaps?.supportsThinking != false)
+        val rawMtpEnabled = selectedProfile?.mtpEnabled ?: true
+        val mtpEnabled = rawMtpEnabled && (modelCaps?.supportsSpeculativeDecoding != false)
+        val temperature = genSettingsOverride?.temperature ?: dnd?.temperature ?: selectedProfile?.temperature ?: 0.7f
+        val topK = genSettingsOverride?.topK ?: dnd?.topK ?: selectedProfile?.topK ?: 40
+        val topP = genSettingsOverride?.topP ?: dnd?.topP ?: selectedProfile?.topP ?: 0.95f
+        val requestedMaxTokens = responseTokensOverride ?: genSettingsOverride?.maxTokens ?: dnd?.maxTokens ?: selectedProfile?.maxTokens ?: 1024
+        val requestedCtx = LlmEngineManager.clampContextToModel(
+            (contextWindowOverride ?: selectedProfile?.contextWindowSize ?: LlmEngineManager.DEFAULT_CONTEXT_WINDOW).coerceAtLeast(1024),
+            modelCaps
+        )
+
         var prompt = when {
             promptOverride != null -> promptOverride
             campaign != null && profileId == HELPER_PROFILE_ID -> DndConfig.HELPER_PROMPT
@@ -1674,62 +2713,23 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         val effectiveGatedTools = if (campaign == null) gatedTools else emptySet()
         android.util.Log.d("Tools", "newConversation: profile=${selectedProfile?.name} gatedTools=$effectiveGatedTools history=${history.size}")
 
+        val chatRow = chatDao.getById(currentChatId)
+        val activeSessionNotes = (chatRow?.sessionNotes?.ifBlank { currentSessionNotes } ?: currentSessionNotes).trim()
+
         if (campaign == null) {
             val todayStr = try {
                 java.time.ZonedDateTime.now().format(
                     java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy", java.util.Locale.ENGLISH)
                 )
             } catch (_: Throwable) { "" }
-            val toolPrompt = buildString {
-                if (todayStr.isNotBlank()) {
-                    append("\n\nCurrent Date: $todayStr.\n")
-                } else {
-                    append("\n\n")
-                }
-                if (ownerName.isNotBlank()) {
-                    append("You're part of $councilName — $ownerName's personal council of alternate-self advisors. Talk with $ownerName naturally, using their name occasionally when it fits.\n")
-                }
-                append("Notes:\n")
-                append("- Session Facts marked [OVERRIDE] come from the user and take priority over general references.\n")
-                append("- Copy years, part numbers, codes, and quantities exactly.\n")
-                append("- Only when a follow-up question has clear multiple-choice options, you may end with a line using real topic-specific text (never placeholders), formatted like: CLARIFY: fuel_type | What type of fuel does it use? | Helps narrow down the steps | Electric, Natural gas, Propane | choice\n")
-
-                if (effectiveGatedTools.isNotEmpty()) {
-                    append("\nAvailable tools for this turn:\n")
-                    if (GatedTool.CALCULATE in effectiveGatedTools) {
-                        append("- Math & Conversions: Call calculate for arithmetic, fractions, feet-inches, unit conversions, or electrical formulas.\n")
-                    }
-                    if (GatedTool.KB_READ in effectiveGatedTools || GatedTool.KB_WRITE in effectiveGatedTools) {
-                        val writeHint = if (GatedTool.KB_WRITE in effectiveGatedTools) {
-                            "and write tools (kbSaveNote, kbEditNote, kbRenameNote) for the user's explicit save/edit request."
-                        } else {
-                            "for the user's personal Knowledge Base notes."
-                        }
-                        append("- Personal Notes: Use read tools (kbSearch, kbList, kbReadNote) $writeHint\n")
-                    }
-                    if (GatedTool.DATE_TIME in effectiveGatedTools) {
-                        append("- Clock Time: Call getDateTime if you need the exact current clock time.\n")
-                    }
-                    if (GatedTool.CONTACTS in effectiveGatedTools) {
-                        append("- Contacts & Messaging: Call searchContacts, sendTextMessage, or composeEmail. Always confirm before sending.\n")
-                    }
-                    if (GatedTool.PHONE in effectiveGatedTools) {
-                        append("- Phone & Reminders: Call addReminder, setAlarm, setTimer, or calendarAdd. Check getDateTime first.\n")
-                    }
-                    if (GatedTool.IMAGE_GEN in effectiveGatedTools) {
-                        append("- Image Generation: Call requestImageGeneration with a descriptive visual prompt.\n")
-                    }
-                    if (GatedTool.MUSIC_GEN in effectiveGatedTools) {
-                        append("- Music Studio: Call generateMusicLoop with style and tempo.\n")
-                    }
-                    if (GatedTool.DOCS_OCR in effectiveGatedTools) {
-                        append("- Attached Documents & OCR: Call readDocument, searchDocumentText, or extractTextFromImage.\n")
-                    }
-                    if (GatedTool.KIWIX_READ_ARTICLE in effectiveGatedTools) {
-                        append("- Offline Library Reader: Call readKiwixArticle(number) to read the requested article.\n")
-                    }
-                }
-            }
+            val toolPrompt = AssistantPromptAssembler.buildTurnToolsBlock(
+                todayStr = todayStr,
+                gatedTools = effectiveGatedTools,
+                includeClarifyHint = true,
+                hasSessionOverrides = sessionNotesOn && activeSessionNotes.contains("[OVERRIDE]", ignoreCase = true),
+                responseBudgetTokens = requestedMaxTokens,
+                budgetMode = budgetMode
+            )
             prompt += toolPrompt
             android.util.Log.d("Context", "Tool prompt: ~${toolPrompt.length / 4} tokens (${toolPrompt.length} chars)")
         }
@@ -1766,32 +2766,39 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             prompt += capsule
         }
 
-        val dnd = if (campaign != null) {
-            if (profileId == HELPER_PROFILE_ID) DndConfig.DM_HELPER else DndConfig.DM_PLAY
-        } else null
-        val thinkingEnabled = dnd?.thinking ?: selectedProfile?.thinkingEnabled ?: true
-        val mtpEnabled = selectedProfile?.mtpEnabled ?: true
-        val temperature = genSettingsOverride?.temperature ?: dnd?.temperature ?: selectedProfile?.temperature ?: 0.7f
-        val topK = genSettingsOverride?.topK ?: dnd?.topK ?: selectedProfile?.topK ?: 40
-        val topP = genSettingsOverride?.topP ?: dnd?.topP ?: selectedProfile?.topP ?: 0.95f
-        val maxTokens = genSettingsOverride?.maxTokens ?: dnd?.maxTokens ?: selectedProfile?.maxTokens ?: 1024
-        val chatRow = chatDao.getById(currentChatId)
         val summary = chatRow?.summary.orEmpty()
         val summaryChars = summary.length
         if (summary.isNotBlank()) {
-            prompt += "\n\n=== EARLIER IN THIS CONVERSATION (summary of messages no longer shown) ===\n$summary"
+            prompt += "\n\n=== EARLIER IN THIS CONVERSATION (summary) ===\n$summary"
         }
-        val activeSessionNotes = (chatRow?.sessionNotes?.ifBlank { currentSessionNotes } ?: currentSessionNotes).trim()
         if (campaign == null && sessionNotesOn && activeSessionNotes.isNotBlank()) {
-            prompt += "\n\n=== SESSION FACTS (from the user; [OVERRIDE] beats generic references) ===\n$activeSessionNotes"
+            prompt += "\n\n=== SESSION FACTS (from the user) ===\n$activeSessionNotes"
         }
+        val loadedCtx = LlmEngineManager.loadedContextWindow.takeIf { it > 0 } ?: engineCtx
         val effectiveCtx = if (campaign != null && profileId != HELPER_PROFILE_ID) {
-            minOf(engineCtx, DndConfig.EFFECTIVE_PLAY_CONTEXT_CAP)
-        } else engineCtx
-        val inputLimit = (effectiveCtx - maxTokens - 200).coerceAtLeast(1024)
+            minOf(loadedCtx, DndConfig.EFFECTIVE_PLAY_CONTEXT_CAP)
+        } else {
+            minOf(requestedCtx, loadedCtx.takeIf { it > 0 } ?: requestedCtx)
+        }
         val promptTokens = SentencePieceTokenEstimator.countTokens(prompt)
-        val budgetTokens = (inputLimit - promptTokens - 200).coerceAtLeast(350)
-        val budgetChars = (budgetTokens * 3.5).toInt().coerceAtLeast(1000)
+        val extraSysTokens = if (campaign == null && extraSystemContext.isNotBlank()) {
+            SentencePieceTokenEstimator.countTokens(extraSystemContext)
+        } else 0
+        val budgetChars = if (campaign == null) {
+            ResponseBudgetPolicy.computeHistoryBudgetChars(
+                requestedContextWindow = requestedCtx,
+                loadedEngineContextWindow = loadedCtx,
+                requestedResponseTokens = requestedMaxTokens,
+                thinkingEnabled = thinkingEnabled,
+                systemPromptTokens = promptTokens + extraSysTokens,
+                incomingTurnTokens = incomingTurnTokens,
+                mode = budgetMode
+            )
+        } else {
+            val inputLimit = (effectiveCtx - requestedMaxTokens - 200).coerceAtLeast(1024)
+            val budgetTokens = (inputLimit - promptTokens - 200).coerceAtLeast(350)
+            (budgetTokens * 3.5).toInt().coerceAtLeast(1000)
+        }
         lastBudgetChars = budgetChars
         val recentHistory = trimToBudget(
             history.filter { it.createdAt > (chatRow?.summarizedUpTo ?: 0L) },
@@ -1802,7 +2809,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             prompt += "\n\n$extraSystemContext"
         }
         if (campaign == null && strippedRecentHistory.isNotEmpty()) {
-            prompt += "\n\n[Conversation Continuity: This is an ongoing conversation with ${strippedRecentHistory.size} earlier messages. Do NOT greet the user, say hello/hey, or re-introduce yourself; continue naturally from the last message.]"
+            prompt += AssistantPromptAssembler.buildContinuityCue(strippedRecentHistory.size)
         }
         android.util.Log.d(
             "ChatHistory",
@@ -1814,9 +2821,31 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         val historyChars = strippedRecentHistory.sumOf { it.text.length }
         val estPromptSize = prompt.length + historyChars
 
+        val resolvedBudgets = if (campaign == null) {
+            ResponseBudgetPolicy.resolve(
+                requestedResponseTokens = requestedMaxTokens,
+                requestedContextWindow = requestedCtx,
+                loadedEngineContextWindow = loadedCtx,
+                thinkingEnabled = thinkingEnabled,
+                systemPromptTokens = SentencePieceTokenEstimator.countTokens(prompt),
+                historyTokens = historyTokens,
+                incomingTurnTokens = incomingTurnTokens,
+                mode = budgetMode
+            )
+        } else null
+        val convThinkingConfig = if (resolvedBudgets != null) {
+            ThinkingConfig(
+                enableThinking = thinkingEnabled,
+                thinkingTokenBudget = resolvedBudgets.thinkingTokenBudget
+            )
+        } else {
+            ThinkingConfig(enableThinking = thinkingEnabled)
+        }
+        val convMaxOutputToken = resolvedBudgets?.liteRtMaxOutputToken ?: requestedMaxTokens
+
         android.util.Log.d(
             "Context",
-            "budgetChars=$budgetChars recent=${strippedRecentHistory.size} of ${history.size} summaryChars=$summaryChars estPromptSize=$estPromptSize"
+            "budgetChars=$budgetChars ctx=$effectiveCtx (req=$requestedCtx loaded=$loadedCtx) respReq=$requestedMaxTokens respRes=${resolvedBudgets?.reservedResponseTokens ?: requestedMaxTokens} thinkBudget=${resolvedBudgets?.thinkingTokenBudget ?: 0} maxOut=$convMaxOutputToken temp=$temperature topK=$topK topP=$topP recent=${strippedRecentHistory.size}/${history.size} estPromptSize=$estPromptSize"
         )
         if (campaign != null && profileId != HELPER_PROFILE_ID) {
             val diagLog = "Rules: $rulesChars chars (~${rulesChars/4} tks) | " +
@@ -1841,6 +2870,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             }
         }
 
+        val useParallelToolDispatch = campaign == null &&
+                selectedProfile != null &&
+                modelCaps?.supportsFunctionCalling != false &&
+                effectiveGatedTools.isNotEmpty()
+
         val convConfig = ConversationConfig(
             systemInstruction = Contents.of(prompt),
             initialMessages = strippedRecentHistory.map { saved ->
@@ -1850,21 +2884,53 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     com.google.ai.edge.litertlm.Message.model(saved.text)
                 }
             },
-            thinkingConfig = ThinkingConfig(enableThinking = thinkingEnabled),
-            enableSpeculativeDecoding = mtpEnabled,
+            thinkingConfig = convThinkingConfig,
+            speculativeDecodingConfig = SpeculativeDecodingConfig(
+                mode = if (mtpEnabled) SpeculativeDecodingMode.ON else SpeculativeDecodingMode.OFF
+            ),
             samplerConfig = SamplerConfig(
                 topK = topK,
                 topP = topP.toDouble(),
                 temperature = temperature.toDouble()
             ),
-            maxOutputToken = maxTokens,
+            automaticToolCalling = !useParallelToolDispatch,
+            maxOutputToken = convMaxOutputToken,
             // Pass the ToolProvider created by tool(KiwixTools())
             tools = buildList {
-                if (selectedProfile != null) {
+                if (selectedProfile != null && modelCaps?.supportsFunctionCalling != false) {
                     if (campaign == null && effectiveGatedTools.isNotEmpty()) {
                         val app = getApplication<Application>()
 
                         // Trigger-word gated tools ONLY (default: emptySet() -> zero tool schemas)
+                        if (GatedTool.SEARCH in effectiveGatedTools) {
+                            val webToolForTurn = if (selectedProfile.webSearchEnabled) {
+                                WebSearchTool(turnGuard = turnGuard)
+                            } else null
+                            val allowedCats = selectedProfile.kiwixCategories
+                                .split(",").map { it.trim() }.filter { it.isNotBlank() }
+                            val kiwixForTurn = if (selectedProfile.smartSearchEnabled || selectedProfile.kiwixEnabled) {
+                                KiwixTools(
+                                    context = app,
+                                    allowedCategories = allowedCats,
+                                    bookDao = kiwixBookDao
+                                ).also { lastTurnKiwixTools = it }
+                            } else null
+                            val codeBookForTurn = CodeBookTool(
+                                context = app,
+                                bookDao = kiwixBookDao,
+                                currentUserPrompt = { lastTurnUserPrompt }
+                            )
+                            val unifiedSearch = UnifiedSearchTool(
+                                context = app,
+                                kiwixTools = kiwixForTurn,
+                                webSearchTool = webToolForTurn,
+                                onSources = { recordToolSource("webSearch", it) },
+                                codeBookTool = codeBookForTurn,
+                                currentUserPrompt = { lastTurnUserPrompt }
+                            )
+                            safeTool { tool(unifiedSearch) }?.let { add(it) }
+                        }
+
                         if (GatedTool.KB_READ in effectiveGatedTools || GatedTool.KB_WRITE in effectiveGatedTools) {
                             val kbTools = KbTools(
                                 kbId = toolKbId,
@@ -2045,45 +3111,47 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 put("mechanicsCommitted", true)
                 put("narrationCompleted", false)
             }
-            val latestState = storyDao.getState(campaignIdNow) ?: currentState
-            val latestFlags = runCatching { JSONObject(latestState.flags) }.getOrNull() ?: JSONObject()
-            latestFlags.put("pendingTurn", pendingTurnJson)
-            storyDao.saveState(latestState.copy(flags = latestFlags.toString()))
+            storyRepository.updateStateFlags(campaignIdNow) { latest, latestFlags ->
+                latestFlags.put("pendingTurn", pendingTurnJson)
+                latest
+            }
         }
 
         val waveNoteOnTurn = if (timeRes?.clockStageAdvanced == true) {
-            val st = storyDao.getState(campaignIdNow)
-            val flagsObj = runCatching { JSONObject(st?.flags.orEmpty()) }.getOrNull() ?: JSONObject()
-            val turnCount = flagsObj.optInt("turnCount", 0) + 1
-            flagsObj.put("turnCount", turnCount)
-            val lastWaveTurn = flagsObj.optInt("lastWaveTurn", -99)
-            val turnsSinceLastWave = turnCount - lastWaveTurn
-            val isThreatClock = (st?.clockUnit == "turns") || (flagsObj.optString("drive") == "threat clock")
+            val allNotesLocal = kbEntryDao.getAllForKb(campaignKbId(campaignIdNow))
+            val curLocName = extractSceneContext(allNotesLocal).first.lowercase()
+            var triggerWave = false
+            storyRepository.updateStateFlags(campaignIdNow) { st, flagsObj ->
+                val turnCount = flagsObj.optInt("turnCount", 0) + 1
+                flagsObj.put("turnCount", turnCount)
+                val lastWaveTurn = flagsObj.optInt("lastWaveTurn", -99)
+                val turnsSinceLastWave = turnCount - lastWaveTurn
+                val isThreatClock = (st.clockUnit == "turns") || (flagsObj.optString("drive") == "threat clock")
 
-            val allNotes = kbEntryDao.getAllForKb(campaignKbId(campaignIdNow))
-            val curLocName = extractSceneContext(allNotes).first.lowercase()
-            val isCivilArea = curLocName.contains("tavern") || curLocName.contains("inn") ||
-                    curLocName.contains("shop") || curLocName.contains("exchange") ||
-                    curLocName.contains("market") || curLocName.contains("settlement") ||
-                    curLocName.contains("town") || curLocName.contains("dustfall")
+                val isCivilArea = curLocName.contains("tavern") || curLocName.contains("inn") ||
+                        curLocName.contains("shop") || curLocName.contains("exchange") ||
+                        curLocName.contains("market") || curLocName.contains("settlement") ||
+                        curLocName.contains("town") || curLocName.contains("dustfall")
 
-            if (isThreatClock && turnCount >= 4 && !isCivilArea && turnsSinceLastWave >= 6) {
-                flagsObj.put("lastWaveTurn", turnCount)
-                if (st != null) storyDao.saveState(st.copy(flags = flagsObj.toString()))
+                if (isThreatClock && turnCount >= 4 && !isCivilArea && turnsSinceLastWave >= 6) {
+                    flagsObj.put("lastWaveTurn", turnCount)
+                    triggerWave = true
+                }
+                st
+            }
+            if (triggerWave) {
+                val allNotes = kbEntryDao.getAllForKb(campaignKbId(campaignIdNow))
                 val waveEnemy = timeRes.waveEnemies ?: CampaignAliasResolver.defaultMinionName()
                 triggerWaveEncounter(allNotes, waveEnemy)
                 "[ESCAPE CLOCK STAGE ADVANCED — Wave triggered ($waveEnemy). Narrate incoming wave breach and include [ENCOUNTER: $waveEnemy]!]"
             } else {
-                if (st != null) storyDao.saveState(st.copy(flags = flagsObj.toString()))
                 null
             }
         } else {
-            val st = storyDao.getState(campaignIdNow)
-            if (st != null) {
-                val flagsObj = runCatching { JSONObject(st.flags) }.getOrNull() ?: JSONObject()
+            storyRepository.updateStateFlags(campaignIdNow) { st, flagsObj ->
                 val turnCount = flagsObj.optInt("turnCount", 0) + 1
                 flagsObj.put("turnCount", turnCount)
-                storyDao.saveState(st.copy(flags = flagsObj.toString()))
+                st
             }
             null
         }
@@ -2163,31 +3231,37 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             // Rebuild history from DB excluding the failed turn
             val savedMsgs = messageDao.observeForChat(chatId).first()
                 .filter { it.id != userMessageId && it.id != assistantMessageId && it.text.isNotBlank() }
-            val recentHist = trimToBudget(savedMsgs, 4000)
+            val recentHist = trimToBudget(savedMsgs, lastBudgetChars.coerceAtLeast(2000))
 
-            val fallbackSys = buildString {
-                append(activeProfile?.systemPrompt ?: SYSTEM_PROMPT)
-                val todayStr = try {
-                    java.time.ZonedDateTime.now().format(
-                        java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy", java.util.Locale.ENGLISH)
-                    )
-                } catch (_: Throwable) { "" }
-                if (todayStr.isNotBlank()) append("\n\nCurrent Date: $todayStr.")
-                if (ownerName.isNotBlank()) {
-                    append("\nYou're part of $councilName — $ownerName's personal council of alternate-self advisors.")
-                }
-                if (sessionNotes.isNotBlank() && activeProfile?.sessionNotesEnabled != false) {
-                    append("\n\n=== SESSION FACTS (from the user; [OVERRIDE] beats generic references) ===\n")
-                    append(sessionNotes.trim())
-                }
-                if (extraSystemContext.isNotBlank()) {
-                    append("\n\n").append(extraSystemContext.trim())
-                }
-                if (recentHist.isNotEmpty()) {
-                    append("\n\n[Conversation Continuity: This is an ongoing conversation with ${recentHist.size} earlier messages. Pick up right where it left off, as if mid-conversation.]")
-                }
-                append(ChatReplyGuard.buildRecoveryDirective(okOutcomes))
-            }
+            val todayStr = try {
+                java.time.ZonedDateTime.now().format(
+                    java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy", java.util.Locale.ENGLISH)
+                )
+            } catch (_: Throwable) { "" }
+            val requestedMaxTokens = activeProfile?.maxTokens ?: 1024
+            val requestedCtx = (activeProfile?.contextWindowSize ?: LlmEngineManager.DEFAULT_CONTEXT_WINDOW).coerceAtLeast(1024)
+            val fallbackThinking = (activeProfile?.thinkingEnabled ?: false) &&
+                (LlmEngineManager.activeModelCapabilities?.supportsThinking != false)
+            val effectivePrompt = activeChatPromptOverride ?: activeProfile?.systemPrompt ?: SYSTEM_PROMPT
+            val fallbackSys = AssistantPromptAssembler.assemble(
+                basePrompt = effectivePrompt,
+                todayStr = todayStr,
+                gatedTools = emptySet(),
+                includeClarifyHint = false,
+                sessionNotes = if (activeProfile?.sessionNotesEnabled != false) sessionNotes else "",
+                extraSystemContext = extraSystemContext,
+                earlierMessageCount = recentHist.size,
+                responseBudgetTokens = requestedMaxTokens
+            ) + ChatReplyGuard.buildRecoveryDirective(okOutcomes)
+            val fallbackBudgets = ResponseBudgetPolicy.resolve(
+                requestedResponseTokens = requestedMaxTokens,
+                requestedContextWindow = requestedCtx,
+                loadedEngineContextWindow = LlmEngineManager.loadedContextWindow.takeIf { it > 0 } ?: requestedCtx,
+                thinkingEnabled = fallbackThinking,
+                systemPromptTokens = SentencePieceTokenEstimator.countTokens(fallbackSys),
+                historyTokens = recentHist.sumOf { SentencePieceTokenEstimator.countTokens(it.text) },
+                incomingTurnTokens = SentencePieceTokenEstimator.countTokens(finalPrompt)
+            )
 
             var followReply = ""
             e.createConversation(
@@ -2197,21 +3271,24 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         if (saved.fromUser) com.google.ai.edge.litertlm.Message.user(saved.text)
                         else com.google.ai.edge.litertlm.Message.model(saved.text)
                     },
-                    thinkingConfig = ThinkingConfig(enableThinking = false),
+                    thinkingConfig = ThinkingConfig(
+                        enableThinking = fallbackThinking,
+                        thinkingTokenBudget = fallbackBudgets.thinkingTokenBudget
+                    ),
                     samplerConfig = SamplerConfig(
                         topK = activeProfile?.topK ?: 40,
                         topP = (activeProfile?.topP ?: 0.95f).toDouble(),
                         temperature = (activeProfile?.temperature ?: 0.7f).toDouble()
                     ),
-                    maxOutputToken = activeProfile?.maxTokens ?: 1024,
+                    maxOutputToken = fallbackBudgets.liteRtMaxOutputToken,
                     tools = emptyList()
                 )
             ).use { fallbackConv ->
                 val isImg = attachedPath.isNotBlank() && File(attachedPath).exists() && isImageAttachment
                 val followFlow = if (isImg) {
-                    fallbackConv.sendMessageAsync(Contents.of(Content.ImageFile(attachedPath), Content.Text(finalPrompt)))
+                    fallbackConv.sendMessageStream(Contents.of(Content.ImageFile(attachedPath), Content.Text(finalPrompt)))
                 } else {
-                    fallbackConv.sendMessageAsync(finalPrompt)
+                    fallbackConv.sendMessageStream(finalPrompt)
                 }
                 followFlow.collect { chunk ->
                     if (firstMs < 0) firstMs = System.currentTimeMillis() - t0
@@ -2278,12 +3355,32 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
     private suspend fun injectContextForChat(promptText: String, hasImageAttachment: Boolean = false): String {
         return try {
             val allNotes = kbEntryDao.getAllForKb(GENERAL_KB_ID)
-            val baseBlock = KbUtils.buildInjectionBlock(allNotes, promptText)
             val activeChatProject = allNotes.firstOrNull {
                 it.topic.equals("User Projects", ignoreCase = true) &&
                         currentChatId.isNotBlank() &&
                         it.data.contains(currentChatId)
             }
+            val recentUserText = if (currentChatId.isNotBlank()) {
+                val priorUserMsgs = messageDao.observeForChat(currentChatId).first()
+                    .filter { it.fromUser && it.text.isNotBlank() && it.text != promptText }
+                    .takeLast(2)
+                    .joinToString("\n") { it.text.take(240) }
+                val chatTitle = chatDao.getById(currentChatId)?.title
+                    ?.takeIf { it.isNotBlank() && !it.equals("New chat", ignoreCase = true) }
+                    .orEmpty()
+                listOf(chatTitle, priorUserMsgs).filter { it.isNotBlank() }.joinToString("\n")
+            } else ""
+
+            val notesForScoring = if (activeChatProject != null) {
+                allNotes.filter { it.id != activeChatProject.id }
+            } else {
+                allNotes
+            }
+            val baseBlock = KbUtils.buildInjectionBlock(
+                notes = notesForScoring,
+                promptText = promptText,
+                recentContextText = recentUserText
+            )
 
             val extraGuidance = buildString {
                 if (activeChatProject != null) {
@@ -2307,10 +3404,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         thought: String,
         replyIdx: Int,
         attachedImagePath: String = "",
-        chatTitle: String = ""
+        chatTitle: String = "",
+        recentMessages: List<MessageEntity> = emptyList()
     ) {
         try {
-            val allNotes = kbEntryDao.getAllForKb(GENERAL_KB_ID)
+            var allNotes = kbEntryDao.getAllForKb(GENERAL_KB_ID)
 
             // If the assistant already created/updated a note via KbTools during this turn,
             // sync any User Projects note to PersonalProjects and skip a redundant LLM call.
@@ -2330,9 +3428,42 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         it.data.contains(chatId)
             }
 
-            val existingTitlesStr = allNotes
+            // Build multi-turn user context from the last few turns so projects/decisions that firm up across messages get caught
+            val recentWindow = recentMessages.filter { it.text.isNotBlank() }.takeLast(8)
+            val multiTurnUserText = buildString {
+                val userTexts = recentWindow.filter { it.fromUser }.map { it.text.trim() }
+                if (userTexts.isNotEmpty()) {
+                    append(userTexts.joinToString("\n"))
+                } else {
+                    append(userText.trim())
+                }
+                if (!toString().contains(userText.trim())) {
+                    append("\n").append(userText.trim())
+                }
+            }.trim()
+
+            // Search existing KB entries BEFORE calling the extractor so it can dedupe and update/correct in place
+            val candidateNotes = KbUtils.findCandidateNotes(
+                notes = allNotes,
+                contextText = "$chatTitle\n$multiTurnUserText",
+                currentChatId = chatId,
+                maxCandidates = 6
+            )
+
+            val candidatesContext = if (candidateNotes.isNotEmpty()) {
+                buildString {
+                    append("\nMatching existing notes (REUSE the exact existing title to update or correct instead of creating a near-duplicate; do NOT re-save facts already listed here):\n")
+                    for (cand in candidateNotes) {
+                        val preview = cand.content.trim().replace(Regex("\\s+"), " ").take(260)
+                        append("- \"${cand.title}\" [${cand.topic}]: $preview\n")
+                    }
+                }
+            } else ""
+
+            val otherTitlesStr = allNotes
+                .filter { n -> candidateNotes.none { it.id == n.id } && !KbUtils.isNoteDone(n) }
                 .sortedByDescending { it.updatedAt }
-                .take(30)
+                .take(20)
                 .joinToString(", ") { "${it.title} [${it.topic}]" }
 
             val categoriesList = KbTools.VALID_CATEGORIES.joinToString(", ")
@@ -2340,35 +3471,42 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 val titleSrc = KbNotes.getTitleSource(activeChatProject)
                 val canRetitle = titleSrc == "auto" && KbUtils.isGenericTitle(activeChatProject.title)
                 val retitleHint = if (canRetitle) {
-                    " Its current title is generic and auto-generated — if the user reveals who it's for, the address, or the build type, use action \"retitle\" with \"newTitle\" (e.g. \"Joel's House – New Build\")."
+                    " Its current title is generic — if the user reveals a specific name, subject, or goal, use action \"retitle\" with \"newTitle\"."
                 } else ""
-                "\nActive project note for this conversation: \"${activeChatProject.title}\" [User Projects].$retitleHint\nCurrent note content:\n${activeChatProject.content.take(800)}\n"
+                "\nActive project note linked to this chat: \"${activeChatProject.title}\" [User Projects].$retitleHint\n"
             } else if (chatTitle.isNotBlank() && !chatTitle.equals("New chat", ignoreCase = true)) {
-                "\nCurrent conversation topic/title: \"$chatTitle\".\n"
+                "\nCurrent conversation title: \"$chatTitle\".\n"
             } else ""
-            val titlesContext = if (existingTitlesStr.isNotBlank()) {
-                "\nExisting notes (ONLY reuse an existing title if the user's message is clearly about that exact same topic/project): $existingTitlesStr\n"
+
+            val otherTitlesHint = if (otherTitlesStr.isNotBlank()) {
+                "Other saved note titles: $otherTitlesStr\n"
             } else ""
 
             val scribeSysPrompt = """
-                You are a selective Note Curator for the user's personal Knowledge Base.
-                Categories allowed: $categoriesList.
-                $activeProjectHint$titlesContext
-                IMPORTANCE RUBRIC — What to SAVE:
-                - Lasting personal facts, project/jobsite details, client/owner names, locations, scope, completed progress, measurements of the user's own build, dates, materials bought, next steps, and decisions the USER stated.
-                What to NEVER SAVE (output []):
-                - General reference material, building code tables, span charts, standard window/lumber sizes, or answers to general questions.
-                - Project-specific answers or calculations unless the user explicitly asked to save them.
-                - Greetings, small talk, or note-management commands ("change the title", "rename the note").
+                You extract durable user facts from the last few conversation turns into the user's personal Knowledge Base.
+                Allowed categories: $categoriesList.
+                $activeProjectHint$candidatesContext$otherTitlesHint
+                SAVE ONLY when the USER states one of these 5 triggers:
+                1. New or ongoing project or goal (any topic: home, work, coding, ideas, farm, animals, health).
+                2. A concrete decision made ("going with...", "decided to...").
+                3. A stated personal preference ("I prefer...", "always/never...").
+                4. A durable fact about the user's life, work/role, setup, hardware, vehicles, animals, land, health, or home.
+                5. A correction or update to an existing saved note.
 
-                Output ONLY a JSON array of objects. Each object has:
-                - "action": "create" | "patch" | "retitle" | "delete"
-                - "category": one of the allowed categories (use "User Projects" for any jobsite, build, or project).
-                - "title": existing note title (for patch/retitle/delete) or new descriptive title (2-5 words, for create).
-                - optional "newTitle": new specific title when action is "retitle".
-                - optional "patches": array of {"section": "Overview"|"Progress"|"Specs & Decisions"|"Next Steps"|"Open Questions", "op": "add"|"replace"|"remove", "lines": ["..."]}
-                - optional "status": "done"
-                If nothing meets the importance rubric, output []. Output JSON only.
+                DO NOT SAVE (output []):
+                - Plain factual or how-to questions ("what causes X?", "how do I fix Y?").
+                - Hypotheticals or options not chosen yet ("what if I...").
+                - One-off throwaway tasks, quick lookups, or temporary small talk.
+                - Advice, explanations, or guesses spoken only by the assistant.
+                - Facts already present in the matching existing notes above.
+
+                DEDUPE & SCOPE RULES:
+                - If a matching existing note covers the same project, item, or profile category, reuse its exact "title" to update it instead of creating a new note.
+                - When the user describes a multi-part job or project, record ALL stated parts in the project note's Overview (not just the single item being troubleshot).
+                - When the user reveals a durable work/role/expertise fact (e.g. doing estimates, trade/professional role, skills) not already in "User Info", also emit an entry for title "User Info" [User Info]. For preferences use title "User Preferences" [User Preferences].
+
+                Output ONLY a JSON array (or [] if nothing qualifies):
+                [{"action":"save"|"correct"|"retitle"|"delete","category":"...","title":"...","section":"Overview"|"Progress"|"Specs & Decisions"|"Next Steps","facts":["concise fact from user"],"replaces":"optional old text being corrected","newTitle":"optional for retitle"}]
             """.trimIndent()
 
             var rawOut = ""
@@ -2378,9 +3516,24 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     if (attachedImagePath.isNotBlank()) {
                         append("[User attached a photo: ${File(attachedImagePath).name}]\n")
                     }
-                    append("User message: $userText\n")
+                    if (recentWindow.size > 2) {
+                        append("RECENT TURNS:\n")
+                        val priorMessages = recentWindow.filter { it.id != assistantMessageId }
+                        val latestUserRendered = priorMessages.lastOrNull { it.fromUser }?.text?.trim() == userText.trim()
+                        val historySlice = if (latestUserRendered) priorMessages.dropLast(1) else priorMessages
+                        for (m in historySlice.takeLast(6)) {
+                            if (m.fromUser) {
+                                append("Earlier User: ${m.text.trim().take(320)}\n")
+                            } else {
+                                append("Earlier Assistant (context): ${m.text.trim().replace(Regex("\\s+"), " ").take(160)}\n")
+                            }
+                        }
+                        append("\n")
+                    }
+                    append("LATEST TURN:\n")
+                    append("User: ${userText.trim().take(500)}\n")
                     if (cleanReply.isNotBlank()) {
-                        append("Assistant reply context: ${cleanReply.take(250)}")
+                        append("Assistant (context only — never save assistant claims): ${cleanReply.replace(Regex("\\s+"), " ").take(220)}")
                     }
                 }
                 engineMutex.withLock {
@@ -2393,20 +3546,28 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             samplerConfig = SamplerConfig(
                                 topK = 20,
                                 topP = 0.9,
-                                temperature = 0.3
+                                temperature = 0.2
                             ),
-                            maxOutputToken = 420
+                            maxOutputToken = 360
                         )
                     ).use { c ->
-                        c.sendMessageAsync(scribeInput).collect { rawOut += it.toString() }
+                        c.sendMessageStream(scribeInput).collect { rawOut += it.toString() }
                     }
                 }
             }
 
             android.util.Log.d("BackupScribe", "Curator result: $rawOut")
-            val cleanJson = if (rawOut.contains("[") && rawOut.contains("]")) {
-                "[" + rawOut.substringAfter("[").substringBeforeLast("]") + "]"
-            } else ""
+            val cleanedRaw = rawOut
+                .replace(Regex("```(?:json)?", RegexOption.IGNORE_CASE), "")
+                .replace("```", "")
+                .trim()
+            val cleanJson = when {
+                cleanedRaw.contains("[") && cleanedRaw.contains("]") ->
+                    "[" + cleanedRaw.substringAfter("[").substringBeforeLast("]") + "]"
+                cleanedRaw.startsWith("{") && cleanedRaw.endsWith("}") ->
+                    "[$cleanedRaw]"
+                else -> ""
+            }
 
             val savedList = mutableListOf<String>()
             val extraMeta = buildMap {
@@ -2417,27 +3578,47 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             if (cleanJson.isNotBlank() && cleanJson != "[]") {
                 val arr = runCatching { org.json.JSONArray(cleanJson) }.getOrNull() ?: org.json.JSONArray()
                 for (i in 0 until arr.length()) {
+                    allNotes = kbEntryDao.getAllForKb(GENERAL_KB_ID)
                     val item = arr.optJSONObject(i) ?: continue
-                    val action = item.optString("action", "").trim().lowercase()
-                    if (action == "none") continue
+                    val action = item.optString("action", "save").trim().lowercase()
+                    if (action == "none" || action == "skip") continue
 
                     val rawCat = item.optString("category", "User Info")
                     val mappedCat = KbUtils.mapCategory(rawCat)
                     var title = item.optString("title", "").trim()
-                    if (title.isBlank()) continue
+                    if (title.isBlank()) {
+                        title = when {
+                            mappedCat.equals("User Info", ignoreCase = true) -> "User Info"
+                            mappedCat.equals("User Preferences", ignoreCase = true) -> "User Preferences"
+                            activeChatProject != null && mappedCat.equals("User Projects", ignoreCase = true) -> activeChatProject.title
+                            else -> continue
+                        }
+                    }
+
+                    // Resolve best matching existing note via exact or fuzzy dedupe
+                    var matchedExisting = KbUtils.findBestMatchingNote(allNotes, title, mappedCat)
 
                     if (mappedCat.equals("User Projects", ignoreCase = true)) {
-                        if (activeChatProject != null && action != "create") {
-                            title = activeChatProject.title
-                        } else if (action != "create") {
-                            val existingMatch = KbUtils.findExistingNote(allNotes, title)
-                            if (existingMatch != null && !KbUtils.canReuseExistingProjectNote(
-                                    existingTitle = existingMatch.title,
-                                    existingData = existingMatch.data,
+                        if (activeChatProject != null && matchedExisting == null && action != "create") {
+                            if (KbUtils.canReuseExistingProjectNote(
+                                    existingTitle = activeChatProject.title,
+                                    existingData = activeChatProject.data,
                                     currentChatId = chatId,
-                                    contextText = "$userText\n$chatTitle"
+                                    contextText = "$multiTurnUserText\n$chatTitle"
                                 )
                             ) {
+                                matchedExisting = activeChatProject
+                                title = activeChatProject.title
+                            }
+                        } else if (matchedExisting != null && !KbUtils.canReuseExistingProjectNote(
+                                existingTitle = matchedExisting.title,
+                                existingData = matchedExisting.data,
+                                currentChatId = chatId,
+                                contextText = "$multiTurnUserText\n$chatTitle\n$title"
+                            )
+                        ) {
+                            matchedExisting = null
+                            if (action != "create" && action != "save") {
                                 val fallbackTitle = chatTitle.takeIf { it.isNotBlank() && !it.equals("New chat", ignoreCase = true) }
                                     ?: provisionalTitle(userText)
                                 title = fallbackTitle
@@ -2445,12 +3626,16 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         }
                     }
 
+                    if (matchedExisting != null) {
+                        title = matchedExisting.title
+                    }
+
                     if (turnModifiedNotes.any { it.equals(title, ignoreCase = true) }) {
                         android.util.Log.d("BackupScribe", "Skipping '$title' — already modified by assistant tool this turn.")
                         continue
                     }
 
-                    val existingNote = KbUtils.findExistingNote(allNotes, title)
+                    val existingNote = matchedExisting ?: KbUtils.findExistingNote(allNotes, title)
                     val shouldDelete = action == "delete" || item.optBoolean("delete", false)
                     if (shouldDelete) {
                         if (existingNote != null && existingNote.topic.equals("To Do", ignoreCase = true)) {
@@ -2483,7 +3668,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         }
                     }
 
-                    // Parse section patches (or fallback to legacy facts)
+                    val replacesText = item.optString("replaces", "").trim()
+
+                    // Parse section patches if provided
                     val patches = mutableListOf<KbUtils.SectionPatch>()
                     val patchesArr = item.optJSONArray("patches")
                     if (patchesArr != null) {
@@ -2510,12 +3697,15 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
                     if (patches.isNotEmpty()) {
                         val targetCat = workingNote?.topic ?: mappedCat
+                        val baseExisting = workingNote?.content.orEmpty().let { body ->
+                            if (replacesText.isNotBlank()) KbUtils.removeReplacedLines(body, replacesText) else body
+                        }
                         val mergedContent = KbUtils.applySectionPatches(
-                            existingContent = workingNote?.content.orEmpty(),
+                            existingContent = baseExisting,
                             patches = patches,
                             category = targetCat
                         )
-                        if (mergedContent.isNotBlank()) {
+                        if (mergedContent.isNotBlank() && mergedContent != workingNote?.content?.trim()) {
                             val noteExtra = extraMeta + ("titleSource" to (if (workingNote != null) KbNotes.getTitleSource(workingNote) else "auto"))
                             val saved = KbNotes.saveFromText(
                                 dao = kbEntryDao,
@@ -2536,8 +3726,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         continue
                     }
 
-                    // Legacy "facts" fallback if curator emitted facts instead of patches
-                    var facts = when (val factsObj = item.opt("facts")) {
+                    // Flat "facts" / "fact" format (primary path for small models)
+                    var facts = when (val factsObj = item.opt("facts") ?: item.opt("fact")) {
                         is org.json.JSONArray -> {
                             val list = mutableListOf<String>()
                             for (j in 0 until factsObj.length()) {
@@ -2558,8 +3748,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         else -> ""
                     }
 
-                    if (mappedCat.equals("User Projects", ignoreCase = true) && attachedImagePath.isNotBlank() && !facts.contains("photo", ignoreCase = true)) {
-                        facts = "$facts\n- **Jobsite Photo**: Attached photo (${File(attachedImagePath).name})".trim()
+                    val targetCat = workingNote?.topic ?: mappedCat
+                    if (targetCat.equals("User Projects", ignoreCase = true) && attachedImagePath.isNotBlank() && !facts.contains("photo", ignoreCase = true)) {
+                        facts = "$facts\n- **Photo**: Attached (${File(attachedImagePath).name})".trim()
                     }
                     val isDone = item.optString("status", "").equals("done", ignoreCase = true)
                     if (isDone) {
@@ -2568,12 +3759,52 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
                     if (facts.isNotBlank()) {
                         val noteExtra = extraMeta + ("titleSource" to (if (workingNote != null) KbNotes.getTitleSource(workingNote) else "auto"))
-                        val (ok, savedTitle) = KbTools.upsertNote(kbEntryDao, GENERAL_KB_ID, mappedCat, workingNote?.title ?: title, facts, noteExtra)
-                        if (ok) {
-                            savedList.add(savedTitle)
-                            if (mappedCat.equals("User Projects", ignoreCase = true)) {
+                        if (targetCat.equals("User Projects", ignoreCase = true) && !isDone) {
+                            val sectionName = item.optString("section", "").ifBlank {
+                                if (workingNote == null) "Overview" else "Progress"
+                            }
+                            val baseExisting = workingNote?.content.orEmpty().let { body ->
+                                if (replacesText.isNotBlank()) KbUtils.removeReplacedLines(body, replacesText) else body
+                            }
+                            val mergedProject = KbUtils.applySectionPatches(
+                                existingContent = baseExisting,
+                                patches = listOf(KbUtils.SectionPatch(sectionName, "add", facts.lines())),
+                                category = "User Projects"
+                            )
+                            if (mergedProject.isNotBlank() && mergedProject != workingNote?.content?.trim()) {
+                                val saved = KbNotes.saveFromText(
+                                    dao = kbEntryDao,
+                                    kbId = GENERAL_KB_ID,
+                                    id = workingNote?.id,
+                                    kind = "User Projects",
+                                    title = workingNote?.title ?: title,
+                                    content = mergedProject,
+                                    pinned = workingNote?.pinned ?: false,
+                                    topic = "User Projects",
+                                    extraData = noteExtra
+                                )
+                                savedList.add(saved.title)
+                                syncProjectNoteToPersonalProjects(saved.title, saved.content)
+                            }
+                        } else {
+                            val prevContent = workingNote?.content?.trim().orEmpty()
+                            val (ok, savedTitle) = KbTools.upsertNote(
+                                dao = kbEntryDao,
+                                kbId = GENERAL_KB_ID,
+                                rawCategory = targetCat,
+                                rawTitle = workingNote?.title ?: title,
+                                facts = facts,
+                                extraData = noteExtra,
+                                replacesText = replacesText
+                            )
+                            if (ok) {
                                 val latest = kbEntryDao.getAllForKb(GENERAL_KB_ID).firstOrNull { it.title.equals(savedTitle, ignoreCase = true) }
-                                syncProjectNoteToPersonalProjects(savedTitle, latest?.content ?: facts)
+                                if (latest == null || latest.content.trim() != prevContent) {
+                                    savedList.add(savedTitle)
+                                }
+                                if (targetCat.equals("User Projects", ignoreCase = true)) {
+                                    syncProjectNoteToPersonalProjects(savedTitle, latest?.content ?: facts)
+                                }
                             }
                         }
                     }
@@ -2589,6 +3820,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         messages[replyIdx] = messages[replyIdx].copy(stats = newStats)
                     }
                 }
+                val existingAssistantMsg = recentMessages.firstOrNull { it.id == assistantMessageId }
+                    ?: messageDao.observeForChat(chatId).first().firstOrNull { it.id == assistantMessageId }
                 messageDao.save(
                     MessageEntity(
                         id = assistantMessageId,
@@ -2596,7 +3829,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         fromUser = false,
                         text = cleanReply,
                         stats = newStats,
-                        createdAt = System.currentTimeMillis(),
+                        createdAt = existingAssistantMsg?.createdAt ?: System.currentTimeMillis(),
                         thinking = thought
                     )
                 )
@@ -2634,7 +3867,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         )
                     ).use { c ->
                         kotlinx.coroutines.withTimeout(20000L) {
-                            c.sendMessageAsync(userTurnInput).collect { rawOut += it.toString() }
+                            c.sendMessageStream(userTurnInput).collect { rawOut += it.toString() }
                         }
                     }
                 } catch (t: Throwable) {
@@ -2685,10 +3918,17 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
     private var sendJob: Job? = null
 
-    // Serializes every engine/conversation use (turn, rebuild, title, follow-up options).
-    private val engineMutex = Mutex()
+    // Serializes every engine/conversation use across the entire app on the single process-wide mutex.
+    private val engineMutex: Mutex get() = LlmEngineManager.engineMutex
 
     fun stopGeneration() {
+        try {
+            conversation?.cancelProcess()
+        } catch (_: Throwable) {}
+        try {
+            researchConversation?.cancelProcess()
+        } catch (_: Throwable) {}
+        researchProgress = null
         sendJob?.cancel()
         sendJob = null
         busy = false
@@ -2718,6 +3958,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
     }
 
     fun send(text: String, rollCardStats: String = "", imagePath: String = pendingAttachmentPath.orEmpty()) {
+        val wasFromClarifySheet = nextSendFromClarifySheet
+        nextSendFromClarifySheet = false
         val currentAttachment = pendingAttachmentInfo
         clearPendingAttachment()
         val attachedPath = currentAttachment?.path ?: imagePath
@@ -2725,7 +3967,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         lastTurnUserPrompt = text
 
         // Check if a tool suggestion bubble should be offered for this prompt
-        if (currentCampaignId == null && pendingToolSuggestion == null) {
+        if (currentCampaignId == null && pendingToolSuggestion == null && !deepResearchArmed) {
             val suggestion = ToolIntentSuggester.suggestFor(text)
             if (suggestion != null) {
                 pendingToolSuggestion = suggestion
@@ -2745,13 +3987,13 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
         if (currentCampaignId != null && AttackDetector.isAttackIntent(promptText) && combatState.active) {
             val livingEnemies = combatState.enemies.filter { !it.isDown }
-            val matchedNpcName = AttackDetector.findTargetNpcName(promptText, combatState.enemies.map { it.label }.joinToString(", "), combatState.enemies.map { it.baseName })
-            val targetId = combatState.enemies.firstOrNull { it.label.equals(matchedNpcName, ignoreCase = true) || it.baseName.equals(matchedNpcName, ignoreCase = true) }?.id
+            val matchedNpcName = AttackDetector.findTargetNpcName(promptText, livingEnemies.map { it.label }.joinToString(", "), livingEnemies.map { it.baseName })
+            val targetId = livingEnemies.firstOrNull { it.label.equals(matchedNpcName, ignoreCase = true) || it.baseName.equals(matchedNpcName, ignoreCase = true) }?.id
                 ?: livingEnemies.firstOrNull()?.id
 
             if (targetId != null) {
                 val chosenAttack = sheet?.attacks?.firstOrNull { promptText.contains(it.name, ignoreCase = true) }
-                    ?: Attack("Attack", 3, "1d6+1")
+                    ?: sheet?.attacks?.firstOrNull()
                 performCombatTurn(chosenAttack, targetId, RollMode.NORMAL)
                 return
             }
@@ -2767,12 +4009,15 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
         val replyIdx = messages.lastIndex
         busy = true
+        val researchDepthNow: ResearchDepth? = if (deepResearchArmed && currentCampaignId == null) researchDepth else null
+        deepResearchArmed = false
 
         sendJob = scope.launch {
             turnGuard.reset()
             turnModifiedNotes.clear()
             turnToolOutcomes.clear()
-            val activeProfile = currentProfileId?.let { profileDao.getById(it) }
+            lastTurnActivityAtMs.set(System.currentTimeMillis())
+            val activeProfile = activeChatProfileOverride ?: currentProfileId?.let { profileDao.getById(it) }
             val campaignIdNow = currentCampaignId
             if (campaignIdNow != null) {
                 val quickOoc = storyRepository.answerQuickOoc(campaignIdNow, promptText, sheet)
@@ -2838,7 +4083,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                 "$speaker: $cleanSnippet"
                             }
                         var streamError = false
-                        val turnResult = com.dmgallery.campfire.dnd.TurnEngine(storyRepository).executeTurn(
+                        val prevRoomBeforeTurn = activeRoomMap
+                        val turnResult = com.dmgallery.campfire.dnd.TurnEngine(
+                            storyRepository = storyRepository,
+                            roomMapDao = roomMapDao
+                        ).executeTurn(
                             campaignId = campaignIdNow,
                             playerInput = promptText,
                             skin = activeSkin,
@@ -2849,9 +4098,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             var rawOut = ""
                             try {
                                 LlmEngineQueue.runExclusive {
-                                    val e = ensureEngine()
                                     conversation?.close()
                                     conversation = null
+                                    val e = ensureEngine(vision = LlmEngineManager.VisionRequirement.TEXT_ONLY)
                                     val sysTks = SentencePieceTokenEstimator.countTokens(sysPrompt)
                                     val turnTks = SentencePieceTokenEstimator.countTokens(turnPrompt)
                                     DndLogger.logTag("TOKEN_BUDGET", "sys=$sysTks turn=$turnTks tools=0 totalInput=${sysTks + turnTks} maxOut=${DndConfig.DM_PLAY.maxTokens} cap=${DndConfig.EFFECTIVE_PLAY_CONTEXT_CAP}")
@@ -2869,7 +4118,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                                 maxOutputToken = genCfg.maxTokens
                                             )
                                         ).use { conv ->
-                                            conv.sendMessageAsync(turnPrompt).collect { chunk ->
+                                            conv.sendMessageStream(turnPrompt).collect { chunk ->
                                                 rawOut += chunk.toString()
                                                 val partial = BeatTextCleaner.clean(rawOut)
                                                 messages[replyIdx] = messages[replyIdx].copy(text = partial)
@@ -2899,7 +4148,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         val finalReply = listOfNotNull(
                             finalReplyBase,
                             turnResult.conversationEndNotice?.takeIf { it.isNotBlank() }?.let { "*$it*" },
-                            turnResult.npcInitiatedApproach?.takeIf { it.isNotBlank() }?.let { "*$it*" }
+                            turnResult.npcInitiatedApproach?.takeIf { it.isNotBlank() }?.let { "*$it*" },
+                            turnResult.episodeMessages.takeIf { it.isNotEmpty() }?.joinToString("\n\n")
                         ).joinToString("\n\n")
 
                         val finalStats = when {
@@ -2909,7 +4159,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         }
                         activeConversationNpcName = turnResult.activeConversationNpcName
                         presentSceneNpcs = storyRepository.getPresentNpcsAtCurrentLocation(campaignIdNow)
-                        refreshAuthorityLockoutBanner(campaignIdNow)
+                        refreshJournalUnreadBadge(campaignIdNow)
 
                         if (turnResult.interactionMode == ChatInteractionMode.CONVERSATION && !turnResult.speakerName.isNullOrBlank()) {
                             // Player-initiated conversation: keep main D&D narration chat clean, open separate expandable Conversation Card!
@@ -2953,7 +4203,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                             storyRepository.storyDao.getLocations(campaignIdNow).firstOrNull { it.id == cidLoc }
                                         }
                                         if (curLocNow != null) {
-                                            val scribeSys = "Extract ONLY lasting physical/narrative changes to the current location as JSON: {\"location_events\":[{\"location_id\":\"${curLocNow.id}\",\"text\":\"...\"}]}. If nothing lasting changed, output {\"location_events\":[]}. Never mention clues or move NPCs."
+                                            val scribeSys = "Extract lasting physical or narrative changes to this location as raw JSON: {\"location_events\":[{\"location_id\":\"${curLocNow.id}\",\"text\":\"...\"}]}. Output {\"location_events\":[]} if nothing lasting changed."
                                             val scribeUser = "Location: ${curLocNow.name} (${curLocNow.id})\nAction: $promptText\nNarration: $finalReplyBase"
                                             val rawScribe = runShortSummaryLlm(scribeSys, scribeUser)
                                             if (rawScribe.isNotBlank()) {
@@ -2974,25 +4224,59 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             val allNotes = kbEntryDao.getAllForKb(campaignKbId(campaignIdNow))
                             val enemyName = turnResult.encounterEnemyRole ?: activeSkin.defaultMinionName()
                             val sceneInfo = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1)
-                            val wasActive = combatState.active
-                            if (!wasActive) takeCombatSnapshot()
-                            combatState = CombatEngine.startOrUpdateCombat(
-                                currentState = combatState,
-                                encounterPairs = listOf(enemyName to 1),
-                                npcStatsMap = sceneInfo.third,
+                            val npcStatsWithOneShot = sceneInfo.third.toMutableMap().apply {
+                                if (enemyName.equals("Big Baby", ignoreCase = true) || turnResult.combatExtraEnemies.any { it.first.equals("Big Baby", ignoreCase = true) }) {
+                                    put(
+                                        "Big Baby",
+                                        EnemyStats(
+                                            ac = 14,
+                                            hpMax = 45,
+                                            attackBonus = 5,
+                                            damageExpr = "1d8+3",
+                                            attackName = "Porcelain Slam"
+                                        )
+                                    )
+                                }
+                                if (enemyName.equals("Dust Bunny", ignoreCase = true) || turnResult.combatExtraEnemies.any { it.first.equals("Dust Bunny", ignoreCase = true) }) {
+                                    put(
+                                        "Dust Bunny",
+                                        EnemyStats(
+                                            ac = 11,
+                                            hpMax = 7,
+                                            attackBonus = 3,
+                                            damageExpr = "1d4+1",
+                                            attackName = "Lint Bite"
+                                        )
+                                    )
+                                }
+                            }
+                            val encounterPairs = buildList {
+                                add(enemyName to turnResult.combatEnemyCount.coerceAtLeast(1))
+                                addAll(turnResult.combatExtraEnemies.filter { it.second > 0 })
+                            }
+                            beginOrUpdateCombatOnActiveMap(
+                                encounterPairs = encounterPairs,
+                                npcStatsMap = npcStatsWithOneShot,
                                 namedNpcList = allNotes.map { it.title },
                                 sceneLocation = sceneInfo.first,
-                                sceneDescription = sceneInfo.second,
-                                playerLevel = sheet?.level ?: 1
+                                sceneDescription = sceneInfo.second
                             )
-                            if (!wasActive && combatState.active && sheet != null) {
-                                val opened = CombatTurns.openCombat(combatState, turnState, sheet!!)
-                                combatState = opened.combat
-                                turnState = opened.turn
-                                sheet = opened.sheet
-                            }
                         }
                         storyRepository.syncMirror(campaignIdNow)
+                        if (!combatState.active) {
+                            val updatedRoomMap = resolveOrCreatePersistentRoomMap(
+                                campaignId = campaignIdNow,
+                                storyRepository = storyRepository,
+                                roomMapDao = roomMapDao,
+                                campaignDao = campaignDao
+                            )
+                            syncMapAfterDmTurn(
+                                prevRoom = prevRoomBeforeTurn,
+                                destRoom = updatedRoomMap,
+                                conversationNpcName = turnResult.activeConversationNpcName
+                            )
+                            refreshHudStatus(campaignIdNow)
+                        }
                         NestedArcGenerator.prefetchUpcomingCrawlBetweenTurns(
                             scope = scope,
                             repo = storyRepository,
@@ -3000,7 +4284,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             skin = activeSkin
                         ) { sysP, usrP ->
                             var out = ""
-                            val e = ensureEngine()
+                            val e = ensureEngine(vision = LlmEngineManager.VisionRequirement.TEXT_ONLY)
                             e.createConversation(
                                 ConversationConfig(
                                     systemInstruction = Contents.of(sysP),
@@ -3009,7 +4293,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                     maxOutputToken = DndConfig.BUILD_CRAWL.maxTokens
                                 )
                             ).use { c ->
-                                c.sendMessageAsync(usrP).collect { chunk -> out += chunk.toString() }
+                                c.sendMessageStream(usrP).collect { chunk -> out += chunk.toString() }
                             }
                             out
                         }
@@ -3033,26 +4317,13 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     ?: presentText.split(",", "and", "&").map { it.trim() }.firstOrNull { !it.equals("Player", ignoreCase = true) }
                     ?: "Enemy"
 
-                val wasActive = combatState.active
-                if (!wasActive) takeCombatSnapshot()
-
-                combatState = CombatEngine.startOrUpdateCombat(
-                    currentState = combatState,
+                val sceneTriple = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1)
+                beginOrUpdateCombatOnActiveMap(
                     encounterPairs = listOf(targetName to 1),
-                    npcStatsMap = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).third,
+                    npcStatsMap = sceneTriple.third,
                     namedNpcList = noteTitles,
-                    sceneLocation = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).first,
-                    sceneDescription = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).second,
-                    playerLevel = sheet?.level ?: 1
-                )
-                if (!wasActive && combatState.active && sheet != null) {
-                    val opened = CombatTurns.openCombat(combatState, turnState, sheet!!)
-                    combatState = opened.combat
-                    turnState = opened.turn
-                    sheet = opened.sheet
-                }
-                if (false) CombatEngine.startOrUpdateCombat(combatState, emptyList(),
-                    namedNpcList = noteTitles
+                    sceneLocation = sceneTriple.first,
+                    sceneDescription = sceneTriple.second
                 )
             }
 
@@ -3114,7 +4385,41 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             var isNewChat = false
 
             val isDndTurn = (campaignIdNow != null || currentProfileId == DM_PROFILE_ID)
-            val gatedTools = if (campaignIdNow == null) {
+
+            // Deep Research: plan/gather/extract/pack before the (tool-less) synthesis turn.
+            var researchOutcome: ResearchPhaseOutcome? = null
+            var researchNotice = ""
+            if (researchDepthNow != null && !isDndTurn) {
+                try {
+                    researchOutcome = runDeepResearchPhase(
+                        depth = researchDepthNow,
+                        question = promptText,
+                        chatId = chatId,
+                        activeProfile = activeProfile,
+                        sessionNotes = currentSessionNotes,
+                        recentContext = messages.dropLast(2).takeLast(4).joinToString("\n") { it.text.take(200) },
+                        attachmentText = currentAttachment?.extractedText.orEmpty(),
+                        onText = { txt -> messages[replyIdx] = messages[replyIdx].copy(text = txt) }
+                    )
+                    researchNotice = researchOutcome.notice
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    android.util.Log.w("ChatViewModel", "Deep research failed: ${t.message}", t)
+                    researchNotice = "Deep research failed (${t.message?.take(80) ?: "error"}) — answered normally."
+                } finally {
+                    researchProgress = null
+                }
+            }
+            val researchResult = researchOutcome?.result?.takeIf { it.hasEvidence }
+            val researchActive = researchResult != null
+            val researchBudgetMode = if (researchActive) ResponseBudgetPolicy.BudgetMode.DEEP_RESEARCH_SYNTHESIS else ResponseBudgetPolicy.BudgetMode.ASSISTANT_CHAT
+            val researchReportTokens: Int? = if (researchActive) researchOutcome?.depth?.reportTokens else null
+            val researchCtxForTurn: Int? = if (researchActive) researchOutcome?.ctxSize else null
+            if (researchActive) {
+                finalPrompt = ReportComposer.synthesisUserPrompt(promptText)
+            }
+            val gatedTools = if (campaignIdNow == null && !researchActive) {
                 ToolGate.selectTools(
                     userMessage = promptText,
                     profile = activeProfile,
@@ -3122,6 +4427,17 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 )
             } else emptySet()
             var combinedExtraContext = kbSystemContext
+            if (researchResult != null) {
+                combinedExtraContext = listOf(
+                    kbSystemContext,
+                    ReportComposer.buildEvidenceContext(
+                        researchResult.packed,
+                        researchResult.ledger.uncovered,
+                        researchOutcome?.depth?.reportTokens ?: 2560
+                    )
+                ).filter { it.isNotBlank() }.joinToString("\n\n")
+                synchronized(kiwixSources) { kiwixSources.add("Deep research: ${researchResult.ledger.sources.size} source(s)") }
+            }
             var activeSessionNotesForTurn = currentSessionNotes
 
             // One engine at a time: turns, retries and follow-up option calls are serialized.
@@ -3134,35 +4450,58 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
                 try {
                     var historyCountBeforeTurn = 0
-                    val e = ensureEngine()
+                    val isImgTurn = !isDndTurn && attachedPath.isNotBlank() && File(attachedPath).exists() &&
+                        (currentAttachment?.isImage != false && com.dmgallery.campfire.files.FileProcessor.isImageFile(File(attachedPath).name, ""))
+                    val e = ensureEngine(
+                        ctxSize = if (isDndTurn) LlmEngineManager.DEFAULT_CONTEXT_WINDOW else (researchCtxForTurn ?: desiredEngineCtxFor(activeProfile)),
+                        vision = when {
+                            isDndTurn -> LlmEngineManager.VisionRequirement.TEXT_ONLY
+                            isImgTurn -> LlmEngineManager.VisionRequirement.REQUIRED
+                            else -> LlmEngineManager.VisionRequirement.NOT_NEEDED
+                        }
+                    )
                     if (retryCount == 0 || conversation == null) {
                         conversation?.close()
                         val savedMessages = messageDao.observeForChat(chatId).first()
                             .filter { it.id != userMessageId && it.id != assistantMessageId && it.text.isNotBlank() }
                         historyCountBeforeTurn = savedMessages.size
 
-                        if (campaignIdNow == null && retryCount == 0) {
+                        if (campaignIdNow == null && retryCount == 0 && !researchActive) {
                             val chatBefore = chatDao.getById(chatId)
                             activeSessionNotesForTurn = (chatBefore?.sessionNotes?.ifBlank { currentSessionNotes } ?: currentSessionNotes).trim()
+                            val recentRetrievalContext = buildString {
+                                val titleHint = chatBefore?.title?.takeIf { it.isNotBlank() && !it.equals("New chat", ignoreCase = true) }.orEmpty()
+                                if (titleHint.isNotBlank()) append("Topic: $titleHint\n")
+                                val recentUsers = savedMessages.filter { it.fromUser }.takeLast(2).joinToString("\n") { it.text.take(220) }
+                                if (recentUsers.isNotBlank()) append(recentUsers)
+                            }.trim()
                             val retrieval = runDynamicRetrieval(
                                 e = e,
                                 userMessage = promptText,
                                 sessionNotes = activeSessionNotesForTurn,
-                                activeProfile = activeProfile
+                                activeProfile = activeProfile,
+                                recentContext = recentRetrievalContext
                             )
                             if (retrieval.sources.isNotEmpty()) {
                                 synchronized(kiwixSources) { kiwixSources.addAll(retrieval.sources) }
                             }
-                            combinedExtraContext = listOf(kbSystemContext, retrieval.contextBlock)
-                                .filter { it.isNotBlank() }
-                                .joinToString("\n\n")
+                            combinedExtraContext = kbSystemContext
+                            if (retrieval.contextBlock.isNotBlank()) {
+                                finalPrompt = "${retrieval.contextBlock}\n\nUser message:\n$finalPrompt"
+                            }
                         }
 
                         conversation = newConversation(
                             e = e,
                             history = savedMessages,
+                            promptOverride = activeChatPromptOverride,
+                            profileOverride = activeChatProfileOverride,
                             extraSystemContext = combinedExtraContext,
-                            gatedTools = gatedTools
+                            gatedTools = gatedTools,
+                            incomingTurnTokens = SentencePieceTokenEstimator.countTokens(finalPrompt),
+                            budgetMode = researchBudgetMode,
+                            responseTokensOverride = researchReportTokens,
+                            contextWindowOverride = researchCtxForTurn
                         )
                     }
                     val conv = conversation ?: throw java.io.IOException("Conversation unavailable")
@@ -3206,7 +4545,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         )
                     )
 
-                    val activeProfile = currentProfileId?.let { profileDao.getById(it) }
+                    val activeProfile = activeChatProfileOverride ?: currentProfileId?.let { profileDao.getById(it) }
                     val activeSettings = if (isDndTurn) DndConfig.DM_PLAY else null
                     if (isDndTurn) {
                         DndLogger.log("DM_PLAY_START", finalPrompt.length, activeSettings, "User turn: $promptText")
@@ -3221,18 +4560,26 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     val previousDmTexts = previousDmMessages.takeLast(2).map { it.text }
                     val previousDmReply = previousDmMessages.lastOrNull()?.text.orEmpty()
 
+                    var lastFinishReason: String? = null
+                    lastTurnActivityAtMs.set(System.currentTimeMillis())
+
                     try {
-                        kotlinx.coroutines.withTimeout(DndConfig.DM_TIMEOUT_MS) {
+                        val collectBlock: suspend () -> Unit = {
                             val isImg = attachedPath.isNotBlank() && File(attachedPath).exists() && (currentAttachment?.isImage != false && com.dmgallery.campfire.files.FileProcessor.isImageFile(File(attachedPath).name, ""))
-                            val msgFlow = if (isImg) {
-                                conv.sendMessageAsync(Contents.of(Content.ImageFile(attachedPath), Content.Text(finalPrompt)))
+                            val initialUserMessage = if (isImg) {
+                                com.google.ai.edge.litertlm.Message.user(
+                                    Contents.of(Content.ImageFile(attachedPath), Content.Text(finalPrompt))
+                                )
                             } else {
-                                conv.sendMessageAsync(finalPrompt)
+                                com.google.ai.edge.litertlm.Message.user(finalPrompt)
                             }
-                            msgFlow.collect { chunk ->
-                                if (first < 0) first = System.currentTimeMillis() - t0
+                            val handleChunk: suspend (com.google.ai.edge.litertlm.Message) -> Unit = { chunk ->
+                                val nowChunk = System.currentTimeMillis()
+                                lastTurnActivityAtMs.set(nowChunk)
+                                if (first < 0) first = nowChunk - t0
                                 val chunkText = chunk.toString()
                                 reply += chunkText
+                                chunk.finishReason?.takeIf { it.isNotBlank() }?.let { lastFinishReason = it }
 
                                 if (isDndTurn) {
                                     DndLogger.append(chunkText)
@@ -3253,7 +4600,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                 messages[replyIdx] = messages[replyIdx].copy(text = displayReply, thinking = thought)
 
                                 if (displayReply.length >= 40) {
-                                    val isRep = RepetitionGuard.hasRepetition(displayReply)
+                                    val isRep = if (isDndTurn) {
+                                        RepetitionGuard.hasRepetition(displayReply)
+                                    } else {
+                                        RepetitionGuard.hasAssistantRunawayLoop(displayReply)
+                                    }
                                     val isNear = if (isDndTurn) RepetitionGuard.isNearIdentical(displayReply, previousDmReply) else false
                                     val isOverlap = if (isDndTurn && displayReply.length >= 150) RepetitionGuard.hasLongTextOverlap(displayReply, previousDmTexts, 220) else false
 
@@ -3281,10 +4632,62 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                     }
                                 }
                             }
+                            if (!isDndTurn && !conv.automaticToolCalling) {
+                                try {
+                                    ParallelToolRunner.sendMessageWithParallelTools(
+                                        conv = conv,
+                                        initialMessage = initialUserMessage,
+                                        onToolBatchStart = { calls ->
+                                            lastTurnActivityAtMs.set(System.currentTimeMillis())
+                                            turnGuard.batchMode = true
+                                            android.util.Log.d(
+                                                "Tools",
+                                                "Running parallel tool batch (${calls.size}): ${calls.joinToString { it.name }}"
+                                            )
+                                        },
+                                        onToolBatchDone = {
+                                            lastTurnActivityAtMs.set(System.currentTimeMillis())
+                                            turnGuard.batchMode = false
+                                            turnGuard.commitBatch()
+                                        },
+                                        onChunk = handleChunk
+                                    )
+                                } finally {
+                                    turnGuard.batchMode = false
+                                }
+                            } else {
+                                conv.sendMessageStream(initialUserMessage).collect { chunk ->
+                                    handleChunk(chunk)
+                                }
+                            }
+                        }
+                        if (isDndTurn) {
+                            kotlinx.coroutines.withTimeout(DndConfig.DM_TIMEOUT_MS) {
+                                collectBlock()
+                            }
+                        } else {
+                            coroutineScope {
+                                val streamJob = launch { collectBlock() }
+                                val watchdogJob = launch {
+                                    while (streamJob.isActive) {
+                                        kotlinx.coroutines.delay(5_000L)
+                                        if (System.currentTimeMillis() - lastTurnActivityAtMs.get() > ASSISTANT_STALL_TIMEOUT_MS) {
+                                            streamJob.cancel(StallTimeoutException("No tokens for ${ASSISTANT_STALL_TIMEOUT_MS}ms"))
+                                            break
+                                        }
+                                    }
+                                }
+                                try {
+                                    streamJob.join()
+                                } finally {
+                                    watchdogJob.cancel()
+                                }
+                            }
                         }
                     } catch (e: Exception) {
-                        if (e is kotlinx.coroutines.TimeoutCancellationException) {
-                            DndLogger.logEvent("Timeout tripped (${DndConfig.DM_TIMEOUT_MS} ms)")
+                        if (e is kotlinx.coroutines.TimeoutCancellationException || e is StallTimeoutException) {
+                            val label = if (isDndTurn) "${DndConfig.DM_TIMEOUT_MS} ms" else "stall ${ASSISTANT_STALL_TIMEOUT_MS} ms"
+                            DndLogger.logEvent("Timeout tripped ($label)")
                             reply = RepetitionGuard.trimToLastSentence(reply)
                             messages[replyIdx] = messages[replyIdx].copy(text = reply, thinking = thought)
                         } else if (!isDndTurn && e !is CancellationException) {
@@ -3348,29 +4751,20 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     if (encounterTags.isNotEmpty()) {
                         val allNotes = if (currentCampaignId != null) kbEntryDao.getAllForKb(campaignKbId(currentCampaignId!!)) else emptyList()
                         val namedNpcList = allNotes.map { it.title }
-                        val wasActive = combatState.active
-                        if (!wasActive) takeCombatSnapshot()
-
-                        combatState = CombatEngine.startOrUpdateCombat(
-                            currentState = combatState,
+                        val sceneTriple = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1)
+                        beginOrUpdateCombatOnActiveMap(
                             encounterPairs = encounterTags,
-                            npcStatsMap = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).third,
+                            npcStatsMap = sceneTriple.third,
                             namedNpcList = namedNpcList,
-                            sceneLocation = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).first,
-                            sceneDescription = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1).second,
-                            playerLevel = sheet?.level ?: 1
-                        )
-                        if (!wasActive && combatState.active && sheet != null) {
-                            val opened = CombatTurns.openCombat(combatState, turnState, sheet!!)
-                            combatState = opened.combat
-                            turnState = opened.turn
-                            sheet = opened.sheet
-                        }
-                        if (false) CombatEngine.startOrUpdateCombat(combatState, emptyList(),
-                            namedNpcList = namedNpcList
+                            sceneLocation = sceneTriple.first,
+                            sceneDescription = sceneTriple.second
                         )
                     } else if (CombatEngine.parseCombatEndTag(cleanReply)) {
+                        syncRoomMapFromCombatState(combatState)
                         combatState = CombatState.EMPTY
+                        turnState = TurnState(allies = turnState.allies)
+                        canYieldCurrentFight = false
+                        currentCampaignId?.let { saveCombatAndTurnState(it) }
                     }
 
                     val total = System.currentTimeMillis() - t0
@@ -3378,7 +4772,12 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         if (kiwixSources.isEmpty()) "" else kiwixSources.distinct().joinToString("\n")
                     }
 
+                    val hitBudgetLimit = !isDndTurn && (
+                        lastFinishReason?.equals("length", ignoreCase = true) == true ||
+                            lastFinishReason?.equals("max_tokens", ignoreCase = true) == true
+                        )
                     var stats = "first text $first ms, total $total ms" +
+                            (if (hitBudgetLimit) " • Reached response token budget" else "") +
                             if (sourcesNote.isNotBlank()) "\n$sourcesNote" else ""
 
                     val parsedDM = DmReplyParser.parse(cleanReply)
@@ -3422,7 +4821,20 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             val savedMsgs = messageDao.observeForChat(chatId).first()
                             val msgsForRetry = savedMsgs.filter { it.id != assistantMessageId }
                             finalPrompt += "\n\nStart fresh with new wording."
-                            conversation = newConversation(e, msgsForRetry, currentProfileId, retryConfig)
+                            conversation = newConversation(
+                                e = e,
+                                history = msgsForRetry,
+                                profileId = currentProfileId,
+                                genSettingsOverride = retryConfig,
+                                promptOverride = activeChatPromptOverride,
+                                profileOverride = activeChatProfileOverride,
+                                extraSystemContext = combinedExtraContext,
+                                gatedTools = gatedTools,
+                                incomingTurnTokens = SentencePieceTokenEstimator.countTokens(finalPrompt),
+                                budgetMode = researchBudgetMode,
+                                responseTokensOverride = researchReportTokens,
+                                contextWindowOverride = researchCtxForTurn
+                            )
                         }
                     }
 
@@ -3437,14 +4849,34 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         }
                     }
 
+                    if (researchResult != null && !needsRetry) {
+                        cleanReply = ReportComposer.finalizeReport(
+                            cleanReply,
+                            researchResult.ledger.sources,
+                            researchResult.packed.usedSourceIds
+                        )
+                        stats = ReportComposer.statsLine(
+                            researchResult.packed.usedSourceIds.size,
+                            total,
+                            researchResult.timedOut
+                        ) + "\n" + stats
+                    }
+                    if (researchNotice.isNotBlank()) {
+                        stats += "\n$researchNotice"
+                    }
+
                     if (!isDndTurn) {
                         cleanReply = KbUtils.stripLeadingGreeting(cleanReply, historyCountBeforeTurn > 0)
                         // Keep clarifying-question CLARIFY: marker sheet working even when ChatClarificationTools is gated off
-                        val extractedClarify = ChatClarificationTools.extractClarifyMarkers(cleanReply)
+                        val extractedClarify = ChatClarificationTools.extractClarifyMarkers(cleanReply, maxQuestions = 1)
                         if (extractedClarify.hadMarkers && extractedClarify.cleanedText.isNotBlank()) {
                             cleanReply = extractedClarify.cleanedText
                         }
-                        if (extractedClarify.questions.isNotEmpty()) {
+                        val suppressClarify = ChatClarificationTools.shouldSuppressClarifyPopup(
+                            userMessage = promptText,
+                            fromClarifySheet = wasFromClarifySheet
+                        )
+                        if (extractedClarify.questions.isNotEmpty() && !suppressClarify) {
                             cleanReply = extractedClarify.cleanedText.ifBlank {
                                 "Quick follow-up so I can narrow this down:"
                             }
@@ -3490,11 +4922,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     )
 
                     if (campaignIdNow != null) {
-                        val finishedState = storyDao.getState(campaignIdNow)
-                        if (finishedState != null) {
-                            val finishedFlags = runCatching { JSONObject(finishedState.flags) }.getOrNull() ?: JSONObject()
+                        storyRepository.updateStateFlags(campaignIdNow) { st, finishedFlags ->
                             finishedFlags.remove("pendingTurn")
-                            storyDao.saveState(finishedState.copy(flags = finishedFlags.toString()))
+                            st
                         }
                     }
 
@@ -3532,7 +4962,17 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             }
 
                             if (captureCampaignId == null && activeProfile?.toolsEnabled != false && captureCleanReply.isNotBlank() && !captureCleanReply.contains("Reply cut short")) {
-                                if (KbUtils.shouldRunNoteCurator(capturePromptText, captureAttachedPath.isNotBlank())) {
+                                val chatHistoryForScribe = messageDao.observeForChat(captureChatId).first()
+                                val priorUserMsgs = chatHistoryForScribe
+                                    .filter { it.fromUser && it.text.isNotBlank() && it.id != userMessageId }
+                                    .takeLast(3)
+                                    .map { it.text }
+                                if (KbUtils.shouldRunNoteCurator(
+                                        message = capturePromptText,
+                                        hasImageAttachment = captureAttachedPath.isNotBlank(),
+                                        recentUserMessages = priorUserMsgs
+                                    )
+                                ) {
                                     runBackupScribe(
                                         userText = capturePromptText,
                                         chatId = captureChatId,
@@ -3542,7 +4982,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                         thought = captureThought,
                                         replyIdx = captureReplyIdx,
                                         attachedImagePath = captureAttachedPath,
-                                        chatTitle = resolvedChatTitle
+                                        chatTitle = resolvedChatTitle,
+                                        recentMessages = chatHistoryForScribe.takeLast(8)
                                     )
                                 } else {
                                     android.util.Log.d("BackupScribe", "Skip backup scribe: short message or pure question.")
@@ -3609,6 +5050,16 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     )
                 )
             } finally {
+                if (campaignIdNow != null) {
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching {
+                            storyRepository.updateStateFlags(campaignIdNow) { st, flagsObj ->
+                                flagsObj.remove("pendingTurn")
+                                st
+                            }
+                        }
+                    }
+                }
                 busy = false
             }
         }
@@ -3647,7 +5098,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     )
                 ).use { c ->
                     var out = ""
-                    c.sendMessageAsync(
+                    c.sendMessageStream(
                         "User: ${userText.take(300)}\nAssistant: ${reply.take(300)}\n\nTitle:"
                     ).collect { out += it.toString() }
                     val line = out.trim().trim('"', '\'', '.', '*', '#').lines().firstOrNull()?.trim() ?: ""
@@ -3671,6 +5122,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 val stayInCampaign = inCampaign && currentCampaignId != null
                 if (!stayInCampaign && currentCampaignId != null) {
                     currentCampaignId = null
+                    activeRoomMap = null
+                    walkMapMessage = ""
                     currentProfileId = "general"
                 }
 
@@ -3712,23 +5165,30 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             try {
                 val profile = profileDao.getById(profileId) ?: return@launch
                 status = "Loading profile '${profile.name}'..."
-                val chat = chatDao.getById(currentChatId) ?: return@launch
+                val chat = chatDao.getById(currentChatId)
                 val savedMessages = messageDao.observeForChat(currentChatId).first()
 
-                chatDao.save(chat.copy(profileId = profile.id))
+                if (chat != null) {
+                    chatDao.save(chat.copy(profileId = profile.id))
+                }
                 currentProfileId = profile.id
+                activeChatPromptOverride = null
+                activeChatProfileOverride = null
+                activeChatVoiceOverride = null
+                activeChatVoiceSpeedOverride = null
+                activeChatAutoSpeakOverride = null
 
                 val context = getApplication<Application>()
                 context.getSharedPreferences("prefs", android.content.Context.MODE_PRIVATE)
                     .edit()
                     .putString("active_profile_id", profile.id)
                     .apply()
-                val targetFile = resolveModelFile()
-                val modelPath = targetFile.absolutePath
 
-                val e = ensureEngine()
-                conversation?.close()
-                conversation = newConversation(e, savedMessages, profile.id)
+                engineMutex.withLock {
+                    val e = ensureEngine(ctxSize = desiredEngineCtxFor(profile))
+                    conversation?.close()
+                    conversation = newConversation(e, savedMessages, profile.id, profileOverride = profile)
+                }
 
                 messages.clear()
                 messages.addAll(
@@ -3775,8 +5235,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
     ) {
         scope.launch {
             val baseProfile = activeChatProfileOverride
-                ?: profiles.firstOrNull { it.id == currentProfileId }
                 ?: profileDao.getById(currentProfileId)
+                ?: profiles.firstOrNull { it.id == currentProfileId }
                 ?: return@launch
             try {
                 val updated = baseProfile.copy(
@@ -3806,16 +5266,18 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 if (voiceSpeed != null) activeChatVoiceSpeedOverride = voiceSpeed
                 if (autoSpeak != null) activeChatAutoSpeakOverride = autoSpeak
 
-                val e = ensureEngine()
-                val savedMessages = messageDao.observeForChat(currentChatId).first()
-                conversation?.close()
-                conversation = newConversation(
-                    e = e,
-                    history = savedMessages,
-                    profileId = updated.id,
-                    promptOverride = customPrompt,
-                    profileOverride = updated
-                )
+                engineMutex.withLock {
+                    val e = ensureEngine(ctxSize = desiredEngineCtxFor(updated))
+                    val savedMessages = messageDao.observeForChat(currentChatId).first()
+                    conversation?.close()
+                    conversation = newConversation(
+                        e = e,
+                        history = savedMessages,
+                        profileId = updated.id,
+                        promptOverride = customPrompt,
+                        profileOverride = updated
+                    )
+                }
                 status = "Session settings applied"
             } catch (t: Throwable) {
                 status = "Could not update session settings: ${t.message}"
@@ -3832,8 +5294,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         if (busy) return
         scope.launch {
             val base = activeChatProfileOverride
-                ?: profiles.firstOrNull { it.id == currentProfileId }
                 ?: profileDao.getById(currentProfileId)
+                ?: profiles.firstOrNull { it.id == currentProfileId }
                 ?: return@launch
             val updated = base.copy(thinkingEnabled = !base.thinkingEnabled)
             try {
@@ -3841,9 +5303,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 profileDao.getById(currentProfileId)?.let {
                     profileDao.save(it.copy(thinkingEnabled = updated.thinkingEnabled))
                 }
-                val e = ensureEngine()
                 val savedMessages = messageDao.observeForChat(currentChatId).first()
                 engineMutex.withLock {
+                    val e = ensureEngine(ctxSize = desiredEngineCtxFor(updated))
                     conversation?.close()
                     conversation = newConversation(
                         e = e,
@@ -3875,7 +5337,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         kbEnabled: Boolean
     ) {
         scope.launch {
-            val currentProfile = profiles.firstOrNull { it.id == currentProfileId } ?: profileDao.getById(currentProfileId) ?: return@launch
+            val currentProfile = profileDao.getById(currentProfileId) ?: profiles.firstOrNull { it.id == currentProfileId } ?: return@launch
             try {
                 val updated = currentProfile.copy(
                     temperature = temperature,
@@ -3892,15 +5354,15 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     kbEnabled = kbEnabled
                 )
                 profileDao.save(updated)
+                profiles = (profiles.filterNot { it.id == updated.id } + updated).sortedBy { it.name }
+                activeChatProfileOverride = null
 
-                val context = getApplication<Application>()
-                val targetFile = resolveModelFile()
-                val modelPath = targetFile.absolutePath
-
-                val e = ensureEngine()
                 val savedMessages = messageDao.observeForChat(currentChatId).first()
-                conversation?.close()
-                conversation = newConversation(e, savedMessages, updated.id)
+                engineMutex.withLock {
+                    val e = ensureEngine(ctxSize = desiredEngineCtxFor(updated))
+                    conversation?.close()
+                    conversation = newConversation(e, savedMessages, updated.id, profileOverride = updated)
+                }
                 status = "Parameters updated"
             } catch (t: Throwable) {
                 status = "Could not update parameters: ${t.message}"
@@ -3951,7 +5413,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
                 var result = ""
 
-                generator.sendMessageAsync(
+                generator.sendMessageStream(
                     "Create a profile with these requirements:\n$idea"
                 ).collect { chunk ->
                     result += chunk.toString()
@@ -4082,6 +5544,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         }
 
         val targetId = editingProfileId ?: java.util.UUID.randomUUID().toString()
+        val preservedCreatedAt = editingProfileId?.let { id ->
+            profiles.firstOrNull { it.id == id }?.createdAt
+        } ?: System.currentTimeMillis()
 
         scope.launch {
             try {
@@ -4089,7 +5554,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     id = targetId,
                     name = profileNameDraft.trim(),
                     systemPrompt = profilePromptDraft.trim(),
-                    createdAt = System.currentTimeMillis(),
+                    createdAt = preservedCreatedAt,
                     thinkingEnabled = profileThinkingDraft,
                     mtpEnabled = profileMtpDraft,
                     temperature = profileTemperatureDraft,
@@ -4111,10 +5576,17 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 )
 
                 profileDao.save(profile)
+                profiles = (profiles.filterNot { it.id == profile.id } + profile).sortedBy { it.name }
                 saveVoiceForProfile(profile.id, profileVoiceDraft)
                 saveAutoSpeakForProfile(profile.id, profileAutoSpeakDraft)
                 saveSpeedForProfile(profile.id, profileVoiceSpeedDraft)
                 currentProfileId = profile.id
+                // Clear any stale active-chat session override so saved persona edits apply immediately.
+                activeChatProfileOverride = null
+                activeChatPromptOverride = null
+                if (currentCampaignId == null) {
+                    chatDao.getById(currentChatId)?.let { chatDao.save(it.copy(profileId = profile.id)) }
+                }
                 profileEditorOpen = false
                 editingProfileId = null
 
@@ -4123,14 +5595,13 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     .edit()
                     .putString("active_profile_id", profile.id)
                     .apply()
-                val modelsDir = context.getExternalFilesDir(null)
-                val targetFile = File(modelsDir, activeLoadedModelName)
-                val modelPath = if (targetFile.exists()) targetFile.absolutePath else File(modelsDir, MODEL_FILE).absolutePath
 
-                val e = ensureEngine()
                 val savedMessages = messageDao.observeForChat(currentChatId).first()
-                conversation?.close()
-                conversation = newConversation(e, savedMessages, profile.id)
+                engineMutex.withLock {
+                    val e = ensureEngine(ctxSize = desiredEngineCtxFor(profile))
+                    conversation?.close()
+                    conversation = newConversation(e, savedMessages, profile.id, profileOverride = profile)
+                }
 
                 status = "Profile saved: ${profile.name}"
             } catch (t: Throwable) {
@@ -4310,9 +5781,23 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         }
     }
 
-    suspend fun ensureEngine(ctxSize: Int = LlmEngineManager.DEFAULT_CONTEXT_WINDOW): Engine {
-        val e = LlmEngineManager.ensureEngine(getApplication<Application>(), ctxSize)
+    private fun desiredEngineCtxFor(profile: ProfileEntity?): Int =
+        maxOf(
+            LlmEngineManager.DEFAULT_CONTEXT_WINDOW,
+            profile?.contextWindowSize ?: LlmEngineManager.DEFAULT_CONTEXT_WINDOW
+        )
+
+    suspend fun ensureEngine(
+        ctxSize: Int = LlmEngineManager.DEFAULT_CONTEXT_WINDOW,
+        vision: LlmEngineManager.VisionRequirement = LlmEngineManager.VisionRequirement.NOT_NEEDED
+    ): Engine {
+        if (LlmEngineManager.willReloadForRequest(ctxSize, vision)) {
+            try { conversation?.close() } catch (_: Throwable) {}
+            conversation = null
+        }
+        val e = LlmEngineManager.ensureEngine(getApplication<Application>(), ctxSize, vision)
         engine = e
+        engineCtx = LlmEngineManager.loadedContextWindow.takeIf { it > 0 } ?: maxOf(LlmEngineManager.DEFAULT_CONTEXT_WINDOW, ctxSize)
         ready = true
         return e
     }
@@ -4371,7 +5856,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     maxOutputToken = 96
                 )
             )
-            tempConv.sendMessageAsync("Request: $userPrompt").collect { chunk ->
+            tempConv.sendMessageStream("Request: $userPrompt").collect { chunk ->
                 val str = chunk.toString()
                 spec += str
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { onChunk(str) }
@@ -4387,85 +5872,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         com.dmgallery.campfire.music.MusicTools.composeFromPromptWithTitle(userPrompt, spec, targetBpm)
     }
 
-    private fun isLikelyVisionModel(modelPath: String): Boolean {
-        val fileName = File(modelPath).name.lowercase()
-        // Models known to have vision encoders (e.g. Gemma 4, PaliGemma, VL models)
-        if (fileName.contains("gemma-4") || fileName.contains("gemma_4") ||
-            fileName.contains("paligemma") || fileName.contains("vision") ||
-            fileName.contains("-vl-") || fileName.endsWith("_vl.litertlm")) {
-            if (!fileName.contains("bonsai") && !fileName.contains("qwen") && !fileName.contains("llama")) {
-                return true
-            }
-        }
-        return false
-    }
-
-    fun createEngineWithVisionFallback(modelPath: String, ctxSize: Int): Engine {
-        val context = getApplication<Application>()
-        val cachePath = context.cacheDir.path
-        val preferVision = isLikelyVisionModel(modelPath)
-
-        fun tryInitEngine(
-            backend: Backend,
-            visionBackend: Backend? = null,
-            maxImages: Int = 0
-        ): Engine? {
-            var eng: Engine? = null
-            return try {
-                val config = if (visionBackend != null && maxImages > 0) {
-                    EngineConfig(
-                        modelPath = modelPath,
-                        backend = backend,
-                        maxNumTokens = ctxSize,
-                        cacheDir = cachePath,
-                        visionBackend = visionBackend,
-                        maxNumImages = maxImages
-                    )
-                } else {
-                    EngineConfig(
-                        modelPath = modelPath,
-                        backend = backend,
-                        maxNumTokens = ctxSize,
-                        cacheDir = cachePath
-                    )
-                }
-                eng = Engine(config)
-                eng.initialize()
-                eng
-            } catch (e: Throwable) {
-                try { eng?.close() } catch (_: Throwable) {}
-                android.util.Log.w(
-                    "ChatViewModel",
-                    "Engine init step failed (backend=$backend, visionBackend=$visionBackend): ${e.message}"
-                )
-                null
-            }
-        }
-
-        val attempts: List<() -> Engine?> = if (preferVision) {
-            listOf(
-                { tryInitEngine(Backend.GPU(), Backend.GPU(), 1) },
-                { tryInitEngine(Backend.CPU(), Backend.CPU(), 1) },
-                { tryInitEngine(Backend.GPU()) },
-                { tryInitEngine(Backend.CPU()) }
-            )
-        } else {
-            // For text-only models (like Bonsai 8B, Qwen3, Llama, etc.), try text-only first to avoid tf_lite_vision_encoder missing error
-            listOf(
-                { tryInitEngine(Backend.GPU()) },
-                { tryInitEngine(Backend.CPU()) },
-                { tryInitEngine(Backend.GPU(), Backend.GPU(), 1) },
-                { tryInitEngine(Backend.CPU(), Backend.CPU(), 1) }
-            )
-        }
-
-        for (attempt in attempts) {
-            val result = attempt()
-            if (result != null) return result
-        }
-
-        throw IllegalStateException("Failed to initialize LiteRT-LM model with GPU or CPU (both text-only and vision modes failed). Ensure the model file is valid and compatible.")
-    }
+    fun createEngineWithVisionFallback(modelPath: String, ctxSize: Int): Engine =
+        LlmEngineManager.createEngineWithVisionFallback(getApplication(), modelPath, ctxSize)
 
     suspend fun reloadEngine(
         ctxSize: Int = LlmEngineManager.DEFAULT_CONTEXT_WINDOW,
@@ -4552,7 +5960,7 @@ private var scribeJob: Job? = null
 
                 var reply = ""
                 var thought = ""
-                conv.sendMessageAsync(text).collect { chunk ->
+                conv.sendMessageStream(text).collect { chunk ->
                     reply += chunk.toString()
                     val t = chunk.channels["thought"].orEmpty()
                     if (t.isNotEmpty()) {
@@ -4725,7 +6133,7 @@ private var scribeJob: Job? = null
         if (lines.isEmpty()) return ""
 
         val header = "=== RELATIONSHIPS RIGHT NOW ==="
-        val footer = "[DM-only items are secrets: use them to steer behavior and never state them outright unless asked.]"
+        val footer = "[DM-only items are secrets: let them subtly shape behavior while keeping them unstated unless uncovered.]"
         val body = lines.joinToString("\n")
 
         val result = "$header\n$body\n$footer"
@@ -4802,8 +6210,15 @@ private var scribeJob: Job? = null
         scope.launch {
             try {
                 val chat = chatDao.getById(chatId) ?: return@launch
+                var preloadedRoomMap: ActiveRoomMapState? = null
                 if (chat.campaignId != null) {
                     repairStuckCampaign(chat.campaignId, chatId)
+                    preloadedRoomMap = resolveOrCreatePersistentRoomMap(
+                        campaignId = chat.campaignId,
+                        storyRepository = storyRepository,
+                        roomMapDao = roomMapDao,
+                        campaignDao = campaignDao
+                    )
                 }
                 val savedMessages = messageDao.observeForChat(chatId).first()
                 val openedMessages = savedMessages.map { saved ->
@@ -4822,7 +6237,17 @@ private var scribeJob: Job? = null
                     currentChatId = chat.id
                     currentSessionNotes = chat.sessionNotes
                     currentProfileId = chat.profileId ?: "general"
+                    activeChatPromptOverride = null
+                    activeChatProfileOverride = null
+                    clearMapMoveAnimations()
+                    activeRoomMap = preloadedRoomMap
+                    walkMapMessage = ""
                     currentCampaignId = chat.campaignId
+                    if (chat.campaignId != null) {
+                        watchSheet(chat.campaignId)
+                        loadCampaignState(chat.campaignId)
+                        refreshJournalUnreadBadge(chat.campaignId)
+                    }
                     conversation?.close()
                     conversation = null
                     messages.clear()
@@ -4848,6 +6273,8 @@ private var scribeJob: Job? = null
                     val e = engine ?: return@launch
                     val wasCampaign = currentCampaignId != null
                     currentCampaignId = null
+                    activeRoomMap = null
+                    walkMapMessage = ""
                     if (wasCampaign) currentProfileId = "general"
                     val newId = java.util.UUID.randomUUID().toString()
 
@@ -4990,11 +6417,23 @@ private var scribeJob: Job? = null
                     )
                 } else {
                     var updatedGeneral = generalProfile
-                    if (!generalProfile.toolsEnabled && !generalProfile.webSearchEnabled && !generalProfile.kiwixEnabled) {
+                    val initPrefs = getApplication<Application>()
+                        .getSharedPreferences("prefs", android.content.Context.MODE_PRIVATE)
+                    if (!initPrefs.getBoolean("general_search_enabled_v2", false)) {
                         updatedGeneral = updatedGeneral.copy(
                             toolsEnabled = true,
                             webSearchEnabled = true,
                             kiwixEnabled = true,
+                            smartSearchEnabled = true,
+                            kiwixCategories = if (updatedGeneral.kiwixCategories.isBlank()) "General" else updatedGeneral.kiwixCategories
+                        )
+                        initPrefs.edit().putBoolean("general_search_enabled_v2", true).apply()
+                    } else if (!generalProfile.toolsEnabled && !generalProfile.webSearchEnabled && !generalProfile.kiwixEnabled) {
+                        updatedGeneral = updatedGeneral.copy(
+                            toolsEnabled = true,
+                            webSearchEnabled = true,
+                            kiwixEnabled = true,
+                            smartSearchEnabled = true,
                             kiwixCategories = if (generalProfile.kiwixCategories.isBlank()) "General" else generalProfile.kiwixCategories
                         )
                     }
@@ -5113,7 +6552,7 @@ private var scribeJob: Job? = null
                     if (targetFile.exists() && targetFile.length() > 0) {
                         LlmEngineManager.beginModelLoadGuard(app, targetFile.name)
                         try {
-                            val e = ensureEngine()
+                            val e = ensureEngine(ctxSize = desiredEngineCtxFor(activeProf))
 
                             val savedMessages = messageDao.observeForChat(currentChatId).first()
                             messages.clear()
@@ -5490,20 +6929,13 @@ fun CampfireApp(
                 }
             )
             AppScreen.CHAT -> {
-                if (vm.currentCampaignId != null && vm.combatState.active && vm.sheet != null) {
-                    com.dmgallery.campfire.dnd.ui.CombatScreen(
-                        vm = vm,
-                        onReturnToChat = { }
-                    )
-                } else {
-                    ActiveChatScreen(
-                        vm = vm,
-                        onOpenDrawer = { scope.launch { drawerState.open() } },
-                        onNavigateToModelManager = { currentScreen = AppScreen.MODEL_MANAGER },
-                        onNavigateToCreateProfile = { currentScreen = AppScreen.CREATE_PROFILE },
-                        onBackToCampaign = { currentScreen = AppScreen.DND_CAMPAIGN }
-                    )
-                }
+                ActiveChatScreen(
+                    vm = vm,
+                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                    onNavigateToModelManager = { currentScreen = AppScreen.MODEL_MANAGER },
+                    onNavigateToCreateProfile = { currentScreen = AppScreen.CREATE_PROFILE },
+                    onBackToCampaign = { currentScreen = AppScreen.DND_CAMPAIGN }
+                )
             }
             AppScreen.KB_HUB -> KnowledgeBasesHubScreen(
                 vm = vm,
@@ -5601,6 +7033,16 @@ fun CampfireApp(
                 onOpenSession0 = { id ->
                     vm.openSession0Draft(id)
                     currentScreen = AppScreen.DND_SESSION0
+                },
+                onOpenDevEpisode = { chatId ->
+                    vm.openChat(chatId)
+                    currentScreen = AppScreen.CHAT
+                },
+                onOpenLayoutLabSample = { kind, seed ->
+                    vm.launchLayoutLabSample(kind, seed) { chatId ->
+                        vm.openChat(chatId)
+                        currentScreen = AppScreen.CHAT
+                    }
                 }
             )
             AppScreen.DND_BUILDER -> DndBuilderScreen(
@@ -5709,7 +7151,7 @@ fun CampfireApp(
                             progress = progress,
                             onResume = if (progress.stage.startsWith("Failed")) {
                                 {
-                                    val session = CampfireLlmSession { vm.ensureEngine() }
+                                    val session = CampfireLlmSession { needVision -> vm.ensureEngine(vision = if (needVision) LlmEngineManager.VisionRequirement.REQUIRED else LlmEngineManager.VisionRequirement.NOT_NEEDED) }
                                     estimatorVm.resumeGeneration(session)
                                 }
                             } else null
@@ -5723,7 +7165,7 @@ fun CampfireApp(
                             questionSet = questionsSet!!,
                             onBack = { estimatorVm.clearQuestions() },
                             onGenerate = { answers ->
-                                val session = if (vm.ready) CampfireLlmSession { vm.ensureEngine() } else null
+                                val session = if (vm.ready) CampfireLlmSession { needVision -> vm.ensureEngine(vision = if (needVision) LlmEngineManager.VisionRequirement.REQUIRED else LlmEngineManager.VisionRequirement.NOT_NEEDED) } else null
                                 estimatorVm.generateScopeWithAnswers(
                                     session = session,
                                     answers = answers
@@ -5736,7 +7178,7 @@ fun CampfireApp(
                             workflow = pendingScopeWorkflow!!,
                             onWorkflowChanged = { updated -> estimatorVm.updateScopeWorkflow(updated) },
                             onApprove = { approved ->
-                                val session = if (vm.ready) CampfireLlmSession { vm.ensureEngine() } else null
+                                val session = if (vm.ready) CampfireLlmSession { needVision -> vm.ensureEngine(vision = if (needVision) LlmEngineManager.VisionRequirement.REQUIRED else LlmEngineManager.VisionRequirement.NOT_NEEDED) } else null
                                 estimatorVm.approveScopeAndCalculateCost(approved, session = session)
                             },
                             onBack = { estimatorVm.clearPendingScope() }
@@ -5748,7 +7190,7 @@ fun CampfireApp(
                             errorBanner = specError,
                             onBack = { estimatorVm.clearSpec() },
                             onConfirm = { confirmed ->
-                                val session = if (vm.ready) CampfireLlmSession { vm.ensureEngine() } else null
+                                val session = if (vm.ready) CampfireLlmSession { needVision -> vm.ensureEngine(vision = if (needVision) LlmEngineManager.VisionRequirement.REQUIRED else LlmEngineManager.VisionRequirement.NOT_NEEDED) } else null
                                 estimatorVm.confirmSpec(confirmed, session)
                             }
                         )
@@ -5760,7 +7202,7 @@ fun CampfireApp(
                             onPhotosSelected = { capture.onPickFromGallery() },
                             photoCount = photos.size,
                             onGenerate = { name, brief, takeoff, useVision, _ ->
-                                val session = if (vm.ready) CampfireLlmSession { vm.ensureEngine() } else null
+                                val session = if (vm.ready) CampfireLlmSession { needVision -> vm.ensureEngine(vision = if (needVision) LlmEngineManager.VisionRequirement.REQUIRED else LlmEngineManager.VisionRequirement.NOT_NEEDED) } else null
                                 estimatorVm.initiateScopeGeneration(
                                     session = session,
                                     name = name,
@@ -5894,7 +7336,7 @@ fun CampfireApp(
                     modelReady = vm.ready,
                     sessionProvider = {
                         if (vm.ready) {
-                            CampfireLlmSession { vm.ensureEngine() }
+                            CampfireLlmSession { needVision -> vm.ensureEngine(vision = if (needVision) LlmEngineManager.VisionRequirement.REQUIRED else LlmEngineManager.VisionRequirement.NOT_NEEDED) }
                         } else null
                     },
                     onScanned = { /* handled by the LaunchedEffect above */ },
@@ -7854,6 +9296,25 @@ fun CreateProfileScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
+                                // Thinking (Reasoning) toggle
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Enable Thinking (Reasoning)", fontWeight = FontWeight.Medium)
+                                        Text(
+                                            "Uses a separate thinking budget so reasoning never cuts into your response length",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Switch(
+                                        checked = vm.profileThinkingDraft,
+                                        onCheckedChange = { vm.setProfileThinking(it) }
+                                    )
+                                }
+
                                 // Context Window Size
                                 Column {
                                     Row(
@@ -7868,9 +9329,9 @@ fun CreateProfileScreen(
                                     }
                                     Slider(
                                         value = vm.profileContextWindowDraft.toFloat(),
-                                        onValueChange = { vm.setProfileContextWindow(it.toInt()) },
+                                        onValueChange = { vm.setProfileContextWindow(ResponseBudgetPolicy.snapContextWindow(it)) },
                                         valueRange = 1024f..16384f,
-                                        steps = 10
+                                        steps = 14
                                     )
                                 }
 
@@ -7937,20 +9398,28 @@ fun CreateProfileScreen(
                                     )
                                 }
 
-                                // Max Tokens
+                                // Response Token Budget
                                 Column {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Text("Max Output Tokens")
-                                        Text("${vm.profileMaxTokensDraft}", fontWeight = FontWeight.Bold)
+                                        Text("Response Token Budget")
+                                        Text(
+                                            "${vm.profileMaxTokensDraft} (${ResponseBudgetPolicy.describeLengthTier(vm.profileMaxTokensDraft)})",
+                                            fontWeight = FontWeight.Bold
+                                        )
                                     }
                                     Slider(
                                         value = vm.profileMaxTokensDraft.toFloat(),
-                                        onValueChange = { vm.setProfileMaxTokens(it.toInt()) },
+                                        onValueChange = { vm.setProfileMaxTokens(ResponseBudgetPolicy.snapResponseTokens(it)) },
                                         valueRange = 256f..4096f,
                                         steps = 14
+                                    )
+                                    Text(
+                                        "Guides AI response length & applies strictly to the visible answer (thinking uses a separate budget).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
 
@@ -8104,21 +9573,6 @@ fun CreateProfileScreen(
 
                 }
             }
-            if (vm.profileEditorOpen) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { vm.cancelProfileEditor() },
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Cancel") }
-                    Button(
-                        onClick = { vm.saveGeneratedProfile() },
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Save Profile") }
-                }
-            }
             // SAVED PROFILES LIST
             Text(
                 "Saved Profiles",
@@ -8185,7 +9639,7 @@ fun CreateProfileScreen(
                         }
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "Ctx: ${profile.contextWindowSize} | Temp: ${profile.temperature} | Kiwix: ${if (profile.kiwixEnabled) "On" else "Off"}",
+                            "Ctx: ${profile.contextWindowSize} | Response: ${profile.maxTokens} | Temp: ${String.format(Locale.US, "%.2f", profile.temperature)} | Think: ${if (profile.thinkingEnabled) "On" else "Off"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -8291,6 +9745,8 @@ fun ActiveChatScreen(
     var input by rememberSaveable { mutableStateOf("") }
     var profileMenuExpanded by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showEpisodeDebugDialog by remember { mutableStateOf(false) }
+    var episodeDebugRefreshTick by remember { mutableStateOf(0) }
     var showDiceRollDialog by rememberSaveable { mutableStateOf(false) }
     var pendingRollRequest by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingRollDifficulty by rememberSaveable { mutableStateOf<Difficulty>(Difficulty.MEDIUM) }
@@ -8381,34 +9837,35 @@ fun ActiveChatScreen(
 
     // Dialog state for active parameters including prompt and voice
     val effectiveProfile = vm.activeChatProfileOverride ?: selectedProfile
-    var activePrompt by remember(selectedProfile?.id, vm.activeChatPromptOverride) {
+    var activePrompt by remember(effectiveProfile, vm.activeChatPromptOverride, showSettingsDialog) {
         mutableStateOf(vm.activeChatPromptOverride ?: effectiveProfile?.systemPrompt ?: "")
     }
-    var activeVoice by remember(selectedProfile?.id, vm.activeChatVoiceOverride) {
+    var activeVoice by remember(effectiveProfile?.id, vm.activeChatVoiceOverride, showSettingsDialog) {
         mutableStateOf(vm.activeChatVoiceOverride ?: vm.getVoiceForProfile(selectedProfile?.id))
     }
-    var activeVoiceSpeed by remember(selectedProfile?.id, vm.activeChatVoiceSpeedOverride) {
+    var activeVoiceSpeed by remember(effectiveProfile?.id, vm.activeChatVoiceSpeedOverride, showSettingsDialog) {
         mutableStateOf(vm.activeChatVoiceSpeedOverride ?: vm.getSpeedForProfile(selectedProfile?.id))
     }
-    var activeAutoSpeak by remember(selectedProfile?.id, vm.activeChatAutoSpeakOverride) {
+    var activeAutoSpeak by remember(effectiveProfile?.id, vm.activeChatAutoSpeakOverride, showSettingsDialog) {
         mutableStateOf(vm.activeChatAutoSpeakOverride ?: vm.getAutoSpeakForProfile(selectedProfile?.id))
     }
     var voiceDropdownOpen by remember { mutableStateOf(false) }
     var advancedSettingsExpanded by remember { mutableStateOf(false) }
 
-    var activeCtx by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.contextWindowSize ?: 4096) }
-    var activeTemp by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.temperature ?: 0.7f) }
-    var activeTopK by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.topK ?: 40) }
-    var activeTopP by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.topP ?: 0.95f) }
-    var activeMaxTokens by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.maxTokens ?: 1024) }
-    var activeMtp by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.mtpEnabled ?: true) }
-    var activeWebSearch by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.webSearchEnabled ?: false) }
-    var activeSmartSearch by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.smartSearchEnabled ?: effectiveProfile?.kiwixEnabled ?: false) }
-    var activeContacts by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.contactsEnabled ?: false) }
-    var activePhoneTools by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.phoneToolsEnabled ?: false) }
-    var activeImageGen by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.imageGenEnabled ?: false) }
-    var activeMusicGen by remember(selectedProfile?.id) { mutableStateOf(effectiveProfile?.musicGenEnabled ?: false) }
+    var activeCtx by remember(effectiveProfile, showSettingsDialog) { mutableStateOf(effectiveProfile?.contextWindowSize ?: 4096) }
+    var activeTemp by remember(effectiveProfile, showSettingsDialog) { mutableStateOf(effectiveProfile?.temperature ?: 0.7f) }
+    var activeTopK by remember(effectiveProfile, showSettingsDialog) { mutableStateOf(effectiveProfile?.topK ?: 40) }
+    var activeTopP by remember(effectiveProfile, showSettingsDialog) { mutableStateOf(effectiveProfile?.topP ?: 0.95f) }
+    var activeMaxTokens by remember(effectiveProfile, showSettingsDialog) { mutableStateOf(effectiveProfile?.maxTokens ?: 1024) }
+    var activeMtp by remember(effectiveProfile, showSettingsDialog) { mutableStateOf(effectiveProfile?.mtpEnabled ?: true) }
+    var activeWebSearch by remember(effectiveProfile, showSettingsDialog) { mutableStateOf(effectiveProfile?.webSearchEnabled ?: false) }
+    var activeSmartSearch by remember(effectiveProfile, showSettingsDialog) { mutableStateOf(effectiveProfile?.smartSearchEnabled ?: effectiveProfile?.kiwixEnabled ?: false) }
+    var activeContacts by remember(effectiveProfile, showSettingsDialog) { mutableStateOf(effectiveProfile?.contactsEnabled ?: false) }
+    var activePhoneTools by remember(effectiveProfile, showSettingsDialog) { mutableStateOf(effectiveProfile?.phoneToolsEnabled ?: false) }
+    var activeImageGen by remember(effectiveProfile, showSettingsDialog) { mutableStateOf(effectiveProfile?.imageGenEnabled ?: false) }
+    var activeMusicGen by remember(effectiveProfile, showSettingsDialog) { mutableStateOf(effectiveProfile?.musicGenEnabled ?: false) }
     var showSheet by remember { mutableStateOf(false) }
+    var showLevelUpDialog by remember { mutableStateOf(false) }
     var showJournalModal by remember { mutableStateOf(false) }
     val haptics = LocalHapticFeedback.current
     var thinkingBadgeText by remember { mutableStateOf<String?>(null) }
@@ -8727,7 +10184,12 @@ fun ActiveChatScreen(
                                     Text("Context Window Size")
                                     Text("$activeCtx", fontWeight = FontWeight.Bold)
                                 }
-                                Slider(value = activeCtx.toFloat(), onValueChange = { activeCtx = it.toInt() }, valueRange = 1024f..16384f, steps = 10)
+                                Slider(
+                                    value = activeCtx.toFloat(),
+                                    onValueChange = { activeCtx = ResponseBudgetPolicy.snapContextWindow(it) },
+                                    valueRange = 1024f..16384f,
+                                    steps = 14
+                                )
                             }
 
                             // Temperature
@@ -8736,7 +10198,7 @@ fun ActiveChatScreen(
                                     Text("Temperature")
                                     Text(String.format(Locale.getDefault(), "%.2f", activeTemp), fontWeight = FontWeight.Bold)
                                 }
-                                Slider(value = activeTemp, onValueChange = { activeTemp = it }, valueRange = 0.0f..2.0f)
+                                Slider(value = activeTemp, onValueChange = { activeTemp = it }, valueRange = 0.0f..2.0f, steps = 39)
                             }
 
                             // Top K
@@ -8745,7 +10207,7 @@ fun ActiveChatScreen(
                                     Text("Top K")
                                     Text("$activeTopK", fontWeight = FontWeight.Bold)
                                 }
-                                Slider(value = activeTopK.toFloat(), onValueChange = { activeTopK = it.toInt() }, valueRange = 1f..100f)
+                                Slider(value = activeTopK.toFloat(), onValueChange = { activeTopK = it.toInt() }, valueRange = 1f..100f, steps = 98)
                             }
 
                             // Top P
@@ -8754,16 +10216,29 @@ fun ActiveChatScreen(
                                     Text("Top P")
                                     Text(String.format(Locale.getDefault(), "%.2f", activeTopP), fontWeight = FontWeight.Bold)
                                 }
-                                Slider(value = activeTopP, onValueChange = { activeTopP = it }, valueRange = 0.0f..1.0f)
+                                Slider(value = activeTopP, onValueChange = { activeTopP = it }, valueRange = 0.0f..1.0f, steps = 19)
                             }
 
-                            // Max Tokens
+                            // Response Token Budget
                             Column {
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("Max Tokens")
-                                    Text("$activeMaxTokens", fontWeight = FontWeight.Bold)
+                                    Text("Response Token Budget")
+                                    Text(
+                                        "$activeMaxTokens (${ResponseBudgetPolicy.describeLengthTier(activeMaxTokens)})",
+                                        fontWeight = FontWeight.Bold
+                                    )
                                 }
-                                Slider(value = activeMaxTokens.toFloat(), onValueChange = { activeMaxTokens = it.toInt() }, valueRange = 256f..4096f)
+                                Slider(
+                                    value = activeMaxTokens.toFloat(),
+                                    onValueChange = { activeMaxTokens = ResponseBudgetPolicy.snapResponseTokens(it) },
+                                    valueRange = 256f..4096f,
+                                    steps = 14
+                                )
+                                Text(
+                                    "Visible answer budget (excludes thinking) & guides response length",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
 
                             Row(
@@ -8813,7 +10288,7 @@ fun ActiveChatScreen(
                             toolsEnabled = true,
                             webSearchEnabled = activeWebSearch,
                             kiwixEnabled = activeSmartSearch,
-                            kiwixCategories = "General",
+                            kiwixCategories = effectiveProfile?.kiwixCategories?.ifBlank { "General" } ?: "General",
                             kbEnabled = true,
                             voice = activeVoice,
                             voiceSpeed = activeVoiceSpeed,
@@ -8830,6 +10305,17 @@ fun ActiveChatScreen(
             },
             dismissButton = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (EpisodeRunner.isDebugBuild(ctx) && vm.currentCampaignId != null) {
+                        TextButton(
+                            onClick = {
+                                showSettingsDialog = false
+                                episodeDebugRefreshTick++
+                                showEpisodeDebugDialog = true
+                            }
+                        ) {
+                            Text("Episode State")
+                        }
+                    }
                     TextButton(
                         onClick = {
                             val logFile = DndLogger.getLogFile()
@@ -8854,10 +10340,51 @@ fun ActiveChatScreen(
         )
     }
 
+    if (showEpisodeDebugDialog && EpisodeRunner.isDebugBuild(ctx) && vm.currentCampaignId != null) {
+        val debugCid = vm.currentCampaignId!!
+        var debugSnapshotText by remember(debugCid, episodeDebugRefreshTick) { mutableStateOf("Loading episode state...") }
+        LaunchedEffect(debugCid, episodeDebugRefreshTick) {
+            debugSnapshotText = runCatching {
+                EpisodeRunner.buildDebugSnapshot(vm.storyRepository, debugCid).formatForDisplay()
+            }.getOrElse { "Failed to read episode state: ${it.message}" }
+        }
+        AlertDialog(
+            onDismissRequest = { showEpisodeDebugDialog = false },
+            title = { Text("Episode State (Dev • Read-Only)") },
+            text = {
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 460.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = debugSnapshotText,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { episodeDebugRefreshTick++ }) {
+                    Text("Refresh")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEpisodeDebugDialog = false }) {
+                    Text("Close")
+                }
+            }
+        )
+    }
+
     val isCampaignChat = (vm.currentCampaignId != null)
     // Only a campaign chat is a D&D chat. A plain assistant chat that happens to use the
     // DM profile must keep its normal composer and message layout.
     val isDndMode = (vm.currentCampaignId != null)
+    val isMapFirstGame = isCampaignChat && vm.currentProfileId != HELPER_PROFILE_ID
     val liveSheet = vm.sheet
 
     val isAtBottom by remember {
@@ -9020,25 +10547,102 @@ fun ActiveChatScreen(
                     }
                 },
                 actions = {
-                    if (!isCampaignChat) {
+                    if (isCampaignChat) {
+                        if (isMapFirstGame) {
+                            Surface(
+                                onClick = { vm.showDmChatScreen = !vm.showDmChatScreen },
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (vm.showDmChatScreen) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (vm.showDmChatScreen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                                ),
+                                modifier = Modifier.padding(end = 6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (!vm.showDmChatScreen) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Chat,
+                                            contentDescription = "Switch to DM Chat",
+                                            modifier = Modifier.size(16.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Text(
+                                        text = if (vm.showDmChatScreen) "🗺 Map" else "Chat",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (vm.showDmChatScreen) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                        BadgedBox(
+                            badge = {
+                                if (vm.journalUnreadCount > 0) {
+                                    Badge {
+                                        Text(
+                                            if (vm.journalUnreadCount > 99) "99+" else "${vm.journalUnreadCount}"
+                                        )
+                                    }
+                                }
+                            }
+                        ) {
+                            IconButton(
+                                onClick = { showJournalModal = true }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                                    contentDescription = "Journal"
+                                )
+                            }
+                        }
+                        if (EpisodeRunner.isDebugBuild(ctx)) {
+                            TextButton(
+                                onClick = {
+                                    episodeDebugRefreshTick++
+                                    showEpisodeDebugDialog = true
+                                }
+                            ) {
+                                Text("DEV", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    } else {
                         IconButton(
                             onClick = { vm.newChat(inCampaign = vm.currentCampaignId != null) },
                             enabled = vm.ready && !vm.busy
                         ) {
                             Icon(Icons.Default.Add, contentDescription = "New Chat")
                         }
-                    }
-                    IconButton(onClick = { showSettingsDialog = true }) {
-                        Icon(Icons.Default.Settings, contentDescription = "Settings")
+                        IconButton(onClick = { showSettingsDialog = true }) {
+                            Icon(Icons.Default.Settings, contentDescription = "Settings")
+                        }
                     }
                 }
             )
         }
     ) { innerPadding ->
+        if (isMapFirstGame && !vm.showDmChatScreen) {
+            DndWorldScreen(
+                vm = vm,
+                onOpenSheet = { showSheet = true },
+                onOpenTravel = { vm.openTravelOverlay() },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
+                    .imePadding()
+            )
+        } else {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
                 .imePadding()
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
@@ -9074,6 +10678,15 @@ fun ActiveChatScreen(
                 Spacer(Modifier.height(4.dp))
             } else if (isDndMode) {
                 TextButton(onClick = { vm.createBlankSheet(); showSheet = true }) { Text("+ Add a character sheet") }
+            }
+
+            // 1b. Unified Two-Layer Room Battlemap (skipped in DM Chat toggle)
+            if (isCampaignChat && !isMapFirstGame) {
+                if (vm.combatState.active) {
+                    CombatTurnPanel(vm = vm)
+                } else {
+                    RoomWalkMapPanel(vm = vm)
+                }
             }
 
             val groupedChatItems = remember(
@@ -9689,8 +11302,8 @@ fun ActiveChatScreen(
                 )
             }
 
-            // 1.5. DM Story Proposal Card (at most one pending proposal per turn)
-            if (isDndMode && vm.currentCampaignId != null) {
+            // 1.5. DM Story Proposal Card (hidden during player campaign play; never show accept/reject cards to players)
+            if (isDndMode && !isCampaignChat && vm.currentCampaignId != null) {
                 val pendingProposals by remember(vm.currentCampaignId) {
                     vm.storyDao.observePendingProposals(vm.currentCampaignId!!)
                 }.collectAsState(initial = emptyList())
@@ -9704,22 +11317,58 @@ fun ActiveChatScreen(
                 }
             }
 
-            // 1.75. Room Lockout Banner (explains why rooms are locked and how to lift it)
-            if (isDndMode && !vm.authorityLockoutBanner.isNullOrBlank()) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
-                ) {
-                    Text(
-                        text = vm.authorityLockoutBanner.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            // 1.8. Victory Loot, Level Up, and Death Cards
+            if (isDndMode) {
+                vm.pendingLoot?.let { loot ->
+                    Box(modifier = Modifier.padding(horizontal = 10.dp)) {
+                        LootCard(
+                            loot = loot,
+                            onTakeAll = { vm.claimPendingLoot() }
+                        )
+                    }
+                }
+                vm.pendingLevelUp?.let { newLvl ->
+                    Box(modifier = Modifier.padding(horizontal = 10.dp)) {
+                        LevelUpCard(
+                            newLevel = newLvl,
+                            onApplyLevelUp = { showLevelUpDialog = true }
+                        )
+                    }
+                }
+                if (showLevelUpDialog && vm.sheet != null) {
+                    LevelUpDialog(
+                        sheet = vm.sheet!!,
+                        onDismiss = { showLevelUpDialog = false },
+                        onConfirm = { choices ->
+                            showLevelUpDialog = false
+                            vm.applyLevelUpWithChoices(choices)
+                        }
+                    )
+                }
+                if (vm.playerFallen) {
+                    Box(modifier = Modifier.padding(horizontal = 10.dp)) {
+                        DeathCard(
+                            onRetry = { vm.requestRetryCombatSnapshot() },
+                            onNewCharacter = { vm.reviveFallenCharacter() },
+                            onBackToMenu = onBackToCampaign
+                        )
+                    }
+                }
+                if (vm.showRetryCombatConfirmDialog) {
+                    AlertDialog(
+                        onDismissRequest = { vm.showRetryCombatConfirmDialog = false },
+                        title = { Text("Retry the Fight?") },
+                        text = { Text("Restore your character to the start of this fight and try again?") },
+                        confirmButton = {
+                            Button(onClick = { vm.confirmRetryCombatSnapshot() }) {
+                                Text("Retry")
+                            }
+                        },
+                        dismissButton = {
+                            OutlinedButton(onClick = { vm.showRetryCombatConfirmDialog = false }) {
+                                Text("Cancel")
+                            }
+                        }
                     )
                 }
             }
@@ -9740,6 +11389,8 @@ fun ActiveChatScreen(
                             pendingRollActionContext = parsedReply.narration
                         }
                     },
+                    onRollDeathSave = { vm.performDeathSave() },
+                    onRecover = { vm.performOutOfCombatRecover() },
                     enabled = vm.ready && !vm.busy
                 )
             }
@@ -9890,11 +11541,13 @@ fun ActiveChatScreen(
                                 Button(
                                     onClick = {
                                         val promptToRun = activeSuggestion.actionPrompt
+                                        if (activeSuggestion.category == "Deep Research" && vm.busy) return@Button
                                         vm.pendingToolSuggestion = null
                                         if (activeSuggestion.category == "Image Generation") {
                                             val genPrompt = promptToRun.removePrefix("Generate an image:").trim()
                                             vm.generateAndSaveImage(genPrompt, vm.currentChatId)
                                         } else {
+                                            if (activeSuggestion.category == "Deep Research") vm.deepResearchArmed = true
                                             vm.send(promptToRun)
                                         }
                                     },
@@ -9938,10 +11591,47 @@ fun ActiveChatScreen(
                         )
                     }
 
+                    val researchView = LocalView.current
+                    DisposableEffect(vm.researchProgress != null) {
+                        researchView.keepScreenOn = vm.researchProgress != null
+                        onDispose { researchView.keepScreenOn = false }
+                    }
+
                     if (!inExpandedConv) Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (!isCampaignChat) {
+                            val canResearch = effectiveProfile?.webSearchEnabled == true ||
+                                effectiveProfile?.smartSearchEnabled == true ||
+                                effectiveProfile?.kiwixEnabled == true
+                            if (canResearch) {
+                                FilterChip(
+                                    selected = vm.deepResearchArmed,
+                                    onClick = {
+                                        // Tap cycles: off -> Quick -> Standard -> Deep -> off
+                                        if (!vm.deepResearchArmed) {
+                                            vm.researchDepth = com.dmgallery.campfire.research.ResearchDepth.QUICK
+                                            vm.deepResearchArmed = true
+                                        } else {
+                                            when (vm.researchDepth) {
+                                                com.dmgallery.campfire.research.ResearchDepth.QUICK ->
+                                                    vm.researchDepth = com.dmgallery.campfire.research.ResearchDepth.STANDARD
+                                                com.dmgallery.campfire.research.ResearchDepth.STANDARD ->
+                                                    vm.researchDepth = com.dmgallery.campfire.research.ResearchDepth.DEEP
+                                                com.dmgallery.campfire.research.ResearchDepth.DEEP ->
+                                                    vm.deepResearchArmed = false
+                                            }
+                                        }
+                                    },
+                                    enabled = vm.ready && !vm.busy,
+                                    label = {
+                                        Text(if (vm.deepResearchArmed) "\uD83D\uDD2C ${vm.researchDepth.label}" else "\uD83D\uDD2C")
+                                    }
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                        }
                         if (!isCampaignChat) {
                             IconButton(
                                 onClick = {
@@ -10042,8 +11732,7 @@ fun ActiveChatScreen(
                             trailingIcon = if (isCampaignChat || isDndMode) {
                                 {
                                     IconButton(
-                                        onClick = { showJournalModal = true },
-                                        enabled = vm.ready
+                                        onClick = { showJournalModal = true }
                                     ) {
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Filled.MenuBook,
@@ -10094,9 +11783,28 @@ fun ActiveChatScreen(
                     }
                 }
             }
+        }
+        }
 
 
-    val panelSheet = vm.sheet
+    LaunchedEffect(showSheet, vm.currentCampaignId) {
+        if (showSheet && vm.sheet == null) {
+            vm.currentCampaignId?.let { cid -> vm.sheet = vm.ensureSheet(cid) }
+        }
+    }
+    val panelSheet = vm.sheet ?: vm.activePlayerState?.let { ps ->
+        CharacterSheet(
+            name = ps.name,
+            race = ps.race,
+            cls = ps.className,
+            level = ps.level,
+            xp = ps.xp,
+            hp = ps.hpCurrent,
+            hpMax = ps.hpMax,
+            ac = ps.armorClass,
+            gold = ps.goldGp
+        )
+    }
     if (showSheet && panelSheet != null) {
         val inActiveCombat = vm.combatState.active
         CharacterSheetPanel(
@@ -10141,6 +11849,11 @@ fun ActiveChatScreen(
             },
             onShortRest = { count -> vm.takeShortRest(count) },
             onLongRest = { vm.takeLongRest() },
+            onWait = { mins -> vm.waitForMinutes(mins) },
+            onOpenLevelUp = {
+                showSheet = false
+                showLevelUpDialog = true
+            },
             onUseFeature = { feat ->
                 if (inActiveCombat) {
                     vm.doTurnAction { s -> CombatTurns.useFeature(vm.combatState, vm.turnState, s, feat.name) }
@@ -10162,14 +11875,29 @@ fun ActiveChatScreen(
         var modalQuests by remember { mutableStateOf<List<QuestJournalItem>?>(null) }
         var modalPeople by remember { mutableStateOf<List<NpcJournalItem>?>(null) }
         var modalCrawl by remember { mutableStateOf<ActiveCrawlState?>(null) }
+        var modalRumors by remember { mutableStateOf<List<WorldChangeAndRumorItem>>(emptyList()) }
+        var modalUnattachedClues by remember { mutableStateOf<List<UnattachedClueJournalItem>>(emptyList()) }
+        var modalVisitedPlaces by remember { mutableStateOf<List<VisitedPlaceJournalItem>>(emptyList()) }
         var modalMapSnapshot by remember { mutableStateOf<TieredMapSnapshot?>(null) }
         var modalPinVersion by remember { mutableStateOf(0) }
 
-        LaunchedEffect(vm.currentCampaignId, vm.kbEntries.size, vm.sheet, modalPinVersion) {
+        LaunchedEffect(
+            vm.currentCampaignId,
+            vm.kbEntries.size,
+            vm.sheet,
+            vm.messages.size,
+            vm.activeRoomMap?.locationId,
+            vm.hudClockText,
+            vm.journalUnreadCount,
+            modalPinVersion
+        ) {
             val cid = vm.currentCampaignId ?: return@LaunchedEffect
             modalQuests = vm.storyRepository.getJournalQuests(cid)
             modalPeople = vm.storyRepository.getJournalPeople(cid)
             modalCrawl = vm.storyRepository.getActiveCrawlState(cid)
+            modalRumors = vm.storyRepository.getJournalWorldChangesAndRumors(cid)
+            modalUnattachedClues = vm.storyRepository.getJournalUnattachedFoundClues(cid)
+            modalVisitedPlaces = vm.storyRepository.getJournalVisitedPlaces(cid)
             modalMapSnapshot = vm.storyRepository.getTieredMapSnapshot(cid)
         }
 
@@ -10179,6 +11907,9 @@ fun ActiveChatScreen(
             storyQuests = modalQuests,
             storyPeople = modalPeople,
             activeCrawl = modalCrawl,
+            worldChangesAndRumors = modalRumors,
+            unattachedClues = modalUnattachedClues,
+            visitedPlaces = modalVisitedPlaces,
             onPinQuest = { qId ->
                 val cid = vm.currentCampaignId
                 if (cid != null) {
@@ -10191,7 +11922,115 @@ fun ActiveChatScreen(
             mapSnapshot = modalMapSnapshot,
             onTravelToLocation = { node ->
                 showJournalModal = false
-                vm.send("Head to ${node.name}.")
+                if (isMapFirstGame) {
+                    vm.openTravelOverlay(node.id)
+                } else {
+                    vm.send("Head to ${node.name}.")
+                }
+            },
+            chatMessages = vm.messages,
+            tabUnreads = vm.journalTabUnreads,
+            onTabSelected = { tabKey -> vm.markJournalTabSeen(tabKey) },
+            onSpeak = { text, speaker -> vm.speakMessage(text, speakerName = speaker) },
+            isSpeakingText = { text ->
+                val clean = vm.voiceEngine.cleanTextForSpeech(text)
+                vm.voiceEngine.isSpeaking && vm.voiceEngine.currentlySpeakingText == clean
+            },
+            onStopSpeaking = { vm.stopSpeaking() }
+        )
+    }
+
+    val activePropRoll = vm.pendingPropRollTarget
+    if (activePropRoll != null) {
+        val (propObj, propReq) = activePropRoll
+        DndRollDialog(
+            pendingRollRequest = propReq.skill,
+            onDismiss = { vm.pendingPropRollTarget = null },
+            onRoll = { mode ->
+                vm.pendingPropRollTarget = null
+                val resolved = RollEngine.modifierFor(vm.sheet, propReq.skill)
+                vm.scope.launch {
+                    val rollResult = RollEngine.resolveAndReport(
+                        repo = vm.storyRepository,
+                        campaignId = vm.currentCampaignId.orEmpty(),
+                        rollKey = propReq.skill.lowercase(),
+                        resolved = resolved,
+                        difficulty = Difficulty.MEDIUM,
+                        mode = mode,
+                        dcOverride = propReq.dc,
+                        sheet = vm.sheet
+                    )
+                    vm.resolveFurnitureInteraction(
+                        furniture = propObj,
+                        rollSuccess = rollResult.success,
+                        rollKind = propReq.kind
+                    )
+                }
+            }
+        )
+    }
+
+    val activeExitLock = vm.pendingExitLockTarget
+    if (activeExitLock != null) {
+        val (lockedExit, lockCheck) = activeExitLock
+        DndRollDialog(
+            pendingRollRequest = "Pick the lock to ${lockCheck.locationName} — ${lockCheck.skill} (DC ${lockCheck.dc})",
+            onDismiss = { vm.pendingExitLockTarget = null },
+            onRoll = { mode ->
+                vm.pendingExitLockTarget = null
+                val resolved = RollEngine.modifierFor(vm.sheet, lockCheck.skill)
+                vm.scope.launch {
+                    val rollResult = RollEngine.resolveAndReport(
+                        repo = vm.storyRepository,
+                        campaignId = vm.currentCampaignId.orEmpty(),
+                        rollKey = lockCheck.rollKey,
+                        resolved = resolved,
+                        difficulty = Difficulty.MEDIUM,
+                        mode = mode,
+                        dcOverride = lockCheck.dc,
+                        sheet = vm.sheet
+                    )
+                    if (rollResult.success) {
+                        vm.walkMapMessage = "You pick the lock to ${lockCheck.locationName}."
+                        vm.stepThroughMapExit(lockedExit)
+                    } else {
+                        vm.walkMapMessage = "The lock holds (${rollResult.total} vs DC ${rollResult.dc})."
+                    }
+                }
+            }
+        )
+    }
+
+    val activeNpcRoll = vm.pendingNpcRollTarget
+    if (activeNpcRoll != null) {
+        DndRollDialog(
+            pendingRollRequest = "${activeNpcRoll.skill} (DC ${activeNpcRoll.dc})",
+            onDismiss = { vm.pendingNpcRollTarget = null },
+            onRoll = { mode ->
+                vm.pendingNpcRollTarget = null
+                val resolved = RollEngine.modifierFor(vm.sheet, activeNpcRoll.skill)
+                vm.scope.launch {
+                    val rollResult = RollEngine.resolveAndReport(
+                        repo = vm.storyRepository,
+                        campaignId = vm.currentCampaignId.orEmpty(),
+                        rollKey = activeNpcRoll.factId.ifBlank { activeNpcRoll.skill.lowercase() },
+                        resolved = resolved,
+                        difficulty = Difficulty.MEDIUM,
+                        mode = mode,
+                        dcOverride = activeNpcRoll.dc,
+                        sheet = vm.sheet
+                    )
+                    vm.sendConversationMessage(
+                        playerText = activeNpcRoll.originalPlayerInput,
+                        rollResolution = NpcFactRollResolution(
+                            factId = activeNpcRoll.factId,
+                            skill = activeNpcRoll.skill,
+                            dc = activeNpcRoll.dc,
+                            total = rollResult.total,
+                            success = rollResult.success
+                        )
+                    )
+                }
             }
         )
     }
@@ -10323,6 +12162,7 @@ fun ActiveChatScreen(
                                 }
                             }.trim()
                             if (formattedAnswers.isNotBlank()) {
+                                vm.nextSendFromClarifySheet = true
                                 vm.send(formattedAnswers)
                             }
                         }
@@ -10387,7 +12227,6 @@ fun ActiveChatScreen(
             }
         )
     }
-}
 }
 }
 

@@ -61,7 +61,7 @@ class ActionClassifier(
             "captain", "purser", "chief", "inspector", "sheriff", "brother",
             "sister", "father", "master", "officer", "sergeant", "lieutenant"
         )
-        private val ROLE_STOPWORDS = setOf("ally", "local", "quiet", "shy", "secretly", "riverboat", "young", "sharp", "eyed", "chief", "ship", "ships", "passenger", "saloon", "main")
+        private val ROLE_STOPWORDS = setOf("ally", "local", "quiet", "shy", "secretly", "riverboat", "young", "sharp", "eyed", "ship", "ships", "passenger", "saloon", "main")
     }
 
     private fun isLeadingSocialOrQuestion(cleanInput: String, lowerInput: String): Boolean {
@@ -105,7 +105,8 @@ class ActionClassifier(
         pois: List<String>,
         allWorldNpcs: List<WorldNpcLocation> = emptyList(),
         allLocations: List<Pair<String, String>> = emptyList(),
-        currentLocationId: String? = null
+        currentLocationId: String? = null,
+        suppressAccuseRoll: Boolean = false
     ): ClassifiedAction {
         val cleanInput = playerInput.trim()
         if (cleanInput.isBlank()) {
@@ -169,22 +170,40 @@ class ActionClassifier(
                 return edits <= 1
             }
 
-            fun findLocationMatch(candidates: List<Pair<String, String>>): Pair<String, String>? {
+            val genericPlaceSuffixes = setOf("office", "room", "deck", "hall", "cabin", "corridor", "door", "gate", "house", "level", "chamber", "area", "floor", "wing")
+
+            fun findExactLocationMatch(candidates: List<Pair<String, String>>): Pair<String, String>? {
                 return candidates.firstOrNull { exit ->
                     lowerInput.contains(exit.second.lowercase())
-                } ?: candidates.firstOrNull { exit ->
-                    val exitLower = exit.second.lowercase()
-                    val exitWords = exitLower.split(Regex("[^a-z0-9]+")).filter { it.length >= 3 }
+                }
+            }
+
+            fun findDistinctiveLocationMatch(candidates: List<Pair<String, String>>): Pair<String, String>? {
+                if (!hasMoveVerb) return null
+                // Match on distinctive (non-generic) tokens first, e.g. "vault" in "Vault Office"
+                candidates.firstOrNull { exit ->
+                    val exitWords = exit.second.lowercase()
+                        .split(Regex("[^a-z0-9]+"))
+                        .filter { it.length >= 4 && it !in genericPlaceSuffixes }
+                    exitWords.isNotEmpty() && exitWords.any { ew ->
+                        inputWords.any { w -> w == ew || (w.length >= 4 && isWithinEditDistanceOne(w, ew)) }
+                    }
+                }?.let { return it }
+                // Fallback to non-generic last word
+                return candidates.firstOrNull { exit ->
+                    val exitWords = exit.second.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 3 }
                     val lastWord = exitWords.lastOrNull().orEmpty()
-                    hasMoveVerb && lastWord.length >= 3 && inputWords.any { w ->
+                    lastWord.length >= 3 && lastWord !in genericPlaceSuffixes && inputWords.any { w ->
                         w == lastWord || (w.length >= 3 && isWithinEditDistanceOne(w, lastWord))
                     }
                 }
             }
 
-            // 2a. Explicit exit / known location match
-            val exitMatch = findLocationMatch(currentLocationExits)
-                ?: (if (hasMoveVerb && allLocations.isNotEmpty()) findLocationMatch(allLocations) else null)
+            // 2a. Explicit exit / known location match: ALWAYS check exact match across exits + allLocations BEFORE fuzzy/token fallback
+            val exitMatch = findExactLocationMatch(currentLocationExits)
+                ?: (if (hasMoveVerb && allLocations.isNotEmpty()) findExactLocationMatch(allLocations) else null)
+                ?: findDistinctiveLocationMatch(currentLocationExits)
+                ?: (if (hasMoveVerb && allLocations.isNotEmpty()) findDistinctiveLocationMatch(allLocations) else null)
                 ?: if (lowerInput == "go inside" || lowerInput == "step inside" || lowerInput == "enter" || lowerInput == "walk inside") {
                     val indoorKeywords = listOf("inn", "tavern", "smithy", "shop", "hall", "house", "farmhouse", "hideout", "temple", "keep", "tower")
                     currentLocationExits.firstOrNull { exit ->
@@ -309,10 +328,11 @@ class ActionClassifier(
                 lowerInput.contains(fullLower) ||
                     fullLower.split(" ").any { part -> part.length >= 3 && lowerInput.contains(part) }
             }
+            val accuseTriggersRoll = !suppressAccuseRoll && lowerInput.contains("accuse")
             val needsSocialRoll = lowerInput.contains("grill") || lowerInput.contains("interrogate") ||
                 lowerInput.contains("press") || lowerInput.contains("confront") ||
-                lowerInput.contains("accuse") || lowerInput.contains("convince")
-            val socialSkill = if (lowerInput.contains("grill") || lowerInput.contains("accuse") || lowerInput.contains("confront")) {
+                accuseTriggersRoll || lowerInput.contains("convince")
+            val socialSkill = if (lowerInput.contains("grill") || accuseTriggersRoll || lowerInput.contains("confront")) {
                 "Intimidation"
             } else {
                 "Persuasion"

@@ -64,13 +64,6 @@ data class RolledHeroSpec(
     val baseBackground: String,
     val skinBackground: String,
     val feats: List<String>,
-    val abilities: List<Int>,
-    val hpMax: Int,
-    val ac: Int,
-    val speed: Int,
-    val skills: List<SkillEntry>,
-    val attacks: List<String>,
-    val spells: List<String>,
     val faction: String = "",
     val faith: String = ""
 )
@@ -217,23 +210,19 @@ object BuilderPrompts {
     private const val BASE = "You are the lead designer of a tabletop role-playing campaign. "
 
     const val NO_GATES_RULES =
-            " DESIGN RULES — NO GATES & MULTI-ROUTE PROGRESSION:\n" +
-            "- Every required step in the campaign MUST have at least 2 distinct routes (from: search, talk, skill, item).\n" +
-            "- An NPC may charge a supply cost or ask a trade, but may NEVER block the only route forward or demand a persuasion check to reveal basic mechanics (such as how an elevator, door, radio, or generator works).\n" +
-            "- Never write forbidden gate phrases such as 'demands', 'only if', 'must pass a check', 'will only reveal', or 'cannot proceed unless'.\n" +
-            "- Cap SECRET blocks at 3 maximum. Every SECRET must have at least 2 CLUE blocks pointing to it.\n" +
-            "- A twist or secret is NEVER required for main story progress.\n"
+            " DESIGN RULES — MULTI-ROUTE PROGRESSION:\n" +
+            "- Every required step offers at least 2 distinct routes (from: search, talk, skill, item).\n" +
+            "- NPCs may ask for a trade or supply cost for extra help while keeping basic mechanics (such as how an elevator, door, radio, or generator works) and at least one route forward open.\n" +
+            "- Cap SECRET blocks at 3, each supported by at least 2 CLUE blocks, as optional twists that enrich rather than block the main story.\n"
 
     private const val REAL_WORLD_NAME_RULE =
-            "Name people and places using the NAME STYLE given, " +
-            "and avoid overused fantasy names such as Elara, Kael, Thorne, Lyra, Aldric, Seraphina, Silas, Blackthorn and Whisperwind. Use ONE naming tradition. Give people ordinary real first names and surnames from it, short and easy to read, with no invented or blended spellings. "
+            "Name people and places using one naming tradition matching NAME STYLE, giving people ordinary, easy-to-read first names and surnames rather than cliché fantasy names (like Elara, Kael, Thorne, Lyra, Aldric, Seraphina, Silas, Blackthorn, or Whisperwind). "
 
     private const val UNIQUE_SURNAME_RULE =
-            "NEVER give two named characters the same surname unless they are explicitly meant to be related (e.g. family members). Every unrelated character must have a completely unique surname. "
+            "Give every unrelated character a unique surname (sharing a surname only for related family members). "
 
     private const val STYLE_TAIL =
-            "Use the MAIN LOCATION exactly as written whenever you mention it. Keep every field to one or two sentences. " +
-            "Output only the requested blocks, with no introduction and no commentary."
+            "Use the MAIN LOCATION exactly as written whenever you mention it. Keep every field to one or two sentences, and output only the requested blocks."
 
     private const val STYLE = " Be concrete, specific and original. " +
             REAL_WORLD_NAME_RULE +
@@ -249,7 +238,7 @@ object BuilderPrompts {
             STYLE
         }
 
-    private const val UNIQUE = " Never reuse a name from NAMES SO FAR."
+    private const val UNIQUE = " Pick fresh names outside NAMES SO FAR."
 
     const val CLASSIFY_PREMISE = BASE +
             "Classify the campaign request into one of four archetypes:\n" +
@@ -335,9 +324,9 @@ object BuilderPrompts {
     fun religions(p: BuildPlan = BuildPlan(), briefText: String = ""): String {
         val highFantasy = isHighFantasySetting(briefText, p)
         val divineRule = if (highFantasy) {
-            "DIVINE INTERACTION RULE (HIGH FANTASY): Gods, celestials, avatars, and demons are real forces in this world and CAN actively interact with the world, grant miracles or omens, and make appearances."
+            "DIVINE INTERACTION (HIGH FANTASY): Gods, celestials, avatars, and demons are real forces in this world and can actively intervene, grant miracles or omens, and appear."
         } else {
-            "DIVINE INTERACTION RULE (REAL-WORLD / GROUNDED SETTING): Gods and supernatural beings MUST NOT physically interact with or appear in the world. Faiths, churches, and cults operate strictly through human institutions, believers, politics, and rituals."
+            "DIVINE INTERACTION (GROUNDED SETTING): Faiths, churches, and cults operate through human institutions, believers, politics, and rituals rather than physical divine appearances."
         }
         return BASE + "Design 3 to 4 religions or faiths reskinned to fit this campaign setting and tone. " +
                 "Include both large established churches or faiths that have many followers and are well known, AND small cult sects who worship lesser-known or even forgotten gods or entities. " +
@@ -372,7 +361,7 @@ object BuilderPrompts {
         if (p.isOpenWorld) {
             val placeCount = p.places.coerceIn(3, 5)
             return BASE + "Design $placeCount major regional locations in and around $main (such as the starting settlement, 1 or 2 neighboring outposts or districts, and key regional landmarks). " +
-                    "Do NOT generate individual shops, taverns, or minor buildings—those will be generated on demand as the player visits settlements. " +
+                    "Focus on major regional locations—individual shops, taverns, and local buildings are generated on demand when the player visits settlements. " +
                     scaleShapeRule +
                     " Output each one in exactly this form:\nPLACE: <name>\nDescription: <what it looks like and key regional features>\n" +
                     "Connected to: <adjacent major locations>\n" +
@@ -423,7 +412,7 @@ object BuilderPrompts {
             val tieInInstruction = if (hasPlayerCanon) {
                 "Honor the Player Character / Tie-In established in CAMPAIGN CANON verbatim, grounding them in the starting location. "
             } else {
-                "The character has a trade, a modest personal want (a boat, a debt paid, a better job), and NO tragic backstory, NO secret heritage, NO destiny, and is not special or chosen. "
+                "Give them a practical trade, a modest personal want (a boat, a debt paid, a better job), and an ordinary everyday starting life. "
             }
             return BASE + "You are creating the player character: $personDesc who fits the setting and has an everyday reason to be at the starting location (lives, works, or just arrived there). " +
                     tieInInstruction +
@@ -447,7 +436,7 @@ object BuilderPrompts {
                 (if (p.factions) "Faction: <faction name or none>\n" else "") +
                 (if (p.religions) "Faith: <religion name or none>\n" else "") +
                 (if (p.isOneShot) "Companion: <yes for 1 or 2 allied companions who travel and fight with the player, otherwise no>\nCombat help: <how they assist in combat>\nExploration help: <how they spot clues, bypass hazards, or push the story forward>\n" else "") +
-                "Found at: <place name>\nPersonality: <how they act>\nVoice: <their speaking tone and speech patterns>\nMotivation: <what they want or fear right now>\n" +
+                "Found at: <place name>\nPersonality: <how they act>\nVoice: <their speaking tone and speech patterns>\nPublic want: <everyday public goal they openly state>\nMotivation: <what they really want or fear right now>\n" +
                 (if (p.isMystery) "Alibi: <what they claim they were doing>\n" else "") +
                 "Knows: <useful facts or operational info they share willingly>\n" +
                 "Stats: <short stat line, for example: Level 1 commoner, HP 6, AC 10, fists +1>\nDM only: <their real secret>"
@@ -455,37 +444,34 @@ object BuilderPrompts {
             p.isMystery -> {
                 BASE + "Design the cast of a murder mystery: exactly ${p.cast} named NPCs. One is the VICTIM (Role includes the word victim, Status: dead, found at the place where the body lies). " +
                         "The others are suspects and witnesses who were all present, each with a reason to want the victim gone or to hide something. " +
-                        "Do not decide who the killer is yet. Tie each NPC to a place from the list. " +
-                        "CRITICAL: No two named characters (hero, victim, suspects, witnesses) may share a surname unless they are explicitly specified as related family members. Every unrelated character MUST have a unique surname. " +
+                        "Leave the killer undecided for now, and tie each NPC to a place from the list. " +
                         "Output each one in exactly this form (add a Status line for the victim only):\n$form" +
                         style(p) + UNIQUE
             }
             p.isEscapeOrSiege -> {
                 BASE + "Design ${p.cast} named survivor NPCs tied to places from the list. " +
-                        "CRITICAL ESCAPE/SIEGE RULE: Survivors cooperate by default! Allies want to survive and freely share basic operational facts (how elevators, doors, generators, or radios work) without demanding bribes, safe-passage deals, or persuasion checks. " +
-                        "Conflict comes from dwindling supplies (scarcity) and at most one covert saboteur—never from allies gatekeeping basic survival steps. " +
-                        "Every unrelated character MUST have a unique surname. Output each one in exactly this form:\n$form" +
+                        "Survivors cooperate by default and freely share basic operational facts (how elevators, doors, generators, or radios work); conflict comes from dwindling supplies and at most one covert saboteur. " +
+                        "Output each one in exactly this form:\n$form" +
                         NO_GATES_RULES + style(p) + UNIQUE
             }
             p.isOneShot -> {
                 BASE + "Design ${p.cast} named NPCs for this high-momentum Level 5 to 10 One-Shot campaign. " +
-                        "CRITICAL ONE-SHOT COMPANION RULE: Exactly 1 or 2 of these NPCs MUST be allied companions (Role includes 'Companion', Companion: yes) who accompany the player, fight alongside them in leveled combats (scaled to Level 5-7), and actively help in exploration by spotting hazards, suggesting routes, and keeping the storyline moving forward. " +
-                        "The remaining NPCs should be key quest drivers or the main antagonist, using active dialogue and choices to propel the plot forward. " +
-                        "Every unrelated character MUST have a unique surname. Output each one in exactly this form:\n$form" +
+                        "Include 1 or 2 allied companions (Role includes 'Companion', Companion: yes) who accompany the player, fight alongside them in leveled combats (scaled to Level 5-7), and help in exploration by spotting hazards and suggesting routes. " +
+                        "Make the remaining NPCs key quest drivers or the main antagonist, using active dialogue and choices to propel the plot forward. " +
+                        "Output each one in exactly this form:\n$form" +
                         NO_GATES_RULES + style(p) + UNIQUE
             }
             p.isOpenWorld -> {
                 val castCount = p.cast.coerceIn(3, 5)
                 BASE + "Design $castCount major characters for this open world: key figures such as faction contacts, regional leaders, or prominent quest-givers. " +
-                        "Do NOT generate ordinary shopkeepers, barkeeps, or minor townspeople—towns and settlements will generate shopkeepers and locals on demand as the player interacts with them. Tie every major NPC to a place from the list" +
+                        "Focus on major regional figures—local shopkeepers, barkeeps, and townspeople are generated on demand when the player visits settlements. Tie every major NPC to a place from the list" +
                         (if (p.factions) " and to a faction." else ".") +
-                        " CRITICAL: Every unrelated character MUST have a unique surname. Output each one in exactly this form:\n$form" + NO_GATES_RULES + style(p)
+                        " Output each one in exactly this form:\n$form" + NO_GATES_RULES + style(p)
             }
             else -> {
                 BASE + "Design ${p.cast} named NPCs, including at least two ordinary people the player can meet early. Tie every NPC to a place from the list" +
-                        (if (p.factions) " and to a faction. Include each faction's leader, using the name exactly as given. Every other NPC needs a new name that is not in NAMES SO FAR" else ". Every NPC needs a new name that is not in NAMES SO FAR") +
-                        ". NPCs should actively offer leads, react to player choices, and help keep quests and the storyline moving forward. " +
-                        "CRITICAL: Every unrelated character MUST have a unique surname. An NPC may charge a cost for extra help, but never block the only route forward. " +
+                        (if (p.factions) " and to a faction. Include each faction's leader using their exact name, and give every other NPC a fresh name outside NAMES SO FAR" else ". Give every NPC a fresh name outside NAMES SO FAR") +
+                        ". NPCs should actively offer leads, react to player choices, and help keep quests moving forward. " +
                         "Output each one in exactly this form:\n$form" + NO_GATES_RULES + style(p)
             }
         }
@@ -502,6 +488,7 @@ object BuilderPrompts {
                 "Then 6 blocks (at least 2 clues pointing to EACH secret, using different routes) like:\n" +
                 "CLUE: <short title>\nClue: <concrete fact or item the player discovers>\nFound at: <place or NPC name from the lists>\nRoute: <search, talk, skill, or item>\nPoints to: <exact secret title>\n\n"
         val questForm = "QUEST: <title>\nStatus: active\nGoal: <the first task the player is given>\n" +
+                "Player objective: <vague player-facing goal without naming culprits or secrets>\n" +
                 "Steps: <3 to 5 steps in order, separated by semicolons, each naming a place or NPC from the lists>\n" +
                 "Routes: <two ways to do the first step, separated by semicolons>\n" +
                 "Reward: <XP and gold, or an item>\n" +
@@ -510,6 +497,7 @@ object BuilderPrompts {
         val tail = if (p.drive.equals("job board", ignoreCase = true)) {
             "Then 3 JOB blocks (first active, others offered) like:\n" +
             "JOB: <title>\nStatus: <active for the first job, offered for the others>\nGoal: <what this paid contract requires>\n" +
+            "Player objective: <vague player-facing goal without naming culprits or secrets>\n" +
             "Giver: <NPC name from the lists>\nTarget place: <place name from the lists>\n" +
             "Steps: <3 to 5 steps in order, separated by semicolons, each naming a place or NPC from the lists>\n" +
             "Routes: <two ways to do the first step, separated by semicolons>\n" +
@@ -541,9 +529,9 @@ object BuilderPrompts {
         }
 
         if (p.isOpenWorld) {
-            return common + "This is an open-world sandbox campaign. The player character is an ordinary person, not chosen, destined, special, related to anyone important, or carrying a mystery. " +
+            return common + "This is an open-world sandbox campaign featuring an ordinary grounded adventurer living or working in the region. " +
                     "Output these blocks:\n" +
-                    "WORLD STATE:\nThreat: <the major threat or tension in the region, written as background events already happening that locals talk about in rumors. It does not revolve around the player.>\n" +
+                    "WORLD STATE:\nThreat: <the major threat or tension in the region, written as background events already happening that locals talk about in rumors, independent of the player.>\n" +
                     "Clock: <5 to 7 stages that advance over time whether or not the player acts, separated by semicolons>\n" +
                     "Current stage: <Stage 1: current initial background stage description>\n\n" +
                     "LOCAL HOOKS:\n<4 to 5 small, local problems in or near the starting location, each solvable by an ordinary level 1 character: a missing animal, a debt, a feud, a broken bridge, a stolen shipment. At least two have no connection to the main threat; one or two have a faint, discoverable thread to it, and nobody says so.>\n\n" +
@@ -596,20 +584,19 @@ object BuilderPrompts {
             "NARRATION:\n<Write 220 to 280 words in second person, speaking to the player, in three parts with no labels. " +
             "Part 1, about 90 words: who the character is and why they are here right now, using their background and goal, the event from STORY HOOK that set things in motion, and what is at stake, all as the character would know it. " +
             "Part 2, about 100 words: the place as the player sees it right now, in plain concrete description. Name at most two NPCs, and the first time you name one, say in a few words who they are and what they are to the player. Only mention places from PLACES, and say what each one is. " +
-            "Part 3: end on a natural moment of tension or choice, leaving the floor open for the player to type their own action. Do NOT list numbered options.> " +
-            "Rules: Never reveal anything marked DM only and never state the solution or the twist. Do not mention an oath, order, god, faction, curse or law unless you explain it in the same sentence. Do not use any name that is not in the material."
+            "Part 3: end on a natural moment of tension or choice, leaving the floor open for the player's own action.> " +
+            "Keep DM-only notes and hidden twists private, briefly explain any unfamiliar order, faction, god, or law in context, and stick to names from the material."
 
     fun opening(p: BuildPlan): String {
         if (p.isOpenWorld) {
             return BASE + "You are now the Dungeon Master opening an open-world sandbox campaign for one player. Using the material provided, write the first scene. " +
-                    "The first scene is an ordinary moment in the starting location: a place, a few locals, a small problem or errand, and rumors in the background (one line, no stakes spoken aloud). " +
-                    "Do not state the main threat or what is at stake in the world. Output exactly:\n" +
+                    "Start with an ordinary grounded moment in the starting location: a place, a few locals, a small problem or errand, and one subtle background rumor. Output exactly:\n" +
                     "SCENE:\nLocation: <where>\nPresent: <the player character and anyone else there>\nTime: <time of day>\nSituation: <1 or 2 sentences>\n" +
                     "NARRATION:\n<Write 220 to 280 words in second person, speaking to the player, in three parts with no labels. " +
                     "Part 1, about 90 words: who the character is and why they are here right now doing an ordinary task or errand, using their background and goal, and a background rumor. " +
                     "Part 2, about 100 words: the place as the player sees it right now, in plain concrete description. Name at most two NPCs, and the first time you name one, say in a few words who they are and what they are to the player. Only mention places from PLACES, and say what each one is. " +
-                    "Part 3: end on an inviting open moment, leaving the floor open for the player to type their own action. Do NOT list numbered options.> " +
-                    "Rules: Never reveal anything marked DM only and never state the solution or the twist. Do not state the main threat. Do not mention an oath, order, god, faction, curse or law unless you explain it in the same sentence. Do not use any name that is not in the material."
+                    "Part 3: end on an inviting open moment, leaving the floor open for the player's own action.> " +
+                    "Keep DM-only notes, hidden twists, and the overarching regional threat private, briefly explain any unfamiliar order, faction, god, or law in context, and stick to names from the material."
         }
         return OPENING
     }
@@ -640,7 +627,7 @@ class CampaignBuilder(
     var job: kotlinx.coroutines.Job? = null
 
     companion object {
-        private val header = Regex("^(OVERVIEW|ESCAPE STATE|WORLD STATE|LOCAL HOOKS|THREADS|LORE|FACTION|RELIGION|PLACE|NPC|ARC|ENCOUNTER|SECRET|CLUE|QUEST|JOB|CHARACTER|SCENE|NARRATION)\\s*:\\s*(.*)$")
+        private val header = Regex("^(OVERVIEW|ESCAPE STATE|WORLD STATE|LOCAL HOOKS|THREADS|LORE|FACTION|RELIGION|PLACE|NPC|ARC|ENCOUNTER|SECRET|CLUE|QUEST|JOB|CHARACTER|SCENE|NARRATION)\\*?\\s*:\\s*\\*?(.*)$", RegexOption.IGNORE_CASE)
         private val named = setOf("LORE", "FACTION", "RELIGION", "PLACE", "NPC", "ENCOUNTER", "SECRET", "CLUE", "QUEST", "JOB")
 
         private val ESCAPE_SIEGE_KEYWORDS = Regex(
@@ -877,9 +864,19 @@ class CampaignBuilder(
                 if (line.isEmpty()) continue
                 val h = header.find(line)
                 if (h != null) {
+                    val rawMatchedKind = h.groupValues[1].trim()
+                    val upperKind = rawMatchedKind.uppercase(java.util.Locale.ROOT)
+                    val isNpcOrCharFactionField = (kind == "NPC" || kind == "CHARACTER") &&
+                        upperKind == "FACTION" && rawMatchedKind != "FACTION"
+                    val isClueDescriptionField = kind == "CLUE" && upperKind == "CLUE" &&
+                        rawMatchedKind != "CLUE" && body.none { it.startsWith("Clue:", ignoreCase = true) }
+                    if (isNpcOrCharFactionField || isClueDescriptionField) {
+                        body.add(line)
+                        continue
+                    }
                     val k0 = kind
                     if (k0 != null) out.add(RawBlock(k0, name, body))
-                    val newKind = h.groupValues[1]
+                    val newKind = upperKind
                     val rest = h.groupValues[2].trim().trim('"', '[', ']', '<', '>').trim()
                     kind = newKind
                     body = ArrayList()
@@ -1027,53 +1024,6 @@ class CampaignBuilder(
                 if (strongFit || rng.nextFloat() < 0.6f) religionNames[rng.nextInt(religionNames.size)] else ""
             } else ""
 
-            val abilities = DndData.recommendedAbilitiesForClassAndRace(baseClass, baseRace)
-            val prof = 2 + (level - 1) / 4
-            val strMod = Math.floorDiv(abilities[0] - 10, 2)
-            val dexMod = Math.floorDiv(abilities[1] - 10, 2)
-            val conMod = Math.floorDiv(abilities[2] - 10, 2)
-
-            val hpMax = CharacterSheet.calculateMaxHpForLevel(baseClass, level, conMod, feats)
-            val clsProfile = DndData.findClass(baseClass)
-            val ac = when {
-                clsProfile == null -> 12 + dexMod
-                "heavy" in clsProfile.armorProfs -> 16
-                "medium" in clsProfile.armorProfs -> 14 + dexMod.coerceAtMost(2)
-                "light" in clsProfile.armorProfs -> 12 + dexMod
-                baseClass == "Barbarian" -> 10 + dexMod + conMod
-                baseClass == "Monk" -> 10 + dexMod + Math.floorDiv(abilities[4] - 10, 2)
-                else -> 12 + dexMod
-            }
-            val baseSpeed = DndData.findRace(baseRace)?.speed ?: 30
-            val speed = baseSpeed + if (feats.any { it.equals("Mobile", ignoreCase = true) }) 10 else 0
-
-            val skills = DndData.defaultSkillsForClassAndBackground(baseClass, baseBg).map { skName ->
-                val abIdx = RollEngine.SKILL_ABILITY[skName] ?: 0
-                val abMod = Math.floorDiv(abilities[abIdx] - 10, 2)
-                SkillEntry(skName, abMod + prof)
-            }
-
-            val attacks = DndData.defaultBaseWeaponsForClass(baseClass).map { baseW ->
-                val skinW = skin.weaponNames[baseW] ?: baseW
-                val wInfo = DndRules.findWeaponInfo(baseW)
-                val abMod = when {
-                    wInfo == null -> strMod
-                    wInfo.isRanged -> dexMod
-                    wInfo.isFinesse -> maxOf(strMod, dexMod)
-                    else -> strMod
-                }
-                val bonus = abMod + prof
-                val dicePart = wInfo?.damageDice?.substringBefore(' ') ?: "1d6"
-                val typePart = wInfo?.damageDice?.substringAfter(' ', "slashing") ?: "slashing"
-                val modStr = if (abMod > 0) "+$abMod" else if (abMod < 0) "$abMod" else ""
-                "$skinW ${if (bonus >= 0) "+$bonus" else "$bonus"} ($dicePart$modStr $typePart)"
-            }
-
-            val spells = DndData.defaultBaseSpellsForClassAndLevel(baseClass, level).map { (baseSp, spLvl) ->
-                val skinSp = skin.spellNames[baseSp] ?: baseSp
-                "$skinSp ($spLvl)"
-            }
-
             return RolledHeroSpec(
                 level = level,
                 baseRace = baseRace,
@@ -1083,13 +1033,6 @@ class CampaignBuilder(
                 baseBackground = baseBg,
                 skinBackground = skinBg,
                 feats = feats,
-                abilities = abilities,
-                hpMax = hpMax,
-                ac = ac,
-                speed = speed,
-                skills = skills,
-                attacks = attacks,
-                spells = spells,
                 faction = chosenFaction,
                 faith = chosenFaith
             )
@@ -1481,7 +1424,9 @@ class CampaignBuilder(
         val raw = call(BuilderPrompts.world(plan), ctx(state, plan), settings)
         clearTopics(kbId, "World", "Lore")
 
-        val overview = raw.substringBefore("LORE:").trim().removePrefix("OVERVIEW:").trim()
+        val worldBlocks = parseBlocks(raw)
+        val overview = worldBlocks.firstOrNull { it.kind == "OVERVIEW" }?.body?.joinToString(" ")?.trim()?.takeIf { it.isNotBlank() }
+            ?: raw.split(Regex("(?i)\\bLORE\\s*:"), limit = 2).first().trim().replace(Regex("(?i)^OVERVIEW\\s*:"), "").trim()
         saveNoteData(kbId, "World", "LORE", "World Overview", mapOf("Notes" to cap(one(overview), 400)), pinned = true)
 
         val canon = CampaignCanon.fromJson(state.optJSONObject("canon"))
@@ -1490,10 +1435,15 @@ class CampaignBuilder(
         }
 
         if (plan.lore != "none") {
-            val patch = NoteFormat.parsePatch(raw).filter { it.kind == "LORE" && it.name.isNotBlank() }
+            val patch = NoteFormat.parsePatch(raw).filter { it.kind.equals("LORE", ignoreCase = true) && it.name.isNotBlank() }
             patch.forEach { b ->
                 val text = b.fields.firstOrNull { it.first == "Notes" }?.second ?: b.fields.firstOrNull()?.second.orEmpty()
                 saveNoteData(kbId, "Lore", "LORE", b.name.ifBlank { "Lore" }, mapOf("Notes" to cap(one(text), 400)))
+            }
+            if (patch.isEmpty()) {
+                worldBlocks.filter { it.kind == "LORE" && it.name.isNotBlank() }.forEach { b ->
+                    saveNoteData(kbId, "Lore", "LORE", b.name, mapOf("Notes" to cap(one(b.body.joinToString(" ")), 400)))
+                }
             }
         }
     }
@@ -1578,7 +1528,7 @@ class CampaignBuilder(
                 val targetIdx = savedNpcs.indexOfFirst { (_, m) ->
                     val status = m["Status"]?.lowercase().orEmpty()
                     val role = m["Role"]?.lowercase().orEmpty()
-                    !status.contains("dead") && !role.contains("villain") && !role.contains("boss") && !role.contains("antagonist")
+                    !status.contains("dead") && !status.contains("detained") && !role.contains("villain") && !role.contains("boss") && !role.contains("antagonist")
                 }.let { if (it >= 0) it else 0 }
                 val (_, m) = savedNpcs[targetIdx]
                 val oldRole = m["Role"].orEmpty().trim()
@@ -1592,6 +1542,32 @@ class CampaignBuilder(
         savedNpcs.forEach { (npcName, m) ->
             saveNoteData(kbId, "NPCs", "NPC", npcName, m)
         }
+    }
+
+    private fun sheetFields(
+        sheet: CharacterSheet,
+        race: String,
+        cls: String,
+        background: String,
+        feats: List<String>
+    ): LinkedHashMap<String, String> {
+        val f = LinkedHashMap<String, String>()
+        f["Race"] = race
+        f["Class"] = cls
+        f["Level"] = sheet.level.toString()
+        f["HP"] = sheet.hpMax.toString()
+        f["AC"] = sheet.ac.toString()
+        f["Speed"] = sheet.speed.toString()
+        f["Saves"] = sheet.saveProfs.joinToString(", ")
+        f["Abilities"] = ABILITY_NAMES.mapIndexed { i, ab -> "$ab ${sheet.abilities.getOrElse(i) { 10 }}" }.joinToString(", ")
+        f["Skills"] = sheet.skills.joinToString(", ") { "${it.name} ${signed(it.mod)}" }
+        f["Attacks"] = sheet.attacks.joinToString("; ") { "${it.name} ${signed(it.bonus)} (${it.damage})" }
+        f["Spells"] = if (sheet.spells.isEmpty()) "none" else sheet.spells.joinToString(", ") { "${it.name} (${it.level})" }
+        f["Inventory"] = sheet.inventory.joinToString(", ") { if (it.qty > 1) "${it.name} x${it.qty}" else it.name }
+        f["Gold"] = sheet.gold.toString()
+        f["Background title"] = background
+        if (feats.isNotEmpty()) f["Feats"] = feats.joinToString("; ")
+        return f
     }
 
     private suspend fun roundHero(campaignId: String, kbId: String, state: JSONObject, plan: BuildPlan, input: BuildInput) {
@@ -1636,69 +1612,27 @@ class CampaignBuilder(
                 DndData.rollRandomFeatsForClass(baseClass, featCount).map { it.name }
             }
 
-            val abilities = DndData.recommendedAbilitiesForClassAndRace(baseClass, baseRace)
-            val prof = 2 + (chosenLevel - 1) / 4
-            val strMod = Math.floorDiv(abilities[0] - 10, 2)
-            val dexMod = Math.floorDiv(abilities[1] - 10, 2)
-            val conMod = Math.floorDiv(abilities[2] - 10, 2)
-            val calcHp = CharacterSheet.calculateMaxHpForLevel(baseClass, chosenLevel, conMod, chosenFeats)
-            val finalHp = input.charHp.toIntOrNull()?.takeIf { it > 0 } ?: calcHp
-
-            val clsProfile = DndData.findClass(baseClass)
-            val ac = when {
-                clsProfile == null -> 12 + dexMod
-                "heavy" in clsProfile.armorProfs -> 16
-                "medium" in clsProfile.armorProfs -> 14 + dexMod.coerceAtMost(2)
-                "light" in clsProfile.armorProfs -> 12 + dexMod
-                baseClass == "Barbarian" -> 10 + dexMod + conMod
-                baseClass == "Monk" -> 10 + dexMod + Math.floorDiv(abilities[4] - 10, 2)
-                else -> 12 + dexMod
+            val builtSheet = DndData.buildCharacterSheet(
+                name = input.charName,
+                baseClass = baseClass,
+                baseRace = baseRace,
+                level = chosenLevel,
+                background = baseBg,
+                displayClass = rawClass,
+                displayRace = rawRace,
+                displayBackground = rawBg,
+                feats = chosenFeats,
+                skin = skin,
+                notes = input.charNotes,
+                faction = chosenFaction,
+                faith = chosenFaith
+            ).let { sheet ->
+                val overrideHp = input.charHp.toIntOrNull()?.takeIf { it > 0 }
+                if (overrideHp != null) sheet.copy(hpMax = overrideHp, hp = overrideHp) else sheet
             }
-            val baseSpeed = DndData.findRace(baseRace)?.speed ?: 30
-            val speed = baseSpeed + if (chosenFeats.any { it.equals("Mobile", ignoreCase = true) }) 10 else 0
-
-            val skills = DndData.defaultSkillsForClassAndBackground(baseClass, baseBg).map { skName ->
-                val abIdx = RollEngine.SKILL_ABILITY[skName] ?: 0
-                val abMod = Math.floorDiv(abilities[abIdx] - 10, 2)
-                "$skName ${signed(abMod + prof)}"
-            }
-            val attacks = DndData.defaultBaseWeaponsForClass(baseClass).map { baseW ->
-                val skinW = skin.weaponNames[baseW] ?: baseW
-                val wInfo = DndRules.findWeaponInfo(baseW)
-                val abMod = when {
-                    wInfo == null -> strMod
-                    wInfo.isRanged -> dexMod
-                    wInfo.isFinesse -> maxOf(strMod, dexMod)
-                    else -> strMod
-                }
-                val bonus = abMod + prof
-                val dicePart = wInfo?.damageDice?.substringBefore(' ') ?: "1d6"
-                val typePart = wInfo?.damageDice?.substringAfter(' ', "slashing") ?: "slashing"
-                val modStr = if (abMod > 0) "+$abMod" else if (abMod < 0) "$abMod" else ""
-                "$skinW ${signed(bonus)} ($dicePart$modStr $typePart)"
-            }
-            val spells = DndData.defaultBaseSpellsForClassAndLevel(baseClass, chosenLevel).map { (baseSp, spLvl) ->
-                val skinSp = skin.spellNames[baseSp] ?: baseSp
-                "$skinSp ($spLvl)"
-            }
-
-            val fieldsMap = LinkedHashMap<String, String>()
-            fieldsMap["Race"] = rawRace
-            fieldsMap["Class"] = rawClass
-            fieldsMap["Level"] = chosenLevel.toString()
-            fieldsMap["HP"] = finalHp.toString()
-            fieldsMap["AC"] = ac.toString()
-            fieldsMap["Speed"] = speed.toString()
-            fieldsMap["Saves"] = CharacterSheet.classDefaultSaves(baseClass).joinToString(", ")
-            fieldsMap["Abilities"] = ABILITY_NAMES.mapIndexed { i, ab -> "$ab ${abilities[i]}" }.joinToString(", ")
-            fieldsMap["Skills"] = skills.joinToString(", ")
-            fieldsMap["Attacks"] = attacks.joinToString("; ")
-            if (spells.isNotEmpty()) fieldsMap["Spells"] = spells.joinToString(", ")
-            fieldsMap["Background title"] = rawBg
+            val fieldsMap = sheetFields(builtSheet, rawRace, rawClass, rawBg, chosenFeats)
             if (chosenFaction.isNotBlank()) fieldsMap["Faction"] = chosenFaction
             if (chosenFaith.isNotBlank()) fieldsMap["Faith"] = chosenFaith
-            if (chosenFeats.isNotEmpty()) fieldsMap["Feats"] = chosenFeats.joinToString("; ")
-            fieldsMap["Gold"] = (chosenLevel * 15).toString()
             if (input.charNotes.isNotBlank()) {
                 fieldsMap["Background"] = "$rawBg. ${input.charNotes}"
                 fieldsMap["Notes"] = input.charNotes
@@ -1706,7 +1640,6 @@ class CampaignBuilder(
                 fieldsMap["Background"] = "A seasoned $rawBg ($rawRace $rawClass)."
             }
             saveNoteData(kbId, "Player", "LORE", input.charName, fieldsMap, pinned = false)
-            val builtSheet = CharacterSheet.fromFields(input.charName, fieldsMap.mapKeys { it.key.lowercase() })
             characterDao.save(CharacterEntity(campaignId, builtSheet.toJson().toString(), System.currentTimeMillis()))
             return
         }
@@ -1750,46 +1683,42 @@ class CampaignBuilder(
         val m = fieldsOf(b)
         val name = b.name.ifBlank { m["Name"] ?: input.charName.ifBlank { "Adventurer" } }
 
-        // Enforce randomized / chosen level, race, class, background, feats, faction, faith, and scaled stats
-        m["Level"] = chosenLevel.toString()
-        m["Race"] = chosenRace
-        m["Class"] = chosenClass
-        m["Background title"] = chosenBg
-        if (chosenFaction.isNotBlank()) m["Faction"] = chosenFaction else m.remove("Faction")
-        if (chosenFaith.isNotBlank()) m["Faith"] = chosenFaith else m.remove("Faith")
-        if (chosenFeats.isNotEmpty()) {
-            m["Feats"] = chosenFeats.joinToString("; ")
-        }
+        // Enforce chosen level, race, class, background, feats, faction, faith, and hardcoded 5e stats/gear
         val baseClass = skin.classNames.entries.firstOrNull {
             it.value.equals(chosenClass, ignoreCase = true) || it.key.equals(chosenClass, ignoreCase = true)
         }?.key ?: CampaignAliasResolver.resolveClass(chosenClass).ifBlank { rolled.baseClass }
         val baseRace = skin.raceNames.entries.firstOrNull {
             it.value.equals(chosenRace, ignoreCase = true) || it.key.equals(chosenRace, ignoreCase = true)
         }?.key ?: CampaignAliasResolver.resolveRace(chosenRace).ifBlank { rolled.baseRace }
-        val abilities = DndData.recommendedAbilitiesForClassAndRace(baseClass, baseRace)
-        if (m["Abilities"].isNullOrBlank()) {
-            m["Abilities"] = ABILITY_NAMES.mapIndexed { i, ab -> "$ab ${abilities[i]}" }.joinToString(", ")
-        }
-        val conMod = Math.floorDiv(abilities[2] - 10, 2)
-        val scaledHp = CharacterSheet.calculateMaxHpForLevel(baseClass, chosenLevel, conMod, chosenFeats)
-        m["HP"] = scaledHp.toString()
-        if (m["AC"].isNullOrBlank()) m["AC"] = rolled.ac.toString()
-        if (m["Speed"].isNullOrBlank()) m["Speed"] = rolled.speed.toString()
-        if (m["Attacks"].isNullOrBlank() && rolled.attacks.isNotEmpty()) {
-            m["Attacks"] = rolled.attacks.joinToString("; ")
-        }
-        if ((m["Spells"].isNullOrBlank() || m["Spells"].equals("none", ignoreCase = true)) && rolled.spells.isNotEmpty()) {
-            m["Spells"] = rolled.spells.joinToString(", ")
-        }
+        val baseBg = skin.backgroundNames.entries.firstOrNull {
+            it.value.equals(chosenBg, ignoreCase = true) || it.key.equals(chosenBg, ignoreCase = true)
+        }?.key ?: CampaignAliasResolver.resolveBackground(chosenBg).ifBlank { rolled.baseBackground }
         val existingBgNarrative = m["Background"].orEmpty()
-        m["Background"] = if (existingBgNarrative.isNotBlank() && !existingBgNarrative.equals(chosenBg, ignoreCase = true)) {
+        val bgNote = if (existingBgNarrative.isNotBlank() && !existingBgNarrative.equals(chosenBg, ignoreCase = true)) {
             "$chosenBg — $existingBgNarrative"
-        } else {
-            "$chosenBg background."
-        }
+        } else ""
+        val builtSheet = DndData.buildCharacterSheet(
+            name = name,
+            baseClass = baseClass,
+            baseRace = baseRace,
+            level = chosenLevel,
+            background = baseBg,
+            displayClass = chosenClass,
+            displayRace = chosenRace,
+            displayBackground = chosenBg,
+            feats = chosenFeats,
+            skin = skin,
+            notes = bgNote,
+            faction = chosenFaction,
+            faith = chosenFaith
+        )
+        m.putAll(sheetFields(builtSheet, chosenRace, chosenClass, chosenBg, chosenFeats))
+        if (chosenFaction.isNotBlank()) m["Faction"] = chosenFaction else m.remove("Faction")
+        if (chosenFaith.isNotBlank()) m["Faith"] = chosenFaith else m.remove("Faith")
+        if (chosenFeats.isEmpty()) m.remove("Feats")
+        m["Background"] = if (bgNote.isNotBlank()) bgNote else "$chosenBg background."
 
         saveNoteData(kbId, "Player", "LORE", name, m, pinned = false)
-        val builtSheet = CharacterSheet.fromFields(name, m.mapKeys { it.key.lowercase() })
         characterDao.save(CharacterEntity(campaignId, builtSheet.toJson().toString(), System.currentTimeMillis()))
     }
 

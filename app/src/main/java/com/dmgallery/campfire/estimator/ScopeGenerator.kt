@@ -133,13 +133,36 @@ object ScopeGenerator {
         return null
     }
 
+    /**
+     * Extracts a square-footage measurement tied specifically to one trade's keywords
+     * (e.g. "10 sqft of drywall" or "paint 120 sq ft"). Only falls back to a bare,
+     * untagged sqft number in the brief when [allowBareFallback] is true (at most one
+     * area-bearing trade in scope), so drywall's area never leaks into paint or vice versa.
+     */
+    internal fun extractTradeSqft(
+        lowerBrief: String,
+        tradeKeywords: List<String>,
+        allowBareFallback: Boolean,
+        bareSqft: Double?
+    ): Double? {
+        val kwAlt = tradeKeywords.joinToString("|") { Regex.escape(it) }
+        val numUnit = """(\d+(?:\.\d+)?)\s*(?:sq\s*ft|sqft|sf|square\s*feet)"""
+        // Pattern A: "10 sqft of drywall", "120 sq ft interior paint"
+        val afterRegex = Regex("""$numUnit\s+(?:of\s+)?(?:[\w-]+\s+){0,2}(?:$kwAlt)\b""", RegexOption.IGNORE_CASE)
+        afterRegex.find(lowerBrief)?.groupValues?.get(1)?.toDoubleOrNull()?.takeIf { it > 0.0 }?.let { return it }
+        // Pattern B: "drywall patch 10 sqft", "repaint wall 120 sqft"
+        val beforeRegex = Regex("""\b(?:$kwAlt)\w*\s+(?:[\w-]+\s+){0,3}$numUnit""", RegexOption.IGNORE_CASE)
+        beforeRegex.find(lowerBrief)?.groupValues?.get(1)?.toDoubleOrNull()?.takeIf { it > 0.0 }?.let { return it }
+        return if (allowBareFallback) bareSqft else null
+    }
+
     fun computeBaselineDays(phases: List<WorkflowPhase>): Double {
         val totalTaskHours = phases.filter { it.isIncluded }.sumOf { phase ->
             phase.items.filter { it.isIncluded }.sumOf { item ->
                 ScopeCostCalculator.estimateLaborHours(item, phase.id)
             }
         }
-        val rawDays = if (totalTaskHours > 0.0) totalTaskHours / 8.0 else 2.0
+        val rawDays = if (totalTaskHours > 0.0) totalTaskHours / 8.0 else 1.0
         return when {
             rawDays <= 0.6 -> 0.5
             rawDays <= 1.3 -> 1.0
@@ -327,7 +350,9 @@ object ScopeGenerator {
 
         // Deterministic domain-rich generator (used only when allowDeterministicFallback = true)
         val deterministic = generateDeterministic(projectId, projectName, brief, inputs, answerEffects)
-        return ScopeGapAnalyzer.apply(deterministic, brief, answerEffects)
+        val detGaps = buildDeterministicGaps(brief, deterministic.phases, inputs, answerEffects)
+        val mergedDet = deterministic.copy(gaps = mergeClarifyingGaps(detGaps, deterministic.gaps))
+        return ScopeGapAnalyzer.apply(mergedDet, brief, answerEffects)
     }
 
     // ─── LLM-Assisted Generation ─────────────────────────────────────────────
@@ -838,13 +863,25 @@ object ScopeGenerator {
             })
         val extractedSqft = sqftMatch?.groupValues?.get(1)?.toDoubleOrNull() ?: projectSqft ?: dimArea
 
-        // 1. Flooring Domain Questions
+        // Pre-detect all area-bearing trades so bare sqft never leaks across trades on multi-trade jobs
         val isFlooring = Phases.isFinishFlooring(if (hasPhase("flooring")) Phases.FLOORING else "", brief)
+        val hasDrywall = lowerBrief.contains("drywall") || lowerBrief.contains("sheetrock") ||
+            lowerBrief.contains("patch") || lowerBrief.contains("greenboard") || lowerBrief.contains("backer board") || hasPhase("drywall")
+        val hasPaint = lowerBrief.contains("paint") || lowerBrief.contains("repaint") || lowerBrief.contains("stain") || hasPhase("paint")
+        val hasSiding = hasPhase(Phases.SIDING) || lowerBrief.contains("siding")
+        val hasRoofing = hasPhase(Phases.ROOFING) || lowerBrief.contains("roof")
+        val allowBareSqftFallback = listOf(isFlooring, hasDrywall, hasPaint, hasSiding, hasRoofing).count { it } <= 1
 
+        // 1. Flooring Domain Questions
         if (isFlooring) {
             val floorSqft = answerEffects.takeoff[TakeoffKeys.FLOOR_SQFT]
                 ?: inputs.v(TakeoffKeys.FLOOR_SQFT).takeIf { it > 0.0 }
-                ?: extractedSqft
+                ?: extractTradeSqft(
+                    lowerBrief,
+                    listOf("floor", "flooring", "lvp", "vinyl", "plank", "laminate", "hardwood", "carpet", "tile"),
+                    allowBareSqftFallback,
+                    extractedSqft
+                )
 
             if (floorSqft == null && answerEffects.raw["q_floor_sqft"] == null) {
                 gaps.add(
@@ -964,12 +1001,15 @@ object ScopeGenerator {
         }
 
         // 4. Drywall
-        val hasDrywall = lowerBrief.contains("drywall") || lowerBrief.contains("sheetrock") ||
-            lowerBrief.contains("patch") || lowerBrief.contains("greenboard") || lowerBrief.contains("backer board") || hasPhase("drywall")
         if (hasDrywall) {
             val clarifiedDrywallSqft = answerEffects.takeoff[TakeoffKeys.DRYWALL_SQFT]
                 ?: inputs.v(TakeoffKeys.DRYWALL_SQFT).takeIf { it > 0.0 }
-                ?: extractedSqft
+                ?: extractTradeSqft(
+                    lowerBrief,
+                    listOf("drywall", "sheetrock", "patch", "greenboard", "backer"),
+                    allowBareSqftFallback,
+                    extractedSqft
+                )
             if (clarifiedDrywallSqft == null && answerEffects.raw["q_drywall_sqft"] == null) {
                 gaps.add(
                     Question(
@@ -1017,11 +1057,15 @@ object ScopeGenerator {
         }
 
         // 6. Paint
-        val hasPaint = lowerBrief.contains("paint") || lowerBrief.contains("repaint") || lowerBrief.contains("stain") || hasPhase("paint")
         if (hasPaint) {
             val clarifiedPaintSqft = answerEffects.takeoff[TakeoffKeys.PAINT_SQFT]
                 ?: inputs.v(TakeoffKeys.PAINT_SQFT).takeIf { it > 0.0 }
-                ?: extractedSqft
+                ?: extractTradeSqft(
+                    lowerBrief,
+                    listOf("paint", "repaint", "stain", "primer"),
+                    allowBareSqftFallback,
+                    extractedSqft
+                )
             if (clarifiedPaintSqft == null && answerEffects.raw["q_paint_sqft"] == null) {
                 gaps.add(
                     Question(
@@ -1041,9 +1085,54 @@ object ScopeGenerator {
             }
         }
 
-        // 6B. Siding / Roofing / Unknown-Quantity Area Question (when no area/dimensions supplied)
-        val hasSiding = hasPhase(Phases.SIDING) || lowerBrief.contains("siding")
-        val hasRoofing = hasPhase(Phases.ROOFING) || lowerBrief.contains("roof")
+        // 6B. Siding / Roofing / Unknown-Quantity Area Question (per-trade, never one shared Area box)
+        val lfMentioned = Regex("""\d+(?:\.\d+)?\s*(?:linear\s*ft|lin\s*ft|lnft|lf|ft\s+long)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lowerBrief)
+        if (hasSiding) {
+            val sidingSqft = answerEffects.takeoff[TakeoffKeys.SIDING_SQFT]
+                ?: inputs.v(TakeoffKeys.SIDING_SQFT).takeIf { it > 0.0 }
+                ?: extractTradeSqft(lowerBrief, listOf("siding", "cladding", "clapboard", "hardie"), allowBareSqftFallback, extractedSqft)
+            if (sidingSqft == null && !lfMentioned && answerEffects.raw["q_siding_sqft"] == null) {
+                gaps.add(
+                    Question(
+                        id = "q_siding_sqft",
+                        prompt = "What is the approximate siding area (sq ft) or wall dimensions?",
+                        help = "Used to calculate siding panels, fasteners, and labor instead of guessing.",
+                        kind = QuestionKind.MEASUREMENT,
+                        targetKey = TakeoffKeys.SIDING_SQFT,
+                        emoji = "📐",
+                        options = listOf(
+                            QuestionOption("area_200", "200 sq ft", numeric = 200.0),
+                            QuestionOption("area_500", "500 sq ft", numeric = 500.0, isRecommended = true),
+                            QuestionOption("area_1000", "1,000 sq ft", numeric = 1000.0),
+                            QuestionOption("area_2000", "2,000 sq ft", numeric = 2000.0)
+                        )
+                    )
+                )
+            }
+        }
+        if (hasRoofing) {
+            val roofSqft = answerEffects.takeoff[TakeoffKeys.ROOF_SQFT]
+                ?: inputs.v(TakeoffKeys.ROOF_SQFT).takeIf { it > 0.0 }
+                ?: extractTradeSqft(lowerBrief, listOf("roof", "roofing", "shingle"), allowBareSqftFallback, extractedSqft)
+            if (roofSqft == null && !lfMentioned && answerEffects.raw["q_roof_sqft"] == null) {
+                gaps.add(
+                    Question(
+                        id = "q_roof_sqft",
+                        prompt = "What is the approximate roof area (sq ft)?",
+                        help = "Used to calculate roofing materials and labor instead of guessing.",
+                        kind = QuestionKind.MEASUREMENT,
+                        targetKey = TakeoffKeys.ROOF_SQFT,
+                        emoji = "📐",
+                        options = listOf(
+                            QuestionOption("roof_200", "200 sq ft", numeric = 200.0),
+                            QuestionOption("roof_500", "500 sq ft", numeric = 500.0, isRecommended = true),
+                            QuestionOption("roof_1000", "1,000 sq ft", numeric = 1000.0),
+                            QuestionOption("roof_2000", "2,000 sq ft", numeric = 2000.0)
+                        )
+                    )
+                )
+            }
+        }
         val hasUnknownAreaTask = phases.any { p ->
             p.items.any { item ->
                 !item.qtyKnown && item.unit.lowercase() in setOf("sqft", "sf", "sq", "lf")
@@ -1055,28 +1144,16 @@ object ScopeGenerator {
                 TakeoffKeys.SIDING_SQFT, TakeoffKeys.ROOF_SQFT, TakeoffKeys.PROJECT_SQFT
             )
         }
-        val lfMentioned = Regex("""\d+(?:\.\d+)?\s*(?:linear\s*ft|lin\s*ft|lnft|lf|ft\s+long)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lowerBrief)
-
-        if (!hasAnySqftQuestion && extractedSqft == null && !lfMentioned && (hasSiding || hasRoofing || hasUnknownAreaTask)) {
-            val targetKey = when {
-                hasSiding -> TakeoffKeys.SIDING_SQFT
-                hasRoofing -> TakeoffKeys.ROOF_SQFT
-                else -> TakeoffKeys.PROJECT_SQFT
-            }
-            val alreadyHaveTarget = answerEffects.takeoff[targetKey] != null || inputs.v(targetKey) > 0.0
-            if (!alreadyHaveTarget && answerEffects.raw["q_project_sqft"] == null && answerEffects.raw["q_siding_sqft"] == null) {
-                val (qId, qPrompt) = when {
-                    hasSiding -> "q_siding_sqft" to "What is the approximate siding area (sq ft) or wall dimensions?"
-                    hasRoofing -> "q_roof_sqft" to "What is the approximate roof area (sq ft)?"
-                    else -> "q_project_sqft" to "What is the approximate work area (sq ft) for this job?"
-                }
+        if (!hasAnySqftQuestion && !hasSiding && !hasRoofing && extractedSqft == null && !lfMentioned && hasUnknownAreaTask) {
+            val alreadyHaveTarget = answerEffects.takeoff[TakeoffKeys.PROJECT_SQFT] != null || inputs.v(TakeoffKeys.PROJECT_SQFT) > 0.0
+            if (!alreadyHaveTarget && answerEffects.raw["q_project_sqft"] == null) {
                 gaps.add(
                     Question(
-                        id = qId,
-                        prompt = qPrompt,
+                        id = "q_project_sqft",
+                        prompt = "What is the approximate work area (sq ft) for this job?",
                         help = "Used to calculate material quantities and labor instead of guessing.",
                         kind = QuestionKind.MEASUREMENT,
-                        targetKey = targetKey,
+                        targetKey = TakeoffKeys.PROJECT_SQFT,
                         emoji = "📐",
                         options = listOf(
                             QuestionOption("area_200", "200 sq ft", numeric = 200.0),
@@ -1993,11 +2070,18 @@ object ScopeGenerator {
 
         val hasDrywall = lowerBrief.contains("drywall") || lowerBrief.contains("sheetrock") ||
             lowerBrief.contains("patch") || lowerBrief.contains("greenboard") || lowerBrief.contains("backer board")
+        val hasPaint = lowerBrief.contains("paint") || lowerBrief.contains("repaint") || lowerBrief.contains("stain")
+        val allowBareGeneralSqft = listOf(hasDrywall, hasPaint).count { it } <= 1
 
         if (hasDrywall) {
             val clarifiedDrywallSqft = answerEffects.takeoff[TakeoffKeys.DRYWALL_SQFT]
                 ?: inputs.v(TakeoffKeys.DRYWALL_SQFT).takeIf { it > 0.0 }
-                ?: extractedSqft
+                ?: extractTradeSqft(
+                    lowerBrief,
+                    listOf("drywall", "sheetrock", "patch", "greenboard", "backer"),
+                    allowBareGeneralSqft,
+                    extractedSqft
+                )
             if (clarifiedDrywallSqft == null && answerEffects.raw["q_drywall_sqft"] == null) {
                 gaps.add(
                     Question(
@@ -2106,11 +2190,15 @@ object ScopeGenerator {
             )
         }
 
-        val hasPaint = lowerBrief.contains("paint") || lowerBrief.contains("repaint") || lowerBrief.contains("stain")
         if (hasPaint) {
             val clarifiedPaintSqft = answerEffects.takeoff[TakeoffKeys.PAINT_SQFT]
                 ?: inputs.v(TakeoffKeys.PAINT_SQFT).takeIf { it > 0.0 }
-                ?: extractedSqft
+                ?: extractTradeSqft(
+                    lowerBrief,
+                    listOf("paint", "repaint", "stain", "primer"),
+                    allowBareGeneralSqft,
+                    extractedSqft
+                )
             if (clarifiedPaintSqft == null && answerEffects.raw["q_paint_sqft"] == null) {
                 gaps.add(
                     Question(
@@ -2541,9 +2629,6 @@ object ScopeGenerator {
         return when (phaseId) {
             Phases.PAINT -> {
                 val paintSqft = answerEffects.takeoff[TakeoffKeys.PAINT_SQFT]
-                    ?: answerEffects.takeoff[TakeoffKeys.DRYWALL_SQFT]
-                    ?: answerEffects.takeoff[TakeoffKeys.FLOOR_SQFT]
-                    ?: answerEffects.takeoff[TakeoffKeys.PROJECT_SQFT]
                 val hasArea = paintSqft != null && paintSqft > 0.0
                 WorkflowPhase(
                     id = Phases.PAINT,

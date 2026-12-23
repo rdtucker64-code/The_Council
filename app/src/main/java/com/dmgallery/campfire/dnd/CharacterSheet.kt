@@ -20,6 +20,31 @@ private fun JSONArray?.ints(size: Int, def: Int): List<Int> = List(size) { i -> 
 private fun JSONArray?.strings(): List<String> =
     if (this == null) emptyList() else (0 until length()).map { optString(it) }
 
+data class RestSummary(
+    val updatedSheet: CharacterSheet,
+    val hpHealed: Int = 0,
+    val hitDiceSpent: Int = 0,
+    val hitDiceRolls: List<Int> = emptyList(),
+    val slotsRestored: Boolean = false,
+    val featuresReset: List<String> = emptyList()
+) {
+    fun toDisplayString(isLongRest: Boolean = false): String {
+        val parts = mutableListOf<String>()
+        if (isLongRest) {
+            parts.add("Long rest taken: HP ${updatedSheet.hp}/${updatedSheet.hpMax}")
+            if (slotsRestored) parts.add("all spell slots restored")
+            if (featuresReset.isNotEmpty()) parts.add("features reset (${featuresReset.joinToString(", ")})")
+            parts.add("1 exhaustion cleared")
+        } else {
+            val hdPart = if (hitDiceSpent > 0) "spent $hitDiceSpent hit dice (+$hpHealed HP)" else "0 hit dice spent"
+            parts.add("Short rest taken: $hdPart, HP ${updatedSheet.hp}/${updatedSheet.hpMax}")
+            if (slotsRestored) parts.add("Pact Magic slots restored")
+            if (featuresReset.isNotEmpty()) parts.add("recovered ${featuresReset.joinToString(", ")}")
+        }
+        return parts.joinToString("; ") + "."
+    }
+}
+
 data class CharacterSheet(
     val name: String = "Adventurer",
     val race: String = "",
@@ -52,10 +77,98 @@ data class CharacterSheet(
     val background: String = "",
     val feats: List<String> = emptyList(),
     val faction: String = "",
-    val faith: String = ""
+    val faith: String = "",
+    val subclass: String = "",
+    val expertiseSkills: List<String> = emptyList(),
+    val concentrationSpell: String = "",
+    val activeInspirationDie: Int = 0,
+    val smiteReadiedSlotLevel: Int = 0,
+    val recklessActive: Boolean = false
 ) {
     fun mod(i: Int): Int = Math.floorDiv(abilities.getOrElse(i) { 10 } - 10, 2)
     val profBonus: Int get() = 2 + (level - 1) / 4
+
+    val hexActive: Boolean get() = concentrationSpell.equals("Hex", ignoreCase = true)
+    val huntersMarkActive: Boolean get() = concentrationSpell.equals("Hunter's Mark", ignoreCase = true)
+
+    fun hasFeat(name: String): Boolean =
+        feats.any { it.equals(name.trim(), ignoreCase = true) }
+
+    fun effectiveSaveProfs(): List<String> =
+        if (saveProfs.isNotEmpty()) saveProfs else DndData.findClass(cls)?.saves.orEmpty()
+
+    fun isSaveProficient(abilityIdx: Int): Boolean {
+        val abbrev = ABILITY_NAMES.getOrNull(abilityIdx) ?: return false
+        return effectiveSaveProfs().any { it.equals(abbrev, ignoreCase = true) }
+    }
+
+    fun saveModifier(abilityIdx: Int): Int =
+        mod(abilityIdx) + if (isSaveProficient(abilityIdx)) profBonus else 0
+
+    fun isSkillProficient(skillName: String): Boolean =
+        skills.any { it.name.equals(skillName, ignoreCase = true) }
+
+    fun hasExpertise(skillName: String): Boolean =
+        expertiseSkills.any { it.equals(skillName, ignoreCase = true) }
+
+    fun hasJackOfAllTrades(): Boolean {
+        val resolved = CampaignAliasResolver.resolveClass(cls).lowercase()
+        return resolved.contains("bard") && level >= 2
+    }
+
+    fun skillModifier(skillName: String): Int {
+        val abilityIdx = RollEngine.SKILL_ABILITY.entries
+            .firstOrNull { it.key.equals(skillName.trim(), ignoreCase = true) }?.value
+        if (abilityIdx == null) {
+            return skills.firstOrNull { it.name.equals(skillName, ignoreCase = true) }?.mod ?: 0
+        }
+        val base = mod(abilityIdx)
+        return when {
+            hasExpertise(skillName) -> base + profBonus * 2
+            isSkillProficient(skillName) -> base + profBonus
+            hasJackOfAllTrades() -> base + (profBonus / 2)
+            else -> base
+        }
+    }
+
+    fun spellAbilityIdx(): Int = CombatTurns.spellAbilityIdx(cls)
+    fun spellAttackBonus(): Int = mod(spellAbilityIdx()) + profBonus
+    fun spellSaveDc(): Int = 8 + mod(spellAbilityIdx()) + profBonus
+
+    /**
+     * Recomputes derived modifiers (save proficiencies, proficient skill modifiers, weapon attack
+     * bonuses including proficiency, and hitDiceMax) from live abilities, level, and expertise.
+     */
+    fun recalculateDerivedStats(): CharacterSheet {
+        val resolvedSaves = effectiveSaveProfs()
+        val updatedSkills = skills.map { s ->
+            val abilityIdx = RollEngine.SKILL_ABILITY.entries
+                .firstOrNull { it.key.equals(s.name.trim(), ignoreCase = true) }?.value
+            if (abilityIdx != null) {
+                val mult = if (hasExpertise(s.name)) 2 else 1
+                s.copy(mod = mod(abilityIdx) + profBonus * mult)
+            } else s
+        }
+        val isMonk = CampaignAliasResolver.resolveClass(cls).lowercase().contains("monk")
+        val updatedAttacks = attacks.map { atk ->
+            val wInfo = DndRules.findWeaponInfo(atk.name)
+            if (wInfo != null) {
+                val abilityMod = when {
+                    wInfo.isRanged -> mod(1)
+                    wInfo.isFinesse || (isMonk && (wInfo.name.equals("Unarmed Strike", true) || "light" in wInfo.properties || wInfo.name.equals("Quarterstaff", true) || wInfo.name.equals("Spear", true))) ->
+                        maxOf(mod(0), mod(1))
+                    else -> mod(0)
+                }
+                atk.copy(bonus = abilityMod + profBonus)
+            } else atk
+        }
+        return copy(
+            saveProfs = resolvedSaves,
+            skills = updatedSkills,
+            attacks = updatedAttacks,
+            hitDiceMax = level.coerceAtLeast(1)
+        )
+    }
 
     // ---- changes ----
     fun withHpChange(delta: Int): CharacterSheet {
@@ -86,7 +199,11 @@ data class CharacterSheet(
         dmg -= absorbed
         val finalHp = (hp - dmg).coerceAtLeast(0)
         var newConditions = conditions
-        if (finalHp <= hpMax / 2 && finalHp > 0) {
+        if (finalHp == 0) {
+            if (!newConditions.any { it.equals("unconscious", ignoreCase = true) }) {
+                newConditions = newConditions + "unconscious"
+            }
+        } else if (finalHp <= hpMax / 2) {
             if (!newConditions.any { it.equals("bloodied", ignoreCase = true) }) {
                 newConditions = newConditions + "bloodied"
             }
@@ -97,7 +214,8 @@ data class CharacterSheet(
             hp = finalHp,
             conditions = newConditions,
             isRaging = ragingStill,
-            rageRoundsLeft = if (finalHp == 0) 0 else rageRoundsLeft
+            rageRoundsLeft = if (finalHp == 0) 0 else rageRoundsLeft,
+            concentrationSpell = if (finalHp == 0) "" else concentrationSpell
         )
     }
 
@@ -109,6 +227,19 @@ data class CharacterSheet(
 
     fun withItemAdded(itemName: String, qty: Int = 1): CharacterSheet =
         if (itemName.isBlank()) this else withItem(ItemEntry(itemName.trim(), qty.coerceAtLeast(1)))
+
+    fun withItemRemoved(itemName: String, qty: Int = 1): CharacterSheet {
+        if (itemName.isBlank() || qty <= 0) return this
+        val i = inventory.indexOfFirst { it.name.equals(itemName.trim(), ignoreCase = true) }
+        if (i < 0) return this
+        val cur = inventory[i]
+        val nextQty = cur.qty - qty
+        return if (nextQty <= 0) {
+            copy(inventory = inventory.filterIndexed { idx, _ -> idx != i })
+        } else {
+            copy(inventory = inventory.toMutableList().also { it[i] = cur.copy(qty = nextQty) })
+        }
+    }
 
     fun withGoldChange(delta: Int): CharacterSheet =
         copy(gold = (gold + delta).coerceAtLeast(0))
@@ -131,7 +262,7 @@ data class CharacterSheet(
             hp = (hp + hpGain).coerceAtMost(newHpMax),
             hitDiceMax = newLevel,
             slotsMax = finalSlotsMax
-        )
+        ).recalculateDerivedStats()
     }
 
     fun withoutItem(item: ItemEntry): CharacterSheet {
@@ -172,37 +303,71 @@ data class CharacterSheet(
         return copy(slotsUsed = used)
     }
 
-    fun shortRest(hitDiceToSpend: Int): CharacterSheet {
+    fun shortRest(hitDiceToSpend: Int): CharacterSheet =
+        shortRestDetailed(hitDiceToSpend).updatedSheet
+
+    fun shortRestDetailed(
+        hitDiceToSpend: Int,
+        random: kotlin.random.Random = kotlin.random.Random.Default
+    ): RestSummary {
         val available = (hitDiceMax - hitDiceUsed).coerceAtLeast(0)
         val count = if (available > 0 && hitDiceToSpend > 0) hitDiceToSpend.coerceAtMost(available) else 0
         val hitDie = DndRules.classHitDieInfo(cls)
         val conMod = mod(2)
-        var healed = 0
+        val rolls = mutableListOf<Int>()
+        var healedTotal = 0
         for (i in 0 until count) {
-            val roll = (1..hitDie.dieSides).random()
-            healed += (roll + conMod).coerceAtLeast(1)
+            val roll = random.nextInt(1, hitDie.dieSides + 1)
+            rolls.add(roll)
+            healedTotal += (roll + conMod).coerceAtLeast(1)
         }
-        val newHp = (hp + healed).coerceAtMost(hpMax)
+        val newHp = (hp + healedTotal).coerceAtMost(hpMax)
+        val actualHealed = (newHp - hp).coerceAtLeast(0)
 
-        val rules = DndRules.featuresForClassAndLevel(cls, level)
+        val rules = DndRules.featuresForClassAndLevel(cls, level, subclass, abilities)
         val shortResetNames = rules
             .filter { rule -> rule.resetOn.contains("short", ignoreCase = true) }
             .map { rule -> rule.name }
             .toSet()
 
+        val resetFeatures = mutableListOf<String>()
         val updatedFeatureUses = featureUses.toMutableMap()
         shortResetNames.forEach { fName ->
-            updatedFeatureUses.remove(fName)
+            if ((updatedFeatureUses.remove(fName) ?: 0) > 0) {
+                resetFeatures.add(fName)
+            }
         }
 
-        return copy(
+        // Warlock Pact Magic restores all spell slots on Short Rest
+        val isWarlock = CampaignAliasResolver.resolveClass(cls).lowercase().contains("warlock")
+        val hadUsedSlots = slotsUsed.any { it > 0 }
+        val nextSlotsUsed = if (isWarlock) List(9) { 0 } else slotsUsed
+        val slotsRestored = isWarlock && hadUsedSlots
+
+        val updated = copy(
             hp = newHp,
             hitDiceUsed = (hitDiceUsed + count).coerceAtMost(hitDiceMax),
-            featureUses = updatedFeatureUses
+            slotsUsed = nextSlotsUsed,
+            featureUses = updatedFeatureUses,
+            isRaging = false,
+            rageRoundsLeft = 0,
+            concentrationSpell = "",
+            smiteReadiedSlotLevel = 0,
+            recklessActive = false
+        )
+        return RestSummary(
+            updatedSheet = updated,
+            hpHealed = actualHealed,
+            hitDiceSpent = count,
+            hitDiceRolls = rolls,
+            slotsRestored = slotsRestored,
+            featuresReset = resetFeatures
         )
     }
 
-    fun longRest(): CharacterSheet {
+    fun longRest(): CharacterSheet = longRestDetailed().updatedSheet
+
+    fun longRestDetailed(): RestSummary {
         val recoveredDice = (hitDiceMax / 2).coerceAtLeast(1)
         val newHitDiceUsed = (hitDiceUsed - recoveredDice).coerceAtLeast(0)
         val newConditions = conditions.mapNotNull { cond ->
@@ -211,7 +376,10 @@ data class CharacterSheet(
                 if (exLevel > 1) "exhaustion ${exLevel - 1}" else null
             } else cond
         }
-        return copy(
+        val hpHealed = (hpMax - hp).coerceAtLeast(0)
+        val slotsRestored = slotsUsed.any { it > 0 }
+        val resetFeatures = featureUses.filterValues { it > 0 }.keys.toList()
+        val updated = copy(
             hp = hpMax,
             hitDiceUsed = newHitDiceUsed,
             slotsUsed = List(9) { 0 },
@@ -221,7 +389,19 @@ data class CharacterSheet(
             conditions = newConditions,
             deathSaveSuccesses = 0,
             deathSaveFailures = 0,
-            tempHp = 0
+            tempHp = 0,
+            concentrationSpell = "",
+            activeInspirationDie = 0,
+            smiteReadiedSlotLevel = 0,
+            recklessActive = false
+        )
+        return RestSummary(
+            updatedSheet = updated,
+            hpHealed = hpHealed,
+            hitDiceSpent = 0,
+            hitDiceRolls = emptyList(),
+            slotsRestored = slotsRestored,
+            featuresReset = resetFeatures
         )
     }
 
@@ -284,6 +464,12 @@ data class CharacterSheet(
         put("feats", JSONArray(feats))
         put("faction", faction)
         put("faith", faith)
+        if (subclass.isNotBlank()) put("subclass", subclass)
+        if (expertiseSkills.isNotEmpty()) put("expertiseSkills", JSONArray(expertiseSkills))
+        if (concentrationSpell.isNotBlank()) put("concentrationSpell", concentrationSpell)
+        if (activeInspirationDie > 0) put("activeInspirationDie", activeInspirationDie)
+        if (smiteReadiedSlotLevel > 0) put("smiteReadiedSlotLevel", smiteReadiedSlotLevel)
+        if (recklessActive) put("recklessActive", recklessActive)
     }
 
     companion object {
@@ -324,7 +510,13 @@ data class CharacterSheet(
                 background = o.optString("background"),
                 feats = o.optJSONArray("feats").strings(),
                 faction = o.optString("faction"),
-                faith = o.optString("faith")
+                faith = o.optString("faith"),
+                subclass = o.optString("subclass"),
+                expertiseSkills = o.optJSONArray("expertiseSkills").strings(),
+                concentrationSpell = o.optString("concentrationSpell"),
+                activeInspirationDie = o.optInt("activeInspirationDie", 0),
+                smiteReadiedSlotLevel = o.optInt("smiteReadiedSlotLevel", 0),
+                recklessActive = o.optBoolean("recklessActive", false)
             )
         }
 

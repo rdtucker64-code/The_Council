@@ -1,0 +1,177 @@
+package com.dmgallery.campfire
+
+import java.util.Locale
+
+enum class GatedTool {
+    SEARCH,
+    CALCULATE,
+    KB_READ,
+    KB_WRITE,
+    DATE_TIME,
+    PHONE,
+    CONTACTS,
+    IMAGE_GEN,
+    MUSIC_GEN,
+    DOCS_OCR,
+    KIWIX_READ_ARTICLE
+}
+
+/**
+ * Trigger-word tool gate for general chat.
+ *
+ * Attached tools = (profile toggles) intersect (tools whose trigger words match the user message).
+ * Defaults to emptySet() on greetings and pure device commands; attaches SEARCH on substantive
+ * turns when web or offline search is enabled so the model (and its thinking step) can look up
+ * specifics whenever unsure.
+ *
+ * Note:
+ * - headerCheck is NOT exposed as a tool; the app calls it deterministically when Session Facts
+ *   contain all required inputs.
+ * - ChatClarificationTools is NOT attached as a tool; CLARIFY: markers in plain text still work.
+ */
+object ToolGate {
+
+    // Explicit arithmetic expression (ignoring lumber/building dimensions like 2x6, 2x10, 28x64)
+    private val EXPLICIT_MATH_EXPR_REGEX = Regex(
+        """\b\d+(?:\.\d+)?\s*(?:\+|/|(?<!\w)-(?!\w)|\*|\^|=)\s*\d+"""
+    )
+
+    private val CALCULATE_KEYWORDS = Regex(
+        """(?i)\b(calculate|calc|compute|convert|how\s+many|total\s+(?:cost|length|area|volume|feet|inches|gallons|pounds|acres)|add\s+up|sum\s+of|multiply|divide|percentage|percent\s+of|board\s*feet|boardfeet|cubic\s*yards?|cuyd|square\s*feet|sqft|pythag|sqrt|ohms?|watts?|amps?|ft[\-\s]?lb|newton[\-\s]?meters?|celsius|fahrenheit|psi\s+to\s+bar|bar\s+to\s+psi|acres?)\b"""
+    )
+
+    private val KB_READ_REGEX = Regex(
+        """(?i)\b(my\s+notes?|knowledge\s+base|what\s+did\s+i\s+save|look\s+up\s+my|check\s+my\s+notes?|list\s+my\s+notes?|read\s+my\s+note|from\s+my\s+notes?)\b"""
+    )
+
+    private val KB_WRITE_REGEX = Regex(
+        """(?i)\b(save\s+(?:this|that|a\s+note|note|to\s+notes?|to\s+my\s+notes?)|remember\s+this|add\s+to\s+my\s+notes?|create\s+a\s+note|rename\s+(?:the\s+)?note|update\s+(?:the\s+|my\s+)?note|edit\s+(?:the\s+|my\s+)?note|log\s+this\s+to\s+my\s+notes?)\b"""
+    )
+
+    private val DATE_TIME_REGEX = Regex(
+        """(?i)\b(what\s+time|time\s+is\s+it|current\s+time|time\s*zone|exact\s+time)\b"""
+    )
+
+    private val PHONE_TOOLS_REGEX = Regex(
+        """(?i)\b(remind\s+me|set\s+(?:a\s+|an\s+)?(?:reminder|alarm|timer)|add\s+(?:a\s+)?(?:reminder|calendar\s+event|event)|calendar|samsung\s+notes?|schedule\s+.+\b(?:at|on|tomorrow|next|for)\b)\b"""
+    )
+
+    private val CONTACTS_REGEX = Regex(
+        """(?i)\b(send\s+(?:a\s+)?(?:text|sms|message|email)|text\s+[A-Z]?[a-z]{2,}|email\s+[A-Z]?[a-z]{2,}|compose\s+(?:an\s+)?email|search\s+contacts?|find\s+contact|phone\s+number\s+for|call\s+info\s+for)\b"""
+    )
+
+    private val IMAGE_GEN_REGEX = Regex(
+        """(?i)\b(draw\s+(?:me\s+)?(?:a|an|the)?|generate\s+(?:an?\s+)?(?:image|picture|photo|illustration)|create\s+(?:an?\s+)?(?:image|picture|illustration)|make\s+(?:a\s+)?picture|paint\s+(?:a\s+)?(?:picture|scene|portrait)|photorealistic\s+image)\b"""
+    )
+
+    private val MUSIC_GEN_REGEX = Regex(
+        """(?i)\b(generate\s+(?:a\s+)?(?:music|song|beat|loop|track|riff)|make\s+(?:a\s+)?(?:beat|music\s+loop|chiptune|song)|compose\s+(?:a\s+)?(?:song|melody|loop)|music\s+loop)\b"""
+    )
+
+    private val KIWIX_READ_ARTICLE_REGEX = Regex(
+        """(?i)\b(?:read|open|show)\s+(?:article|result|hit)\s*#?\s*\d+\b"""
+    )
+
+    private val EXPLICIT_SEARCH_INTENT_REGEX = Regex(
+        """(?i)\b(look\s+up|search(?:\s+(?:online|the\s+web|for))?|find\s+online|check\s+online|deep\s+research|research|prices?\s+(?:of|for)|specs?\s+for|compare|versus|vs\.?|latest|current\s+(?:price|cost|weather|news|specs)|irc\s+(?:code|table)|building\s+code)\b"""
+    )
+
+    fun selectTools(
+        userMessage: String,
+        profile: ProfileEntity?,
+        hasAttachment: Boolean = false
+    ): Set<GatedTool> {
+        val trimmed = userMessage.trim()
+        if (trimmed.isBlank()) {
+            return if (hasAttachment) setOf(GatedTool.DOCS_OCR) else emptySet()
+        }
+
+        val selected = LinkedHashSet<GatedTool>()
+
+        // Profile capability caps (when profile is null, default conservatively)
+        val smartSearchAllowed = profile == null || profile.smartSearchEnabled || profile.kiwixEnabled
+        val searchAllowed = profile == null || profile.webSearchEnabled || profile.smartSearchEnabled || profile.kiwixEnabled
+        val contactsAllowed = profile?.contactsEnabled == true
+        val phoneAllowed = profile?.phoneToolsEnabled == true
+        val imageAllowed = profile?.imageGenEnabled == true
+        val musicAllowed = profile?.musicGenEnabled == true
+
+        // 1. Math / Calculate (never triggered by lumber dimensions like 2x6 / 2x10 alone)
+        val withoutLumberDims = trimmed.replace(Regex("""(?i)\b\d+\s*x\s*\d+\b"""), " ")
+        if (EXPLICIT_MATH_EXPR_REGEX.containsMatchIn(withoutLumberDims) ||
+            CALCULATE_KEYWORDS.containsMatchIn(trimmed)
+        ) {
+            selected.add(GatedTool.CALCULATE)
+        }
+
+        // 2. Knowledge Base read / write
+        if (KB_READ_REGEX.containsMatchIn(trimmed)) {
+            selected.add(GatedTool.KB_READ)
+        }
+        if (KB_WRITE_REGEX.containsMatchIn(trimmed)) {
+            selected.add(GatedTool.KB_WRITE)
+        }
+
+        // 3. Date / Time (date is already in prompt; only gate on clock time / timezone)
+        if (DATE_TIME_REGEX.containsMatchIn(trimmed)) {
+            selected.add(GatedTool.DATE_TIME)
+        }
+
+        // 4. Phone / Reminders / Calendar (also include DATE_TIME so reminders can check current time)
+        if (phoneAllowed && PHONE_TOOLS_REGEX.containsMatchIn(trimmed)) {
+            selected.add(GatedTool.PHONE)
+            selected.add(GatedTool.DATE_TIME)
+        }
+
+        // 5. Contacts / SMS / Gmail
+        if (contactsAllowed && CONTACTS_REGEX.containsMatchIn(trimmed)) {
+            selected.add(GatedTool.CONTACTS)
+        }
+
+        // 6. Image Generation
+        if (imageAllowed && IMAGE_GEN_REGEX.containsMatchIn(trimmed)) {
+            selected.add(GatedTool.IMAGE_GEN)
+        }
+
+        // 7. Music Generation
+        if (musicAllowed && MUSIC_GEN_REGEX.containsMatchIn(trimmed)) {
+            selected.add(GatedTool.MUSIC_GEN)
+        }
+
+        // 8. Attached Documents & OCR
+        if (hasAttachment) {
+            selected.add(GatedTool.DOCS_OCR)
+        }
+
+        // 9. Explicit Kiwix article read ("read article 2" / "open result 1")
+        if (smartSearchAllowed && KIWIX_READ_ARTICLE_REGEX.containsMatchIn(trimmed)) {
+            selected.add(GatedTool.KIWIX_READ_ARTICLE)
+        }
+
+        // 10. Model-callable Web & Reference Search on substantive turns or compound prompts with explicit search intent
+        if (searchAllowed &&
+            !DynamicRetriever.shouldSkipRetrieval(trimmed) &&
+            !isPureDeviceOrMediaCommand(trimmed) &&
+            (selected.isEmpty() || EXPLICIT_SEARCH_INTENT_REGEX.containsMatchIn(trimmed))
+        ) {
+            selected.add(GatedTool.SEARCH)
+        }
+
+        return selected
+    }
+
+    /**
+     * Returns true when the user message is purely a phone/media action command
+     * so DynamicRetriever can skip web/library search.
+     */
+    fun isPureDeviceOrMediaCommand(userMessage: String): Boolean {
+        val trimmed = userMessage.trim()
+        if (trimmed.isBlank()) return false
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (IMAGE_GEN_REGEX.containsMatchIn(trimmed) && !lower.contains("?")) return true
+        if (MUSIC_GEN_REGEX.containsMatchIn(trimmed) && !lower.contains("?")) return true
+        if (PHONE_TOOLS_REGEX.containsMatchIn(trimmed) && !lower.contains("?")) return true
+        if (CONTACTS_REGEX.containsMatchIn(trimmed) && !lower.contains("?")) return true
+        return false
+    }
+}

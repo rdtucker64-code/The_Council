@@ -26,7 +26,12 @@ class TurnEngineTest {
             storyDao.saveNpc(NpcEntity("N1", campaignId, "RN1", "Lord Vance", metState = "MET", homeLocationId = "P1", lastSeenLocationId = "P1"))
             storyDao.saveClue(ClueEntity("C1", campaignId, "RC1", title = "Poison Vial", text = "Vial found near garden door", locationId = "P1", route = "search", pointsTo = "SEC1", status = "HIDDEN"))
 
-            val roster = NameGenerator.generateRoster("Welsh", "HeroBryn", CampaignSkin.defaultFantasy(), BackboneTemplates.getTemplate("mystery"), 123L)
+            val roster = CampaignRoster(
+                tradition = "Welsh",
+                heroName = "HeroBryn",
+                npcNamesBySlot = mapOf("N1" to ("Lord" to "Vance")),
+                placeNamesBySlot = mapOf("P1" to "Great Hall", "P2" to "Library")
+            )
 
             val turnEngine = TurnEngine(repo)
 

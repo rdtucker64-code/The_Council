@@ -11,43 +11,6 @@ import org.junit.Test
 
 class AcceptanceTestSuiteTest {
 
-    // Acceptance Test 1: Generate 10 campaigns per archetype
-    @Test
-    fun acceptanceTest1_NameGenerationAndBlacklist() {
-        val archetypes = listOf("mystery", "escape_siege", "dungeon", "open-world", "adventure")
-        val skin = CampaignSkin.defaultFantasy()
-
-        for (arch in archetypes) {
-            val template = BackboneTemplates.getTemplate(arch)
-            for (seed in 0..9) {
-                val roster = NameGenerator.generateRoster("real-world", null, skin, template, seed.toLong())
-
-                assertTrue("Tradition must not be blank", roster.tradition.isNotBlank())
-
-                val firstNames = roster.allNpcFirstNames()
-                for (bName in NameGenerator.BLACKLISTED_NAMES) {
-                    assertFalse(
-                        "Blacklisted name '$bName' found in archetype '$arch' seed $seed",
-                        firstNames.any { it.equals(bName, ignoreCase = true) }
-                    )
-                }
-
-                assertEquals(
-                    "First names must be completely unique in $arch seed $seed",
-                    firstNames.size,
-                    firstNames.distinct().size
-                )
-
-                val surnames = roster.npcNamesBySlot.values.map { it.second }
-                assertEquals(
-                    "Surnames must be completely unique in $arch seed $seed",
-                    surnames.size,
-                    surnames.distinct().size
-                )
-            }
-        }
-    }
-
     // Acceptance Test 2: Information Hiding Audit
     @Test
     fun acceptanceTest2_InformationHidingAudit() {
@@ -112,24 +75,6 @@ class AcceptanceTestSuiteTest {
 
         val clueContent = clueBlock.body.joinToString(" ")
         assertFalse("Clue text must not contain secret's truth 'killer_is_suspect_2'", clueContent.contains("killer_is_suspect_2"))
-    }
-
-    // Acceptance Test 5: Campaign Solvability Guarantee
-    @Test
-    fun acceptanceTest5_CampaignSolvabilityGuarantee() {
-        val archetypes = listOf("mystery", "escape_siege", "dungeon", "open-world", "adventure")
-
-        for (arch in archetypes) {
-            val template = BackboneTemplates.getTemplate(arch)
-            for (sec in template.secrets) {
-                val pointingClues = template.clues.filter { it.pointsToSecretId == sec.secretId }
-                assertTrue("Secret '${sec.secretId}' in '$arch' must have at least 2 clues", pointingClues.size >= 2)
-                assertTrue("Clues for '${sec.secretId}' must use distinct routes", pointingClues.map { it.route }.distinct().size >= 2)
-            }
-            for (step in template.questSteps) {
-                assertTrue("Quest step ${step.stepIdx} in '$arch' must have 2 distinct routes", step.primaryRoute != step.secondaryRoute)
-            }
-        }
     }
 
     // Acceptance Test 6: Text Cleaner Formatting

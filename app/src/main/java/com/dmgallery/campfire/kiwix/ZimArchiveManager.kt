@@ -50,6 +50,7 @@ data class ZimDirent(
 )
 
 object ZimArchiveManager {
+    private val ZIM_LOCK = Any()
     private val openedArchives = ConcurrentHashMap<String, Archive>()
     private val openErrors = ConcurrentHashMap<String, String>()
     private val mimeCache = ConcurrentHashMap<String, List<String>>()
@@ -554,12 +555,12 @@ object ZimArchiveManager {
         return null
     }
 
-    fun searchArchive(file: File, query: String, maxHits: Int = 8): List<ZimHit> {
+    fun searchArchive(file: File, query: String, maxHits: Int = 8): List<ZimHit> = synchronized(ZIM_LOCK) {
         val header = readZimHeader(file)
-        if (!header.isValid || header.articleCount <= 0) return emptyList()
+        if (!header.isValid || header.articleCount <= 0) return@synchronized emptyList()
 
         val cleanQuery = query.trim().replace(Regex("[\"'`]+"), "")
-        if (cleanQuery.isBlank()) return emptyList()
+        if (cleanQuery.isBlank()) return@synchronized emptyList()
 
         val searchTerms = mutableListOf<String>()
         searchTerms.add(cleanQuery)
@@ -645,15 +646,15 @@ object ZimArchiveManager {
             android.util.Log.e("ZimArchiveManager", "searchArchive error on ${file.name}: ${t.message}", t)
         }
 
-        return hits
+        hits
     }
 
-    fun readArticleHtml(archivePath: String, path: String, context: Context? = null): String? {
+    fun readArticleHtml(archivePath: String, path: String, context: Context? = null): String? = synchronized(ZIM_LOCK) {
         val file = File(archivePath)
-        if (!file.exists()) return null
-        val dirent = findEntry(file, path) ?: return null
-        val data = readEntryData(file, dirent, context) ?: return null
-        return String(data, Charsets.UTF_8)
+        if (!file.exists()) return@synchronized null
+        val dirent = findEntry(file, path) ?: return@synchronized null
+        val data = readEntryData(file, dirent, context) ?: return@synchronized null
+        String(data, Charsets.UTF_8)
     }
 
     fun findAllZimFiles(context: Context, forceRefresh: Boolean = false): List<File> {

@@ -204,7 +204,7 @@ class CampfireLiteRtCleaner(private val context: Context) : LiteRtCleaner {
 
                 val message = Contents.of("Input: \"$rawTranscript\"\nOutput:")
                 val sb = StringBuilder()
-                conv.sendMessageAsync(message).collect { chunk ->
+                conv.sendMessageStream(message).collect { chunk ->
                     sb.append(chunk.toString())
                 }
 

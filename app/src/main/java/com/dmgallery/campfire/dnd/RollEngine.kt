@@ -51,7 +51,8 @@ enum class RollSource {
 data class ResolvedRoll(
     val label: String,
     val modifier: Int,
-    val source: RollSource
+    val source: RollSource,
+    val breakdown: String = ""
 )
 
 enum class Degree {
@@ -79,7 +80,9 @@ data class RollResult(
     val success: Boolean,
     val degree: Degree,
     val outcomeTier: RollOutcomeTier = RollEngine.outcomeTierFor(d20.kept, d20.kept + resolved.modifier, dc)
-)
+) {
+    val total: Int get() = d20.kept + resolved.modifier
+}
 
 data class RollConsequence(
     val genre: String,
@@ -769,54 +772,10 @@ object ClueTracker {
     }
 }
 
-data class EscapeClockUpdate(
-    val turnCounter: Int,
-    val turnsPerStage: Int,
-    val previousStageIndex: Int,
-    val newStageIndex: Int,
-    val currentStageText: String,
-    val stageAdvanced: Boolean,
-    val waveEnemy: String,
-    val updatedFields: LinkedHashMap<String, String>
-)
-
 object EscapeClockManager {
 
     fun parseStages(clockRaw: String): List<String> =
         clockRaw.split(";").map { it.trim() }.filter { it.isNotEmpty() }
-
-    fun advanceTurns(fields: Map<String, String>, ticks: Int = 1): EscapeClockUpdate? {
-        val clockRaw = fields["Clock"] ?: return null
-        val stages = parseStages(clockRaw)
-        if (stages.isEmpty()) return null
-
-        val oldTurn = fields["Turn counter"]?.trim()?.toIntOrNull() ?: 0
-        val turnsPerStage = (fields["Turns per stage"]?.trim()?.toIntOrNull() ?: 3).coerceAtLeast(1)
-        val newTurn = (oldTurn + ticks).coerceAtLeast(0)
-
-        val oldStageIdx = (oldTurn / turnsPerStage).coerceIn(0, stages.lastIndex)
-        val newStageIdx = (newTurn / turnsPerStage).coerceIn(0, stages.lastIndex)
-        val stageAdvanced = newStageIdx > oldStageIdx
-        val newStageText = stages[newStageIdx]
-        val defaultMinion = CampaignAliasResolver.defaultMinionName()
-        val waveEnemy = fields["Wave enemy"]?.trim()?.ifBlank { null } ?: "$defaultMinion x2"
-
-        val updated = LinkedHashMap<String, String>(fields)
-        updated["Turn counter"] = newTurn.toString()
-        updated["Turns per stage"] = turnsPerStage.toString()
-        updated["Current stage"] = newStageText
-
-        return EscapeClockUpdate(
-            turnCounter = newTurn,
-            turnsPerStage = turnsPerStage,
-            previousStageIndex = oldStageIdx,
-            newStageIndex = newStageIdx,
-            currentStageText = newStageText,
-            stageAdvanced = stageAdvanced,
-            waveEnemy = waveEnemy,
-            updatedFields = updated
-        )
-    }
 }
 
 object RollEngine {
@@ -860,24 +819,40 @@ object RollEngine {
         val reqLower = trimmedReq.lowercase()
         val words = reqLower.split(Regex("[^a-z0-9_]+")).filter { it.isNotEmpty() }
 
-        // a) Saving throw check
+        // a) Saving throw check (uses effectiveSaveProfs with class fallback)
         if (reqLower.contains("save") || reqLower.contains("saving throw")) {
             for ((abbrev, idx) in ABILITY_FULL_MAP) {
                 if (words.contains(abbrev)) {
                     val canonicalAbbrev = ABILITY_NAMES[idx]
-                    var mod = sheet.mod(idx)
-                    val isProficient = sheet.saveProfs.any { it.equals(canonicalAbbrev, ignoreCase = true) }
-                    if (isProficient) {
-                        mod += sheet.profBonus
-                    }
-                    return ResolvedRoll("$canonicalAbbrev save", mod, RollSource.SAVE)
+                    val abMod = sheet.mod(idx)
+                    val isProficient = sheet.isSaveProficient(idx)
+                    val mod = abMod + if (isProficient) sheet.profBonus else 0
+                    val bd = if (isProficient) "$canonicalAbbrev ${signed(abMod)}, Prof +${sheet.profBonus}" else "$canonicalAbbrev ${signed(abMod)}"
+                    return ResolvedRoll("$canonicalAbbrev save", mod, RollSource.SAVE, bd)
                 }
             }
         }
 
-        // b) Initiative
+        // b) Initiative (DEX + Jack of All Trades + Gloom Stalker WIS + Alert +5)
         if (words.contains("initiative")) {
-            return ResolvedRoll("Initiative", sheet.mod(1), RollSource.INITIATIVE)
+            val dexMod = sheet.mod(1)
+            var total = dexMod
+            val parts = mutableListOf("DEX ${signed(dexMod)}")
+            if (sheet.hasJackOfAllTrades()) {
+                val joat = sheet.profBonus / 2
+                total += joat
+                parts.add("JoAT +$joat")
+            }
+            if (sheet.subclass.equals("Gloom Stalker", ignoreCase = true) && sheet.level >= 3) {
+                val wis = sheet.mod(4)
+                total += wis
+                parts.add("WIS ${signed(wis)}")
+            }
+            if (sheet.feats.any { it.equals("Alert", ignoreCase = true) }) {
+                total += 5
+                parts.add("Alert +5")
+            }
+            return ResolvedRoll("Initiative", total, RollSource.INITIATIVE, parts.joinToString(", "))
         }
 
         fun matchesPhrase(text: String, phrase: String): Boolean {
@@ -885,17 +860,27 @@ object RollEngine {
             return pattern.containsMatchIn(text)
         }
 
-        // c) Listed skill in sheet.skills (prefer longest matching skill name)
+        // c) Listed skill in sheet.skills (dynamically adds profBonus / 2x Expertise)
         val listedSkills = sheet.skills.filter { skill ->
             matchesPhrase(trimmedReq, skill.name)
         }.sortedByDescending { it.name.length }
 
         if (listedSkills.isNotEmpty()) {
             val bestSkill = listedSkills.first()
+            val abIdx = SKILL_ABILITY.entries.firstOrNull { it.key.equals(bestSkill.name.trim(), ignoreCase = true) }?.value
+            if (abIdx != null) {
+                val abMod = sheet.mod(abIdx)
+                val isExp = sheet.hasExpertise(bestSkill.name)
+                val computed = abMod + sheet.profBonus * (if (isExp) 2 else 1)
+                val finalMod = maxOf(computed, bestSkill.mod)
+                val bd = if (isExp) "${ABILITY_NAMES[abIdx]} ${signed(abMod)}, Exp +${sheet.profBonus * 2}"
+                else "${ABILITY_NAMES[abIdx]} ${signed(abMod)}, Prof +${sheet.profBonus}"
+                return ResolvedRoll(bestSkill.name, finalMod, RollSource.SHEET_SKILL, bd)
+            }
             return ResolvedRoll(bestSkill.name, bestSkill.mod, RollSource.SHEET_SKILL)
         }
 
-        // d) Skill from SKILL_ABILITY (unlisted skills)
+        // d) Skill from SKILL_ABILITY (unlisted skills — includes Bard Jack of All Trades)
         val unlistedSkills = SKILL_ABILITY.keys.filter { skillName ->
             matchesPhrase(trimmedReq, skillName)
         }.sortedByDescending { it.length }
@@ -903,25 +888,42 @@ object RollEngine {
         if (unlistedSkills.isNotEmpty()) {
             val bestSkillName = unlistedSkills.first()
             val abilityIdx = SKILL_ABILITY[bestSkillName] ?: 0
-            val mod = sheet.mod(abilityIdx)
-            return ResolvedRoll(bestSkillName, mod, RollSource.SKILL_ABILITY)
+            val abMod = sheet.mod(abilityIdx)
+            val joat = if (sheet.hasJackOfAllTrades()) sheet.profBonus / 2 else 0
+            val bd = if (joat > 0) "${ABILITY_NAMES[abilityIdx]} ${signed(abMod)}, JoAT +$joat" else "${ABILITY_NAMES[abilityIdx]} ${signed(abMod)}"
+            return ResolvedRoll(bestSkillName, abMod + joat, RollSource.SKILL_ABILITY, bd)
         }
 
         // e) Bare ability name or abbreviation as a whole word
         for ((abbrev, idx) in ABILITY_FULL_MAP) {
             if (words.contains(abbrev)) {
                 val canonicalAbbrev = ABILITY_NAMES[idx]
-                return ResolvedRoll(canonicalAbbrev, sheet.mod(idx), RollSource.ABILITY)
+                val abMod = sheet.mod(idx)
+                val joat = if (sheet.hasJackOfAllTrades()) sheet.profBonus / 2 else 0
+                val bd = if (joat > 0) "$canonicalAbbrev ${signed(abMod)}, JoAT +$joat" else "$canonicalAbbrev ${signed(abMod)}"
+                return ResolvedRoll(canonicalAbbrev, abMod + joat, RollSource.ABILITY, bd)
             }
         }
 
-        // f) Attack in sheet.attacks
+        // f) Attack in sheet.attacks (dynamically ensures profBonus is applied)
         val matchedAttacks = sheet.attacks.filter { attack ->
             matchesPhrase(trimmedReq, attack.name)
         }.sortedByDescending { it.name.length }
 
         if (matchedAttacks.isNotEmpty()) {
             val bestAttack = matchedAttacks.first()
+            val wInfo = DndRules.findWeaponInfo(bestAttack.name)
+            if (wInfo != null) {
+                val abIdx = when {
+                    wInfo.isRanged -> 1
+                    wInfo.isFinesse -> if (sheet.mod(1) >= sheet.mod(0)) 1 else 0
+                    else -> 0
+                }
+                val abMod = sheet.mod(abIdx)
+                val computed = abMod + sheet.profBonus
+                val finalBonus = maxOf(computed, bestAttack.bonus)
+                return ResolvedRoll(bestAttack.name, finalBonus, RollSource.ATTACK, "${ABILITY_NAMES[abIdx]} ${signed(abMod)}, Prof +${sheet.profBonus}")
+            }
             return ResolvedRoll(bestAttack.name, bestAttack.bonus, RollSource.ATTACK)
         }
 
@@ -997,6 +999,60 @@ object RollEngine {
         val total = d20.kept + resolved.modifier
         val eval = evaluateRoll(d20.kept, total, dc)
         return RollResult(resolved, d20, difficulty, dc, eval.success, eval.degree, eval.tier)
+    }
+
+    /**
+     * Synchronous wrapper for non-campaign combat checks (e.g. [RulesEngine.attemptHide])
+     * so all production roll calls route through [RollEngine].
+     */
+    fun resolveSync(
+        resolved: ResolvedRoll,
+        difficulty: Difficulty = Difficulty.MEDIUM,
+        mode: RollMode = RollMode.NORMAL,
+        random: Random = Random.Default,
+        dcOverride: Int? = null
+    ): RollResult = roll(resolved, difficulty, mode, random, dcOverride)
+
+    /**
+     * Single canonical choke point for campaign skill/ability rolls.
+     * Rolls the d20, records `passedRolls` (once, via [EpisodeRunner.dispatch] when an episode is
+     * active or via [StoryRepository.recordRollPassed] in open-world play), and dispatches
+     * [EpisodeEvent.RollResolved] outside any state lock.
+     */
+    suspend fun resolveAndReport(
+        repo: StoryRepository?,
+        campaignId: String,
+        rollKey: String,
+        resolved: ResolvedRoll,
+        difficulty: Difficulty = Difficulty.MEDIUM,
+        mode: RollMode = RollMode.NORMAL,
+        random: Random = Random.Default,
+        dcOverride: Int? = null,
+        sheet: CharacterSheet? = null
+    ): RollResult {
+        val result = roll(resolved, difficulty, mode, random, dcOverride)
+        val cleanKey = rollKey.trim()
+        if (repo != null && campaignId.isNotBlank() && cleanKey.isNotBlank()) {
+            val state = repo.storyDao.getState(campaignId)
+            val flags = runCatching { org.json.JSONObject(state?.flags.orEmpty()) }.getOrNull() ?: org.json.JSONObject()
+            val activeEp = NestedFlagsCodec.getActiveEpisode(flags)
+            if (activeEp != null && !activeEp.completed) {
+                EpisodeRunner.dispatch(
+                    repo = repo,
+                    campaignId = campaignId,
+                    event = EpisodeEvent.RollResolved(
+                        rollKey = cleanKey,
+                        skill = resolved.label,
+                        dc = result.dc,
+                        passed = result.success
+                    ),
+                    sheet = sheet
+                )
+            } else if (result.success) {
+                repo.recordRollPassed(campaignId, cleanKey)
+            }
+        }
+        return result
     }
 
     fun dmMessage(r: RollResult, actionContext: String = ""): String {
@@ -1100,7 +1156,8 @@ object RollEngine {
             Degree.FAIL_BADLY -> "FAILURE (bad)"
             Degree.CRITICAL_FAIL -> "CRITICAL FAILURE"
         }
-        return "[ROLL] ${r.resolved.label} ($modStr): $d20Text, total $total vs DC ${r.dc}: $degreeText"
+        val modDetail = if (r.resolved.breakdown.isNotBlank()) "$modStr; ${r.resolved.breakdown}" else modStr
+        return "[ROLL] ${r.resolved.label} ($modDetail): $d20Text, total $total vs DC ${r.dc}: $degreeText"
     }
 }
 

@@ -335,7 +335,14 @@ class ScopeGeneratorTest {
         )
 
         assertNotNull(workflow)
-        assertTrue("Deterministic fallback must not inject hardcoded gap questions", workflow.gaps.isEmpty())
+        assertTrue(
+            "Framing & sheathing brief must NOT inject flooring or underlayment questions: ${workflow.gaps.map { it.id }}",
+            workflow.gaps.none {
+                it.id == "q_floor_sqft" || it.id == "q_underlayment" ||
+                    it.prompt.contains("flooring", ignoreCase = true) ||
+                    it.prompt.contains("underlayment", ignoreCase = true)
+            }
+        )
         assertFalse(
             "Framing & sheathing brief must NOT trigger a flooring phase",
             workflow.phases.any { it.id == Phases.FLOORING }

@@ -182,8 +182,11 @@ object NoteFormat {
                     if (heroObj.has("gold_change")) fieldsList.add("Gold change" to heroObj.optString("gold_change"))
                     if (heroObj.has("items_gained")) {
                         val arr = heroObj.optJSONArray("items_gained")
-                        if (arr != null && arr.length() > 0) {
-                            fieldsList.add("Item gained" to arr.optString(0))
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val item = arr.optString(i).trim()
+                                if (item.isNotBlank()) fieldsList.add("Item gained" to item)
+                            }
                         }
                     }
                     blocks.add(ScribeBlock("PLAYER", "Hero", fieldsList))

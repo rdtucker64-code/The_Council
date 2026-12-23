@@ -31,6 +31,7 @@ class KiwixTools(
     private val onSources: (String, List<String>) -> Unit = { _, _ -> }
 ) : ToolSet {
 
+    @Volatile
     private var lastHits: List<ZimHit> = emptyList()
 
     init {

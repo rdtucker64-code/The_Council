@@ -577,16 +577,6 @@ class Part1SkinAndKnobsTest {
             val c2 = RollConsequenceMenu.pick(knobs.drive, RollOutcomeTier.FAIL, "Stealth", skin.defaultMinionName())!!
             val c3 = RollConsequenceMenu.pick(knobs.drive, RollOutcomeTier.NAT_1, "Athletics", skin.defaultMinionName())!!
 
-            val waveUpdate = EscapeClockManager.advanceTurns(
-                mapOf(
-                    "Clock" to "Stage 1 (Turn 0): Start; Stage 2 (Turn 3): Wave [WAVE]",
-                    "Current stage" to "Stage 1 (Turn 0): Start",
-                    "Turn counter" to "2",
-                    "Turns per stage" to "3"
-                ),
-                ticks = 1
-            )!!
-
             if (spec.id == "camp_toy" || spec.id == "camp_courier") {
                 println("=== PART 1 REPORT DATA FOR ${spec.id} ===")
                 println("Knobs: ${knobs.toJson()}")
@@ -607,7 +597,6 @@ class Part1SkinAndKnobsTest {
                     append(c1.narrativeCost).append("\n")
                     append(c2.narrativeCost).append("\n")
                     append(c3.narrativeCost).append("\n")
-                    append(waveUpdate.waveEnemy).append("\n")
                     DndLogger.getMemoryLogs().forEach { append(it).append("\n") }
                 }.lowercase()
 

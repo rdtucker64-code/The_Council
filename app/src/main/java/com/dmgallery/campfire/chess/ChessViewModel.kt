@@ -1463,15 +1463,23 @@ class ChessViewModel(app: Application) : AndroidViewModel(app) {
         isCoachThinking = true
         coachExplanationText = ""
 
-        val prompt = "Puzzle Position (FEN): ${ChessRulesEngine.toFen(state.boardState)}\nSolution Moves (UCI): ${state.solutionMovesUci.joinToString(" ")}\nThemes: ${state.puzzle.themes}\nExplain in 3 to 4 sentences why this tactical sequence works."
+        val prompt = "Puzzle Position (FEN): ${ChessRulesEngine.toFen(state.boardState)}\nSolution Moves (UCI): ${state.solutionMovesUci.joinToString(" ")}\nThemes: ${state.puzzle.themes}\nExplain in 2 to 3 short sentences (max 70 words) why this tactical sequence works."
 
         coachJob = viewModelScope.launch(Dispatchers.IO) {
+            var rawResponse = ""
             try {
                 chatVm.askChessCoach(
                     systemPrompt = ChessCoachPromptBuilder.PUZZLE_COACH_SYSTEM_PROMPT,
                     userPrompt = prompt,
-                    onChunk = { chunk -> coachExplanationText += chunk }
+                    onChunk = { chunk ->
+                        rawResponse += chunk
+                        coachExplanationText = rawResponse
+                    }
                 )
+                val concise = ChessCoachPromptBuilder.truncateToConciseSentences(rawResponse, maxSentences = 3, maxWords = 75)
+                withContext(Dispatchers.Main) {
+                    if (concise.isNotBlank()) coachExplanationText = concise
+                }
             } catch (t: Throwable) {
                 if (t !is kotlinx.coroutines.CancellationException) {
                     withContext(Dispatchers.Main) { coachExplanationText = "Coach error: ${t.message}" }

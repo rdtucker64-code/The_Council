@@ -61,4 +61,20 @@ class WebSearchTest {
         guard.reset()
         assertFalse(guard.isWebSearchTurn)
     }
+
+    @Test
+    fun testAuthorityRankingPrefersExtensionVetAndMedicalSources() {
+        val rawResults = listOf(
+            SearchResult("Random Pet Blog", "https://randompettipsblog.com/chicken-coccidiosis", "Blog post"),
+            SearchResult("Quora Thread", "https://www.quora.com/How-do-I-treat-coccidiosis", "Forum"),
+            SearchResult("UMN Extension Poultry", "https://extension.umn.edu/poultry-health/coccidiosis", "Extension guide"),
+            SearchResult("Merck Vet Manual", "https://www.merckvetmanual.com/poultry/coccidiosis", "Veterinary reference")
+        )
+
+        val ranked = WebSearchTool.rankResultsByAuthority(rawResults, "chicken coccidiosis amprolium dosing")
+        val topTwoUrls = ranked.take(2).map { it.url }.toSet()
+        assertTrue(topTwoUrls.contains("https://www.merckvetmanual.com/poultry/coccidiosis"))
+        assertTrue(topTwoUrls.contains("https://extension.umn.edu/poultry-health/coccidiosis"))
+        assertEquals("https://www.quora.com/How-do-I-treat-coccidiosis", ranked.last().url)
+    }
 }
