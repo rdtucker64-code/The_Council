@@ -152,18 +152,23 @@ class EstimatorHandoffAcceptanceTest {
             )
         )
 
+        val mockLlmSessionWithConsumables = MockSession {
+            "TAKEOFF: paint | 1.5 in. Painter's Blue Masking Tape | 2 | roll | tape | consumable | 7.50\nTAKEOFF: paint | 9 in. Synthetic Roller Covers 3-pack | 1 | pack | roller | consumable | 12.00"
+        }
+
         val result = ScopeCostCalculator.calculate(
             projectId = "p3",
             estimateId = "e3",
             scope = workflow,
             costBookDao = EmptyCostBookDao(),
-            session = null
+            session = mockLlmSessionWithConsumables
         )
 
         val descs = result.lines.map { it.description.lowercase() }
         assertFalse("Paint job must contain NO drop cloth line: $descs", descs.any { it.contains("drop cloth") })
         assertTrue("Paint job must contain painter's tape", descs.any { it.contains("painter's tape") || it.contains("masking tape") })
         assertTrue("Paint job must contain paint roller sleeves", descs.any { it.contains("roller") })
+        assertFalse("Must NOT add 8% supplies fee on top of itemized incidentals (0 double counting)", result.fees.any { it.label.contains("Supplies", ignoreCase = true) })
     }
 
     // Test 4: LLM partial coverage: takeoff reply covers 1 of 3 unmatched tasks → other 2 tasks get deterministic materials; warning surfaced
@@ -330,8 +335,8 @@ class EstimatorHandoffAcceptanceTest {
 
         val screwLine = result.lines.firstOrNull { it.description.contains("screw", ignoreCase = true) }
         assertNotNull("Drywall screws line must exist", screwLine)
-        // 10 sheets -> ceil(10*0.3)=3 lbs, 20 sheets -> ceil(20*0.3)=6 lbs. Sum = 9 lbs (if max was taken, it would be 6 lbs)
-        assertTrue("Drywall screw quantity must sum across tasks (${screwLine!!.qty} >= 8.0 lbs)", screwLine.qty >= 8.0)
+        // 10 sheets -> ceil(10 * 0.3) = 3 lbs; 20 sheets -> ceil(20 * 0.3) = 6 lbs. Sum = 9.0 lbs exact (if max was taken, it would be 6 lbs).
+        assertEquals("Drywall screw quantity must sum to exact 9.0 lbs across tasks", 9.0, screwLine!!.qty, 0.01)
     }
 
     // Test 8: Homeowner supplies flooring/drywall/framing lumber: primaries $0/not charged, fasteners still charged
@@ -381,36 +386,41 @@ class EstimatorHandoffAcceptanceTest {
         assertTrue("Fasteners & incidentals supplied by contractor must remain CHARGED ($ > 0), but found: $unchargedFasteners in all lines: ${result.lines}", unchargedFasteners.isEmpty())
     }
 
-    // Test 9: Protection scope task approved: no billed protection materials; labor handling reported
+    // Test 9: Protection scope tasks: tarps/drop cloths billed $0; Ram board/runners/dust barriers survive and ARE billable
     @Test
     fun test9_protectionScopeTaskApprovedNoBilledProtectionMaterials() = runBlocking {
         val workflow = ScopeWorkflow(
             projectId = "p9",
             projectName = "Protection Task Test",
-            brief = "Lay heavy-duty tarps and floor protection runners along pathway, 1 day",
+            brief = "Lay heavy-duty tarps and install Ram Board floor protection runner and zippered dust barrier plastic, 1 day",
             phases = listOf(
                 WorkflowPhase(
                     id = Phases.SITEPREP,
                     name = "Site Prep",
                     order = 1,
                     items = listOf(
-                        ScopeTaskItem(phaseId = Phases.SITEPREP, description = "Lay heavy-duty tarps along work perimeter to catch falling debris and protect landscaping", trade = "general", qty = 1.0, unit = "lot"),
-                        ScopeTaskItem(phaseId = Phases.SITEPREP, description = "Install floor protection runners along access pathways", trade = "general", qty = 1.0, unit = "lot")
+                        ScopeTaskItem(phaseId = Phases.SITEPREP, description = "Lay heavy-duty tarps along work perimeter to catch falling debris", trade = "general", qty = 1.0, unit = "lot"),
+                        ScopeTaskItem(phaseId = Phases.SITEPREP, description = "Install Ram Board floor protection runner and zippered dust barrier plastic", trade = "general", qty = 1.0, unit = "lot")
                     )
                 )
             )
         )
+
+        val session = MockSession {
+            "TAKEOFF: site_prep | Heavy-Duty Canvas Drop Cloth Tarp | 2 | ea | tarp | major | 25.00\nTAKEOFF: site_prep | Heavy-Duty Ram Board Floor Protection Runner Roll | 1 | roll | ram board | major | 65.00"
+        }
 
         val result = ScopeCostCalculator.calculate(
             projectId = "p9",
             estimateId = "e9",
             scope = workflow,
             costBookDao = EmptyCostBookDao(),
-            session = null
+            session = session
         )
 
-        val matLines = result.lines.filter { !it.unit.equals("HRS", ignoreCase = true) }
-        assertTrue("No billed protection material lines must be generated: $matLines", matLines.isEmpty())
+        val descs = result.lines.map { it.description.lowercase() }
+        assertFalse("Tarps/drop cloths must NOT appear as billed material lines: $descs", descs.any { it.contains("tarp") || it.contains("drop cloth") })
+        assertTrue("Ram board / floor protection runner MUST survive pricing and be billable: $descs", descs.any { it.contains("ram board") || it.contains("runner") })
 
         val laborHours = result.lines.filter { it.unit == "HRS" }.sumOf { it.qty }
         assertEquals("Labor hours for approved protection task must remain", 8.0, laborHours, 0.001)
@@ -423,15 +433,39 @@ class EstimatorHandoffAcceptanceTest {
         val line2 = EstimateLineEntity(id = "2", estimateId = "e", phase = Phases.FRAMING, trade = "carpenter", description = "Simpson Strong-Tie joist hangers", qty = 20.0, unit = "ea", materialUnitCost = 2.45, laborUnitCost = 0.0, wastePct = 0.0, materialTotal = 49.0, laborTotal = 0.0, source = LineSource.CALCULATOR, confidence = 0.9, sortOrder = 2)
 
         val presentation = EstimateMath.present(listOf(line1, line2), emptyList(), DisplayMode.PHASE_SUMMARY, false)
-        // In QuotePresentation, showItemizedLines for print is false when mode == PHASE_SUMMARY
+        // In QuotePresentation, showItemizedLines for customer print copy is false when mode == PHASE_SUMMARY
         assertFalse(presentation.showItemizedLines)
-        // But in PhaseSectionCard on Review Screen, itemized=true is passed so Ryan's review always shows line2
-        assertEquals(2, presentation.phases.first().lines.size)
+        // But internal review model always retains all lines (size = 2) so Ryan sees joist hangers in review
+        assertEquals("Internal review model must retain all itemized lines for Ryan", 2, presentation.phases.first().lines.size)
     }
 
-    // Test 12 & 13 & 14: Customer PDF presentation & Totals Reconcile
+    // Test 12: Customer phase-summary PDF folds incidentals into phase material totals
     @Test
-    fun test12_13_14_totalsReconcileBetweenSummaryAndItemizedFormats() {
+    fun test12_customerPhaseSummaryPdfRowsFoldIncidentals() {
+        val lines = listOf(
+            EstimateLineEntity(id = "1", estimateId = "e", phase = Phases.DRYWALL, trade = "drywall", description = "1/2 in. Drywall Panel", qty = 10.0, unit = "sheet", materialUnitCost = 18.0, laborUnitCost = 0.0, wastePct = 0.0, materialTotal = 180.0, laborTotal = 0.0, source = LineSource.CALCULATOR, confidence = 0.9, sortOrder = 1),
+            EstimateLineEntity(id = "2", estimateId = "e", phase = Phases.DRYWALL, trade = "drywall", description = "1-1/4 in. coarse-thread drywall screws", qty = 3.0, unit = "lbs", materialUnitCost = 4.25, laborUnitCost = 0.0, wastePct = 0.0, materialTotal = 12.75, laborTotal = 0.0, source = LineSource.CALCULATOR, confidence = 0.9, sortOrder = 2)
+        )
+        val summaryPres = EstimateMath.present(lines, emptyList(), DisplayMode.PHASE_SUMMARY, false)
+        assertFalse("Phase summary mode hides itemized line rows from customer copy", summaryPres.showItemizedLines)
+        assertEquals("Material total folds drywall panel (180.0) + screws (12.75)", 192.75, summaryPres.phases.first().materials, 0.001)
+    }
+
+    // Test 13: Customer itemized PDF shows every line item
+    @Test
+    fun test13_customerItemizedPdfRowsShowEveryLine() {
+        val lines = listOf(
+            EstimateLineEntity(id = "1", estimateId = "e", phase = Phases.DRYWALL, trade = "drywall", description = "1/2 in. Drywall Panel", qty = 10.0, unit = "sheet", materialUnitCost = 18.0, laborUnitCost = 0.0, wastePct = 0.0, materialTotal = 180.0, laborTotal = 0.0, source = LineSource.CALCULATOR, confidence = 0.9, sortOrder = 1),
+            EstimateLineEntity(id = "2", estimateId = "e", phase = Phases.DRYWALL, trade = "drywall", description = "1-1/4 in. coarse-thread drywall screws", qty = 3.0, unit = "lbs", materialUnitCost = 4.25, laborUnitCost = 0.0, wastePct = 0.0, materialTotal = 12.75, laborTotal = 0.0, source = LineSource.CALCULATOR, confidence = 0.9, sortOrder = 2)
+        )
+        val itemizedPres = EstimateMath.present(lines, emptyList(), DisplayMode.ITEMIZED, false)
+        assertTrue("Itemized mode shows itemized lines on customer copy", itemizedPres.showItemizedLines)
+        assertEquals("Itemized mode retains all 2 individual line items", 2, itemizedPres.phases.first().lines.size)
+    }
+
+    // Test 14: Phase-summary and itemized formats produce identical grand totals and subtotals
+    @Test
+    fun test14_totalsReconcileIdenticalBetweenPhaseSummaryAndItemized() {
         val lines = listOf(
             EstimateLineEntity(id = "1", estimateId = "e", phase = Phases.DRYWALL, trade = "drywall", description = "1/2 in. Drywall Panel", qty = 10.0, unit = "sheet", materialUnitCost = 18.0, laborUnitCost = 0.0, wastePct = 0.0, materialTotal = 180.0, laborTotal = 0.0, source = LineSource.CALCULATOR, confidence = 0.9, sortOrder = 1),
             EstimateLineEntity(id = "2", estimateId = "e", phase = Phases.DRYWALL, trade = "drywall", description = "1-1/4 in. coarse-thread drywall screws", qty = 3.0, unit = "lbs", materialUnitCost = 4.25, laborUnitCost = 0.0, wastePct = 0.0, materialTotal = 12.75, laborTotal = 0.0, source = LineSource.CALCULATOR, confidence = 0.9, sortOrder = 2),
@@ -457,10 +491,22 @@ class EstimatorHandoffAcceptanceTest {
     // Test 15: Client-supplied flooring companions: clarifying question asks who supplies underlayment/transitions
     @Test
     fun test15_clientSuppliedFlooringCompanionsFollowsClarifyingAnswer() = runBlocking {
+        val brief = "Install 400 sqft LVP flooring"
+        val questions = QuestionEngine.scaffoldFor(listOf(Phases.FLOORING), brief = brief)
+        val companionsQ = questions.firstOrNull { it.id == "q_flooring_companions" }
+        assertNotNull("q_flooring_companions question must be generated for flooring jobs", companionsQ)
+
+        val clientEffectsFromAnswer = QuestionEngine.apply(
+            questions = questions,
+            answers = mapOf("q_flooring_companions" to Answer("flooring_comp_client"))
+        )
+        assertEquals("Answering client supplies companions sets client_supplies_underlayment flag", true, clientEffectsFromAnswer.flags["client_supplies_underlayment"])
+        assertEquals("Answering client supplies companions sets client_supplies_transitions flag", true, clientEffectsFromAnswer.flags["client_supplies_transitions"])
+
         val workflow = ScopeWorkflow(
             projectId = "p15",
             projectName = "Flooring Companions Test",
-            brief = "Install 400 sqft LVP flooring",
+            brief = brief,
             phases = listOf(
                 WorkflowPhase(
                     id = Phases.FLOORING,

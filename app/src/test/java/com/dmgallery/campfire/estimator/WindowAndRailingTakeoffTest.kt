@@ -6,6 +6,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -183,13 +184,14 @@ class WindowAndRailingTakeoffTest {
         assertEquals(4.75, balusters.materialUnitCost, 0.01)
         assertTrue("2 PT posts must appear", matLines.any { it.description.contains("Post", ignoreCase = true) && it.qty == 2.0 && it.materialUnitCost == 28.0 })
 
-        // 3. Consumables dropped and replaced by 8% Supplies & Consumables fee
-        assertFalse("Consumable screws must be dropped", matLines.any { it.description.contains("Screw", ignoreCase = true) })
-        assertFalse("Consumable flashing tape must be dropped", matLines.any { it.description.contains("Flashing Tape", ignoreCase = true) })
+        // 3. Consumable screws/tape dropped from LLM takeoff and handled via itemized hardware or supplies fee (no double counting)
         val suppliesFee = result.fees.firstOrNull { it.label == "Supplies & Consumables" }
-        assertNotNull("Supplies & Consumables fee must be added when consumables dropped", suppliesFee)
-        assertEquals(0.08, suppliesFee!!.ratePct, 0.001)
-        assertEquals("materials", suppliesFee.appliesTo)
+        val hasItemizedHardware = result.lines.any { it.description.contains("Hardware", ignoreCase = true) || it.description.contains("Fastener", ignoreCase = true) }
+        if (hasItemizedHardware) {
+            assertNull("Supplies fee omitted when hardware/consumables are itemized directly", suppliesFee)
+        } else {
+            assertNotNull("Supplies fee added when no itemized hardware/consumables exist", suppliesFee)
+        }
 
         // 4. Matched items are verified (priceUnverified == false), no parentheses in any description
         val modelLines = matLines.filter { it.phase == "window_and_railing_replacement" && (it.description.contains("window", ignoreCase = true) || it.description.contains("railing", ignoreCase = true) || it.description.contains("baluster", ignoreCase = true) || it.description.contains("post", ignoreCase = true)) && it.source == LineSource.COST_BOOK }

@@ -148,7 +148,7 @@ object PhaseBreakdownEngine {
                         itemUnit = item.unit
                     )
                     formulaCache[item.id] = fl
-                    if ((fl == null || fl.isEmpty()) && !isPrepDemoOrCleanupPhase(phase.id)) {
+                    if ((fl == null || fl.isEmpty()) && !phase.id.contains("demo") && !phase.id.contains("clean")) {
                         unmatchedForLlm.getOrPut(phase.id) { mutableListOf() }.add(item)
                     }
                 }
@@ -328,32 +328,34 @@ object PhaseBreakdownEngine {
                         }
                     }
 
-                    // 3. DETERMINISTIC INCIDENTALS (`TradeRelations.findIncidentalItems`) ALWAYS run for every approved task item!
-                    val incidentalTrigger = if (resolvedMatName.isNotBlank()) {
-                        "$resolvedMatName ${item.description}".trim()
-                    } else if (descLower.contains("baseboard") || descLower.contains("trim") || descLower.contains("molding")) {
-                        "baseboard trim ${item.description}".trim()
-                    } else {
-                        item.description
-                    }
-
-                    if (incidentalTrigger.isNotBlank()) {
-                        val triggerQty = if (resolvedMatQty > 0.0) resolvedMatQty else if (item.qty > 0.0) item.qty else 80.0
-                        val triggerUnit = if (resolvedMatUnit.isNotBlank()) resolvedMatUnit else if (item.unit.isNotBlank()) item.unit else "lf"
-                        val isNoPaintBrief = Regex("""\bno\s+paint(?:ing)?\b""").containsMatchIn(scope.brief.lowercase())
-                        val relationEffects = if (isNoPaintBrief && Phases.PAINT !in answerEffects.excludePhases) {
-                            answerEffects.copy(excludePhases = answerEffects.excludePhases + Phases.PAINT)
+                    // 3. DETERMINISTIC INCIDENTALS (`TradeRelations.findIncidentalItems`) run for non-formula items (formulas include their own incidentals)
+                    if (formulaLines == null || formulaLines.isEmpty()) {
+                        val incidentalTrigger = if (resolvedMatName.isNotBlank()) {
+                            "$resolvedMatName ${item.description}".trim()
+                        } else if (descLower.contains("baseboard") || descLower.contains("trim") || descLower.contains("molding")) {
+                            "baseboard trim ${item.description}".trim()
                         } else {
-                            answerEffects
+                            item.description
                         }
 
-                        val incidentals = TradeRelations.findIncidentalItems(incidentalTrigger, phase.id, triggerQty, triggerUnit, relationEffects)
-                            .map { inc ->
-                                if (itemNeedsMeasurement) {
-                                    inc.copy(needsMeasurement = true)
-                                } else inc
+                        if (incidentalTrigger.isNotBlank()) {
+                            val triggerQty = if (resolvedMatQty > 0.0) resolvedMatQty else if (item.qty > 0.0) item.qty else 80.0
+                            val triggerUnit = if (resolvedMatUnit.isNotBlank()) resolvedMatUnit else if (item.unit.isNotBlank()) item.unit else "lf"
+                            val isNoPaintBrief = Regex("""\bno\s+paint(?:ing)?\b""").containsMatchIn(scope.brief.lowercase())
+                            val relationEffects = if (isNoPaintBrief && Phases.PAINT !in answerEffects.excludePhases) {
+                                answerEffects.copy(excludePhases = answerEffects.excludePhases + Phases.PAINT)
+                            } else {
+                                answerEffects
                             }
-                        phaseCalcLines.addAll(incidentals)
+
+                            val incidentals = TradeRelations.findIncidentalItems(incidentalTrigger, phase.id, triggerQty, triggerUnit, relationEffects)
+                                .map { inc ->
+                                    if (itemNeedsMeasurement) {
+                                        inc.copy(needsMeasurement = true)
+                                    } else inc
+                                }
+                            phaseCalcLines.addAll(incidentals)
+                        }
                     }
                 }
 
@@ -516,8 +518,19 @@ object PhaseBreakdownEngine {
             }
         }
 
-        // 3. Fees: Markup + Supplies & Consumables (when LLM takeoff dropped consumables) + Permit + Contingency + Tax
-        val includeSuppliesFee = llmTakeoffResult.droppedConsumableCount > 0 && !isLaborOnly
+        // 3. Fees: Markup + Supplies & Consumables (when LLM takeoff dropped consumables NOT covered deterministically) + Permit + Contingency + Tax
+        val hasItemizedIncidentals = lines.any { line ->
+            line.materialUnitCost > 0.0 && (
+                LineNamer.canonicalIncidentalKey(line.description) != null ||
+                line.description.contains("nail", ignoreCase = true) ||
+                line.description.contains("screw", ignoreCase = true) ||
+                line.description.contains("caulk", ignoreCase = true) ||
+                line.description.contains("tape", ignoreCase = true) ||
+                line.description.contains("mud", ignoreCase = true) ||
+                line.description.contains("adhesive", ignoreCase = true)
+            )
+        }
+        val includeSuppliesFee = llmTakeoffResult.droppedConsumableCount > 0 && !isLaborOnly && !hasItemizedIncidentals
         val (warnings, gaps) = reconcileWarningsAndGaps(activePhases, lines, llmTakeoffResult, session)
         return BreakdownResult(lines, buildFees(estimateId, answerEffects, includeSuppliesFee), warnings, gaps)
     }
@@ -535,22 +548,61 @@ object PhaseBreakdownEngine {
             warnings.add("LLM takeoff unavailable or unparseable — used deterministic fallback.")
         }
 
+        val allMaterialLines = lines.filter { it.laborTotal == 0.0 && !it.unit.equals("HRS", ignoreCase = true) }
+
+        // 1. Per-task material coverage check
         for (phase in activePhases) {
+            val phaseMatLines = allMaterialLines.filter { it.phase.equals(phase.id, ignoreCase = true) }
             for (item in phase.items.filter { it.isIncluded }) {
                 if (ScopeCostCalculator.isMaterialRequired(item, phase.id)) {
-                    val hasMat = lines.any { l ->
-                        l.phase == phase.id && l.laborTotal == 0.0
+                    val taskKeywords = item.description.lowercase().split(" ")
+                        .map { it.trim(',', '.', ';', ':') }
+                        .filter { it.length > 3 && it !in setOf("install", "apply", "frame", "sheath", "replace", "build", "hang", "mount", "fit", "put", "place") }
+
+                    val hasTaskCoverage = phaseMatLines.any { matLine ->
+                        val matLower = matLine.description.lowercase()
+                        matLower.contains(item.description.lowercase()) ||
+                        item.description.lowercase().contains(matLower) ||
+                        taskKeywords.any { kw -> matLower.contains(kw) }
                     }
-                    if (!hasMat) {
-                        gaps.add("Task '${item.description}' in ${Phases.display(phase.id)} has no material lines.")
+                    if (!hasTaskCoverage) {
+                        gaps.add("Task '${item.description}' in ${Phases.display(phase.id)} has no corresponding material line.")
                     }
                 }
             }
         }
 
-        val unmeasured = lines.filter { it.needsMeasurement && !it.owned && !it.excludeFromTotal }
-        if (unmeasured.isNotEmpty()) {
-            warnings.add("${unmeasured.size} line item(s) need measurement quantities before quote approval.")
+        // 2. Orphan material check (materials with no matching approved task in that phase)
+        for (matLine in allMaterialLines) {
+            val phase = activePhases.firstOrNull { it.id.equals(matLine.phase, ignoreCase = true) }
+            if (phase == null) {
+                warnings.add("Orphan material line '${matLine.description}' in phase '${matLine.phase}' has no active phase.")
+            } else {
+                val matKeywords = matLine.description.lowercase().split(" ")
+                    .map { it.trim(',', '.', ';', ':') }
+                    .filter { it.length > 3 && it !in setOf("client", "supplied", "price", "needed", "materials", "supplies") }
+
+                val matchesTask = phase.items.filter { it.isIncluded }.any { item ->
+                    val itemLower = item.description.lowercase()
+                    val matLower = matLine.description.lowercase()
+                    matLower.contains(itemLower) ||
+                    itemLower.contains(matLower) ||
+                    matKeywords.any { kw -> itemLower.contains(kw) } ||
+                    TradeRelations.findIncidentalItems(item.description, phase.id, item.qty, item.unit).any { inc ->
+                        inc.description.lowercase().contains(matLower) ||
+                        matLower.contains(inc.description.lowercase())
+                    }
+                }
+                if (!matchesTask && matLine.source == LineSource.MODEL) {
+                    warnings.add("Orphan material line '${matLine.description}' in ${Phases.display(matLine.phase)} has no corresponding approved task.")
+                }
+            }
+        }
+
+        // 3. Unverified / needs measurement / allowance lines
+        val unverifiedLines = lines.filter { (it.priceUnverified || it.needsMeasurement) && !it.owned && !it.excludeFromTotal }
+        if (unverifiedLines.isNotEmpty()) {
+            warnings.add("${unverifiedLines.size} line item(s) have unverified pricing or require confirmed measurements.")
         }
 
         return Pair(warnings.distinct(), gaps.distinct())
@@ -761,11 +813,8 @@ object PhaseBreakdownEngine {
             d.contains("drop cloths") ||
             d.contains("canvas drop") ||
             d.contains("tarp") ||
-            d.contains("ram board") ||
-            d.contains("floor protection runner") ||
-            d.contains("dust barrier plastic") ||
-            d.contains("zippered dust containment") ||
-            (d.contains("plastic") && d.contains("sheeting") && (d.contains("protect") || d.contains("barrier") || d.contains("masking")))
+            d.contains("tarps") ||
+            (d.contains("plastic") && d.contains("sheeting") && (d.contains("drop") || d.contains("tarp") || d.contains("masking")))
     }
 
     private fun primaryMaterialCategoryKey(description: String, phaseId: String): String {

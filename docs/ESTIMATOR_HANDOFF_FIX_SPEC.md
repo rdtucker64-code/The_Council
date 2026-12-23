@@ -38,6 +38,7 @@ Remove or neutralize every adder (verify each in current code):
 4. Paint incidentals in `TradeRelations` unconditionally adding drop cloths — remove drop cloths from that bundle (tape/rollers/brush may stay per supplies policy).
 5. Final safety net in the approval path: filter out any material line whose canonical item is tarps/drop cloths/plastic sheeting for protection, whatever its source (LLM, template, cost book). This guarantees Ryan's rule even if a future agent re-adds an adder.
 6. Wire or delete the dead flags (`owns_drop_cloths`, `floor_protection`) so they don't mislead the next agent. Simplest correct state: contractor-owned protection is the hard-coded assumption; no question needed.
+7. Scope of the rule (Ryan's decision, 2026-12-22): tarps/drop cloths (and plastic sheeting used as a drop cloth) only. Ram board, floor-protection runner, dust-barrier plastic, and zippered dust containment ARE billable when a job actually uses them — the safety-net filter must not remove them.
 7. Cost-book seeds for drop cloths/Ram Board/dust-barrier kits may stay in the cost book (receipts may reference them) but must never auto-add to an estimate.
 
 Labor note: this work order removes billed *materials*. If a site-prep/protection task Ryan approved carries labor, that labor stays unless Ryan says otherwise — flag it in the summary for his review.

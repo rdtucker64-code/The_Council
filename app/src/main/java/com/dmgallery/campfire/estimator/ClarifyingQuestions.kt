@@ -325,6 +325,23 @@ object QuestionEngine {
             )
         }
 
+        // 6. q_flooring_companions (when FLOORING in wanted or flooring mentioned)
+        if (Phases.FLOORING in wanted || briefLower.contains("floor") || briefLower.contains("lvp") || briefLower.contains("tile") || briefLower.contains("carpet")) {
+            out += Question(
+                id = "q_flooring_companions",
+                prompt = "Who is supplying flooring companions (underlayment & transitions)?",
+                help = "Determines whether underlayment and transition moldings are charged or $0 client-supplied.",
+                kind = QuestionKind.CHOICE,
+                emoji = "🪵",
+                options = listOf(
+                    QuestionOption("flooring_comp_contractor", "Contractor supplies underlayment & transitions", isRecommended = true),
+                    QuestionOption("flooring_comp_client", "Client / homeowner supplies underlayment & transitions")
+                ),
+                important = true,
+                slot = "flooring.companions"
+            )
+        }
+
         // 6. q_dumpster (when DEMO or SITEPREP in wanted, or demo/remodel/convert mentioned)
         if (Phases.DEMO in wanted || Phases.SITEPREP in wanted ||
             briefLower.contains("demo") || briefLower.contains("convert") ||
@@ -1163,6 +1180,17 @@ object QuestionEngine {
                 } else {
                     force += Phases.SITEPREP
                     flags["floor_protection"] = true
+                }
+            }
+
+            if (q.id == "q_flooring_companions" || q.id == "q_underlayment" || q.id == "q_transitions" || q.prompt.contains("underlayment", ignoreCase = true)) {
+                val ans = (a.custom ?: opt?.label ?: a.value).lowercase()
+                if (a.value == "flooring_comp_client" || ans.contains("client") || ans.contains("homeowner") || ans.contains("customer")) {
+                    flags["client_supplies_underlayment"] = true
+                    flags["client_supplies_transitions"] = true
+                } else {
+                    flags["client_supplies_underlayment"] = false
+                    flags["client_supplies_transitions"] = false
                 }
             }
         }
