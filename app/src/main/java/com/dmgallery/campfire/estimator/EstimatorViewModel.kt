@@ -630,8 +630,8 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
                     lines = costResult.lines,
                     fees = costResult.fees,
                     scopeItems = scopeEntities,
-                    gaps = emptyList(),
-                    warnings = emptyList()
+                    gaps = costResult.gaps,
+                    warnings = costResult.warnings
                 )
 
                 _pendingReview.value = generationResult

@@ -839,10 +839,7 @@ class ScopeCostCalculatorTest {
                 imagePath: String?,
                 thinking: Boolean
             ): String = """
-                DURATION_HOURS: 16.0
-                PHASE_HOURS: framing | 16.0
-                CALCULATE: framing | framing_wall | 100 | lf
-                MATERIAL: framing | 7/16 in. x 4 ft. x 8 ft. OSB Wall Sheathing | 28 | sheet | 18.50 | false | framing
+                TAKEOFF: framing | 7/16 in. x 4 ft. x 8 ft. OSB Wall Sheathing | 28 | sheet | osb sheathing | major | 18.50
             """.trimIndent()
         }
 
@@ -860,7 +857,7 @@ class ScopeCostCalculatorTest {
 
         val descs = result.lines.map { it.description.lowercase() }
         assertTrue("Must include framing studs from TradeFormulas: $descs", descs.any { it.contains("2x4") || it.contains("2x6") || it.contains("stud") })
-        assertTrue("Must include OSB wall sheathing: $descs", descs.any { it.contains("osb") && it.contains("sheathing") })
+        assertTrue("Must include OSB wall sheathing in $result.lines: $descs", descs.any { it.contains("osb") && it.contains("sheathing") })
         assertFalse("Must NOT include flooring or underlayment: $descs", descs.any { it.contains("lvp") || it.contains("underlayment") })
     }
 

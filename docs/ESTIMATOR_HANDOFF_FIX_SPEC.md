@@ -45,6 +45,7 @@ Labor note: this work order removes billed *materials*. If a site-prep/protectio
 ## Change 3 — Homeowner-supplied materials behave consistently
 
 - Confirm and implement one rule across all paths: client-supplied primary materials are not charged (show at $0 if shown); fasteners/incidentals Ryan supplies remain charged.
+- Gray-area companions to a client-supplied primary (Ryan's decision, 2026-12-22: "it depends — app should ask"): when the client supplies flooring, the app must ask a clarifying question whether underlayment and transitions are also client-supplied or contractor-supplied, and price them accordingly ($0 if client-supplied, charged if Ryan supplies them). Do not silently assume either way. Apply the same ask-don't-assume pattern to analogous companions (e.g. client-supplied fixtures vs supply lines/valves) where the existing clarifying-question system supports it; fasteners always stay charged without asking.
 - Fix known holes: LLM path zeroing *all* major lines under mixed supply; framing lumber still chargeable because "primary bulk" categories only cover flooring/drywall/paint/roof/siding; `homeowner_supplies_shower`/`customer_supplied_fixtures` flags unread by `PhaseBreakdownEngine`.
 
 ## Change 4 — Reconciliation + visible warnings
@@ -92,6 +93,7 @@ Required behavior:
 12. **Customer phase-summary PDF:** per-phase Material + Labor + Subtotal only; no incidental line items; incidentals included in phase material totals.
 13. **Customer itemized PDF:** every material/incidental/labor line shown, grouped by phase.
 14. **Totals reconcile:** phase-summary and itemized PDFs for the same estimate have identical phase subtotals and grand total (with hide-markup on and off).
+15. **Client-supplied flooring companions:** clarifying question asks who supplies underlayment/transitions; answering client → those lines $0, answering contractor → charged; fasteners charged either way; primary flooring $0 either way.
 
 ## Reporting back
 

@@ -137,7 +137,7 @@ class TradeRelationsTest {
         val brush = lines.find { it.description.contains("paintbrush", ignoreCase = true) }
         assertNotNull("Must include sash brush", brush)
 
-        val cloths = lines.find { it.description.contains("drop cloths", ignoreCase = true) }
-        assertNotNull("Must include drop cloths", cloths)
+        val cloths = lines.find { it.description.contains("drop cloth", ignoreCase = true) }
+        assertTrue("Must NOT include drop cloths", cloths == null)
     }
 }

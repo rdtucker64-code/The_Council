@@ -110,7 +110,7 @@ object LlmTakeoffEngine {
             session.generate(
                 system = systemPrompt,
                 user = userPrompt,
-                maxTokens = 1000,
+                maxTokens = 3000,
                 temperature = 0.15,
                 thinking = false
             )

@@ -70,7 +70,7 @@ class Phase5IncidentalsAndOwnedToolsTest {
     }
 
     @Test
-    fun paintJobDeduplicatesDropClothsToOneAtCanonicalPriceAndHonorsOwnedFlagInTotalsAndPdf() = runBlocking {
+    fun paintJobContainsNoDropClothLinesAndHandlesTapeAndRollers() = runBlocking {
         val brief = "Paint a room, 400 sqft, 2 days"
         val workflow = ScopeWorkflow(
             projectId = "p5_paint",
@@ -92,48 +92,21 @@ class Phase5IncidentalsAndOwnedToolsTest {
             )
         )
 
-        // 1. Not owned -> drop cloths appear ONCE across site_prep + paint at canonical $9.50 and ARE charged
-        val chargedResult = ScopeCostCalculator.calculate(
+        val result = ScopeCostCalculator.calculate(
             projectId = "p5_paint",
-            estimateId = "e5_paint_charged",
+            estimateId = "e5_paint",
             scope = workflow,
             costBookDao = EmptyCostBookDao(),
             session = null
         )
-        val dropClothLines = chargedResult.lines.filter { LineNamer.canonicalIncidentalKey(it.description) == "incidental_drop_cloth" }
-        assertEquals("Drop cloths must be deduplicated to exactly 1 line across phases", 1, dropClothLines.size)
-        assertEquals(EstimatorDefaults.CANONICAL_DROP_CLOTH_PRICE, dropClothLines.first().materialUnitCost, 0.01)
-        assertEquals(EstimatorDefaults.CANONICAL_DROP_CLOTH_PRICE, dropClothLines.first().lineTotal, 0.01)
-        assertFalse(dropClothLines.first().owned)
+        val descs = result.lines.map { it.description.lowercase() }
+        assertFalse("Paint job must NOT contain any drop cloth or tarp material line", descs.any { it.contains("drop cloth") || it.contains("tarp") })
+        assertTrue("Paint job must contain painter's tape", descs.any { it.contains("tape") })
+        assertTrue("Paint job must contain paint roller cover sleeves", descs.any { it.contains("roller") })
 
-        val chargedTotals = EstimateMath.summarize(chargedResult.lines, chargedResult.fees)
-        val chargedPresentation = EstimateMath.present(chargedResult.lines, chargedResult.fees, DisplayMode.ITEMIZED, false)
-        assertEquals(chargedTotals.grandTotal, chargedPresentation.totals.grandTotal, 0.001)
-
-        // 2. Owned -> drop cloths still listed ONCE, marked owned=true/excludeFromTotal=true, contribute $0.00 to total & PDF
-        val ownedResult = ScopeCostCalculator.calculate(
-            projectId = "p5_paint",
-            estimateId = "e5_paint_owned",
-            scope = workflow,
-            costBookDao = EmptyCostBookDao(),
-            answerEffects = AnswerEffects(flags = mapOf("owns_drop_cloths" to true)),
-            session = null
-        )
-        val ownedDropCloths = ownedResult.lines.filter { LineNamer.canonicalIncidentalKey(it.description) == "incidental_drop_cloth" }
-        assertEquals("Owned drop cloths must still be listed once", 1, ownedDropCloths.size)
-        assertTrue("Owned flag must be true", ownedDropCloths.first().owned)
-        assertTrue("excludeFromTotal must be true", ownedDropCloths.first().excludeFromTotal)
-        assertEquals("Owned lineTotal must be $0.00", 0.0, ownedDropCloths.first().lineTotal, 0.001)
-
-        val ownedTotals = EstimateMath.summarize(ownedResult.lines, ownedResult.fees)
-        val ownedPresentation = EstimateMath.present(ownedResult.lines, ownedResult.fees, DisplayMode.ITEMIZED, false)
-        assertEquals("Screen & PDF totals must agree when owned lines are excluded", ownedTotals.grandTotal, ownedPresentation.totals.grandTotal, 0.001)
-        assertEquals(
-            "Total with owned drop cloths must be exactly $9.50 lower than charged total",
-            Money.round(chargedTotals.grandTotal - EstimatorDefaults.CANONICAL_DROP_CLOTH_PRICE),
-            ownedTotals.grandTotal,
-            0.01
-        )
+        val totals = EstimateMath.summarize(result.lines, result.fees)
+        val presentation = EstimateMath.present(result.lines, result.fees, DisplayMode.ITEMIZED, false)
+        assertEquals(totals.grandTotal, presentation.totals.grandTotal, 0.001)
     }
 
     @Test

@@ -21,7 +21,9 @@ object ScopeCostCalculator {
         val projectId: String,
         val estimateId: String,
         val lines: List<EstimateLineEntity>,
-        val fees: List<EstimateFeeEntity>
+        val fees: List<EstimateFeeEntity>,
+        val warnings: List<String> = emptyList(),
+        val gaps: List<String> = emptyList()
     )
 
     suspend fun calculate(
@@ -52,7 +54,9 @@ object ScopeCostCalculator {
             projectId = projectId,
             estimateId = estimateId,
             lines = result.lines,
-            fees = result.fees
+            fees = result.fees,
+            warnings = result.warnings,
+            gaps = result.gaps
         )
     }
 
@@ -281,30 +285,10 @@ object ScopeCostCalculator {
             return MaterialSpec("Heavy-Duty 42-Gal. Contractor Trash Bags", "pack", 1.0, 33.17)
         }
 
-        // 2. SITEPREP check (drop cloths & tarps gated behind painting, demo, dust/drywall, or exterior work — NOT trim-only)
+        // 2. SITEPREP check (tarps, drop cloths, runners, dust barriers are contractor-owned tools/supplies, NEVER billed)
         if (phase == Phases.SITEPREP || phase.contains("site_prep") || phase.contains("prep") || phase.contains("staging")) {
-            val isNoPaintBrief = Regex("""\bno\s+paint(?:ing)?\b""").containsMatchIn(contextLower)
-            val needsSurfaceProtection = (!isNoPaintBrief && (contextLower.contains("paint") || contextLower.contains("stain") || contextLower.contains("primer"))) ||
-                listOf("demo", "demolish", "tear out", "gut", "drywall", "sheetrock", "plaster", "sand", "dust", "roof", "siding", "exterior", "masonry", "concrete", "tile", "shower", "tub")
-                    .any { contextLower.contains(it) }
             return when {
-                desc.contains("drop cloth") || desc.contains("canvas") -> {
-                    if (needsSurfaceProtection) MaterialSpec(EstimatorDefaults.CANONICAL_DROP_CLOTH_NAME, "lot", 1.0, EstimatorDefaults.CANONICAL_DROP_CLOTH_PRICE)
-                    else MaterialSpec("", "", 0.0, 0.0)
-                }
-                desc.contains("tarp") -> {
-                    if (needsSurfaceProtection) MaterialSpec(EstimatorDefaults.CANONICAL_DROP_CLOTH_NAME, "lot", 1.0, EstimatorDefaults.CANONICAL_DROP_CLOTH_PRICE)
-                    else MaterialSpec("", "", 0.0, 0.0)
-                }
                 desc.contains("sand") || desc.contains("fill dirt") -> MaterialSpec("Leveling Sand Fill", "bag", 2.0, 11.00)
-                desc.contains("runner") || desc.contains("ram board") || desc.contains("floor protect") -> {
-                    if (needsSurfaceProtection) MaterialSpec("Floor protection runner / Ram Board 100 ft roll", "roll", 1.0, 38.00)
-                    else MaterialSpec("", "", 0.0, 0.0)
-                }
-                desc.contains("dust barrier") || desc.contains("zipper") -> {
-                    if (needsSurfaceProtection) MaterialSpec("Poly dust barrier plastic & zipper kit", "lot", 1.0, 28.50)
-                    else MaterialSpec("", "", 0.0, 0.0)
-                }
                 else -> MaterialSpec("", "", 0.0, 0.0)
             }
         }
@@ -458,7 +442,7 @@ object ScopeCostCalculator {
                 if (isOnSiteDisposal) {
                     MaterialSpec("", "", 0.0, 0.0)
                 } else if (desc.contains("tarp") || desc.contains("strap")) {
-                    MaterialSpec("Heavy-Duty Cargo Tarps & Ratchet Tie-Down Straps", "lot", 1.0, 32.00)
+                    MaterialSpec("", "", 0.0, 0.0)
                 } else {
                     MaterialSpec("Municipal Transfer Station Disposal & Dump Fee", "lot", 1.0, 125.00)
                 }
@@ -522,7 +506,7 @@ object ScopeCostCalculator {
                     desc.contains("tape") || desc.contains("mesh") -> MaterialSpec("Self-Adhesive Fiberglass Mesh Drywall Joint Tape", "roll", 1.0, 18.95)
                     desc.contains("compound") || desc.contains("mud") -> MaterialSpec("Ready-to-Use All-Purpose Joint Compound", "tub", 1.0, 25.18)
                     else -> {
-                        val sheets = Math.ceil(item.qty / 32.0).coerceAtLeast(1.0)
+                        val sheets = if (item.unit.equals("sheet", ignoreCase = true) || item.unit.equals("sheets", ignoreCase = true)) item.qty.coerceAtLeast(1.0) else Math.ceil(item.qty / 32.0).coerceAtLeast(1.0)
                         MaterialSpec("1/2\" Drywall Panel", "sheet", sheets, 22.00)
                     }
                 }
@@ -584,6 +568,16 @@ object ScopeCostCalculator {
                         }
                         MaterialSpec("Exterior Siding Panels (100 sq ft / square)", "sq", squares, 145.00)
                     }
+                }
+            }
+
+            // Windows & Doors
+            phase == Phases.WINDOWS_DOORS || phase.contains("window") || phase.contains("door") || desc.contains("window") || desc.contains("door") -> {
+                when {
+                    desc.contains("door") -> MaterialSpec("Pre-Hung Exterior / Interior Door Unit & Install Hardware", "ea", item.qty.coerceAtLeast(1.0), 285.00)
+                    desc.contains("window") -> MaterialSpec("Vinyl Replacement Window Unit", "ea", item.qty.coerceAtLeast(1.0), 325.00)
+                    desc.contains("trim") || desc.contains("casing") -> MaterialSpec("Window & Door Exterior Casing Trim Kit", "ea", item.qty.coerceAtLeast(1.0), 45.00)
+                    else -> MaterialSpec("Window & Door Installation Hardware & Sealant", "lot", 1.0, 35.00)
                 }
             }
 

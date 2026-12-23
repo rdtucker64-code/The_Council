@@ -23,29 +23,67 @@ object EstimateCsvExporter {
         val client = project.name.ifBlank { "Client" }
         val breakdown = ProjectBreakdownNarrative.buildSummaryString(project, scopeItems, lines)
 
-        val sortedLines = lines.sortedWith(compareBy({ Phases.index(it.phase) }, { it.sortOrder }))
+        if (estimate.displayMode == DisplayMode.PHASE_SUMMARY) {
+            val presentation = EstimateMath.present(lines, emptyList(), DisplayMode.PHASE_SUMMARY, estimate.hideMarkup)
+            for (phase in presentation.phases) {
+                val category = Phases.displayCategory(phase.phase)
+                val breakdownText = escapeCsv(breakdown)
 
-        for (line in sortedLines) {
-            val category = Phases.displayCategory(line.phase)
-            val desc = LineNamer.clean(line.description)
-            val qty = if (line.qty == line.qty.toLong().toDouble()) line.qty.toLong().toString() else line.qty.toString()
-            val unit = formatUnit(line.unit)
-            val unitPrice = if (line.unit.equals("HRS", ignoreCase = true)) line.laborUnitCost else line.materialUnitCost
-            val total = line.lineTotal
+                // Labor
+                sb.appendLine(
+                    listOf(
+                        escapeCsv(estId),
+                        escapeCsv(client),
+                        escapeCsv(category),
+                        escapeCsv("Labor"),
+                        escapeCsv("1"),
+                        escapeCsv("Lot"),
+                        escapeCsv(phase.labor.toString()),
+                        escapeCsv(phase.labor.toString()),
+                        breakdownText
+                    ).joinToString(",")
+                )
 
-            sb.appendLine(
-                listOf(
-                    escapeCsv(estId),
-                    escapeCsv(client),
-                    escapeCsv(category),
-                    escapeCsv(desc),
-                    escapeCsv(qty),
-                    escapeCsv(unit),
-                    escapeCsv(unitPrice.toString()),
-                    escapeCsv(total.toString()),
-                    escapeCsv(breakdown)
-                ).joinToString(",")
-            )
+                // Material
+                sb.appendLine(
+                    listOf(
+                        escapeCsv(estId),
+                        escapeCsv(client),
+                        escapeCsv(category),
+                        escapeCsv("Material"),
+                        escapeCsv("1"),
+                        escapeCsv("Lot"),
+                        escapeCsv(phase.materials.toString()),
+                        escapeCsv(phase.materials.toString()),
+                        breakdownText
+                    ).joinToString(",")
+                )
+            }
+        } else {
+            val sortedLines = lines.sortedWith(compareBy({ Phases.index(it.phase) }, { it.sortOrder }))
+
+            for (line in sortedLines) {
+                val category = Phases.displayCategory(line.phase)
+                val desc = LineNamer.clean(line.description)
+                val qty = if (line.qty == line.qty.toLong().toDouble()) line.qty.toLong().toString() else line.qty.toString()
+                val unit = formatUnit(line.unit)
+                val unitPrice = if (line.unit.equals("HRS", ignoreCase = true)) line.laborUnitCost else line.materialUnitCost
+                val total = line.lineTotal
+
+                sb.appendLine(
+                    listOf(
+                        escapeCsv(estId),
+                        escapeCsv(client),
+                        escapeCsv(category),
+                        escapeCsv(desc),
+                        escapeCsv(qty),
+                        escapeCsv(unit),
+                        escapeCsv(unitPrice.toString()),
+                        escapeCsv(total.toString()),
+                        escapeCsv(breakdown)
+                    ).joinToString(",")
+                )
+            }
         }
 
         return sb.toString()

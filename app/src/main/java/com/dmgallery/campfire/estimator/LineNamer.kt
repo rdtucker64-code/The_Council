@@ -85,7 +85,8 @@ object LineNamer {
         // Sheet goods, panels, drywall, cement board, underlayment, and sheathing are NOT lumber
         if (lower.contains("sheet") || lower.contains("drywall") || lower.contains("backer") ||
             lower.contains("greenboard") || lower.contains("cement") || lower.contains("plywood") ||
-            lower.contains("osb") || lower.contains("panel") || lower.contains("underlayment")
+            lower.contains("osb") || lower.contains("panel") || lower.contains("underlayment") ||
+            lower.contains("sheath") || lower.contains("sheathing")
         ) {
             return null
         }

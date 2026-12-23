@@ -449,22 +449,6 @@ object TradeRelations {
                     confidence = 0.95,
                     source = LineSource.CALCULATOR
                 )
-                val ownsDropCloths = answerEffects.flags["owns_drop_cloths"] == true ||
-                    answerEffects.flags["contractor_owns_tools"] == true
-                out += CalcLine(
-                    phase = Phases.PAINT,
-                    trade = "painter",
-                    description = EstimatorDefaults.CANONICAL_DROP_CLOTH_NAME,
-                    qty = 1.0,
-                    unit = "lot",
-                    materialUnitCost = EstimatorDefaults.CANONICAL_DROP_CLOTH_PRICE,
-                    laborUnitCost = 0.0,
-                    wastePct = 0.0,
-                    confidence = 0.95,
-                    source = LineSource.CALCULATOR,
-                    owned = ownsDropCloths,
-                    excludeFromTotal = ownsDropCloths
-                )
             }
 
             // Touch-up patch & paint along trim line after trim removal

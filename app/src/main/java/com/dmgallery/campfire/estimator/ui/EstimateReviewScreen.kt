@@ -310,7 +310,7 @@ fun EstimateReviewScreen(
                 PhaseSectionCard(
                     phase = phase,
                     isCollapsed = isCollapsed,
-                    itemized = presentation.showItemizedLines,
+                    itemized = true,
                     onToggleCollapse = {
                         collapsedSections = if (isCollapsed) collapsedSections - phase.phase else collapsedSections + phase.phase
                     },

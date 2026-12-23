@@ -314,13 +314,14 @@ class ScopeFirstPipelineIntegrationTest {
         val drywallMat = costResult.lines.first { it.phase == Phases.DRYWALL && it.unit == "sheet" }
         assertEquals("100 sq ft requires 4 sheets of backer board", 4.0, drywallMat.qty, 0.01)
 
-        // Paint gallons: ceil(350 / 350) = 1 gal
+        // Paint gallons: ceil(350 * 2 / 350) = 2 gal
         val paintMat = costResult.lines.first { it.phase == Phases.PAINT && it.unit == "gal" }
-        assertEquals("350 sq ft requires 1 gallon", 1.0, paintMat.qty, 0.01)
+        assertEquals("350 sq ft with 2 coats requires 2 gallons", 2.0, paintMat.qty, 0.01)
 
         // Fixture material unit cost is $0.00 since client supplied
-        val stallMat = costResult.lines.first { it.phase == Phases.FIXTURES && it.unit == "ea" }
-        assertEquals("Client supplied fixture has $0 material unit cost", 0.0, stallMat.materialUnitCost, 0.01)
+        val stallMat = costResult.lines.firstOrNull { it.phase == Phases.FIXTURES && it.unit == "ea" }
+        assertNotNull("Fixture material line must exist in ${costResult.lines}", stallMat)
+        assertEquals("Client supplied fixture has $0 material unit cost", 0.0, stallMat!!.materialUnitCost, 0.01)
 
         // 1. One consolidated labor line per active phase
         val laborLines = costResult.lines.filter { it.unit == "HRS" }

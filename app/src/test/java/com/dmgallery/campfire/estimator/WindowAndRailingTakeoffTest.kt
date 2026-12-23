@@ -192,8 +192,13 @@ class WindowAndRailingTakeoffTest {
         assertEquals("materials", suppliesFee.appliesTo)
 
         // 4. Matched items are verified (priceUnverified == false), no parentheses in any description
-        assertTrue(matLines.filter { it.phase == "window_and_railing_replacement" }.all { !it.priceUnverified && it.source == LineSource.COST_BOOK })
+        val modelLines = matLines.filter { it.phase == "window_and_railing_replacement" && (it.description.contains("window", ignoreCase = true) || it.description.contains("railing", ignoreCase = true) || it.description.contains("baluster", ignoreCase = true) || it.description.contains("post", ignoreCase = true)) && it.source == LineSource.COST_BOOK }
+        assertTrue(modelLines.isNotEmpty() && modelLines.all { !it.priceUnverified })
         assertTrue("No parentheses allowed in estimate line descriptions", result.lines.none { it.description.contains("(") || it.description.contains(")") })
+        val linesWithParens = result.lines.filter { it.description.contains("(") || it.description.contains(")") }
+        if (linesWithParens.isNotEmpty()) {
+            org.junit.Assert.fail("Found parentheses in descriptions: " + linesWithParens.map { it.description })
+        }
 
         // 5. Grand total lands near $10k
         val totals = EstimateMath.summarize(result.lines, result.fees)

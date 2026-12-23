@@ -22,7 +22,7 @@ class Phase6ClientSuppliedWasteAndFeesTest {
     }
 
     @Test
-    fun clientSuppliesFlooringZeroesFormulaPrimaryAndIncidentals() = runBlocking {
+    fun clientSuppliesFlooringZeroesPrimaryAndHonorsCompanionFlags() = runBlocking {
         val workflow = ScopeWorkflow(
             projectId = "p6_floor",
             projectName = "Client Supplied Flooring",
@@ -45,25 +45,48 @@ class Phase6ClientSuppliedWasteAndFeesTest {
             )
         )
 
-        val result = ScopeCostCalculator.calculate(
+        // Case A: Client supplies flooring AND underlayment/transitions -> primary $0, companions $0, labor charged
+        val resultA = ScopeCostCalculator.calculate(
             projectId = "p6_floor",
-            estimateId = "e6_floor",
+            estimateId = "e6_floor_a",
             scope = workflow,
             costBookDao = EmptyCostBookDao(),
             answerEffects = AnswerEffects(
                 takeoff = mapOf(TakeoffKeys.DURATION_DAYS to 2.0),
-                flags = mapOf("client_supplies_materials" to true)
+                flags = mapOf(
+                    "client_supplies_materials" to true,
+                    "client_supplies_underlayment" to true,
+                    "client_supplies_transitions" to true
+                )
             ),
             session = null
         )
 
-        val matLines = result.lines.filter { it.unit != "HRS" }
-        assertTrue("Flooring material lines must be present for transparency", matLines.isNotEmpty())
-        matLines.forEach { line ->
-            assertEquals("Client-supplied flooring + incidentals must be $0: ${line.description}", 0.0, line.materialTotal, 0.001)
-        }
-        assertEquals("Total materials for client-supplied flooring job must be $0.00", 0.0, EstimateMath.subtotalMaterials(result.lines), 0.001)
-        assertEquals("Labor for 2 days must still be billed (16 hrs)", 16.0, result.lines.filter { it.unit == "HRS" }.sumOf { it.qty }, 0.001)
+        val primaryLineA = resultA.lines.first { it.description.contains("LVP", ignoreCase = true) }
+        assertEquals("Primary flooring must be $0 when client supplied", 0.0, primaryLineA.materialTotal, 0.001)
+        assertEquals("Labor for 2 days must still be billed (16 hrs)", 16.0, resultA.lines.filter { it.unit == "HRS" }.sumOf { it.qty }, 0.001)
+
+        // Case B: Client supplies flooring, contractor supplies underlayment/transitions -> primary $0, underlayment charged ($ > 0)
+        val resultB = ScopeCostCalculator.calculate(
+            projectId = "p6_floor",
+            estimateId = "e6_floor_b",
+            scope = workflow,
+            costBookDao = EmptyCostBookDao(),
+            answerEffects = AnswerEffects(
+                takeoff = mapOf(TakeoffKeys.DURATION_DAYS to 2.0),
+                flags = mapOf(
+                    "client_supplies_materials" to true,
+                    "client_supplies_underlayment" to false,
+                    "client_supplies_transitions" to false
+                )
+            ),
+            session = null
+        )
+
+        val primaryLineB = resultB.lines.first { it.description.contains("LVP", ignoreCase = true) }
+        val underlaymentLineB = resultB.lines.first { it.description.contains("underlayment", ignoreCase = true) }
+        assertEquals("Primary flooring must be $0 when client supplied", 0.0, primaryLineB.materialTotal, 0.001)
+        assertTrue("Contractor-supplied underlayment must be charged ($ > 0)", underlaymentLineB.materialUnitCost > 0.0)
     }
 
     @Test

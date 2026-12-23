@@ -258,12 +258,29 @@ class EstimatePdfGenerator(private val context: Context) {
         drawDivider(canvas, y, paint)
         y += 16f
 
-        // Table Rows Broken Down by Phase (as requested)
+        // Table Rows Broken Down by Phase
         val markupRatio = if (presentation.totals.materials > 0.0) {
             presentation.rolledUpHiddenFees / presentation.totals.materials
         } else 0.0
 
+        val isItemized = estimate.displayMode == DisplayMode.ITEMIZED
+
+        fun checkPageOverflow(requiredHeight: Float) {
+            if (y + requiredHeight > PAGE_HEIGHT - MARGIN_BOTTOM - 35f) {
+                drawFooter(canvas, issuedDate, currentPageIndex, totalPages, textPaint)
+                pdfDoc.finishPage(page)
+                currentPageIndex++
+                page = pdfDoc.startPage(PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, currentPageIndex).create())
+                canvas = page.canvas
+                y = MARGIN_TOP
+                drawRunningHeader(canvas, profile.companyName, y, paint, textPaint)
+                y += 36f
+            }
+        }
+
         presentation.phases.forEach { phase ->
+            checkPageOverflow(30f)
+
             // Phase Title in bold uppercase
             textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textPaint.textSize = 9.5f
@@ -271,27 +288,57 @@ class EstimatePdfGenerator(private val context: Context) {
             canvas.drawText(phase.label.uppercase(), MARGIN_LEFT, y, textPaint)
             y += 18f
 
-            // Labor Row
-            textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-            textPaint.textSize = 9.5f
-            textPaint.color = COLOR_PRIMARY
-            canvas.drawText("Labor", MARGIN_LEFT + 12f, y, textPaint)
-            val laborVal = Money.fmt(phase.labor)
-            val laborW = textPaint.measureText(laborVal)
-            canvas.drawText(laborVal, PAGE_WIDTH - MARGIN_RIGHT - laborW, y, textPaint)
-            y += 16f
-
-            // Material Row (incorporating proportional markup when hidden, matching SimplyWise)
             val phaseMaterialFolded = if (estimate.hideMarkup) {
                 phase.materials * (1.0 + markupRatio)
             } else {
                 phase.materials
             }
-            canvas.drawText("Material", MARGIN_LEFT + 12f, y, textPaint)
-            val matVal = Money.fmt(phaseMaterialFolded)
-            val matW = textPaint.measureText(matVal)
-            canvas.drawText(matVal, PAGE_WIDTH - MARGIN_RIGHT - matW, y, textPaint)
-            y += 12f
+
+            if (isItemized) {
+                for (line in phase.lines.sortedBy { it.sortOrder }) {
+                    checkPageOverflow(16f)
+
+                    val cleanDesc = LineNamer.clean(line.description)
+                    val lineTotalFolded = if (line.unit.equals("HRS", ignoreCase = true)) {
+                        line.laborTotal
+                    } else if (estimate.hideMarkup) {
+                        line.materialTotal * (1.0 + markupRatio)
+                    } else {
+                        line.materialTotal
+                    }
+
+                    textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                    textPaint.textSize = 9.0f
+                    textPaint.color = COLOR_PRIMARY
+
+                    val descText = if (line.qty > 0.0) "$cleanDesc (${line.qty} ${line.unit})" else cleanDesc
+                    canvas.drawText(descText, MARGIN_LEFT + 12f, y, textPaint)
+
+                    val lineVal = Money.fmt(lineTotalFolded)
+                    val lineW = textPaint.measureText(lineVal)
+                    canvas.drawText(lineVal, PAGE_WIDTH - MARGIN_RIGHT - lineW, y, textPaint)
+                    y += 15f
+                }
+            } else {
+                checkPageOverflow(32f)
+
+                // Labor Row
+                textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                textPaint.textSize = 9.5f
+                textPaint.color = COLOR_PRIMARY
+                canvas.drawText("Labor", MARGIN_LEFT + 12f, y, textPaint)
+                val laborVal = Money.fmt(phase.labor)
+                val laborW = textPaint.measureText(laborVal)
+                canvas.drawText(laborVal, PAGE_WIDTH - MARGIN_RIGHT - laborW, y, textPaint)
+                y += 16f
+
+                // Material Row
+                canvas.drawText("Material", MARGIN_LEFT + 12f, y, textPaint)
+                val matVal = Money.fmt(phaseMaterialFolded)
+                val matW = textPaint.measureText(matVal)
+                canvas.drawText(matVal, PAGE_WIDTH - MARGIN_RIGHT - matW, y, textPaint)
+                y += 12f
+            }
 
             // Dotted Subtotal Divider
             drawDottedLine(canvas, MARGIN_LEFT + 12f, PAGE_WIDTH - MARGIN_RIGHT, y, paint)
@@ -380,7 +427,20 @@ class EstimatePdfGenerator(private val context: Context) {
         }
 
         val narrativePages = if (estHeight > (PAGE_HEIGHT - MARGIN_BOTTOM - 40f)) 2 else 1
-        return narrativePages + 1 // + 1 for line items page
+
+        var lineItemHeight = 100f
+        if (estimate.displayMode == DisplayMode.ITEMIZED) {
+            presentation.phases.forEach { p ->
+                lineItemHeight += 30f + p.lines.size * 16f + 30f
+            }
+        } else {
+            presentation.phases.forEach { _ ->
+                lineItemHeight += 80f
+            }
+        }
+        val lineItemPages = Math.ceil((lineItemHeight / (PAGE_HEIGHT - MARGIN_BOTTOM - 60f)).toDouble()).toInt().coerceAtLeast(1)
+
+        return narrativePages + lineItemPages
     }
 
     private fun drawRunningHeader(canvas: Canvas, company: String, y: Float, paint: Paint, textPaint: TextPaint) {
