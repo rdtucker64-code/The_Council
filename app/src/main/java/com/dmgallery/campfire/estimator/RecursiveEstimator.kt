@@ -20,6 +20,9 @@ import java.util.UUID
 /**
  * RECURSIVE ESTIMATE GENERATION
  * ─────────────────────────────────────────────────────────────────────────────
+ * @deprecated Legacy recursive estimator pipeline deprecated on 2026-12-22 per ESTIMATOR_HANDOFF_FIX_SPEC Change 5.
+ * Active production pipeline uses PhaseBreakdownEngine + ScopeCostCalculator.
+ *
  * Why this is split into passes rather than one prompt:
  *
  *   DndConfig.CONTEXT_WINDOW = 8192 tokens. After a system prompt and any tool
@@ -144,6 +147,7 @@ data class GenerationResult(
     val warnings: List<String>
 )
 
+@Deprecated("Legacy recursive estimator pipeline deprecated on 2026-12-22 per ESTIMATOR_HANDOFF_FIX_SPEC Change 5. Do not call or patch.")
 class RecursiveEstimator(
     private val llm: LlmSession,
     private val projectDao: ProjectDao,

@@ -1,4 +1,9 @@
-    package com.dmgallery.campfire.estimator
+package com.dmgallery.campfire.estimator
+
+/**
+ * @deprecated Legacy takeoff calculators deprecated on 2026-12-22 per ESTIMATOR_HANDOFF_FIX_SPEC Change 5.
+ * Active production pipeline uses TradeFormulas, TradeRelations, and ScopeCostCalculator.
+ */
 
 /**
  * DETERMINISTIC QUANTITY ENGINE

@@ -1,5 +1,11 @@
 package com.dmgallery.campfire.estimator
 
+/**
+ * @deprecated Legacy TaskLibrary deprecated on 2026-12-22 per ESTIMATOR_HANDOFF_FIX_SPEC Change 5.
+ * Active production pipeline uses PhaseBreakdownEngine + ScopeCostCalculator.
+ */
+@Deprecated("Legacy TaskLibrary deprecated on 2026-12-22 per ESTIMATOR_HANDOFF_FIX_SPEC Change 5.")
+
 data class MaterialDef(
     val costKey: String,
     val description: String,
