@@ -70,7 +70,7 @@ object TradeFormulas {
         lines += TradeRelations.findIncidentalItems("wall framing studs partition", Phases.FRAMING, lf, "lf")
         lines += TradeRelations.findIncidentalItems("bottom plate sill", Phases.FRAMING, lf, "lf")
 
-        return lines.distinctBy { it.description }
+        return lines.distinctBy { it.description }.map { it.copy(fromMeasuredScope = true) }
     }
 
     /**
@@ -110,7 +110,7 @@ object TradeFormulas {
         // 2. Screws, mud, tape, sanding from TradeRelations
         lines += TradeRelations.findIncidentalItems("drywall panels sheets", Phases.DRYWALL, sheetCount, "sheet")
 
-        return lines.distinctBy { it.description }
+        return lines.distinctBy { it.description }.map { it.copy(fromMeasuredScope = true) }
     }
 
     /**
@@ -160,7 +160,7 @@ object TradeFormulas {
         // Sundries (tape, roller covers, brushes, drop cloths)
         lines += TradeRelations.findIncidentalItems("interior wall paint", Phases.PAINT, s, "sqft")
 
-        return lines.distinctBy { it.description }
+        return lines.distinctBy { it.description }.map { it.copy(fromMeasuredScope = true) }
     }
 
     /**
@@ -193,7 +193,7 @@ object TradeFormulas {
 
         lines += TradeRelations.findIncidentalItems("lvp flooring", Phases.FLOORING, s, "sqft")
 
-        return lines.distinctBy { it.description }
+        return lines.distinctBy { it.description }.map { it.copy(fromMeasuredScope = true) }
     }
 
     /**

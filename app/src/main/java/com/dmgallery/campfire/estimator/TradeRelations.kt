@@ -38,16 +38,35 @@ object TradeRelations {
         answerEffects: AnswerEffects = AnswerEffects()
     ): List<CalcLine> {
         val descLower = parentDesc.lowercase()
-        if (parentPhase.equals(Phases.CLEANUP, ignoreCase = true) || descLower.contains("cleanup")) {
+        val phaseLower = parentPhase.lowercase()
+        val unitLower = parentUnit.lowercase().trim()
+        if (phaseLower == Phases.CLEANUP || phaseLower.contains("cleanup") ||
+            descLower.contains("cleanup") || descLower.contains("walkthrough")
+        ) {
             return emptyList()
         }
         val out = mutableListOf<CalcLine>()
 
         // ── 1. FRAMING RELATIONS ─────────────────────────────────────────────
-        if (parentPhase.equals(Phases.FRAMING, ignoreCase = true) || descLower.contains("fram") || descLower.contains("stud")) {
-            // Studs / Wall framing -> 16d nails
-            if (descLower.contains("stud") || descLower.contains("wall framing") || descLower.contains("partition")) {
-                val nailLbs = Math.max(1.0, Math.ceil(parentQty * 0.25))
+        val isNonFramingStudMention = !phaseLower.contains("fram") && (
+            descLower.contains("to stud") || descLower.contains("to the stud") ||
+                descLower.contains("bare stud") || descLower.contains("inspect stud") ||
+                descLower.contains("check stud") || descLower.contains("shower") ||
+                descLower.contains("enclosure") || descLower.contains("demo") ||
+                descLower.contains("remove") || descLower.contains("drywall")
+            )
+        if (!isNonFramingStudMention && (phaseLower == Phases.FRAMING || phaseLower.contains("fram") || descLower.contains("fram") || descLower.contains("stud"))) {
+            // Studs / Wall framing -> 16d nails (unit-aware; repair/blocking/lot tasks get repair-scale 1 lb)
+            if (descLower.contains("stud") || descLower.contains("wall framing") || descLower.contains("partition") || descLower.contains("blocking") || descLower.contains("backing")) {
+                val isRepairScale = descLower.contains("blocking") || descLower.contains("backing") ||
+                    descLower.contains("repair") || descLower.contains("patch") || descLower.contains("niche")
+                val nailLbs = when {
+                    unitLower in setOf("lf", "lnft", "ft", "linear ft") -> Math.max(1.0, Math.ceil(parentQty * 0.25))
+                    unitLower in setOf("ea", "pc", "pcs", "stud", "studs") -> Math.max(1.0, Math.ceil(parentQty * 0.15))
+                    unitLower in setOf("sqft", "sq ft", "sf") -> Math.max(1.0, Math.ceil(parentQty / 32.0))
+                    isRepairScale -> 1.0
+                    else -> 1.0
+                }
                 out += CalcLine(
                     phase = Phases.FRAMING,
                     trade = "carpenter",
@@ -64,7 +83,11 @@ object TradeRelations {
 
             // Bottom plate / sill plate -> concrete anchor bolts or Tapcons
             if (descLower.contains("plate") || descLower.contains("sill") || descLower.contains("sole plate")) {
-                val anchorCount = Math.max(4.0, Math.ceil(parentQty / 4.0))
+                val anchorCount = when {
+                    unitLower in setOf("lf", "lnft", "ft", "linear ft") -> Math.max(4.0, Math.ceil(parentQty / 4.0))
+                    unitLower in setOf("ea", "pc", "pcs") -> Math.max(2.0, Math.ceil(parentQty * 2.0))
+                    else -> 4.0
+                }
                 out += CalcLine(
                     phase = Phases.FRAMING,
                     trade = "carpenter",
@@ -81,7 +104,12 @@ object TradeRelations {
 
             // Joists -> Joist hangers + hanger nails
             if (descLower.contains("joist") && !descLower.contains("hanger")) {
-                val hangerCount = Math.max(2.0, Math.ceil(parentQty * 2.0))
+                val hangerCount = when {
+                    unitLower in setOf("ea", "pc", "pcs") -> Math.max(2.0, Math.ceil(parentQty * 2.0))
+                    unitLower in setOf("lf", "lnft", "ft", "linear ft") -> Math.max(2.0, Math.ceil(parentQty / 10.0) * 2.0)
+                    unitLower in setOf("sqft", "sq ft", "sf") -> Math.max(2.0, Math.ceil(parentQty / 16.0) * 2.0)
+                    else -> 2.0
+                }
                 out += CalcLine(
                     phase = Phases.FRAMING,
                     trade = "carpenter",
@@ -111,7 +139,12 @@ object TradeRelations {
 
             // Rafters / Trusses -> Hurricane ties + connector nails
             if ((descLower.contains("rafter") || descLower.contains("truss")) && !descLower.contains("tie")) {
-                val tieCount = Math.max(2.0, Math.ceil(parentQty))
+                val tieCount = when {
+                    unitLower in setOf("ea", "pc", "pcs") -> Math.max(2.0, Math.ceil(parentQty))
+                    unitLower in setOf("lf", "lnft", "ft", "linear ft") -> Math.max(2.0, Math.ceil(parentQty / 2.0))
+                    unitLower in setOf("sqft", "sq ft", "sf") -> Math.max(2.0, Math.ceil(parentQty / 16.0))
+                    else -> 2.0
+                }
                 out += CalcLine(
                     phase = Phases.FRAMING,
                     trade = "carpenter",
@@ -139,9 +172,14 @@ object TradeRelations {
                 )
             }
 
-            // Sheathing / OSB / Subfloor -> 8d nails + adhesive
+            // Sheathing / OSB / Subfloor -> 8d nails + adhesive (unit-aware sheet count)
             if (descLower.contains("sheathing") || descLower.contains("osb") || descLower.contains("subfloor") || descLower.contains("plywood")) {
-                val nailLbs = Math.max(1.0, Math.ceil(parentQty * 0.35))
+                val sheets = when {
+                    unitLower in setOf("sheet", "sheets", "panel", "panels", "ea") -> parentQty.coerceAtLeast(1.0)
+                    unitLower in setOf("sqft", "sq ft", "sf") -> Math.max(1.0, Math.ceil(parentQty / 32.0))
+                    else -> 1.0
+                }
+                val nailLbs = Math.max(1.0, Math.ceil(sheets * 0.35))
                 out += CalcLine(
                     phase = Phases.FRAMING,
                     trade = "carpenter",
@@ -154,7 +192,7 @@ object TradeRelations {
                     confidence = 0.95,
                     source = LineSource.CALCULATOR
                 )
-                val adhesiveTubes = Math.max(1.0, Math.ceil(parentQty * 0.30))
+                val adhesiveTubes = Math.max(1.0, Math.ceil(sheets * 0.30))
                 out += CalcLine(
                     phase = Phases.FRAMING,
                     trade = "carpenter",
@@ -171,9 +209,13 @@ object TradeRelations {
         }
 
         // ── 2. DRYWALL RELATIONS ─────────────────────────────────────────────
-        if (parentPhase.equals(Phases.DRYWALL, ignoreCase = true) || descLower.contains("drywall") || descLower.contains("sheetrock")) {
-            if (descLower.contains("sheet") || descLower.contains("panel") || descLower.contains("board") || parentUnit.equals("sheet", ignoreCase = true) || descLower.contains("drywall")) {
-                val sheets = if (parentUnit.equals("sheet", ignoreCase = true)) parentQty else Math.max(1.0, Math.ceil(parentQty / 32.0))
+        if (phaseLower == Phases.DRYWALL || phaseLower.contains("drywall") || descLower.contains("drywall") || descLower.contains("sheetrock")) {
+            if (descLower.contains("sheet") || descLower.contains("panel") || descLower.contains("board") || unitLower in setOf("sheet", "sheets") || descLower.contains("drywall")) {
+                val sheets = when {
+                    unitLower in setOf("sheet", "sheets") -> parentQty.coerceAtLeast(1.0)
+                    unitLower in setOf("sqft", "sq ft", "sf") -> Math.max(1.0, Math.ceil(parentQty / 32.0))
+                    else -> 1.0
+                }
                 
                 // Screws
                 val screwLbs = Math.max(1.0, Math.ceil(sheets * 0.30))

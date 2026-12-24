@@ -60,25 +60,142 @@ object ScopeCostCalculator {
         )
     }
 
+    const val HARDWARE_ALLOWANCE_CAP = 35.0
+    const val GENERIC_ALLOWANCE_CAP = 50.0
+
+    private val DOOR_OR_WINDOW_UNIT_REGEX = Regex(
+        """\b(?:pre[\s-]?hung|door\s+(?:unit|slab|frame|assembly)|(?:entry|exterior|interior|storm|patio|french|bifold|pocket|sliding)\s+door|replacement\s+window|window\s+unit|double[\s-]?hung|casement\s+window|awning\s+window)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val WHOLE_DOOR_OR_WINDOW_TASK_REGEX = Regex(
+        """\b(?:pre[\s-]?hung|door\s+(?:unit|slab)|(?:install|replace|hang|frame)\s+(?:a\s+|new\s+|the\s+)?(?:(?:exterior|interior|entry|storm|patio|french|bifold|pocket)\s+)?door\b|replacement\s+window|window\s+unit|(?:install|replace)\s+(?:a\s+|new\s+|the\s+)?window\b)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val HARDWARE_ACCESSORY_REGEX = Regex(
+        """\b(?:hinges?|handles?|pulls?|knobs?|latch(?:es)?|locksets?|deadbolts?|strike\s+plates?|door\s+sweeps?|weatherstrip(?:ping)?|gaskets?|rollers?|brackets?|towel\s+bars?|robe\s+hooks?|hardware|accessories|door\s+stops?|bumpers?)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CURE_OR_DRY_TIME_REGEX = Regex(
+        """\b(?:cure|curing|dry|drying|set|setting|wait|waiting|allow)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isDoorOrWindowUnitDescription(text: String): Boolean =
+        DOOR_OR_WINDOW_UNIT_REGEX.containsMatchIn(text)
+
+    fun isHardwareOrAccessoryOnlyTask(description: String): Boolean {
+        val d = description.lowercase()
+        if (!HARDWARE_ACCESSORY_REGEX.containsMatchIn(d)) return false
+        if (WHOLE_DOOR_OR_WINDOW_TASK_REGEX.containsMatchIn(d)) return false
+        return true
+    }
+
+    /**
+     * True only when an unmeasured scope task genuinely requires a physical
+     * dimension (sq ft, linear ft, sheet count, gallons) to price.
+     * Inspect/verify, dispose/haul, disconnect/cap/reconnect, conditional drain moves,
+     * secure/fasten/seal, and hardware-only tasks do NOT need measurements.
+     */
+    fun taskNeedsDimension(item: ScopeTaskItem, phaseId: String): Boolean {
+        if (item.qtyKnown) return false
+        val desc = item.description.lowercase()
+        val phase = phaseId.lowercase()
+        val unit = item.unit.lowercase().trim()
+
+        val isNonDimensionalAction =
+            desc.contains("inspect") || desc.contains("verify") || desc.contains("check") ||
+                desc.contains("walkthrough") || desc.contains("confirm") || desc.contains("assess") ||
+                desc.contains("evaluate") || desc.contains("pressure test") || desc.contains("leak test") ||
+                desc.contains("test ") || desc.endsWith("test") ||
+                desc.contains("dispose") || desc.contains("disposal") || desc.contains("haul") ||
+                desc.contains("dump") || desc.contains("debris") ||
+                desc.contains("clean") || desc.contains("sweep") || desc.contains("vacuum") ||
+                desc.contains("wipe") || desc.contains("protect") || desc.contains("cover") ||
+                desc.contains("tarp") || desc.contains("drop cloth") || desc.contains("mobilize") ||
+                desc.contains("move furniture") || desc.contains("clear site") || desc.contains("clear work") ||
+                desc.contains("disconnect") || desc.contains("reconnect") || desc.contains("shut off") ||
+                desc.contains("turn off") || desc.contains("cap existing") || desc.contains("safely cap") ||
+                desc.contains("if needed") || desc.contains("if required") || desc.contains("as needed") ||
+                desc.contains("if necessary") ||
+                ((desc.contains("move") || desc.contains("relocate") || desc.contains("adjust")) && desc.contains("drain")) ||
+                desc.contains("secure") || Regex("""\bfasten(?:ing|ed)?\b""").containsMatchIn(desc) || desc.contains("anchor") ||
+                desc.contains("level") || desc.contains("plumb") || desc.contains("align") ||
+                desc.contains("shim") || desc.contains("tighten") || desc.contains("silicone") ||
+                desc.contains("caulk") || desc.contains("sealant") || desc.contains("seal seams") ||
+                desc.contains("seal perimeter") ||
+                isHardwareOrAccessoryOnlyTask(desc)
+
+        if (isNonDimensionalAction) return false
+
+        // Demo, site prep, and cleanup tasks are non-dimensional unless explicitly measured in sqft
+        if (phase == Phases.DEMO || phase.contains("demo") ||
+            phase == Phases.SITEPREP || phase.contains("site_prep") ||
+            phase == Phases.CLEANUP || phase.contains("cleanup")
+        ) {
+            return false
+        }
+
+        // Single-unit fixture / enclosure / valve tasks don't need area/linear measurements
+        if (unit in setOf("lot", "hrs", "hours", "hr", "day", "days")) return false
+        if (unit == "ea" && (
+                desc.contains("shower") || desc.contains("enclosure") || desc.contains("pan") ||
+                    desc.contains("stall") || desc.contains("tub") || desc.contains("toilet") ||
+                    desc.contains("vanity") || desc.contains("faucet") || desc.contains("valve") ||
+                    desc.contains("drain") || desc.contains("trim kit")
+                )
+        ) {
+            return false
+        }
+
+        if (unit in setOf("sqft", "sq ft", "sq", "square", "lf", "lnft", "sheet", "sheets", "gal")) {
+            return true
+        }
+
+        val dimensionalKeyword = desc.contains("paint") || desc.contains("primer") ||
+            desc.contains("drywall") || desc.contains("sheetrock") || desc.contains("patch") ||
+            desc.contains("backer") || desc.contains("siding") || desc.contains("roof") ||
+            desc.contains("shingle") || desc.contains("flooring") || desc.contains("lvp") ||
+            desc.contains("tile") || desc.contains("baseboard") || desc.contains("molding") ||
+            desc.contains("starter strip") || desc.contains("j-channel") || desc.contains("housewrap") ||
+            desc.contains("insulation") || desc.contains("sheathing") || desc.contains("decking")
+        return dimensionalKeyword
+    }
+
     fun estimateLaborHours(item: ScopeTaskItem, phaseId: String): Double {
         val desc = item.description.lowercase()
-
-        // Check if explicit duration is mentioned (e.g. "2 days", "4 hours")
-        val daysMatch = Regex("""(\d+(?:\.\d+)?)\s*days?""").find(desc)
-        if (daysMatch != null) {
-            val days = daysMatch.groupValues[1].toDoubleOrNull() ?: 1.0
-            return days * 8.0
-        }
-        val hrsMatch = Regex("""(\d+(?:\.\d+)?)\s*(?:hrs?|hours?)""").find(desc)
-        if (hrsMatch != null) {
-            return hrsMatch.groupValues[1].toDoubleOrNull() ?: 4.0
-        }
-        if (item.unit.equals("hrs", ignoreCase = true) || item.unit.equals("hours", ignoreCase = true)) {
-            return item.qty.coerceAtLeast(1.0)
-        }
-
         val phase = phaseId.lowercase()
         val trade = item.trade.lowercase()
+
+        // Cleanup / walkthrough / protection tasks are always small fixed allowances even if a takeoff unit was mis-assigned
+        if (desc.contains("cleanup") || desc.contains("clean up") || desc.contains("final clean") ||
+            desc.contains("walkthrough") || desc.contains("vacuum") || desc.contains("sweep")
+        ) {
+            return if (desc.contains("magnetic") || desc.contains("sweep")) 1.0 else 1.5
+        }
+        if (desc.contains("drop cloth") || desc.contains("tarp") || desc.contains("runner") ||
+            (desc.contains("protect") && (desc.contains("floor") || desc.contains("area") || desc.contains("surface")))
+        ) {
+            return 0.5
+        }
+
+        // Check if explicit labor duration is mentioned (e.g. "2 days", "4 hours"), ignoring cure/dry wait times
+        if (!CURE_OR_DRY_TIME_REGEX.containsMatchIn(desc)) {
+            val daysMatch = Regex("""(\d+(?:\.\d+)?)\s*days?""").find(desc)
+            if (daysMatch != null) {
+                val days = daysMatch.groupValues[1].toDoubleOrNull() ?: 1.0
+                return (days * 8.0).coerceIn(1.0, 40.0)
+            }
+            val hrsMatch = Regex("""(\d+(?:\.\d+)?)\s*(?:hrs?|hours?)""").find(desc)
+            if (hrsMatch != null) {
+                return (hrsMatch.groupValues[1].toDoubleOrNull() ?: 4.0).coerceIn(0.5, 12.0)
+            }
+        }
+        if (item.unit.equals("hrs", ignoreCase = true) || item.unit.equals("hours", ignoreCase = true)) {
+            return item.qty.coerceIn(0.5, 12.0)
+        }
 
         // Domain & trade specific labor estimations
         return when {
@@ -172,12 +289,21 @@ object ScopeCostCalculator {
 
             // Drywall
             phase == Phases.DRYWALL || phase.contains("drywall") || desc.contains("drywall") || desc.contains("sheetrock") -> {
-                (item.qty * 0.05).coerceAtLeast(3.0)
+                when {
+                    item.unit.equals("sqft", ignoreCase = true) -> (item.qty * 0.05).coerceIn(2.0, 12.0)
+                    item.unit.equals("sheet", ignoreCase = true) || item.unit.equals("sheets", ignoreCase = true) -> (item.qty * 1.2).coerceIn(2.0, 12.0)
+                    desc.contains("patch") || desc.contains("repair") -> 2.5
+                    else -> 3.0
+                }
             }
 
             // Paint
             phase == Phases.PAINT || phase.contains("paint") || desc.contains("paint") || desc.contains("primer") -> {
-                (item.qty * 0.03).coerceAtLeast(3.0)
+                when {
+                    desc.contains("clean") || desc.contains("touch up") || desc.contains("touch-up") -> 1.5
+                    item.unit.equals("sqft", ignoreCase = true) -> (item.qty * 0.03).coerceIn(2.0, 12.0)
+                    else -> 2.5
+                }
             }
 
             // Roofing
@@ -224,7 +350,17 @@ object ScopeCostCalculator {
                 }
             }
             phase == Phases.DEMO || phase.contains("demo") || desc.contains("demo") || desc.contains("tear out") -> if (desc.contains("tub") || desc.contains("shower")) 5.0 else 3.5
-            phase == Phases.FIXTURES || phase.contains("fixture") -> if (desc.contains("shower") || desc.contains("tub")) 7.0 else 3.5
+            phase == Phases.FIXTURES || phase.contains("fixture") || phase.contains("shower") || phase.contains("enclosure") ||
+                ((desc.contains("shower") || desc.contains("enclosure") || desc.contains("shower pan")) &&
+                    (desc.contains("install") || desc.contains("set") || desc.contains("mount") || desc.contains("assemble") || desc.contains("secure") || desc.contains("seal") || desc.contains("hardware"))) -> {
+                when {
+                    isHardwareOrAccessoryOnlyTask(desc) -> 1.5
+                    desc.contains("seal") || desc.contains("caulk") || desc.contains("silicone") -> 1.0
+                    desc.contains("enclosure") || desc.contains("glass") || desc.contains("surround") || desc.contains("wall panel") -> 5.0
+                    desc.contains("pan") || desc.contains("base") || desc.contains("stall") || desc.contains("shower") || desc.contains("tub") -> 5.5
+                    else -> 3.5
+                }
+            }
             phase == Phases.CLEANUP || phase.contains("cleanup") || desc.contains("cleanup") || desc.contains("vacuum") || desc.contains("walkthrough") -> if (desc.contains("magnetic") || desc.contains("sweep")) 1.0 else 1.5
 
             else -> 1.5
@@ -240,9 +376,11 @@ object ScopeCostCalculator {
             desc.contains("hang") || desc.contains("mount") || desc.contains("frame") ||
             desc.contains("tile") || desc.contains("paint") || desc.contains("pour")
 
-        // Pure labor-only tasks (demo, removal, haul-away, cleanup, walkthroughs, inspections, alignment)
+        // Pure labor-only tasks (demo, removal, haul-away, cleanup, walkthroughs, inspections, alignment, disconnect/cap)
         if (!hasMaterialActionWord && (
-            phase == Phases.DEMO || phase == Phases.CLEANUP || phase == Phases.SITEPREP ||
+            phase == Phases.DEMO || phase.contains("demo") ||
+            phase == Phases.CLEANUP || phase.contains("cleanup") ||
+            phase == Phases.SITEPREP || phase.contains("site_prep") ||
             desc.contains("demo") || desc.contains("demolition") || desc.contains("remove") ||
             desc.contains("removal") || desc.contains("tear out") || desc.contains("rip out") ||
             desc.contains("haul") || desc.contains("haul-away") || desc.contains("dispose") ||
@@ -253,7 +391,9 @@ object ScopeCostCalculator {
             desc.contains("verify") || desc.contains("align") || desc.contains("alignment") ||
             desc.contains("check") || desc.contains("test") || desc.contains("measure") ||
             desc.contains("layout") || desc.contains("clear site") || desc.contains("clear work") ||
-            desc.contains("mobilize") || desc.contains("staging") || desc.contains("move furniture")
+            desc.contains("mobilize") || desc.contains("staging") || desc.contains("move furniture") ||
+            desc.contains("disconnect") || desc.contains("safely cap") || desc.contains("shut off") ||
+            desc.contains("turn off") || desc.contains("reconnect")
         )) {
             return false
         }
@@ -302,7 +442,12 @@ object ScopeCostCalculator {
 
         // 2. SITEPREP check (tarps, drop cloths, runners, dust barriers are contractor-owned tools/supplies, NEVER billed)
         if (phase == Phases.SITEPREP || phase.contains("site_prep") || phase.contains("prep") || phase.contains("staging")) {
-            return when {
+            // 4.5. Hardware / accessory-only tasks (e.g., "Install door hinges and handles") must NEVER resolve to a whole door/window unit
+        if (isHardwareOrAccessoryOnlyTask(desc)) {
+            return MaterialSpec("Mounting hardware, fasteners & silicone sealant", "lot", 1.0, 25.00)
+        }
+
+        return when {
                 desc.contains("sand") || desc.contains("fill dirt") -> MaterialSpec("Leveling Sand Fill", "bag", 2.0, 11.00)
                 else -> MaterialSpec("", "", 0.0, 0.0)
             }
@@ -330,6 +475,11 @@ object ScopeCostCalculator {
                 return MaterialSpec("1 Qt. Semi-Gloss Enamel Trim Paint", "can", 1.0, 24.50)
             }
             return MaterialSpec("", "", 0.0, 0.0)
+        }
+
+        // 4.5. Hardware / accessory-only tasks (e.g., "Install door hinges and handles") must NEVER resolve to a whole door/window unit
+        if (isHardwareOrAccessoryOnlyTask(desc)) {
+            return MaterialSpec("Mounting hardware, fasteners & silicone sealant", "lot", 1.0, 25.00)
         }
 
         return when {
@@ -372,17 +522,17 @@ object ScopeCostCalculator {
                 }
             }
 
-            // Baseboards & Trim (never match bush/hedge/lawn trimming)
+            // Baseboards & Trim (never match bush/hedge/lawn trimming, and never emit flooring transitions outside trim/flooring)
             !isYardOrLandscapingTask && (
                 phase == Phases.FINISH_CARPENTRY ||
                 desc.contains("baseboard") ||
-                desc.contains("threshold") ||
+                ((desc.contains("threshold") || desc.contains("transition")) && (phase == Phases.FINISH_CARPENTRY || Phases.isFinishFlooring(phaseId, item.description))) ||
                 desc.contains("molding") ||
                 desc.contains("moulding") ||
                 desc.contains("casing") ||
                 desc.contains("quarter round") ||
                 desc.contains("shoe mold") ||
-                (Regex("""\btrim\b""").containsMatchIn(desc) && !desc.contains("trimming"))
+                (Regex("""\btrim\b""").containsMatchIn(desc) && !desc.contains("trimming") && !desc.contains("trim kit"))
             ) -> {
                 when {
                     desc.contains("baseboard") -> {
@@ -529,8 +679,8 @@ object ScopeCostCalculator {
                 }
             }
 
-            // Fixtures (ONLY when the phase is explicitly fixtures/bathroom units)
-            phase == Phases.FIXTURES || phase.contains("fixture") -> {
+            // Fixtures / Shower / Enclosure (explicit fixtures or shower/enclosure phases)
+            phase == Phases.FIXTURES || phase.contains("fixture") || phase.contains("shower") || phase.contains("enclosure") -> {
                 when {
                     desc.contains("shower") || Regex("""\b(shower\s*stall|shower\s*unit|shower\s*pan)\b""", RegexOption.IGNORE_CASE).containsMatchIn(desc) -> {
                         MaterialSpec("Walk-in shower stall enclosure unit & install hardware", "ea", 1.0, 450.00)
@@ -588,8 +738,9 @@ object ScopeCostCalculator {
                 }
             }
 
-            // Windows & Doors
-            phase == Phases.WINDOWS_DOORS || phase.contains("window") || phase.contains("door") || desc.contains("window") || desc.contains("door") -> {
+            // Windows & Doors (never match shower doors or hardware-only tasks as a whole pre-hung door unit)
+            !desc.contains("shower door") && !desc.contains("glass door") && !phase.contains("shower") && !phase.contains("enclosure") &&
+                (phase == Phases.WINDOWS_DOORS || phase.contains("window") || phase.contains("door") || desc.contains("window") || desc.contains("door")) -> {
                 when {
                     desc.contains("door") -> MaterialSpec("Pre-Hung Exterior / Interior Door Unit & Install Hardware", "ea", item.qty.coerceAtLeast(1.0), 285.00)
                     desc.contains("window") -> MaterialSpec("Vinyl Replacement Window Unit", "ea", item.qty.coerceAtLeast(1.0), 325.00)

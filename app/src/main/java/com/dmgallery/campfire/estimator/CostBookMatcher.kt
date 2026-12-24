@@ -97,12 +97,12 @@ object CostBookMatcher {
         entries: List<CostBookEntity>
     ): PriceMatch? {
         if (entries.isEmpty()) return null
-        val descLower = itemDescription.lowercase()
-        if (descLower.contains("client supplied") || descLower.contains("client-supplied") ||
-            descLower.contains("supplied by client")
-        ) {
+        if (LineNamer.isCustomerSupplied(itemDescription)) {
             return null
         }
+
+        val queryText = "${searchTerm.orEmpty()} $itemDescription"
+        val isHardwareQuery = ScopeCostCalculator.isHardwareOrAccessoryOnlyTask(queryText)
 
         val searchTokens = if (!searchTerm.isNullOrBlank()) tokenize(searchTerm) else emptySet()
         val descTokens = tokenize(itemDescription)
@@ -118,6 +118,10 @@ object CostBookMatcher {
             val entryPrice = entry.lastUnitCost.takeIf { it > 0.0 }
                 ?: entry.medianUnitCost.takeIf { it > 0.0 }
                 ?: continue
+
+            if (isHardwareQuery && ScopeCostCalculator.isDoorOrWindowUnitDescription(entry.canonicalName)) {
+                continue
+            }
 
             val entryTokens = tokenize(entry.canonicalName + " " + entry.key.replace('_', ' '))
             if (entryTokens.isEmpty()) continue

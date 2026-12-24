@@ -930,6 +930,16 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun updateDurationDays(estimateId: String, newDays: Double) {
+        if (newDays <= 0.0) return
+        viewModelScope.launch {
+            val existing = lineDao.getForEstimate(estimateId)
+            val repriced = EstimateMath.repriceLaborForDurationDays(existing, newDays)
+            repriced.forEach { lineDao.upsert(it) }
+            recompute(estimateId)
+        }
+    }
+
     fun deleteLine(line: EstimateLineEntity) {
         viewModelScope.launch {
             lineDao.delete(line.id)

@@ -135,28 +135,46 @@ object Phases {
     fun index(p: String): Int = ORDER.indexOf(p).let { if (it < 0) 999 else it }
 
     private val FINISH_FLOORING_PHRASE = Regex(
-        """\b(?:tile|wood|vinyl|plank|laminate|hardwood|lvp|carpet|finish|kitchen|bath(?:room)?|living\s+room|bedroom|basement)\s+floor(?:s|ing)?\b""",
+        """\b(?:tile|wood|vinyl|plank|laminate|hardwood|lvp|carpet|finish)\s+floor(?:s|ing)?\b""",
         RegexOption.IGNORE_CASE
     )
 
     private val NON_FLOORING_PHASES = setOf(
-        FOUNDATION, FRAMING, ROOFING, SIDING, WINDOWS_DOORS,
-        ELECTRICAL, PLUMBING, HVAC, INSULATION, PAINT, SITEPREP, CLEANUP
+        DEMO, FOUNDATION, FRAMING, ROOFING, SIDING, WINDOWS_DOORS,
+        ELECTRICAL, PLUMBING, HVAC, INSULATION, DRYWALL, FIXTURES,
+        FINISH_CARPENTRY, PAINT, SITEPREP, CLEANUP
+    )
+
+    private val NON_FLOORING_PHASE_KEYWORDS = listOf(
+        "demo", "site_prep", "siteprep", "prep", "protect", "drywall", "plumb",
+        "rough", "paint", "shower", "enclosure", "fixture", "fram", "roof",
+        "siding", "clean", "elec", "hvac", "insul", "window", "door", "found",
+        "carpentry", "trim"
+    )
+
+    private val NON_FLOORING_TEXT_KEYWORDS = listOf(
+        "protect", "cover", "ram board", "drop cloth", "tarp", "dust",
+        "shower", "drain", "subfloor", "joist", "framing", "stud",
+        "first floor", "second floor", "clean"
     )
 
     /**
      * Returns true only for finish-flooring scope (not structural/level references
-     * like "first floor walls", "second floor framing", or "floor joists").
+     * like "first floor walls", "second floor framing", "floor joists", or
+     * "protect bathroom floor" during demo/site prep).
      */
     fun isFinishFlooring(phaseId: String, text: String = ""): Boolean {
         val p = phaseId.lowercase()
-        if (p == FLOORING || p == "finish_flooring") return true
+        if (p == FLOORING || p == "finish_flooring" || p.contains("flooring")) return true
         if (p in NON_FLOORING_PHASES) return false
+        if (NON_FLOORING_PHASE_KEYWORDS.any { p.contains(it) }) return false
         val lower = text.lowercase()
+        if (NON_FLOORING_TEXT_KEYWORDS.any { lower.contains(it) }) return false
         if (lower.contains("flooring") || lower.contains("lvp") ||
             lower.contains("vinyl plank") || lower.contains("laminate") ||
-            lower.contains("hardwood") || lower.contains("click lock") ||
-            lower.contains("click-lock")
+            lower.contains("hardwood") || lower.contains("engineered wood") ||
+            lower.contains("click lock") || lower.contains("click-lock") ||
+            lower.contains("carpet")
         ) {
             return true
         }
@@ -204,6 +222,14 @@ object LineSource {
     const val CALCULATOR = "calculator"
     const val MANUAL = "manual"
     const val COST_BOOK = "cost_book"
+
+    fun displayLabel(source: String): String = when (source) {
+        COST_BOOK -> "Cost book"
+        CALCULATOR -> "Formula"
+        MANUAL -> "Manual"
+        MODEL -> "Model estimate"
+        else -> "Estimate"
+    }
 }
 
 // ─── Project ─────────────────────────────────────────────────────────────────

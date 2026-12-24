@@ -20,6 +20,20 @@ object LineNamer {
             get() = "lumber_${nominal}_${lengthFt ?: "var"}"
     }
 
+    private val CUSTOMER_SUPPLIED_REGEX = Regex(
+        """\b(?:customer|client|homeowner|owner)[\s-]+(?:supplied|provided|furnished)\b|\bsupplied\s+by\s+(?:the\s+)?(?:customer|client|homeowner|owner)\b|\b(?:customer|client|homeowner|owner)\s+(?:provides?|supplies?|already\s+has|owns?)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CUSTOMER_WORDING_REGEX = Regex(
+        """\b(?:customer|homeowner|owner)[\s-]+(?:supplied|provided|furnished)\b|\bsupplied\s+by\s+(?:the\s+)?(?:customer|homeowner|owner)\b|\b(?:customer|homeowner|owner)\s+(?:provides?|supplies?|already\s+has|owns?)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isCustomerSupplied(text: String): Boolean = CUSTOMER_SUPPLIED_REGEX.containsMatchIn(text)
+
+    fun prefersCustomerSuppliedLabel(text: String): Boolean = CUSTOMER_WORDING_REGEX.containsMatchIn(text)
+
     /**
      * Cleans a line item description by removing any parentheses/brackets,
      * stripping awkward technical tags, and normalizing whitespace.
@@ -35,30 +49,31 @@ object LineNamer {
             return "Labor"
         }
 
-        // 2. Remove client-supplied tags or track client-supplied status
-        val isClientSupplied = lower.contains("client supplied") || lower.contains("supplied by client") || lower.contains("client-supplied")
+        // 2. Remove client/customer-supplied tags and track status
+        val isSupplied = isCustomerSupplied(lower)
+        val useCustomerLabel = prefersCustomerSuppliedLabel(lower)
 
         // 3. Strip redundant parenthetical annotations
         s = s.replace(Regex("""\(\s*1\s*bag\s*per\s*deck\s*block\s*\)""", RegexOption.IGNORE_CASE), "")
-        s = s.replace(Regex("""\(\s*client\s*supplied\s*\)""", RegexOption.IGNORE_CASE), "")
-        s = s.replace(Regex("""\(\s*supplied\s*by\s*client\s*\)""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""\(\s*(?:client|customer|homeowner|owner)[\s-]+(?:supplied|provided|furnished)\s*\)""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""\(\s*supplied\s+by\s+(?:the\s+)?(?:client|customer|homeowner|owner)\s*\)""", RegexOption.IGNORE_CASE), "")
         s = s.replace(Regex("""\(\s*\d+(?:\.\d+)?\s*(?:hrs?|hours?)[^)]*\)""", RegexOption.IGNORE_CASE), "")
 
         // 4. For all remaining parentheses or brackets, remove the delimiter characters
         s = s.replace("(", " ").replace(")", " ").replace("[", " ").replace("]", " ")
 
         // 5. Remove internal repeated phrases or boilerplate tags
-        s = s.replace(Regex("""\bclient supplied\b""", RegexOption.IGNORE_CASE), "")
-        s = s.replace(Regex("""\bsupplied by client\b""", RegexOption.IGNORE_CASE), "")
-        s = s.replace(Regex("""\bclient-supplied\b""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""\b(?:client|customer|homeowner|owner)[\s-]+(?:supplied|provided|furnished)\b""", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("""\bsupplied\s+by\s+(?:the\s+)?(?:client|customer|homeowner|owner)\b""", RegexOption.IGNORE_CASE), "")
 
         // 6. Collapse whitespace and trim leading/trailing punctuation
         s = s.replace(Regex("""\s+"""), " ").trim()
         s = s.trim(',', '-', ':', ';', '/', '\\', '.')
 
-        // If it was client supplied, append a clean suffix
-        if (isClientSupplied && !s.contains("Client Supplied", ignoreCase = true)) {
-            s = if (s.isBlank()) "Client Supplied Material" else "$s - Client Supplied"
+        // If it was customer/client supplied, append a clean suffix
+        val suppliedSuffix = if (useCustomerLabel) "Customer supplied" else "Client Supplied"
+        if (isSupplied && !s.contains("Client Supplied", ignoreCase = true) && !s.contains("Customer supplied", ignoreCase = true)) {
+            s = if (s.isBlank()) "$suppliedSuffix Material" else "$s - $suppliedSuffix"
         }
 
         // Special case: canonicalize standard framing lumber rafters/beams/ledgers
@@ -69,7 +84,7 @@ object LineNamer {
                     s.endsWith("beam", ignoreCase = true) ||
                     s.endsWith("ledger", ignoreCase = true))
         ) {
-            return if (isClientSupplied) "${lk.canonicalName} - Client Supplied" else lk.canonicalName
+            return if (isSupplied) "${lk.canonicalName} - $suppliedSuffix" else lk.canonicalName
         }
 
         return s.ifBlank { "Materials & Supplies" }
@@ -140,7 +155,24 @@ object LineNamer {
             d.contains("joint tape") || d.contains("mesh tape") || d.contains("drywall tape") -> "incidental_joint_tape"
             d.contains("sanding block") || d.contains("sanding sponge") || d.contains("sandpaper") -> "incidental_sanding"
             d.contains("brad nail") || d.contains("finish nail") -> "incidental_brad_nails"
-            d.contains("painter's caulk") || d.contains("painters caulk") || d.contains("acrylic latex") && d.contains("caulk") -> "incidental_painters_caulk"
+            d.contains("16d") || d.contains("framing nail") || d.contains("sinker nail") -> "incidental_framing_nails"
+            d.contains("8d") || d.contains("sheathing nail") -> "incidental_sheathing_nails"
+            d.contains("joist hanger") -> "incidental_joist_hangers"
+            d.contains("hanger nail") || d.contains("strong-drive") || d.contains("connector screw") -> "incidental_hanger_nails"
+            d.contains("hurricane tie") || d.contains("rafter tie") -> "incidental_hurricane_ties"
+            d.contains("drywall screw") || d.contains("coarse-thread") || d.contains("sheetrock screw") -> "incidental_drywall_screws"
+            d.contains("corner bead") -> "incidental_corner_bead"
+            d.contains("painter's caulk") || d.contains("painters caulk") || (d.contains("acrylic latex") && d.contains("caulk")) -> "incidental_painters_caulk"
+            d.contains("silicone") && (d.contains("caulk") || d.contains("sealant")) -> "incidental_silicone_caulk"
+            d.contains("roller cover") || d.contains("roller frame") || d.contains("paint tray") -> "incidental_paint_rollers"
+            d.contains("paint brush") || d.contains("angled sash") -> "incidental_paint_brushes"
+            d.contains("primer") && (d.contains("drywall") || d.contains("pva") || d.contains("stain") || d.contains("paint")) -> "incidental_primer"
+            d.contains("pvc primer") || d.contains("pvc cement") || d.contains("solvent cement") -> "incidental_pvc_cement"
+            d.contains("teflon") || d.contains("ptfe") || d.contains("pipe dope") || d.contains("thread seal") -> "incidental_thread_seal"
+            d.contains("plumber's putty") || d.contains("plumbers putty") -> "incidental_plumbers_putty"
+            d.contains("construction adhesive") || d.contains("subfloor adhesive") || d.contains("liquid nails") -> "incidental_construction_adhesive"
+            d.contains("wire nut") || d.contains("wire connector") -> "incidental_wire_nuts"
+            d.contains("romex staple") || d.contains("cable staple") -> "incidental_cable_staples"
             else -> null
         }
     }

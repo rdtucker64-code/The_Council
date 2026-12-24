@@ -823,7 +823,7 @@ object ScopeGenerator {
             desc = desc.replace(notesMatch.value, "").trim()
         }
 
-        return ScopeTaskItem(
+        val rawItem = ScopeTaskItem(
             id = UUID.randomUUID().toString(),
             phaseId = phaseId,
             description = desc,
@@ -835,6 +835,15 @@ object ScopeGenerator {
             qtyKnown = qtyKnown,
             qtySource = qtySource
         )
+        return if (!rawItem.qtyKnown && !ScopeCostCalculator.taskNeedsDimension(rawItem, phaseId)) {
+            rawItem.copy(
+                qty = if (rawItem.qty > 0.0) rawItem.qty else 1.0,
+                qtyKnown = true,
+                qtySource = QtySource.DEFAULT
+            )
+        } else {
+            rawItem
+        }
     }
 
     // ─── Deterministic Universal Generator ───────────────────────────────────
@@ -2511,13 +2520,33 @@ object ScopeGenerator {
                         )
                     }
 
-                    // Check client-supplied fixture
-                    if (clientSupplied && phase.id == Phases.FIXTURES) {
-                        if (item.description.contains("shower", ignoreCase = true) || Regex("""\bshower\s*stall\b""", RegexOption.IGNORE_CASE).containsMatchIn(item.description)) {
-                            updatedItem = updatedItem.copy(
-                                description = "Install client-supplied walk-in shower stall enclosure and base per manufacturer specs",
-                                notes = "Client supplied unit"
-                            )
+                    // Check customer/client-supplied fixture
+                    val isShowerOrFixturePhase = phase.id == Phases.FIXTURES ||
+                        phase.id.contains("fixture", ignoreCase = true) ||
+                        phase.id.contains("shower", ignoreCase = true) ||
+                        phase.id.contains("enclosure", ignoreCase = true)
+                    if (clientSupplied && isShowerOrFixturePhase) {
+                        val useCustomerTerm = answerEffects.flags["customer_supplied_fixtures"] == true ||
+                            answerEffects.flags["homeowner_supplies_shower"] == true ||
+                            answerEffects.raw["q_fixtures_supply"]?.contains("customer", ignoreCase = true) == true ||
+                            LineNamer.prefersCustomerSuppliedLabel(workflow.brief)
+                        if (item.description.contains("shower", ignoreCase = true) ||
+                            item.description.contains("enclosure", ignoreCase = true) ||
+                            item.description.contains("pan", ignoreCase = true)
+                        ) {
+                            if (phase.id == Phases.FIXTURES && !useCustomerTerm &&
+                                Regex("""\bshower\s*stall\b""", RegexOption.IGNORE_CASE).containsMatchIn(item.description)
+                            ) {
+                                updatedItem = updatedItem.copy(
+                                    description = "Install client-supplied walk-in shower stall enclosure and base per manufacturer specs",
+                                    notes = "Client supplied unit"
+                                )
+                            } else if (!LineNamer.isCustomerSupplied(updatedItem.notes) && !LineNamer.isCustomerSupplied(updatedItem.description)) {
+                                val noteLabel = if (useCustomerTerm) "Customer supplied unit" else "Client supplied unit"
+                                updatedItem = updatedItem.copy(
+                                    notes = if (updatedItem.notes.isBlank()) noteLabel else "${updatedItem.notes}; $noteLabel"
+                                )
+                            }
                         }
                     }
 
@@ -2546,49 +2575,70 @@ object ScopeGenerator {
                         }
                     }
 
-                    // Apply canonical measurements to matching tasks and mark qtyKnown = true
-                    for ((key, numVal) in answerEffects.takeoff) {
-                        if (numVal <= 0.0) continue
-                        val keyLower = key.lowercase()
-                        val applies = when {
-                            key == TakeoffKeys.FLOOR_SQFT || keyLower.contains("floor") ->
-                                (phase.id.contains("floor") || item.description.contains("floor", ignoreCase = true)) &&
-                                    (item.unit.equals("sqft", ignoreCase = true) || !item.qtyKnown)
-                            key == TakeoffKeys.DRYWALL_SQFT || keyLower.contains("drywall") ->
-                                (phase.id.contains("drywall") || item.description.contains("drywall", ignoreCase = true) || item.description.contains("backer", ignoreCase = true)) &&
-                                    (item.unit.equals("sqft", ignoreCase = true) || !item.qtyKnown)
-                            key == TakeoffKeys.PAINT_SQFT || keyLower.contains("paint") ->
-                                (phase.id.contains("paint") || item.description.contains("paint", ignoreCase = true)) &&
-                                    (item.unit.equals("sqft", ignoreCase = true) || !item.qtyKnown)
-                            key == TakeoffKeys.SIDING_SQFT || keyLower.contains("siding") ->
-                                (phase.id.contains("siding") || item.description.contains("siding", ignoreCase = true)) &&
-                                    (item.unit.equals("sqft", ignoreCase = true) || !item.qtyKnown)
-                            key == TakeoffKeys.ROOF_SQFT || keyLower.contains("roof") ->
-                                (phase.id.contains("roof") || item.description.contains("roof", ignoreCase = true) || item.description.contains("shingle", ignoreCase = true)) &&
-                                    (item.unit.equals("sqft", ignoreCase = true) || !item.qtyKnown)
-                            key == TakeoffKeys.WALL_LINEAR_FT ->
-                                (phase.id.contains("fram") || item.description.contains("wall", ignoreCase = true)) &&
-                                    item.unit.equals("lf", ignoreCase = true)
-                            key == TakeoffKeys.PROJECT_SQFT ->
-                                singleUnambiguousProjectSqftIdx != null && itemIdx == singleUnambiguousProjectSqftIdx
-                            else -> false
-                        }
+                    // Apply canonical measurements to matching dimensional tasks and mark qtyKnown = true.
+                    // Never write area/linear takeoff values into hour-unit, cleanup, inspection, or hardware tasks.
+                    val itemUnitLower = updatedItem.unit.lowercase().trim()
+                    val isTimeUnit = itemUnitLower in setOf("hrs", "hours", "hr", "day", "days")
+                    val isNonAreaTask = !ScopeCostCalculator.isMaterialRequired(updatedItem, phase.id) ||
+                        updatedItem.description.contains("cleanup", ignoreCase = true) ||
+                        updatedItem.description.contains("clean up", ignoreCase = true) ||
+                        updatedItem.description.contains("walkthrough", ignoreCase = true) ||
+                        updatedItem.description.contains("inspect", ignoreCase = true) ||
+                        updatedItem.description.contains("verify", ignoreCase = true) ||
+                        updatedItem.description.contains("protect", ignoreCase = true) ||
+                        updatedItem.description.contains("silicone", ignoreCase = true) ||
+                        updatedItem.description.contains("caulk", ignoreCase = true) ||
+                        ScopeCostCalculator.isHardwareOrAccessoryOnlyTask(updatedItem.description)
 
-                        if (applies) {
-                            val cleanDesc = updatedItem.description
-                                .replace(Regex("""\(?\d+(?:\.\d+)?\s*sq\s*ft\)?""", RegexOption.IGNORE_CASE), "")
-                                .replace(Regex("""\s+"""), " ")
-                                .trim()
-                            val resolvedUnit = if (!updatedItem.qtyKnown && updatedItem.unit == "lot") {
-                                if (key == TakeoffKeys.WALL_LINEAR_FT) "lf" else "sqft"
-                            } else updatedItem.unit
-                            updatedItem = updatedItem.copy(
-                                qty = numVal,
-                                unit = resolvedUnit,
-                                qtyKnown = true,
-                                qtySource = QtySource.MEASURED,
-                                description = cleanDesc
-                            )
+                    if (!isTimeUnit && !isNonAreaTask) {
+                        for ((key, numVal) in answerEffects.takeoff) {
+                            if (numVal <= 0.0) continue
+                            val keyLower = key.lowercase()
+                            val applies = when {
+                                key == TakeoffKeys.FLOOR_SQFT || keyLower.contains("floor") ->
+                                    Phases.isFinishFlooring(phase.id, updatedItem.description) &&
+                                        (updatedItem.unit.equals("sqft", ignoreCase = true) || !updatedItem.qtyKnown)
+                                key == TakeoffKeys.DRYWALL_SQFT || keyLower.contains("drywall") ->
+                                    (updatedItem.description.contains("drywall", ignoreCase = true) ||
+                                        updatedItem.description.contains("patch", ignoreCase = true) ||
+                                        updatedItem.description.contains("sheetrock", ignoreCase = true) ||
+                                        updatedItem.description.contains("backer", ignoreCase = true) ||
+                                        (phase.id.contains("drywall", ignoreCase = true) && updatedItem.unit.equals("sqft", ignoreCase = true))) &&
+                                        (updatedItem.unit.equals("sqft", ignoreCase = true) || !updatedItem.qtyKnown)
+                                key == TakeoffKeys.PAINT_SQFT || keyLower.contains("paint") ->
+                                    (updatedItem.description.contains("paint", ignoreCase = true) ||
+                                        updatedItem.description.contains("prime", ignoreCase = true) ||
+                                        updatedItem.description.contains("coat", ignoreCase = true) ||
+                                        (phase.id.contains("paint", ignoreCase = true) && updatedItem.unit.equals("sqft", ignoreCase = true))) &&
+                                        (updatedItem.unit.equals("sqft", ignoreCase = true) || !updatedItem.qtyKnown)
+                                key == TakeoffKeys.SIDING_SQFT || keyLower.contains("siding") ->
+                                    (phase.id.contains("siding", ignoreCase = true) || updatedItem.description.contains("siding", ignoreCase = true)) &&
+                                        (updatedItem.unit.equals("sqft", ignoreCase = true) || !updatedItem.qtyKnown)
+                                key == TakeoffKeys.ROOF_SQFT || keyLower.contains("roof") ->
+                                    (phase.id.contains("roof", ignoreCase = true) || updatedItem.description.contains("roof", ignoreCase = true) || updatedItem.description.contains("shingle", ignoreCase = true)) &&
+                                        (updatedItem.unit.equals("sqft", ignoreCase = true) || !updatedItem.qtyKnown)
+                                key == TakeoffKeys.WALL_LINEAR_FT ->
+                                    (phase.id.contains("fram", ignoreCase = true) || updatedItem.description.contains("wall", ignoreCase = true)) &&
+                                        updatedItem.unit.equals("lf", ignoreCase = true)
+                                key == TakeoffKeys.PROJECT_SQFT ->
+                                    singleUnambiguousProjectSqftIdx != null && itemIdx == singleUnambiguousProjectSqftIdx
+                                else -> false
+                            }
+
+                            if (applies) {
+                                val cleanDesc = updatedItem.description
+                                    .replace(Regex("""\(?\d+(?:\.\d+)?\s*sq\s*ft\)?""", RegexOption.IGNORE_CASE), "")
+                                    .replace(Regex("""\s+"""), " ")
+                                    .trim()
+                                val resolvedUnit = if (key == TakeoffKeys.WALL_LINEAR_FT) "lf" else "sqft"
+                                updatedItem = updatedItem.copy(
+                                    qty = numVal,
+                                    unit = resolvedUnit,
+                                    qtyKnown = true,
+                                    qtySource = QtySource.MEASURED,
+                                    description = cleanDesc
+                                )
+                            }
                         }
                     }
 

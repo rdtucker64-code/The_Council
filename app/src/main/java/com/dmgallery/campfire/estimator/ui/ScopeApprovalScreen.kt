@@ -545,7 +545,7 @@ private fun TaskRow(
                         }
                     }
 
-                    if (!item.qtyKnown || item.qty <= 0.0) {
+                    if (ScopeCostCalculator.taskNeedsDimension(item, item.phaseId)) {
                         Surface(
                             shape = RoundedCornerShape(4.dp),
                             color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f)

@@ -166,7 +166,14 @@ object EstimateMath {
                     label = Phases.display(phase),
                     materials = Money.round(billable.sumOf { it.materialTotal }),
                     labor = Money.round(billable.sumOf { it.laborTotal }),
-                    lines = group.sortedBy { it.sortOrder }
+                    lines = group.sortedWith(
+                        compareBy<EstimateLineEntity> { line ->
+                            val isLabor = line.unit.equals("HRS", ignoreCase = true) || (line.laborTotal > 0.0 && line.materialTotal == 0.0)
+                            if (isLabor) 0 else 1
+                        }
+                            .thenByDescending { it.materialTotal }
+                            .thenBy { it.sortOrder }
+                    )
                 )
             }
             .sortedBy { Phases.index(it.phase) }
@@ -189,7 +196,10 @@ object EstimateMath {
         }
 
         val unmeasured = lines
-            .filter { it.needsMeasurement && !it.owned && !it.excludeFromTotal && it.materialUnitCost <= 0.0 }
+            .filter {
+                it.needsMeasurement && !it.owned && !it.excludeFromTotal &&
+                    it.materialUnitCost <= 0.0 && !LineNamer.isCustomerSupplied(it.description)
+            }
             .map { LineNamer.clean(it.description) }
 
         return QuotePresentation(
@@ -202,6 +212,50 @@ object EstimateMath {
             hasUnmeasuredLines = unmeasured.isNotEmpty(),
             unmeasuredDescriptions = unmeasured
         )
+    }
+
+    /**
+     * Reprices all labor lines proportionally to match a new single-man duration in days (days * 8 hrs),
+     * placing any rounding delta on the largest labor line so total hours equal days * 8 exactly.
+     * Marks labor descriptions as confirmed ("Labor").
+     */
+    fun repriceLaborForDurationDays(
+        lines: List<EstimateLineEntity>,
+        newDays: Double
+    ): List<EstimateLineEntity> {
+        if (newDays <= 0.0) return emptyList()
+        val laborLines = lines.filter {
+            it.unit.equals("HRS", ignoreCase = true) || (it.laborTotal > 0.0 && it.materialTotal == 0.0)
+        }
+        if (laborLines.isEmpty()) return emptyList()
+
+        val targetHours = Money.round(newDays * 8.0)
+        val currentTotal = laborLines.sumOf { it.qty }.coerceAtLeast(0.0)
+        val updated = laborLines.map { line ->
+            val share = if (currentTotal > 0.0) line.qty / currentTotal else (1.0 / laborLines.size)
+            val newQty = Money.round(targetHours * share).coerceAtLeast(0.5)
+            val newDesc = if (line.description.contains("est. from tasks", ignoreCase = true)) "Labor" else line.description
+            line.copy(
+                description = newDesc,
+                qty = newQty,
+                laborTotal = Money.round(newQty * line.laborUnitCost)
+            )
+        }.toMutableList()
+
+        val sum = Money.round(updated.sumOf { it.qty })
+        val delta = Money.round(targetHours - sum)
+        if (delta != 0.0) {
+            val maxIdx = updated.indices.maxByOrNull { updated[it].qty } ?: 0
+            val best = updated[maxIdx]
+            val adjustedQty = Money.round(best.qty + delta)
+            if (adjustedQty >= 0.5) {
+                updated[maxIdx] = best.copy(
+                    qty = adjustedQty,
+                    laborTotal = Money.round(adjustedQty * best.laborUnitCost)
+                )
+            }
+        }
+        return updated
     }
 
     /**

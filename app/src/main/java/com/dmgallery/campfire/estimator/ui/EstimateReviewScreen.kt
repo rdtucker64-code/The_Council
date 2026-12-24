@@ -309,6 +309,22 @@ fun EstimateReviewScreen(
                 }
             }
 
+            // ─── Labour Overview & Editable Duration (single-man baseline, no helper UI) ──
+            val allLaborLines = lines.filter {
+                it.unit.equals("HRS", ignoreCase = true) || (it.laborTotal > 0.0 && it.materialTotal == 0.0)
+            }
+            if (allLaborLines.isNotEmpty()) {
+                item {
+                    LabourOverviewCard(
+                        laborLines = allLaborLines,
+                        onApplyDays = { newDays ->
+                            val repriced = EstimateMath.repriceLaborForDurationDays(lines, newDays)
+                            repriced.forEach { onEditLine(it) }
+                        }
+                    )
+                }
+            }
+
             // ─── Trade Sections (e.g. Lean-to Framing & Sheathing) ───────────
             itemsIndexed(presentation.phases, key = { index, phase -> "${phase.phase}_$index" }) { _, phase ->
                 val isCollapsed = phase.phase in collapsedSections
@@ -666,8 +682,18 @@ private fun PhaseSectionCard(
 
                 if (itemized) {
                     phase.lines.forEach { line ->
-                        val isLabor = line.laborTotal > 0 && line.materialTotal == 0.0
+                        val isLabor = line.unit.equals("HRS", ignoreCase = true) || (line.laborTotal > 0 && line.materialTotal == 0.0)
                         val icon = if (isLabor) "🔨" else "🛒"
+                        val isClientSuppliedLine = !isLabor && LineNamer.isCustomerSupplied(line.description)
+                        val needsPrice = !isLabor && !line.owned && !line.excludeFromTotal &&
+                            line.materialUnitCost <= 0.0 && !isClientSuppliedLine
+                        val sanityWarning = if (!isLabor && !line.owned && !line.excludeFromTotal &&
+                            !isClientSuppliedLine && line.source != LineSource.COST_BOOK
+                        ) {
+                            PriceSanity.installedRateWarning(line.description, line.unit, line.materialUnitCost)
+                        } else null
+                        val showUnverified = !isLabor && !line.owned && !line.excludeFromTotal &&
+                            !isClientSuppliedLine && line.priceUnverified
 
                         Surface(
                             modifier = Modifier
@@ -691,61 +717,73 @@ private fun PhaseSectionCard(
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.SemiBold
                                     )
+                                    val sourceLabel = if (!isLabor && !isClientSuppliedLine && !line.owned) {
+                                        " · ${LineSource.displayLabel(line.source)}"
+                                    } else ""
                                     val subText = when {
+                                        isClientSuppliedLine -> "${trim(line.qty)} ${line.unit} · Customer supplied"
                                         line.owned -> "${trim(line.qty)} ${line.unit} · Owned (excluded from total)"
                                         line.excludeFromTotal -> "${trim(line.qty)} ${line.unit} · Excluded from total"
                                         line.needsMeasurement -> "Qty needed (${line.unit}) × ${Money.fmt(line.materialUnitCost)}"
-                                        isLabor -> "${trim(line.qty)} ${line.unit} × ${Money.fmt(line.laborUnitCost)}"
-                                        else -> "${trim(line.qty)} ${line.unit} × ${Money.fmt(line.materialUnitCost)}" +
+                                        isLabor -> "${trim(line.qty)} ${line.unit} × ${Money.fmt(line.laborUnitCost)}/hr"
+                                        else -> "${trim(line.qty)} ${line.unit} × ${Money.fmt(line.materialUnitCost)}$sourceLabel" +
                                             if (line.laborTotal > 0) " + ${Money.fmt(line.laborTotal)} labour" else ""
                                     }
                                     Text(
                                         subText,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (line.needsMeasurement) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = if (line.needsMeasurement && !isClientSuppliedLine) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                }
 
-                                val isClientSuppliedLine = line.description.contains("client supplied", ignoreCase = true)
-                                val needsPrice = !isLabor && !line.owned && !line.excludeFromTotal &&
-                                    line.materialUnitCost <= 0.0 && !isClientSuppliedLine
-                                val showUnverified = !isLabor && !line.owned && !line.excludeFromTotal &&
-                                    !isClientSuppliedLine && line.priceUnverified
-                                when {
-                                    line.needsMeasurement -> {
-                                        Text(
-                                            "⚠ Needs measurement",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.error,
-                                            modifier = Modifier.padding(end = 4.dp)
-                                        )
-                                    }
-                                    needsPrice -> {
-                                        Text(
-                                            "⚠ Price needed",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.error,
-                                            modifier = Modifier.padding(end = 4.dp)
-                                        )
-                                    }
-                                    showUnverified -> {
-                                        Text(
-                                            "⚠ Unverified, confirm price",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.error,
-                                            modifier = Modifier.padding(end = 4.dp)
-                                        )
-                                    }
-                                    line.confidence < 0.6 -> {
-                                        Text(
-                                            "check price",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.error,
-                                            modifier = Modifier.padding(end = 4.dp)
-                                        )
+                                    // Status badge placed below subtitle inside weight(1f) column so narrow screens never squeeze description text vertically
+                                    when {
+                                        isClientSuppliedLine -> {
+                                            Text(
+                                                "Customer supplied",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Medium,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                        line.needsMeasurement -> {
+                                            Text(
+                                                "⚠ Needs measurement",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                        needsPrice -> {
+                                            Text(
+                                                "⚠ Price needed",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                        sanityWarning != null -> {
+                                            Text(
+                                                "⚠ High unit price — confirm material-only",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                        showUnverified -> {
+                                            Text(
+                                                "⚠ Unverified, confirm price",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                        !isLabor && line.confidence < 0.6 -> {
+                                            Text(
+                                                "check price",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
                                     }
                                 }
 
@@ -753,6 +791,8 @@ private fun PhaseSectionCard(
                                     Money.fmt(line.lineTotal),
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false,
                                     modifier = Modifier.padding(horizontal = 6.dp)
                                 )
 
@@ -1213,6 +1253,121 @@ private fun FeeEditDialog(
             }
         }
     )
+}
+
+@Composable
+private fun LabourOverviewCard(
+    laborLines: List<EstimateLineEntity>,
+    onApplyDays: (Double) -> Unit
+) {
+    val totalHours = Money.round(laborLines.sumOf { it.qty })
+    val totalDays = Money.round(totalHours / 8.0)
+    val totalLaborDollars = Money.round(laborLines.sumOf { it.laborTotal })
+    val isEstimated = laborLines.any { it.description.contains("est. from tasks", ignoreCase = true) }
+    var showEditDaysDialog by remember { mutableStateOf(false) }
+
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f)
+        ),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "LABOUR OVERVIEW",
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Text(
+                        "${trim(totalHours)} hrs (${trim(totalDays)} days) · ${Money.fmt(totalLaborDollars)}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        if (isEstimated) "Estimated from tasks (days not set)" else "Confirmed duration",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                OutlinedButton(
+                    onClick = { showEditDaysDialog = true },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("Edit days", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                }
+            }
+
+            HorizontalDivider(Modifier.padding(vertical = 2.dp))
+
+            laborLines.forEach { line ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        Phases.display(line.phase),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "${trim(line.qty)} hrs × ${Money.fmt(line.laborUnitCost)}/hr",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+    }
+
+    if (showEditDaysDialog) {
+        var daysText by remember(totalDays) { mutableStateOf(trim(totalDays)) }
+        AlertDialog(
+            onDismissRequest = { showEditDaysDialog = false },
+            title = { Text("Adjust Job Duration (Days)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Reprices labour across phases proportionally (8 hrs/day).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = daysText,
+                        onValueChange = { daysText = it },
+                        label = { Text("Days") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val parsed = daysText.toDoubleOrNull()
+                        if (parsed != null && parsed > 0.0) {
+                            onApplyDays(parsed)
+                            showEditDaysDialog = false
+                        }
+                    }
+                ) {
+                    Text("APPLY")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditDaysDialog = false }) {
+                    Text("CANCEL")
+                }
+            }
+        )
+    }
 }
 
 /** Trims trailing .0 so quantities read as "24" not "24.0". */

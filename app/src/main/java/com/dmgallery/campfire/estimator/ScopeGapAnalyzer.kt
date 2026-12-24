@@ -16,13 +16,46 @@ object ScopeGapAnalyzer {
 
     const val TAG_FORGOTTEN = "Added: commonly forgotten"
 
+    private val REUSE_VALVE_SUPPLY_REGEX = Regex(
+        """\b(?:reuse|reusing|keep(?:ing)?|retain(?:ing)?|leave|existing)\b[^.\n]{0,45}\b(?:mixing\s+valve|shower\s+valve|valve|supply\s+lines?|water\s+lines?|plumbing\s+lines?)\b|\b(?:mixing\s+valve|shower\s+valve|supply\s+lines?)\b[^.\n]{0,35}\b(?:reused?|stay(?:s|ing)?|kept|existing|unchanged|untouched)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isReusedValveOrSupplyTaskToSuppress(
+        item: ScopeTaskItem,
+        effectiveBrief: String,
+        answerEffects: AnswerEffects = AnswerEffects()
+    ): Boolean {
+        val reused = answerEffects.flags["keep_valve"] == true ||
+            answerEffects.flags["reuse_supply_lines"] == true ||
+            REUSE_VALVE_SUPPLY_REGEX.containsMatchIn(effectiveBrief) ||
+            answerEffects.notes.any { REUSE_VALVE_SUPPLY_REGEX.containsMatchIn(it) }
+        if (!reused) return false
+
+        val d = item.description.lowercase()
+        // Never suppress drain relocation/connection tasks
+        val isDrainMove = (d.contains("relocate") || d.contains("move") || d.contains("tie in") || d.contains("connect")) &&
+            d.contains("drain") && !d.contains("disconnect") && !d.contains("cap") && !d.contains("supply")
+        if (isDrainMove) return false
+
+        val mentionsValveOrSupply = d.contains("supply") || d.contains("valve") || d.contains("water line")
+        if (!mentionsValveOrSupply) return false
+
+        return d.contains("disconnect") || d.contains("safely cap") || d.contains("cap existing") ||
+            d.contains("shut off") || d.contains("reconnect") || d.contains("re-connect") ||
+            ((d.contains("replace") || d.contains("install new") || d.contains("rough-in")) && !d.contains("drain"))
+    }
+
     fun apply(
         workflow: ScopeWorkflow,
         brief: String = "",
         answerEffects: AnswerEffects = AnswerEffects()
     ): ScopeWorkflow {
-        // 1. Sanitize and clean task descriptions
-        val cleanedPhases = workflow.phases.map { phase ->
+        val effectiveBrief = brief.ifBlank { workflow.brief }
+
+        // 1. Sanitize and clean task descriptions, suppress reused valve/supply disconnect/cap/reconnect noise,
+        //    and mark non-dimensional tasks as qtyKnown so "Needs measurement" never tags them.
+        val cleanedPhases = workflow.phases.mapNotNull { phase ->
             val cleanItems = phase.items.map { item ->
                 val cleanDesc = item.description
                     .replace(Regex("""\$?\d+(?:\.\d+)?\s*(?:/|per)\s*\w+""", RegexOption.IGNORE_CASE), "")
@@ -32,10 +65,22 @@ object ScopeGapAnalyzer {
                     .replace(")", " ")
                     .replace(Regex("""\s+"""), " ")
                     .trim()
-                item.copy(description = cleanDesc)
-            }.filter { it.description.isNotBlank() }
+                val cleaned = item.copy(description = cleanDesc)
+                if (!cleaned.qtyKnown && !ScopeCostCalculator.taskNeedsDimension(cleaned, phase.id)) {
+                    cleaned.copy(
+                        qty = if (cleaned.qty > 0.0) cleaned.qty else 1.0,
+                        qtyKnown = true,
+                        qtySource = QtySource.DEFAULT
+                    )
+                } else {
+                    cleaned
+                }
+            }.filter { item ->
+                item.description.isNotBlank() &&
+                    !isReusedValveOrSupplyTaskToSuppress(item, effectiveBrief, answerEffects)
+            }
 
-            phase.copy(items = cleanItems)
+            if (cleanItems.isEmpty() && phase.items.isNotEmpty()) null else phase.copy(items = cleanItems)
         }
 
         // 2. Deduplicate tasks within phases
@@ -48,7 +93,6 @@ object ScopeGapAnalyzer {
             .mapIndexed { idx, phase -> phase.copy(order = idx + 1) }
 
         // 4. Deterministic post-parse filter: strip unrelated-trade gatekeeper/clarify questions on single-trade jobs
-        val effectiveBrief = brief.ifBlank { workflow.brief }
         val explicitTrades = ScopeGenerator.findExplicitTrades(effectiveBrief)
         val activeAllowedTrades = explicitTrades + answerEffects.forcePhases
         val distinctGaps = workflow.gaps
