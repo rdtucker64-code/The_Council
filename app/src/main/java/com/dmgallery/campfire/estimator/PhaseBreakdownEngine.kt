@@ -192,6 +192,10 @@ object PhaseBreakdownEngine {
             }
         }
 
+        // Brief-level supply status (Round Five Fix 1): who supplies which PRIMARY is decided from the brief,
+        // clarifier notes and answer flags — never from whether each task repeats "customer-supplied".
+        val supplyContext = SupplyContext.from(scope.brief, answerEffects)
+
         // Pre-load receipt cost book once for fast token-scored matching & unit conversion
         val costBookEntries = if (!isLaborOnly) CostBookMatcher.loadPricedEntries(costBookDao) else emptyList()
 
@@ -393,7 +397,8 @@ object PhaseBreakdownEngine {
                                         unit = matUnit,
                                         materialUnitCost = if (isPrimaryClientSupplied) 0.0 else defaultPrice,
                                         laborUnitCost = 0.0,
-                                        wastePct = if (phase.id in listOf(Phases.PAINT, Phases.DRYWALL, Phases.FRAMING, Phases.FLOORING)) EstimatorDefaults.WASTE_DEFAULT else 0.0,
+                                        wastePct = if (phase.id in listOf(Phases.PAINT, Phases.DRYWALL, Phases.FRAMING, Phases.FLOORING) &&
+                                            matUnit.lowercase() in setOf("sqft", "lf", "lbs")) EstimatorDefaults.WASTE_DEFAULT else 0.0,
                                         confidence = 0.80,
                                         source = LineSource.CALCULATOR,
                                         needsMeasurement = matNeedsMeas
@@ -484,6 +489,7 @@ object PhaseBreakdownEngine {
                 val phaseSuppliedSuffix = if (preferCustomerPhaseLabel) "Customer supplied" else "Client Supplied"
 
                 val distinctLines = consolidatePhaseMaterialLines(phaseCalcLines, phase.id)
+                    .map { PackageSizing.finalize(it) }
                     .filterNot {
                         isExcludedByUser(it.description, phase.id) ||
                             isProtectionMaterialLine(it.description) ||
@@ -506,6 +512,7 @@ object PhaseBreakdownEngine {
                         (answerEffects.flags["client_supplies_transitions"] == true || answerEffects.raw["q_transitions"] == "trans_client" || answerEffects.raw["q_flooring_companions"] == "flooring_comp_client")
 
                     val isClientSupplied = LineNamer.isCustomerSupplied(calcLine.description) ||
+                        supplyContext.suppliesLine(calcLine.description) ||
                         (isPrimaryBulk && primarySuppliedByClient) ||
                         isUnderlaymentSuppliedByClient ||
                         isTransitionSuppliedByClient
@@ -908,6 +915,12 @@ object PhaseBreakdownEngine {
                         description = lk.canonicalName
                     )
                 } else if (incKey != null) {
+                    // A packaged (formula) line owns the incidental; an unpackaged duplicate of it never stacks on top.
+                    if (existing.packageKind != null && line.packageKind == null) continue
+                    if (existing.packageKind == null && line.packageKind != null) {
+                        grouped[key] = line.copy(description = cleanDesc)
+                        continue
+                    }
                     // Same canonical incidental: sum only when both come from distinct measured dimensional scope;
                     // otherwise take max so unmeasured / 1-lot sub-steps don't stack duplicate buckets or boxes.
                     val mergedQty = if (existing.fromMeasuredScope && line.fromMeasuredScope) {
@@ -1056,7 +1069,7 @@ object PhaseBreakdownEngine {
             (p.contains("framing") || p.contains("carpentry") || d.contains("framing") || d.contains("lumber")) &&
                 (d.contains("stud") || d.contains("joist") || d.contains("rafter") || d.contains("beam") || d.contains("post") || d.contains("ledger") || Regex("""\b[1246]x[24681012]+\b""").containsMatchIn(d)) &&
                 !d.contains("nail") && !d.contains("screw") && !d.contains("fastener") && !d.contains("anchor") && !d.contains("adhesive") && !d.contains("glue") -> "primary_framing_bulk"
-            (p.contains("fixture") || p.contains("plumb") || p.contains("shower") || p.contains("enclosure")) &&
+            true &&
                 (d.contains("shower") || d.contains("enclosure") || d.contains("pan") || d.contains("stall") || d.contains("surround") || d.contains("tub") || d.contains("vanity") || d.contains("toilet") || d.contains("sink") || d.contains("faucet")) &&
                 !d.contains("valve") && !d.contains("p-trap") && !d.contains("fitting") && !d.contains("drain") &&
                 !ScopeCostCalculator.isHardwareOrAccessoryOnlyTask(d) -> "primary_fixtures_bulk"

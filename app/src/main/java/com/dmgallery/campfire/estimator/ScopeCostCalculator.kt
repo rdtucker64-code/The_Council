@@ -86,6 +86,21 @@ object ScopeCostCalculator {
     fun isDoorOrWindowUnitDescription(text: String): Boolean =
         DOOR_OR_WINDOW_UNIT_REGEX.containsMatchIn(text)
 
+    private val REMOVE_ACTION_REGEX = Regex("""\b(?:remove|removing|removal|demolish|demolition|tear\s+out)\b""", RegexOption.IGNORE_CASE)
+    private val SHOWER_PRIMARY_NOUN = Regex("""\b(?:pan|base|stall|enclosure|surround)\b""", RegexOption.IGNORE_CASE)
+    private val SHOWER_PRIMARY_EXCLUDE = Regex(
+        """\b(?:secure|fasten\w*|hardware|hinges?|handles?|curtain|rods?|seal|silicone|caulk\w*|drain\w*|valves?|move|relocate|test|trim\s*kit)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** "Install new shower pan/base" / "Install corner shower stall enclosure components" — the primary unit itself. */
+    fun isShowerPrimaryInstallTask(description: String): Boolean {
+        val d = description.lowercase()
+        return d.contains("shower") && SHOWER_PRIMARY_NOUN.containsMatchIn(d) &&
+            Regex("""\b(?:install|set|replace|mount|assemble)\b""").containsMatchIn(d) &&
+            !SHOWER_PRIMARY_EXCLUDE.containsMatchIn(d)
+    }
+
     fun isHardwareOrAccessoryOnlyTask(description: String): Boolean {
         val d = description.lowercase()
         if (!HARDWARE_ACCESSORY_REGEX.containsMatchIn(d)) return false
@@ -374,7 +389,9 @@ object ScopeCostCalculator {
         val hasMaterialActionWord = desc.contains("fill") || desc.contains("patch") || desc.contains("install") ||
             desc.contains("apply") || desc.contains("repair") || desc.contains("lay") ||
             desc.contains("hang") || desc.contains("mount") || desc.contains("frame") ||
-            desc.contains("tile") || desc.contains("paint") || desc.contains("pour")
+            desc.contains("tile") || desc.contains("paint") || desc.contains("pour") ||
+            (desc.contains("drain") && (desc.contains("move") || desc.contains("relocate") || desc.contains("connect")) &&
+                !desc.contains("disconnect") && !desc.contains("cap "))
 
         // Pure labor-only tasks (demo, removal, haul-away, cleanup, walkthroughs, inspections, alignment, disconnect/cap)
         if (!hasMaterialActionWord && (
@@ -442,19 +459,14 @@ object ScopeCostCalculator {
 
         // 2. SITEPREP check (tarps, drop cloths, runners, dust barriers are contractor-owned tools/supplies, NEVER billed)
         if (phase == Phases.SITEPREP || phase.contains("site_prep") || phase.contains("prep") || phase.contains("staging")) {
-            // 4.5. Hardware / accessory-only tasks (e.g., "Install door hinges and handles") must NEVER resolve to a whole door/window unit
-        if (isHardwareOrAccessoryOnlyTask(desc)) {
-            return MaterialSpec("Mounting hardware, fasteners & silicone sealant", "lot", 1.0, 25.00)
-        }
-
-        return when {
+            return when {
                 desc.contains("sand") || desc.contains("fill dirt") -> MaterialSpec("Leveling Sand Fill", "bag", 2.0, 11.00)
                 else -> MaterialSpec("", "", 0.0, 0.0)
             }
         }
 
         // 3. DEMO check
-        if (phase == Phases.DEMO || phase.contains("demo") || desc.contains("demolish") || desc.contains("tear out") || desc.contains("remove")) {
+        if (phase == Phases.DEMO || phase.contains("demo") || desc.contains("demolish") || desc.contains("tear out") || REMOVE_ACTION_REGEX.containsMatchIn(desc)) {
             if (isOnSiteDisposal || (isYardOrLandscapingTask && !hasDumpster && !desc.contains("bag"))) {
                 return MaterialSpec("", "", 0.0, 0.0)
             }
@@ -475,6 +487,21 @@ object ScopeCostCalculator {
                 return MaterialSpec("1 Qt. Semi-Gloss Enamel Trim Paint", "can", 1.0, 24.50)
             }
             return MaterialSpec("", "", 0.0, 0.0)
+        }
+
+        // 4.4. The shower pan/base / enclosure unit itself is a named primary (so brief-level supply status can find it)
+        if (isShowerPrimaryInstallTask(desc)) {
+            return if (desc.contains("pan") || desc.contains("base")) {
+                MaterialSpec("Shower pan/base", "ea", 1.0, 350.00)
+            } else {
+                MaterialSpec("Shower stall enclosure unit", "ea", 1.0, 450.00)
+            }
+        }
+        if (desc.contains("shower") && (desc.contains("secure") || desc.contains("fasten")) && !isHardwareOrAccessoryOnlyTask(desc)) {
+            return MaterialSpec("Shower enclosure fasteners & anchors", "lot", 1.0, 15.00)
+        }
+        if (desc.contains("curtain")) {
+            return MaterialSpec("Shower curtain rod and curtain", "ea", 1.0, 25.00)
         }
 
         // 4.5. Hardware / accessory-only tasks (e.g., "Install door hinges and handles") must NEVER resolve to a whole door/window unit
@@ -683,7 +710,7 @@ object ScopeCostCalculator {
             phase == Phases.FIXTURES || phase.contains("fixture") || phase.contains("shower") || phase.contains("enclosure") -> {
                 when {
                     desc.contains("shower") || Regex("""\b(shower\s*stall|shower\s*unit|shower\s*pan)\b""", RegexOption.IGNORE_CASE).containsMatchIn(desc) -> {
-                        MaterialSpec("Walk-in shower stall enclosure unit & install hardware", "ea", 1.0, 450.00)
+                        MaterialSpec("Walk-in shower stall enclosure unit", "ea", 1.0, 450.00)
                     }
                     desc.contains("tub") || desc.contains("bathtub") -> {
                         MaterialSpec("Bathtub unit & drain assembly", "ea", 1.0, 380.00)

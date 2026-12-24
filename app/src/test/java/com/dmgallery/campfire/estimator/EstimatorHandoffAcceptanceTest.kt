@@ -338,7 +338,8 @@ class EstimatorHandoffAcceptanceTest {
         val screwLine = result.lines.firstOrNull { it.description.contains("screw", ignoreCase = true) }
         assertNotNull("Drywall screws line must exist", screwLine)
         // 10 sheets -> ceil(10 * 0.3) = 3 lbs; 20 sheets -> ceil(20 * 0.3) = 6 lbs. Sum = 9.0 lbs exact (if max was taken, it would be 6 lbs).
-        assertEquals("Drywall screw quantity must sum to exact 9.0 lbs across tasks", 9.0, screwLine!!.qty, 0.01)
+        // Round Five whole-package billing: need = 3 + 6 = 9 lb (summed, NOT max) -> 2 x 5 lb box = 10 lb purchased.
+        assertEquals("Drywall screw quantity must sum across tasks, then bill whole 5 lb boxes (2 x 5 = 10 lb)", 10.0, screwLine!!.qty, 0.01)
     }
 
     // Test 8: Homeowner supplies flooring/drywall/framing lumber: primaries $0/not charged, fasteners still charged

@@ -32,6 +32,8 @@ object LineNamer {
 
     fun isCustomerSupplied(text: String): Boolean = CUSTOMER_SUPPLIED_REGEX.containsMatchIn(text)
 
+    fun customerSuppliedMatch(text: String): MatchResult? = CUSTOMER_SUPPLIED_REGEX.find(text)
+
     fun prefersCustomerSuppliedLabel(text: String): Boolean = CUSTOMER_WORDING_REGEX.containsMatchIn(text)
 
     /**
@@ -174,6 +176,115 @@ object LineNamer {
             d.contains("wire nut") || d.contains("wire connector") -> "incidental_wire_nuts"
             d.contains("romex staple") || d.contains("cable staple") -> "incidental_cable_staples"
             else -> null
+        }
+    }
+}
+
+
+/**
+ * BRIEF-LEVEL SUPPLY STATUS (Round Five, Fix 1)
+ * Who supplies which PRIMARY material is decided from the brief, clarifier notes and answer flags,
+ * never from whether each scope task happens to repeat "customer-supplied".
+ *
+ * Parsing is clause-by-clause so "customer-supplied shower stall. Paint affected walls." only marks
+ * FIXTURE, and a clause where the contractor supplies something never zeroes it. Fasteners, sealant,
+ * hardware, tape, compound etc. are never primaries and are always charged.
+ */
+class SupplyContext private constructor(private val supplied: Set<Category>) {
+
+    enum class Category { FIXTURE, APPLIANCE, FLOORING, PAINT, DRYWALL, FRAMING }
+
+    fun supplies(category: Category): Boolean = category in supplied
+
+    /** True when [description] is a primary of a category the customer supplies. */
+    fun suppliesLine(description: String): Boolean {
+        val c = categoryOfText(description) ?: return false
+        return c in supplied
+    }
+
+    companion object {
+        val NONE = SupplyContext(emptySet())
+
+        private val NON_PRIMARY = Regex(
+            """\b(?:fasten\w*|nails?|screws?|anchors?|adhesive|caulk\w*|silicone|sealant|seal|tape|hardware|hinges?|handles?|pulls?|knobs?|""" +
+                """curtains?|rods?|valves?|drain\w*|traps?|fittings?|underlayment|transitions?|thresholds?|sponges?|brush(?:es)?|rollers?|""" +
+                """compound|mud|trim\s*kit|faceplate|head|labor|labour)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val FIXTURE = Regex("""\b(?:shower|bath\s?tub|tub|vanity|toilet|sink|faucet|stall|enclosure|surround)\b|\bpan\b""", RegexOption.IGNORE_CASE)
+        private val APPLIANCE = Regex("""\b(?:appliances?|refrigerator|fridge|dishwasher|range|oven|washer|dryer|microwave|water\s+heater)\b""", RegexOption.IGNORE_CASE)
+        private val FLOORING = Regex("""\b(?:flooring|lvp|vinyl\s+plank|laminate|hardwood|carpet)\b""", RegexOption.IGNORE_CASE)
+        private val PAINT = Regex("""\b(?:paint|primer|latex)\b""", RegexOption.IGNORE_CASE)
+        private val DRYWALL = Regex("""\b(?:drywall|sheetrock|backer\s*board|cement\s+board|greenboard)\b""", RegexOption.IGNORE_CASE)
+        private val FRAMING = Regex("""\b(?:studs?|joists?|rafters?|lumber|beams?|ledger)\b|\b[1246]x\d+\b""", RegexOption.IGNORE_CASE)
+
+        private val CONTRACTOR = Regex(
+            """\b(?:contractor|i|we)\b[^,.;]{0,15}\b(?:supplies|supply|supplying|provides?|providing|furnish(?:es)?|buys?)\b|""" +
+                """\bsupplied\s+by\s+(?:the\s+)?contractor\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val CLAUSE_SPLIT = Regex("""[.;!?\n,]+""")
+        private val BOUNDARY = Regex(
+            """\b(?:and|then|but)\s+(?:also\s+)?(?:patch|paint|install|remove|replace|hang|frame|repair|reuse|move|demo\w*|protect)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private fun categoriesIn(text: String): Set<Category> {
+            val out = mutableSetOf<Category>()
+            if (FIXTURE.containsMatchIn(text)) out += Category.FIXTURE
+            if (APPLIANCE.containsMatchIn(text)) out += Category.APPLIANCE
+            if (FLOORING.containsMatchIn(text)) out += Category.FLOORING
+            if (PAINT.containsMatchIn(text)) out += Category.PAINT
+            if (DRYWALL.containsMatchIn(text)) out += Category.DRYWALL
+            if (FRAMING.containsMatchIn(text)) out += Category.FRAMING
+            return out
+        }
+
+        /** Primary category of a material LINE/task name, or null for consumables/hardware/labour. */
+        fun categoryOfText(text: String): Category? {
+            if (NON_PRIMARY.containsMatchIn(text)) return null
+            val cats = categoriesIn(text)
+            return listOf(
+                Category.FIXTURE, Category.APPLIANCE, Category.FLOORING,
+                Category.PAINT, Category.DRYWALL, Category.FRAMING
+            ).firstOrNull { it in cats }
+        }
+
+        /** Categories the customer supplies in one clause (limited to the phrase's own noun span). */
+        private fun customerCategories(clause: String): Set<Category> {
+            val m = LineNamer.customerSuppliedMatch(clause) ?: return emptySet()
+            var head = clause.substring(0, m.range.first)
+            BOUNDARY.findAll(head).lastOrNull()?.let { head = head.substring(it.range.last + 1) }
+            var tail = clause.substring(m.range.last + 1)
+            BOUNDARY.find(tail)?.let { tail = tail.substring(0, it.range.first) }
+            return categoriesIn(head + " " + m.value + " " + tail)
+        }
+
+        fun from(brief: String, effects: AnswerEffects): SupplyContext {
+            val customer = mutableSetOf<Category>()
+            val contractor = mutableSetOf<Category>()
+            for (text in listOf(brief) + effects.notes) {
+                for (clause in text.split(CLAUSE_SPLIT)) {
+                    if (clause.isBlank()) continue
+                    if (CONTRACTOR.containsMatchIn(clause)) {
+                        contractor += categoriesIn(clause)
+                    } else {
+                        customer += customerCategories(clause)
+                    }
+                }
+            }
+            val f = effects.flags
+            if (f["customer_supplied_fixtures"] == true || f["homeowner_supplies_shower"] == true ||
+                f["client_supplies_fixtures"] == true
+            ) customer += Category.FIXTURE
+            if (f["client_supplies_flooring"] == true) customer += Category.FLOORING
+            if (f["client_supplies_drywall"] == true) customer += Category.DRYWALL
+            if (f["client_supplies_paint"] == true) customer += Category.PAINT
+            if (f["client_supplies_framing"] == true) customer += Category.FRAMING
+            if (f["client_supplies_appliances"] == true) customer += Category.APPLIANCE
+            if (f["contractor_supplies_fixtures"] == true || f["contractor_supplies_shower"] == true) contractor += Category.FIXTURE
+            if (f["contractor_supplies_materials"] == true) contractor += Category.values().toSet()
+            return SupplyContext(customer - contractor)
         }
     }
 }

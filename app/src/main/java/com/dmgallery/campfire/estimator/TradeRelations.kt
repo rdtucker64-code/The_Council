@@ -15,6 +15,68 @@ package com.dmgallery.campfire.estimator
  * - Receptacles/switches require wall plates, boxes, and wire nuts.
  * - Painting requires tape, roller covers, brushes, and drop cloths.
  */
+/**
+ * WHOLE-PACKAGE BILLING (Round Five, Fix 2)
+ * Consumption formulas estimate what the job USES; Ryan BUYS whole retail packages. [finalize] rounds
+ * consumption up to the cheapest set of at most [MAX_PACKS] retail packages and names the package on the
+ * line ("3-1/2 in. 16d framing nails — 1 lb box"). Waste is part of consumption, never a fractional
+ * surcharge on a whole package, so wastePct is zeroed.
+ */
+object PackageSizing {
+    data class Option(val size: Double, val label: String, val packagePrice: Double? = null)
+
+    const val MAX_PACKS = 4
+
+    private val KINDS: Map<String, List<Option>> = mapOf(
+        "nails_lbs" to listOf(Option(1.0, "1 lb box"), Option(5.0, "5 lb box"), Option(30.0, "30 lb box"), Option(50.0, "50 lb box")),
+        "screws_lbs" to listOf(Option(1.0, "1 lb box"), Option(5.0, "5 lb box"), Option(25.0, "25 lb box")),
+        // Small-package prices are UNVERIFIED placeholders until Ryan corrects them from receipts (cost book).
+        "compound_gal" to listOf(
+            Option(0.25, "1 qt tub", 9.00),
+            Option(1.0, "1 gal tub", 14.00),
+            Option(4.5, "4.5 gal bucket", 19.50)
+        )
+    )
+
+    fun finalize(line: CalcLine): CalcLine {
+        val kind = line.packageKind ?: return line
+        val options = KINDS[kind] ?: return line.copy(packageKind = null)
+        val need = (line.qty * (1.0 + line.wastePct)).coerceAtLeast(0.0)
+        if (need <= 0.0) return line.copy(packageKind = null)
+
+        fun packs(o: Option): Double = Math.max(1.0, Math.ceil(need / o.size - 1e-9))
+        fun cost(o: Option): Double {
+            val p = packs(o)
+            return if (o.packagePrice != null) p * o.packagePrice else p * o.size * line.materialUnitCost
+        }
+
+        val candidates = options.filter { packs(it) <= MAX_PACKS }.ifEmpty { listOf(options.last()) }
+        val best = candidates.minWithOrNull(
+            compareBy<Option> { Math.round(cost(it) * 100.0) }.thenByDescending { it.size }
+        ) ?: options.last()
+        val p = packs(best)
+        val label = if (p > 1.0) "${best.label} (x${p.toInt()})" else best.label
+        val base = line.description.substringBefore(" — ")
+        return if (best.packagePrice != null) {
+            line.copy(
+                description = "$base — $label",
+                qty = p,
+                unit = "ea",
+                materialUnitCost = best.packagePrice,
+                wastePct = 0.0,
+                packageKind = null
+            )
+        } else {
+            line.copy(
+                description = "$base — $label",
+                qty = p * best.size,
+                wastePct = 0.0,
+                packageKind = null
+            )
+        }
+    }
+}
+
 object TradeRelations {
 
     data class RelationalItem(
@@ -61,16 +123,17 @@ object TradeRelations {
                 val isRepairScale = descLower.contains("blocking") || descLower.contains("backing") ||
                     descLower.contains("repair") || descLower.contains("patch") || descLower.contains("niche")
                 val nailLbs = when {
-                    unitLower in setOf("lf", "lnft", "ft", "linear ft") -> Math.max(1.0, Math.ceil(parentQty * 0.25))
-                    unitLower in setOf("ea", "pc", "pcs", "stud", "studs") -> Math.max(1.0, Math.ceil(parentQty * 0.15))
-                    unitLower in setOf("sqft", "sq ft", "sf") -> Math.max(1.0, Math.ceil(parentQty / 32.0))
-                    isRepairScale -> 1.0
-                    else -> 1.0
+                    unitLower in setOf("lf", "lnft", "ft", "linear ft") -> Math.max(0.5, parentQty * 0.25)
+                    unitLower in setOf("ea", "pc", "pcs", "stud", "studs") -> Math.max(0.5, parentQty * 0.15)
+                    unitLower in setOf("sqft", "sq ft", "sf") -> Math.max(0.5, parentQty / 32.0)
+                    isRepairScale -> 0.5
+                    else -> 0.5
                 }
                 out += CalcLine(
                     phase = Phases.FRAMING,
                     trade = "carpenter",
-                    description = "16d framing sinker nails (3-1/2 in. common, 30 lb box or bulk)",
+                    description = "3-1/2 in. 16d framing nails",
+                    packageKind = "nails_lbs",
                     qty = nailLbs,
                     unit = "lbs",
                     materialUnitCost = 3.25,
@@ -122,11 +185,12 @@ object TradeRelations {
                     confidence = 0.95,
                     source = LineSource.CALCULATOR
                 )
-                val nailCount = Math.max(1.0, Math.ceil(hangerCount * 0.15))
+                val nailCount = Math.max(0.5, hangerCount * 0.15)
                 out += CalcLine(
                     phase = Phases.FRAMING,
                     trade = "carpenter",
                     description = "10d 1-1/2 in. structural connector joist hanger nails",
+                    packageKind = "nails_lbs",
                     qty = nailCount,
                     unit = "lbs",
                     materialUnitCost = 4.50,
@@ -157,11 +221,12 @@ object TradeRelations {
                     confidence = 0.95,
                     source = LineSource.CALCULATOR
                 )
-                val nails = Math.max(1.0, Math.ceil(tieCount * 0.10))
+                val nails = Math.max(0.5, tieCount * 0.10)
                 out += CalcLine(
                     phase = Phases.FRAMING,
                     trade = "carpenter",
                     description = "8d 1-1/2 in. structural connector nails",
+                    packageKind = "nails_lbs",
                     qty = nails,
                     unit = "lbs",
                     materialUnitCost = 4.50,
@@ -179,11 +244,12 @@ object TradeRelations {
                     unitLower in setOf("sqft", "sq ft", "sf") -> Math.max(1.0, Math.ceil(parentQty / 32.0))
                     else -> 1.0
                 }
-                val nailLbs = Math.max(1.0, Math.ceil(sheets * 0.35))
+                val nailLbs = Math.max(0.5, sheets * 0.35)
                 out += CalcLine(
                     phase = Phases.FRAMING,
                     trade = "carpenter",
                     description = "8d ring-shank common sheathing nails",
+                    packageKind = "nails_lbs",
                     qty = nailLbs,
                     unit = "lbs",
                     materialUnitCost = 3.25,
@@ -218,11 +284,12 @@ object TradeRelations {
                 }
                 
                 // Screws
-                val screwLbs = Math.max(1.0, Math.ceil(sheets * 0.30))
+                val screwLbs = Math.max(0.3, sheets * 0.30)
                 out += CalcLine(
                     phase = Phases.DRYWALL,
                     trade = "drywall",
-                    description = "1-1/4 in. coarse-thread drywall screws (1 lb / 5 lb box)",
+                    description = "1-1/4 in. coarse-thread drywall screws",
+                    packageKind = "screws_lbs",
                     qty = screwLbs,
                     unit = "lbs",
                     materialUnitCost = 4.25,
@@ -248,22 +315,24 @@ object TradeRelations {
                 )
 
                 // All-purpose joint compound (mud)
-                val mudBuckets = Math.max(1.0, Math.ceil(sheets / 12.0))
+                // Joint compound: consumption in GALLONS; a one-sheet patch needs about a quart
+                val mudGallons = if (sheets <= 1.0) 0.25 else sheets * 0.375
                 out += CalcLine(
                     phase = Phases.DRYWALL,
                     trade = "drywall",
-                    description = "All-purpose joint compound (4.5 gal pre-mixed bucket)",
-                    qty = mudBuckets,
-                    unit = "ea",
+                    description = "All-purpose joint compound",
+                    packageKind = "compound_gal",
+                    qty = mudGallons,
+                    unit = "gal",
                     materialUnitCost = 19.50,
                     laborUnitCost = 0.0,
-                    wastePct = 0.05,
+                    wastePct = 0.0,
                     confidence = 0.95,
                     source = LineSource.CALCULATOR
                 )
 
                 // Sanding sponges / sandpaper
-                val sandingSponges = Math.max(2.0, Math.ceil(sheets / 6.0))
+                val sandingSponges = Math.max(1.0, Math.ceil(sheets / 6.0))
                 out += CalcLine(
                     phase = Phases.DRYWALL,
                     trade = "drywall",
@@ -458,7 +527,7 @@ object TradeRelations {
             Phases.PAINT in answerEffects.excludePhases
         if (!isPaintExcludedOrNegated && (parentPhase.equals(Phases.PAINT, ignoreCase = true) || descLower.contains("paint"))) {
             if (descLower.contains("wall") || descLower.contains("ceiling") || descLower.contains("interior") || descLower.contains("paint")) {
-                val sqft = if (parentUnit.equals("sqft", ignoreCase = true)) parentQty else 250.0
+                val sqft = if (parentUnit.equals("sqft", ignoreCase = true)) parentQty else 0.0 // unknown area => exactly 1 of each pack
                 val tapeRolls = Math.max(1.0, Math.ceil(sqft / 150.0))
                 out += CalcLine(
                     phase = Phases.PAINT,

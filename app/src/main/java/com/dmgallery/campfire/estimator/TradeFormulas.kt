@@ -122,7 +122,9 @@ object TradeFormulas {
     fun computePainting(
         sqft: Double,
         coats: Int = 2,
-        includePrimer: Boolean = true
+        includePrimer: Boolean = true,
+        includePaint: Boolean = true,
+        includeSundries: Boolean = true
     ): List<CalcLine> {
         val s = Math.max(10.0, sqft)
         val lines = mutableListOf<CalcLine>()
@@ -137,28 +139,32 @@ object TradeFormulas {
                 unit = "gal",
                 materialUnitCost = 28.00,
                 laborUnitCost = 0.0,
-                wastePct = 0.05,
+                wastePct = 0.0, // whole gallons are billed as bought; no fractional waste on a package
                 confidence = 0.95,
                 source = LineSource.CALCULATOR
             )
         }
 
-        val paintGallons = Math.max(1.0, Math.ceil(s * coats / 350.0))
-        lines += CalcLine(
-            phase = Phases.PAINT,
-            trade = "painter",
-            description = "Premium interior acrylic latex paint ($coats coats, 1 gal can)",
-            qty = paintGallons,
-            unit = "gal",
-            materialUnitCost = 52.00,
-            laborUnitCost = 0.0,
-            wastePct = 0.05,
-            confidence = 0.95,
-            source = LineSource.CALCULATOR
-        )
+        if (includePaint) {
+            val paintGallons = Math.max(1.0, Math.ceil(s * coats / 350.0))
+            lines += CalcLine(
+                phase = Phases.PAINT,
+                trade = "painter",
+                description = "Premium interior acrylic latex paint ($coats coats, 1 gal can)",
+                qty = paintGallons,
+                unit = "gal",
+                materialUnitCost = 52.00,
+                laborUnitCost = 0.0,
+                wastePct = 0.0,
+                confidence = 0.95,
+                source = LineSource.CALCULATOR
+            )
+        }
 
-        // Sundries (tape, roller covers, brushes, drop cloths)
-        lines += TradeRelations.findIncidentalItems("interior wall paint", Phases.PAINT, s, "sqft")
+        // Sundries (tape, roller covers, brushes)
+        if (includeSundries) {
+            lines += TradeRelations.findIncidentalItems("interior wall paint", Phases.PAINT, s, "sqft")
+        }
 
         return lines.distinctBy { it.description }.map { it.copy(fromMeasuredScope = true) }
     }
@@ -209,10 +215,12 @@ object TradeFormulas {
     ): List<CalcLine>? {
         val d = description.lowercase()
 
-        // 0. Demo / removal guard: never bill new bulk installation materials during demo/prep
+        // 0. Demo / removal guard: never bill new bulk installation materials during demo/prep.
+        //    Word-boundary match so "...where the shower stall was removed" (a patch task) is NOT a demo task.
         if (phase.equals(Phases.DEMO, ignoreCase = true) ||
             phase.equals(Phases.SITEPREP, ignoreCase = true) ||
-            d.contains("tear out") || d.contains("remove") || d.contains("demo") ||
+            Regex("""\b(?:remove|removing|removal)\b""").containsMatchIn(d) ||
+            d.contains("tear out") || d.contains("demo") ||
             d.contains("rip out") || d.contains("strip") || d.contains("scrape") || d.contains("vacuum")
         ) {
             return null
@@ -240,6 +248,20 @@ object TradeFormulas {
             ?: 0.0
 
         if (sqft > 0.0) {
+            // Primer-only / finish-coat tasks are PAINTING work even when they sit in a Drywall phase:
+            // they must never run the drywall-sheet formula (that billed 3 sheets for an 80 sq ft primer coat).
+            val hasPrime = Regex("""\bprim(?:e|er|ing)\b""").containsMatchIn(d)
+            val hasPaintWord = Regex("""\b(?:paint|painting|finish\s+coat)\b""").containsMatchIn(d)
+            val isHangDrywall = (d.contains("drywall") || d.contains("sheetrock")) &&
+                Regex("""\b(?:hang|install|patch|replace|repair|frame)\b""").containsMatchIn(d) && !hasPrime && !hasPaintWord
+            if ((hasPrime || hasPaintWord) && !isHangDrywall) {
+                val coats = if (d.contains("1 coat") || d.contains("one coat")) 1 else 2
+                return when {
+                    hasPrime && !hasPaintWord -> computePainting(sqft, coats, includePrimer = true, includePaint = false, includeSundries = false)
+                    d.contains("finish coat") && !hasPrime -> computePainting(sqft, coats, includePrimer = false)
+                    else -> computePainting(sqft, coats)
+                }
+            }
             if (phase.equals(Phases.DRYWALL, ignoreCase = true) || d.contains("drywall") || d.contains("sheetrock")) {
                 return computeDrywall(sqft, isMoistureResistant = d.contains("greenboard") || d.contains("bathroom") || d.contains("shower") || d.contains("backer"))
             }

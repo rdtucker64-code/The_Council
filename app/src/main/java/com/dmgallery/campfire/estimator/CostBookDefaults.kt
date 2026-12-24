@@ -86,8 +86,11 @@ object CostBookDefaults {
         entry("drywall.tape.paper", "Paper Joint Tape (250 ft roll)", "roll", "drywall", 4.95),
         entry("drywall.compound.tub", "Ready-to-Use All-Purpose Joint Compound", "tub", "drywall", 25.18),
         entry("drywall.compound.bucket", "All-purpose joint compound (4.5 gal pre-mixed bucket)", "ea", "drywall", 19.50),
+        // UNVERIFIED PLACEHOLDER prices (Round Five) — Ryan corrects these from receipts via the cost book.
+        entry("drywall.compound.quart", "All-purpose joint compound — 1 qt tub", "ea", "drywall", 9.00),
+        entry("drywall.compound.gallon", "All-purpose joint compound — 1 gal tub", "ea", "drywall", 14.00),
         entry("drywall.sponges.dual_grit", "Drywall dual-grit sanding sponges (medium / fine)", "ea", "drywall", 3.50),
-        entry("drywall.screws.1_1_4", "1-1/4 in. coarse-thread drywall screws (1 lb / 5 lb box)", "lbs", "drywall", 4.25),
+        entry("drywall.screws.1_1_4", "1-1/4 in. coarse-thread drywall screws", "lbs", "drywall", 4.25),
         entry("drywall.screws.1_5_8", "1-5/8 in. Drywall Screws", "box", "drywall", 18.50),
         entry("drywall.screws.box", "Drywall screws", "box", "drywall", 18.50),
 
@@ -134,7 +137,7 @@ object CostBookDefaults {
         entry("elect.faceplate.switch", "Single-pole toggle / rocker switch wall faceplates (white)", "ea", "electrical", 1.25),
 
         // ── Additional Hardware & Fasteners ──
-        entry("framing.nails.16d_sinker", "16d framing sinker nails (3-1/2 in. common, 30 lb box or bulk)", "lbs", "framing", 3.25),
+        entry("framing.nails.16d_sinker", "3-1/2 in. 16d framing nails", "lbs", "framing", 3.25),
         entry("framing.anchors.wedge", "1/2 in. x 7 in. wedge anchor bolts / Tapcon concrete screws", "ea", "framing", 2.15),
         entry("framing.joist_hangers.2x8", "Simpson Strong-Tie joist hangers (2x8 / 2x10 galvanized)", "ea", "framing", 2.45),
         entry("framing.nails.joist_hanger", "10d 1-1/2 in. structural connector joist hanger nails", "lbs", "framing", 4.50),
