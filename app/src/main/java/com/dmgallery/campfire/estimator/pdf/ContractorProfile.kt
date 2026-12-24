@@ -10,12 +10,13 @@ data class ContractorProfile(
     val disclaimer: String = DEFAULT_DISCLAIMER,
     /** Optional per-trade hourly rate overrides keyed by canonical trade (e.g. "carpenter", "painter", "plumber"). */
     val tradeRateOverrides: Map<String, Double> = emptyMap(),
-    /** Optional default markup rate as decimal (e.g. 0.15 for 15%). 0.0 = no default markup. */
-    val defaultMarkupPct: Double = 0.0,
+    /** Default markup rate on materials as decimal (0.15 = 15% default; 0.0 when explicitly set to 0%). */
+    val defaultMarkupPct: Double = DEFAULT_MARKUP_PCT,
     /** Optional default sales tax rate on materials as decimal (e.g. 0.055 for 5.5%). 0.0 = no default tax. */
     val defaultTaxPct: Double = 0.0
 ) {
     companion object {
+        const val DEFAULT_MARKUP_PCT = 0.15
         const val DEFAULT_COMPANY_NAME = "Hillridge Acres LLC"
         const val DEFAULT_ADDRESS = "PO box 208 Hiram Maine 04041"
         const val DEFAULT_CONTACT = "hillridgehq@gmail.com · +1 (207) 625-7500 · Www.hillridgeacres.com"
@@ -33,7 +34,11 @@ data class ContractorProfile(
 
         fun load(context: Context): ContractorProfile {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val markupPct = prefs.getFloat(KEY_DEFAULT_MARKUP_PCT, 0f).toDouble().takeIf { it > 0.0 } ?: 0.0
+            val markupPct = if (prefs.contains(KEY_DEFAULT_MARKUP_PCT)) {
+                prefs.getFloat(KEY_DEFAULT_MARKUP_PCT, DEFAULT_MARKUP_PCT.toFloat()).toDouble().coerceIn(0.0, 1.0)
+            } else {
+                DEFAULT_MARKUP_PCT
+            }
             val taxPct = prefs.getFloat(KEY_DEFAULT_TAX_PCT, 0f).toDouble().takeIf { it > 0.0 } ?: 0.0
             val overrides = mutableMapOf<String, Double>()
             val rawJson = prefs.getString(KEY_TRADE_RATES, null)

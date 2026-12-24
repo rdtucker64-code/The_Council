@@ -39,18 +39,21 @@ class StructuralAssemblyTest {
 
         val markup = fees.first { it.kind == FeeKinds.MARKUP }
         assertEquals("Markup", markup.label)
-        assertEquals(0.0, markup.ratePct, 0.001)
+        assertEquals(0.15, markup.ratePct, 0.001)
+        assertEquals("materials", markup.appliesTo)
         assertEquals(0.0, markup.flatAmount, 0.001)
-        assertTrue(!markup.hiddenFromCustomer)
+        assertTrue(markup.hiddenFromCustomer)
 
         val resolved = EstimateMath.resolveFees(fees, materials = 500.0, labor = 500.0)
         val totals = EstimateMath.totals(emptyList(), resolved)
         assertEquals(0.0, totals.visibleFees, 0.001)
         assertEquals(0.0, totals.hiddenFees, 0.001)
+        assertEquals(75.0, totals.labor, 0.001)
 
         val presentation = EstimateMath.present(emptyList(), fees, DisplayMode.ITEMIZED, hideMarkup = true)
         assertEquals(0.0, presentation.rolledUpHiddenFees, 0.001)
         assertEquals(0.0, presentation.totals.visibleFees, 0.001)
+        assertEquals(0.0, presentation.markupAmount, 0.001)
     }
 
     @Test

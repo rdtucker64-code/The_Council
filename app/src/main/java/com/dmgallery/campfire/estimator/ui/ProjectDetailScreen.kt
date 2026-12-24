@@ -75,6 +75,7 @@ fun ProjectDetailScreen(
     var editingScope by remember { mutableStateOf<ScopeItemEntity?>(null) }
     var showProfileDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showExportPdfFormatDialog by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val activeEstimate = estimates.firstOrNull { it.id == activeEstimateId }
@@ -167,18 +168,7 @@ fun ProjectDetailScreen(
                     onSelectEstimate = onSelectEstimate,
                     onAddChangeOrder = onAddChangeOrder,
                     onEditEstimate = onEditEstimate,
-                    onExportPdf = {
-                        activeEstimate?.let { est ->
-                            val file = EstimatePdfGenerator(context).generate(
-                                project = project,
-                                estimate = est,
-                                lines = lines,
-                                fees = fees,
-                                scopeItems = scopeItems
-                            )
-                            PdfShareHelper.shareOrView(context, file, "Estimate - ${project.name}")
-                        }
-                    }
+                    onExportPdf = { showExportPdfFormatDialog = true }
                 )
                 1 -> ScopeTab(
                     scopeItems = scopeItems,
@@ -209,6 +199,64 @@ fun ProjectDetailScreen(
                 )
             }
         }
+    }
+
+    if (showExportPdfFormatDialog) {
+        AlertDialog(
+            onDismissRequest = { showExportPdfFormatDialog = false },
+            title = { Text("Export Customer PDF", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Pick Summary or Itemized for this PDF. You can come back right away and export the other format too.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            showExportPdfFormatDialog = false
+                            activeEstimate?.let { est ->
+                                val file = EstimatePdfGenerator(context).generate(
+                                    project = project,
+                                    estimate = est,
+                                    lines = lines,
+                                    fees = fees,
+                                    scopeItems = scopeItems,
+                                    displayMode = DisplayMode.PHASE_SUMMARY
+                                )
+                                PdfShareHelper.shareOrView(context, file, "Estimate Summary - ${project.name}")
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Summary PDF (Materials + Labour per phase)", fontWeight = FontWeight.Bold)
+                    }
+                    Button(
+                        onClick = {
+                            showExportPdfFormatDialog = false
+                            activeEstimate?.let { est ->
+                                val file = EstimatePdfGenerator(context).generate(
+                                    project = project,
+                                    estimate = est,
+                                    lines = lines,
+                                    fees = fees,
+                                    scopeItems = scopeItems,
+                                    displayMode = DisplayMode.ITEMIZED
+                                )
+                                PdfShareHelper.shareOrView(context, file, "Estimate Itemized - ${project.name}")
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Itemized PDF (Full lines & incidentals)", fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showExportPdfFormatDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 
     editingScope?.let { item ->

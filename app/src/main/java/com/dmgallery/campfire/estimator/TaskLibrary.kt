@@ -38,39 +38,174 @@ object TaskLibrary {
             t.contains("mechanic") || t.contains("auto") -> "mechanic"
             t.contains("electric") -> "electrician"
             t.contains("plumb") -> "plumber"
+            t.contains("fussy") || t.contains("refinish") -> "fussy"
             t.contains("roof") -> "roofer"
             t.contains("tile") -> "tile"
             t.contains("hvac") -> "hvac"
-            t.contains("drywall") -> "drywall"
+            t.contains("drywall") || t.contains("sheetrock") -> "drywall"
             t.contains("carpent") || t.contains("fram") || t.contains("wood") || t.contains("floor") ||
                 t.contains("cabinet") || t.contains("trim") || t.contains("baseboard") ||
-                t.contains("siding") || t.contains("log") || t.contains("fixture") -> "carpenter"
-            t.contains("paint") || t.contains("finish") || t.contains("stain") -> "painter"
-            t.contains("labor") || t.contains("haul") || t.contains("dump") || t.contains("demo") || t.contains("clean") -> "laborer"
-            else -> "carpenter"
+                t.contains("siding") || t.contains("log") || t.contains("fixture") ||
+                t.contains("enclosure") || t.contains("window") || t.contains("door") -> "carpenter"
+            t.contains("paint") || t.contains("stain") || t.contains("primer") -> "painter"
+            t.contains("demo") || t.contains("haul") || t.contains("dump") || t.contains("clean") ||
+                t.contains("site_prep") || t.contains("siteprep") || t == "laborer" -> "laborer"
+            t.isBlank() || t == "general" || t == "labor" || t == "general_labor" || t == "unknown" -> "general"
+            else -> "general"
         }
     }
 
     fun tradeRateKey(trade: String): String = "${TakeoffKeys.LABOR_RATE}.${canonicalTradeKey(trade)}"
 
+    /**
+     * Central labour rate table (Round Six). All estimator labour pricing routes through here.
+     *  - $55.00/hr: low-skill (demo, cleanup, drywall, painting)
+     *  - $67.50/hr: carpentry (framing, trim, flooring, siding, roofing, enclosure install)
+     *  - $75.00/hr: plumbing, electrical, HVAC, tile, fussy work (cabinet refinishing)
+     *  - $65.00/hr: general / unknown trade
+     */
+    fun defaultRateForCanonical(canonical: String): Double = when (canonical) {
+        "mechanic" -> EstimatorDefaults.RATE_MECHANIC
+        "electrician" -> EstimatorDefaults.RATE_ELECTRICIAN
+        "plumber" -> EstimatorDefaults.RATE_PLUMBER
+        "fussy" -> EstimatorDefaults.RATE_FUSSY
+        "roofer" -> EstimatorDefaults.RATE_ROOFER
+        "tile" -> EstimatorDefaults.RATE_TILE
+        "hvac" -> EstimatorDefaults.RATE_HVAC
+        "drywall" -> EstimatorDefaults.RATE_DRYWALL
+        "painter" -> EstimatorDefaults.RATE_PAINTER
+        "laborer" -> EstimatorDefaults.RATE_LABORER
+        "carpenter" -> EstimatorDefaults.RATE_CARPENTER
+        else -> EstimatorDefaults.RATE_GENERAL
+    }
+
     fun rateForTrade(trade: String, effects: AnswerEffects = AnswerEffects()): Double {
         val canonical = canonicalTradeKey(trade)
-        // 1. Per-trade override wins first (if > 0). No single job-wide rate override:
-        //    each trade is always priced by its own trade rate.
+        // 1. Per-trade override wins first (if > 0).
         effects.takeoff["${TakeoffKeys.LABOR_RATE}.$canonical"]?.takeIf { it > 0.0 }?.let { return it }
-        // 2. Built-in per-trade defaults
-        return when (canonical) {
-            "mechanic" -> EstimatorDefaults.RATE_MECHANIC
-            "electrician" -> EstimatorDefaults.RATE_ELECTRICIAN
-            "plumber" -> EstimatorDefaults.RATE_PLUMBER
-            "roofer" -> EstimatorDefaults.RATE_ROOFER
-            "tile" -> EstimatorDefaults.RATE_TILE
-            "hvac" -> EstimatorDefaults.RATE_HVAC
-            "drywall" -> EstimatorDefaults.RATE_DRYWALL
-            "painter" -> EstimatorDefaults.RATE_PAINTER
-            "laborer" -> EstimatorDefaults.RATE_LABORER
-            else -> EstimatorDefaults.RATE_CARPENTER
+        // 2. Built-in central rate table
+        return defaultRateForCanonical(canonical)
+    }
+
+    private val FUSSY_TASK_REGEX = Regex(
+        """\b(?:cabinet\s+refinish\w*|refinish\w*\s+cabinet\w*|fussy|fine\s+finish\w*|custom\s+millwork)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val PLUMBING_TASK_REGEX = Regex(
+        """\b(?:plumb\w*|drain\w*|valve\w*|pex|shutoff|p-trap|water\s+line\w*|supply\s+line\w*|faucet\w*|toilet\w*|water\s+heater)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ELECTRICAL_TASK_REGEX = Regex(
+        """\b(?:electr\w*|wir(?:e|ing)|outlets?|receptacles?|breakers?|panel\b|circuits?|gfci|switch(?:es)?|light\s+fixture\w*|ceiling\s+fan\w*)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val HVAC_TASK_REGEX = Regex(
+        """\b(?:hvac|duct\w*|furnace|mini-split|heat\s+pump|exhaust\s+fan|vent\s+fan)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val TILE_TASK_REGEX = Regex(
+        """\b(?:tile\w*|grout\w*|thinset|thin-set|kerdi|mortar)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val CARPENTRY_TASK_REGEX = Regex(
+        """\b(?:carpent\w*|fram\w*|studs?|joists?|rafters?|beams?|ledger|sheath\w*|blocking|backing|trim|baseboard\w*|molding\w*|casing|flooring|lvp|vinyl\s+plank|hardwood|laminate|siding|roof\w*|shingle\w*|door\w*|window\w*|enclosure|shower\s+(?:stall|pan|base|surround)|cabinet\w*|vanity|deck\w*|railing\w*|baluster\w*|posts?)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val DRYWALL_TASK_REGEX = Regex(
+        """\b(?:drywall|sheetrock|greenboard|backer\s*board|cement\s+board|joint\s+compound|spackle|mud\b)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val PAINT_TASK_REGEX = Regex(
+        """\b(?:paint\w*|primer|prime\b|priming|stain\w*|finish\s+coat)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val LOW_SKILL_TASK_REGEX = Regex(
+        """\b(?:demo\w*|tear\s+out|rip\s+out|remove\b|removing|haul\w*|dispos\w*|dump\w*|clean\w*|sweep\w*|vacuum\w*|protect\w*|ram\s+board|dust\s+barrier|walkthrough)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Resolves canonical trade key for a specific task.
+     * Ordering rules (Round Six):
+     *  1. Explicit specialist trade on the task (plumber/electrician/hvac/tile/fussy/mechanic)
+     *     is never overridden by demo/paint/drywall/carpentry words in the description.
+     *  2. Fussy / cabinet refinishing is checked before generic cabinet/carpentry work.
+     *  3. Plumbing/electrical/HVAC/tile keywords beat carpentry keywords in the same task.
+     *  4. Carpentry beats low-skill keywords unless the task has an explicit low-skill trade.
+     *  5. Falls back to phaseId if recognized, else "general" ($65/hr).
+     */
+    fun canonicalTradeForTask(item: ScopeTaskItem, phaseId: String = ""): String {
+        val explicitTrade = item.trade.trim().lowercase()
+        val desc = item.description
+
+        // 1. Explicit specialist trade on task always wins (even if desc says "demo old pipe" or "patch around valve")
+        when {
+            explicitTrade.contains("mechanic") || explicitTrade.contains("auto") -> return "mechanic"
+            explicitTrade.contains("electr") -> return "electrician"
+            explicitTrade.contains("plumb") -> return "plumber"
+            explicitTrade.contains("hvac") -> return "hvac"
+            explicitTrade.contains("tile") -> return "tile"
+            explicitTrade.contains("fussy") || explicitTrade.contains("refinish") -> return "fussy"
         }
+
+        // 2. Fussy work (e.g. cabinet refinishing) before generic cabinet/carpentry
+        if (FUSSY_TASK_REGEX.containsMatchIn(desc)) return "fussy"
+
+        // 3. Explicit non-generic trade on task (carpentry, drywall, paint, demo/cleanup)
+        when {
+            explicitTrade.contains("carpent") || explicitTrade.contains("fram") ||
+                explicitTrade.contains("wood") || explicitTrade.contains("floor") ||
+                explicitTrade.contains("siding") || explicitTrade.contains("roof") ||
+                explicitTrade.contains("trim") || explicitTrade.contains("window") ||
+                explicitTrade.contains("door") -> {
+                // Unless the task description itself is clearly plumbing/electrical/HVAC/tile
+                if (PLUMBING_TASK_REGEX.containsMatchIn(desc)) return "plumber"
+                if (ELECTRICAL_TASK_REGEX.containsMatchIn(desc)) return "electrician"
+                if (HVAC_TASK_REGEX.containsMatchIn(desc)) return "hvac"
+                if (TILE_TASK_REGEX.containsMatchIn(desc)) return "tile"
+                return if (explicitTrade.contains("roof")) "roofer" else "carpenter"
+            }
+            explicitTrade.contains("drywall") || explicitTrade.contains("sheetrock") -> return "drywall"
+            explicitTrade.contains("paint") -> return "painter"
+            explicitTrade.contains("demo") || explicitTrade.contains("clean") ||
+                explicitTrade.contains("haul") || explicitTrade.contains("dump") -> return "laborer"
+        }
+
+        // 4. Task description work-type detection (when trade is general/labor/fixtures/blank/unfamiliar)
+        return when {
+            PLUMBING_TASK_REGEX.containsMatchIn(desc) -> "plumber"
+            ELECTRICAL_TASK_REGEX.containsMatchIn(desc) -> "electrician"
+            HVAC_TASK_REGEX.containsMatchIn(desc) -> "hvac"
+            TILE_TASK_REGEX.containsMatchIn(desc) -> "tile"
+            DRYWALL_TASK_REGEX.containsMatchIn(desc) -> "drywall"
+            PAINT_TASK_REGEX.containsMatchIn(desc) -> "painter"
+            CARPENTRY_TASK_REGEX.containsMatchIn(desc) -> "carpenter"
+            LOW_SKILL_TASK_REGEX.containsMatchIn(desc) -> "laborer"
+            // 5. Fallback to phaseId if it is a known trade phase
+            phaseId.isNotBlank() -> {
+                val p = phaseId.lowercase()
+                when {
+                    p == Phases.PLUMBING || p.contains("plumb") -> "plumber"
+                    p == Phases.ELECTRICAL || p.contains("electr") -> "electrician"
+                    p == Phases.HVAC || p.contains("hvac") -> "hvac"
+                    p == Phases.DRYWALL || p.contains("drywall") -> "drywall"
+                    p == Phases.PAINT || p.contains("paint") -> "painter"
+                    p == Phases.DEMO || p == Phases.CLEANUP || p == Phases.SITEPREP ||
+                        p.contains("demo") || p.contains("clean") || p.contains("site_prep") -> "laborer"
+                    p == Phases.FRAMING || p == Phases.FINISH_CARPENTRY || p == Phases.FLOORING ||
+                        p == Phases.SIDING || p == Phases.ROOFING || p == Phases.WINDOWS_DOORS ||
+                        p == Phases.FIXTURES || p.contains("carpent") || p.contains("fram") ||
+                        p.contains("enclosure") || p.contains("shower") || p.contains("fixture") -> "carpenter"
+                    else -> "general"
+                }
+            }
+            else -> "general"
+        }
+    }
+
+    fun rateForTask(item: ScopeTaskItem, phaseId: String = "", effects: AnswerEffects = AnswerEffects()): Double {
+        val canonical = canonicalTradeForTask(item, phaseId)
+        return rateForTrade(canonical, effects)
     }
 
     val tasks: List<TaskDef> = listOf(

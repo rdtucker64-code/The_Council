@@ -101,14 +101,50 @@ object EstimateMath {
         }
     }
 
+    /**
+     * Distributes [markupAmount] across phases in proportion to each phase's pre-markup labour
+     * (falling back to phase materials if total pre-markup labour is $0). Cent-level rounding
+     * remainder is allocated to the largest phase so phase amounts sum exactly to [markupAmount].
+     */
+    fun distributeMarkupToPhases(
+        phaseBases: List<Pair<String, Double>>,
+        markupAmount: Double
+    ): Map<String, Double> {
+        val target = Money.round(markupAmount)
+        if (phaseBases.isEmpty() || target == 0.0) {
+            return phaseBases.associate { it.first to 0.0 }
+        }
+        val baseSum = phaseBases.sumOf { it.second.coerceAtLeast(0.0) }
+        val shares = mutableMapOf<String, Double>()
+        if (baseSum <= 0.0) {
+            // Equal split fallback if all bases are zero
+            val even = Money.round(target / phaseBases.size)
+            phaseBases.forEach { (p, _) -> shares[p] = even }
+        } else {
+            phaseBases.forEach { (p, b) ->
+                shares[p] = Money.round(target * (b.coerceAtLeast(0.0) / baseSum))
+            }
+        }
+        val currentSum = Money.round(shares.values.sum())
+        val delta = Money.round(target - currentSum)
+        if (delta != 0.0) {
+            val targetPhase = phaseBases.maxByOrNull { it.second }?.first ?: phaseBases.first().first
+            shares[targetPhase] = Money.round((shares[targetPhase] ?: 0.0) + delta)
+        }
+        return shares
+    }
+
     fun totals(
         lines: List<EstimateLineEntity>,
         resolvedFees: List<EstimateFeeEntity>
     ): EstimateTotals {
         val mat = subtotalMaterials(lines)
-        val lab = subtotalLabor(lines)
-        val visible = Money.round(resolvedFees.filter { !it.hiddenFromCustomer }.sumOf { it.computedAmount })
-        val hidden = Money.round(resolvedFees.filter { it.hiddenFromCustomer }.sumOf { it.computedAmount })
+        val preMarkupLab = subtotalLabor(lines)
+        val markupAmount = Money.round(resolvedFees.filter { it.kind == FeeKinds.MARKUP }.sumOf { it.computedAmount })
+        val lab = Money.round(preMarkupLab + markupAmount)
+        val nonMarkupFees = resolvedFees.filter { it.kind != FeeKinds.MARKUP }
+        val visible = Money.round(nonMarkupFees.filter { !it.hiddenFromCustomer }.sumOf { it.computedAmount })
+        val hidden = Money.round(nonMarkupFees.filter { it.hiddenFromCustomer }.sumOf { it.computedAmount })
         return EstimateTotals(
             materials = mat,
             labor = lab,
@@ -125,8 +161,8 @@ object EstimateMath {
      *  ITEMIZED       → every line, grouped by phase
      *  PHASE_SUMMARY  → one "Materials / Labor" row per phase
      *
-     * and independently, `hideMarkup` collapses hidden fee rows into one
-     * "Other costs & fees" figure.
+     * Markup (Round Six) is distributed proportionally into each phase's labour
+     * and never shown as a separate markup or "Other costs & fees" line on customer copies.
      */
     data class QuotePresentation(
         val mode: String,
@@ -136,7 +172,9 @@ object EstimateMath {
         val rolledUpHiddenFees: Double,
         val totals: EstimateTotals,
         val hasUnmeasuredLines: Boolean = false,
-        val unmeasuredDescriptions: List<String> = emptyList()
+        val unmeasuredDescriptions: List<String> = emptyList(),
+        val preMarkupLabor: Double = totals.labor,
+        val markupAmount: Double = 0.0
     )
 
     data class PresentedPhase(
@@ -144,7 +182,9 @@ object EstimateMath {
         val label: String,
         val materials: Double,
         val labor: Double,
-        val lines: List<EstimateLineEntity>
+        val lines: List<EstimateLineEntity>,
+        val preMarkupLabor: Double = labor,
+        val markupShare: Double = 0.0
     )
 
     data class FeeRow(val label: String, val amount: Double)
@@ -155,43 +195,64 @@ object EstimateMath {
         mode: String,
         hideMarkup: Boolean
     ): QuotePresentation {
-        val resolved = resolveFees(fees, subtotalMaterials(lines), subtotalLabor(lines))
+        val rawMat = subtotalMaterials(lines)
+        val rawLab = subtotalLabor(lines)
+        val resolved = resolveFees(fees, rawMat, rawLab)
         val totals = totals(lines, resolved)
+        val markupAmount = Money.round(resolved.filter { it.kind == FeeKinds.MARKUP }.sumOf { it.computedAmount })
+        val nonMarkupFees = resolved.filter { it.kind != FeeKinds.MARKUP }
 
-        val phases = lines.groupBy { it.phase }
-            .map { (phase, group) ->
-                val billable = group.filterNot { it.owned || it.excludeFromTotal }
-                PresentedPhase(
-                    phase = phase,
-                    label = Phases.display(phase),
-                    materials = Money.round(billable.sumOf { it.materialTotal }),
-                    labor = Money.round(billable.sumOf { it.laborTotal }),
-                    lines = group.sortedWith(
-                        compareBy<EstimateLineEntity> { line ->
-                            val isLabor = line.unit.equals("HRS", ignoreCase = true) || (line.laborTotal > 0.0 && line.materialTotal == 0.0)
-                            if (isLabor) 0 else 1
-                        }
-                            .thenByDescending { it.materialTotal }
-                            .thenBy { it.sortOrder }
-                    )
-                )
-            }
-            .sortedBy { Phases.index(it.phase) }
+        val grouped = lines.groupBy { it.phase }
+            .entries
+            .sortedBy { Phases.index(it.key) }
 
-        val visibleFees = resolved.filter { !it.hiddenFromCustomer }
+        val phaseRaw = grouped.map { (phase, group) ->
+            val billable = group.filterNot { it.owned || it.excludeFromTotal }
+            val pMat = Money.round(billable.sumOf { it.materialTotal })
+            val pLab = Money.round(billable.sumOf { it.laborTotal })
+            Triple(phase, group, pMat to pLab)
+        }
+
+        val totalPhaseLab = phaseRaw.sumOf { it.third.second }
+        val markupBases = phaseRaw.map { (phase, _, pair) ->
+            phase to if (totalPhaseLab > 0.0) pair.second else pair.first
+        }
+        val markupByPhase = distributeMarkupToPhases(markupBases, markupAmount)
+
+        val phases = phaseRaw.map { (phase, group, pair) ->
+            val (pMat, pLab) = pair
+            val share = markupByPhase[phase] ?: 0.0
+            PresentedPhase(
+                phase = phase,
+                label = Phases.display(phase),
+                materials = pMat,
+                labor = Money.round(pLab + share),
+                lines = group.sortedWith(
+                    compareBy<EstimateLineEntity> { line ->
+                        val isLabor = line.unit.equals("HRS", ignoreCase = true) || (line.laborTotal > 0.0 && line.materialTotal == 0.0)
+                        if (isLabor) 0 else 1
+                    }
+                        .thenByDescending { it.materialTotal }
+                        .thenBy { it.sortOrder }
+                ),
+                preMarkupLabor = pLab,
+                markupShare = share
+            )
+        }
+
+        val visibleFees = nonMarkupFees.filter { !it.hiddenFromCustomer }
             .map { FeeRow(it.label, it.computedAmount) }
 
         val rolledUp = if (hideMarkup) {
-            Money.round(resolved.filter { it.hiddenFromCustomer }.sumOf { it.computedAmount })
+            Money.round(nonMarkupFees.filter { it.hiddenFromCustomer }.sumOf { it.computedAmount })
         } else {
-            // Not hidden: show them as ordinary named rows.
             Money.round(0.0)
         }
 
         val feesAsShown = if (hideMarkup) {
             visibleFees
         } else {
-            visibleFees + resolved.filter { it.hiddenFromCustomer }
+            visibleFees + nonMarkupFees.filter { it.hiddenFromCustomer }
                 .map { FeeRow(it.label, it.computedAmount) }
         }
 
@@ -210,7 +271,9 @@ object EstimateMath {
             rolledUpHiddenFees = rolledUp,
             totals = totals,
             hasUnmeasuredLines = unmeasured.isNotEmpty(),
-            unmeasuredDescriptions = unmeasured
+            unmeasuredDescriptions = unmeasured,
+            preMarkupLabor = rawLab,
+            markupAmount = markupAmount
         )
     }
 
@@ -272,10 +335,10 @@ object EstimateMath {
             estimateId = estimateId,
             kind = FeeKinds.MARKUP,
             label = "Markup",
-            ratePct = 0.0,
+            ratePct = com.dmgallery.campfire.estimator.pdf.ContractorProfile.DEFAULT_MARKUP_PCT,
             flatAmount = 0.0,
-            appliesTo = "subtotal",
-            hiddenFromCustomer = false,
+            appliesTo = "materials",
+            hiddenFromCustomer = true,
             sortOrder = 10
         ),
         EstimateFeeEntity(

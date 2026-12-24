@@ -568,8 +568,8 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
                 if (durationDays != null && durationDays > 0.0 && TakeoffKeys.DURATION_DAYS !in effectiveTakeoff) {
                     effectiveTakeoff[TakeoffKeys.DURATION_DAYS] = durationDays
                 }
-                if (profile.defaultMarkupPct > 0.0 && (effectiveTakeoff[TakeoffKeys.MARKUP_PCT] ?: 0.0) <= 0.0) {
-                    effectiveTakeoff[TakeoffKeys.MARKUP_PCT] = profile.defaultMarkupPct
+                if (TakeoffKeys.MARKUP_PCT !in effectiveTakeoff) {
+                    effectiveTakeoff[TakeoffKeys.MARKUP_PCT] = profile.defaultMarkupPct.coerceAtLeast(0.0)
                 }
                 if (profile.defaultTaxPct > 0.0 && (effectiveTakeoff[TakeoffKeys.TAX_PCT] ?: 0.0) <= 0.0) {
                     effectiveTakeoff[TakeoffKeys.TAX_PCT] = profile.defaultTaxPct

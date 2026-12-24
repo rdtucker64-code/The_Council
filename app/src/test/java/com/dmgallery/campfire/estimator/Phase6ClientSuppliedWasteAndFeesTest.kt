@@ -196,7 +196,7 @@ class Phase6ClientSuppliedWasteAndFeesTest {
         val tax = resolved.first { it.kind == FeeKinds.TAX }
         val cont = resolved.first { it.kind == FeeKinds.CONTINGENCY }
 
-        assertEquals(Money.round((mat + lab) * 0.15), markup.computedAmount, 0.01)
+        assertEquals(Money.round(mat * 0.15), markup.computedAmount, 0.01)
         assertEquals(Money.round(mat * 0.055), tax.computedAmount, 0.01)
         assertEquals(Money.round((mat + lab) * 0.10), cont.computedAmount, 0.01)
         val summary = EstimateMath.summarize(feeResult.lines, feeResult.fees)

@@ -193,16 +193,22 @@ object EstimatorDefaults {
     const val LABOR_TRIM_PER_LF = 0.062
     const val LABOR_DECK_PER_SQFT = 0.098
 
-    // Fully-burdened crew rates, USD/hr. Derived from verified actual estimates.
-    const val RATE_CARPENTER = 65.0
+    // Ryan's central labour rate table (USD/hr, Round Six):
+    //   $55.00/hr — low-skill: demo, cleanup, drywall, painting
+    //   $67.50/hr — carpentry: framing, trim, flooring, siding, roofing, enclosure install
+    //   $75.00/hr — plumbing, electrical, HVAC, tile, fussy work (e.g. cabinet refinishing)
+    //   $65.00/hr — general / unknown trade (Ryan's stated average)
+    const val RATE_CARPENTER = 67.50
     const val RATE_DRYWALL = 55.0
-    const val RATE_PAINTER = 62.0
-    const val RATE_ELECTRICIAN = 129.64
-    const val RATE_PLUMBER = 98.0
-    const val RATE_LABORER = 60.0
-    const val RATE_ROOFER = 75.0
-    const val RATE_TILE = 82.0
-    const val RATE_HVAC = 92.0
+    const val RATE_PAINTER = 55.0
+    const val RATE_ELECTRICIAN = 75.0
+    const val RATE_PLUMBER = 75.0
+    const val RATE_LABORER = 55.0
+    const val RATE_ROOFER = 67.50
+    const val RATE_TILE = 75.0
+    const val RATE_HVAC = 75.0
+    const val RATE_FUSSY = 75.0
+    const val RATE_GENERAL = 65.0
     const val RATE_MECHANIC = 85.0
 
     /**

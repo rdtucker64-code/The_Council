@@ -25,34 +25,36 @@ fun ContractorProfileDialog(
     var contactLine by remember { mutableStateOf(initial.contactLine) }
     var disclaimer by remember { mutableStateOf(initial.disclaimer) }
     var defaultMarkupStr by remember {
-        mutableStateOf(if (initial.defaultMarkupPct > 0.0) "${com.dmgallery.campfire.estimator.Money.round(initial.defaultMarkupPct * 100.0)}" else "")
+        val pct = com.dmgallery.campfire.estimator.Money.round(initial.defaultMarkupPct * 100.0)
+        mutableStateOf(if (pct % 1.0 == 0.0) pct.toInt().toString() else pct.toString())
     }
     var defaultTaxStr by remember {
         mutableStateOf(if (initial.defaultTaxPct > 0.0) "${com.dmgallery.campfire.estimator.Money.round(initial.defaultTaxPct * 100.0)}" else "")
     }
-    var showTradeRates by remember { mutableStateOf(initial.tradeRateOverrides.isNotEmpty()) }
+    var showTradeRates by remember { mutableStateOf(true) }
     val tradeKeys = remember {
         listOf(
-            "carpenter" to "Carpenter / Framing / Siding",
-            "painter" to "Painter",
+            "laborer" to "Demo / Cleanup / Low-Skill",
             "drywall" to "Drywall",
-            "roofer" to "Roofing",
+            "painter" to "Painting",
+            "carpenter" to "Carpentry / Framing / Enclosure",
+            "plumber" to "Plumbing",
+            "electrician" to "Electrical",
+            "fussy" to "Cabinet Refinishing / Fussy Work",
             "tile" to "Tile",
             "hvac" to "HVAC",
-            "laborer" to "Labor / Demo / Cleanup",
-            "plumber" to "Plumbing",
-            "electrician" to "Electrical"
+            "roofer" to "Roofing",
+            "general" to "General / Unknown Trade"
         )
     }
     val tradeRateInputs = remember {
         mutableStateMapOf<String, String>().apply {
             tradeKeys.forEach { (k, _) ->
                 val v = initial.tradeRateOverrides[k]
+                    ?: com.dmgallery.campfire.estimator.TaskLibrary.defaultRateForCanonical(k)
                 put(
                     k,
-                    if (v != null && v > 0.0) {
-                        if (v % 1.0 == 0.0) v.toInt().toString() else v.toString()
-                    } else ""
+                    if (v % 1.0 == 0.0) v.toInt().toString() else v.toString()
                 )
             }
         }
@@ -105,8 +107,8 @@ fun ContractorProfileDialog(
                     OutlinedTextField(
                         value = defaultMarkupStr,
                         onValueChange = { defaultMarkupStr = it },
-                        label = { Text("Default Markup (%)") },
-                        placeholder = { Text("0") },
+                        label = { Text("Materials Markup (%)") },
+                        placeholder = { Text("15") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.weight(1f)
@@ -126,10 +128,15 @@ fun ContractorProfileDialog(
                     onClick = { showTradeRates = !showTradeRates },
                     contentPadding = PaddingValues(0.dp)
                 ) {
-                    Text(if (showTradeRates) "Hide per-trade rate overrides" else "Set per-trade rate overrides (optional)")
+                    Text(if (showTradeRates) "Hide labour rate table" else "Edit labour rate table ($/hr)")
                 }
 
                 if (showTradeRates) {
+                    Text(
+                        "Applies to new estimates only; saved estimates are never rewritten.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     tradeKeys.forEach { (k, label) ->
                         OutlinedTextField(
                             value = tradeRateInputs[k] ?: "",
@@ -154,7 +161,7 @@ fun ContractorProfileDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val parsedMarkupPct = defaultMarkupStr.trim().toDoubleOrNull()?.takeIf { it > 0.0 }?.let { (it / 100.0).coerceIn(0.0, 1.0) } ?: 0.0
+                    val parsedMarkupPct = defaultMarkupStr.trim().toDoubleOrNull()?.let { (it / 100.0).coerceIn(0.0, 1.0) } ?: 0.0
                     val parsedTaxPct = defaultTaxStr.trim().toDoubleOrNull()?.takeIf { it > 0.0 }?.let { (it / 100.0).coerceIn(0.0, 0.5) } ?: 0.0
                     val parsedTradeRates = tradeRateInputs.mapNotNull { (k, v) ->
                         val num = v.trim().toDoubleOrNull()?.takeIf { it > 0.0 }

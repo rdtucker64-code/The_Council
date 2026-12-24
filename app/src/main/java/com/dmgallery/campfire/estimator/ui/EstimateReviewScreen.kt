@@ -88,6 +88,8 @@ fun EstimateReviewScreen(
     // Collapsed state tracking for sections
     var collapsedSections by remember { mutableStateOf<Set<String>>(emptySet()) }
 
+    var showExportFormatDialog by remember { mutableStateOf(false) }
+
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
@@ -103,7 +105,7 @@ fun EstimateReviewScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = { onExportPdf(clientPhone) }) {
+                    IconButton(onClick = { showExportFormatDialog = true }) {
                         Icon(Icons.Default.Share, contentDescription = "Export Printable PDF")
                     }
                 }
@@ -172,7 +174,7 @@ fun EstimateReviewScreen(
                             Text("DISCARD", maxLines = 1, softWrap = false, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
-                            onClick = { onExportPdf(clientPhone) },
+                            onClick = { showExportFormatDialog = true },
                             modifier = Modifier.weight(1.2f),
                             shape = RoundedCornerShape(24.dp),
                             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
@@ -325,6 +327,23 @@ fun EstimateReviewScreen(
                 }
             }
 
+            // ─── Markup Audit & Quick-Edit Card (Round Six: 3 modes, folded into customer phase labour) ──
+            item {
+                val markupFee = resolvedFees.firstOrNull { it.kind == FeeKinds.MARKUP }
+                    ?: fees.firstOrNull { it.kind == FeeKinds.MARKUP }
+                MarkupAuditCard(
+                    markupFee = markupFee,
+                    computedMarkup = presentation.markupAmount,
+                    onEditMarkup = {
+                        if (markupFee != null) {
+                            editingFee = markupFee
+                        } else {
+                            onAddFee(FeeKinds.MARKUP, "Markup")
+                        }
+                    }
+                )
+            }
+
             // ─── Trade Sections (e.g. Lean-to Framing & Sheathing) ───────────
             itemsIndexed(presentation.phases, key = { index, phase -> "${phase.phase}_$index" }) { _, phase ->
                 val isCollapsed = phase.phase in collapsedSections
@@ -406,15 +425,15 @@ fun EstimateReviewScreen(
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("SUMMARY", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
                         TotalRow("Materials", presentation.totals.materials)
-                        TotalRow("Labour", presentation.totals.labor)
+                        TotalRow("Labour (pre-markup)", presentation.preMarkupLabor)
+                        if (presentation.markupAmount > 0.0) {
+                            TotalRow("Markup (folded into customer labour)", presentation.markupAmount)
+                        }
                         if (presentation.rolledUpHiddenFees > 0.0) {
-                            TotalRow("Other costs & fees", presentation.rolledUpHiddenFees)
+                            TotalRow("Other fees", presentation.rolledUpHiddenFees)
                         }
                         if (presentation.totals.visibleFees > 0.0) {
-                            TotalRow(
-                                if (hideMarkup) "Visible fees" else "Fees & markup",
-                                presentation.totals.visibleFees
-                            )
+                            TotalRow("Fees & tax", presentation.totals.visibleFees)
                         }
                         HorizontalDivider(Modifier.padding(vertical = 4.dp))
                         Row(
@@ -449,6 +468,46 @@ fun EstimateReviewScreen(
     }
 
     // ── Dialogs ─────────────────────────────────────────────────────────────
+
+    if (showExportFormatDialog) {
+        AlertDialog(
+            onDismissRequest = { showExportFormatDialog = false },
+            title = { Text("Export Customer PDF", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Choose the customer copy format for this PDF. Your internal review stays itemized, and you can immediately save the other format too.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            showExportFormatDialog = false
+                            onDisplayModeChange(DisplayMode.PHASE_SUMMARY)
+                            onExportPdf(clientPhone)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Summary PDF (Materials + Labour per phase)", fontWeight = FontWeight.Bold)
+                    }
+                    Button(
+                        onClick = {
+                            showExportFormatDialog = false
+                            onDisplayModeChange(DisplayMode.ITEMIZED)
+                            onExportPdf(clientPhone)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Itemized PDF (Full lines & incidentals)", fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showExportFormatDialog = false }) { Text("CANCEL") }
+            }
+        )
+    }
 
     editingFee?.let { fee ->
         FeeEditDialog(
@@ -1200,11 +1259,16 @@ private fun FeeEditDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("subtotal", "materials", "labor").forEach { base ->
+                        val baseOptions = if (fee.kind == FeeKinds.MARKUP) {
+                            listOf("materials" to "% of materials", "subtotal" to "% of mat + labour")
+                        } else {
+                            listOf("subtotal" to "subtotal", "materials" to "materials", "labor" to "labor")
+                        }
+                        baseOptions.forEach { (base, baseLabel) ->
                             FilterChip(
                                 selected = appliesTo == base,
                                 onClick = { appliesTo = base },
-                                label = { Text(base, style = MaterialTheme.typography.labelSmall) }
+                                label = { Text(baseLabel, style = MaterialTheme.typography.labelSmall) }
                             )
                         }
                     }
@@ -1253,6 +1317,55 @@ private fun FeeEditDialog(
             }
         }
     )
+}
+
+@Composable
+private fun MarkupAuditCard(
+    markupFee: EstimateFeeEntity?,
+    computedMarkup: Double,
+    onEditMarkup: () -> Unit
+) {
+    val modeLabel = when {
+        markupFee == null || (markupFee.flatAmount <= 0.0 && markupFee.ratePct <= 0.0) -> "None ($0.00)"
+        markupFee.flatAmount > 0.0 -> "Flat dollar amount (${Money.fmt(markupFee.flatAmount)})"
+        markupFee.appliesTo == "materials" -> "${trim(Money.round(markupFee.ratePct * 100.0))}% of materials"
+        else -> "${trim(Money.round(markupFee.ratePct * 100.0))}% of materials + labour"
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.3f)
+        ),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("MARKUP (INTERNAL AUDIT)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
+                Text(
+                    "$modeLabel · ${Money.fmt(computedMarkup)}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "Distributed proportionally into phase labour on customer copies.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            OutlinedButton(
+                onClick = onEditMarkup,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text("Edit", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+            }
+        }
+    }
 }
 
 @Composable

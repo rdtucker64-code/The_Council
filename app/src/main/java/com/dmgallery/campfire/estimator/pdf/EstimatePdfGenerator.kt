@@ -42,17 +42,19 @@ class EstimatePdfGenerator(private val context: Context) {
         fees: List<EstimateFeeEntity>,
         scopeItems: List<ScopeItemEntity> = emptyList(),
         profile: ContractorProfile = ContractorProfile.load(context),
-        clientPhone: String = ""
+        clientPhone: String = "",
+        displayMode: String = estimate.displayMode
     ): File {
         val outputDir = File(context.filesDir, "estimates").apply { mkdirs() }
         val dateStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val sanitizedProject = project.name.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(20)
-        val outFile = File(outputDir, "Estimate_${sanitizedProject}_$dateStamp.pdf")
+        val modeSuffix = if (displayMode == DisplayMode.PHASE_SUMMARY) "summary" else "itemized"
+        val outFile = File(outputDir, "Estimate_${sanitizedProject}_${modeSuffix}_$dateStamp.pdf")
 
         val presentation = EstimateMath.present(
             lines,
             fees,
-            estimate.displayMode,
+            displayMode,
             estimate.hideMarkup
         )
 
@@ -70,7 +72,7 @@ class EstimatePdfGenerator(private val context: Context) {
         val paint = Paint().apply { isAntiAlias = true }
 
         // Determine total pages required
-        val totalPages = calculateTotalPages(project, estimate, narratives, presentation, profile)
+        val totalPages = calculateTotalPages(project, displayMode, narratives, presentation, profile)
 
         var currentPageIndex = 1
         var page = pdfDoc.startPage(PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, currentPageIndex).create())
@@ -258,12 +260,8 @@ class EstimatePdfGenerator(private val context: Context) {
         drawDivider(canvas, y, paint)
         y += 16f
 
-        // Table Rows Broken Down by Phase
-        val markupRatio = if (presentation.totals.materials > 0.0) {
-            presentation.rolledUpHiddenFees / presentation.totals.materials
-        } else 0.0
-
-        val isItemized = estimate.displayMode == DisplayMode.ITEMIZED
+        // Table Rows Broken Down by Phase (markup is already folded proportionally into phase.labor by EstimateMath.present)
+        val isItemized = displayMode == DisplayMode.ITEMIZED
 
         fun checkPageOverflow(requiredHeight: Float) {
             if (y + requiredHeight > PAGE_HEIGHT - MARGIN_BOTTOM - 35f) {
@@ -288,21 +286,20 @@ class EstimatePdfGenerator(private val context: Context) {
             canvas.drawText(phase.label.uppercase(), MARGIN_LEFT, y, textPaint)
             y += 18f
 
-            val phaseMaterialFolded = if (estimate.hideMarkup) {
-                phase.materials * (1.0 + markupRatio)
-            } else {
-                phase.materials
-            }
-
             if (isItemized) {
-                for (line in phase.lines.sortedBy { it.sortOrder }) {
+                var markupAppliedToPhaseLabor = false
+                for (line in phase.lines) {
                     checkPageOverflow(16f)
 
+                    val isLabor = line.unit.equals("HRS", ignoreCase = true) || (line.laborTotal > 0.0 && line.materialTotal == 0.0)
                     val cleanDesc = LineNamer.clean(line.description)
-                    val lineTotalFolded = if (line.unit.equals("HRS", ignoreCase = true)) {
-                        line.laborTotal
-                    } else if (estimate.hideMarkup) {
-                        line.materialTotal * (1.0 + markupRatio)
+                    val lineAmount = if (isLabor) {
+                        if (!markupAppliedToPhaseLabor) {
+                            markupAppliedToPhaseLabor = true
+                            Money.round(line.laborTotal + phase.markupShare)
+                        } else {
+                            line.laborTotal
+                        }
                     } else {
                         line.materialTotal
                     }
@@ -314,15 +311,26 @@ class EstimatePdfGenerator(private val context: Context) {
                     val descText = if (line.qty > 0.0) "$cleanDesc (${line.qty} ${line.unit})" else cleanDesc
                     canvas.drawText(descText, MARGIN_LEFT + 12f, y, textPaint)
 
-                    val lineVal = Money.fmt(lineTotalFolded)
+                    val lineVal = Money.fmt(lineAmount)
                     val lineW = textPaint.measureText(lineVal)
                     canvas.drawText(lineVal, PAGE_WIDTH - MARGIN_RIGHT - lineW, y, textPaint)
+                    y += 15f
+                }
+                // Material-only phase edge case: if markup share exists with no labor line, show folded Labor row
+                if (!markupAppliedToPhaseLabor && phase.markupShare > 0.0) {
+                    checkPageOverflow(16f)
+                    textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+                    textPaint.textSize = 9.0f
+                    textPaint.color = COLOR_PRIMARY
+                    canvas.drawText("Labor", MARGIN_LEFT + 12f, y, textPaint)
+                    val valStr = Money.fmt(phase.markupShare)
+                    canvas.drawText(valStr, PAGE_WIDTH - MARGIN_RIGHT - textPaint.measureText(valStr), y, textPaint)
                     y += 15f
                 }
             } else {
                 checkPageOverflow(32f)
 
-                // Labor Row
+                // Labor Row (includes this phase's proportional share of markup)
                 textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
                 textPaint.textSize = 9.5f
                 textPaint.color = COLOR_PRIMARY
@@ -332,9 +340,9 @@ class EstimatePdfGenerator(private val context: Context) {
                 canvas.drawText(laborVal, PAGE_WIDTH - MARGIN_RIGHT - laborW, y, textPaint)
                 y += 16f
 
-                // Material Row
+                // Material Row (incidentals folded into phase material total)
                 canvas.drawText("Material", MARGIN_LEFT + 12f, y, textPaint)
-                val matVal = Money.fmt(phaseMaterialFolded)
+                val matVal = Money.fmt(phase.materials)
                 val matW = textPaint.measureText(matVal)
                 canvas.drawText(matVal, PAGE_WIDTH - MARGIN_RIGHT - matW, y, textPaint)
                 y += 12f
@@ -347,7 +355,7 @@ class EstimatePdfGenerator(private val context: Context) {
             // Phase Subtotal Row
             textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
             canvas.drawText("Subtotal", MARGIN_LEFT + 12f, y, textPaint)
-            val phaseSubtotal = Money.fmt(phase.labor + phaseMaterialFolded)
+            val phaseSubtotal = Money.fmt(Money.round(phase.labor + phase.materials))
             val phaseSubW = textPaint.measureText(phaseSubtotal)
             canvas.drawText(phaseSubtotal, PAGE_WIDTH - MARGIN_RIGHT - phaseSubW, y, textPaint)
             y += 20f
@@ -357,15 +365,38 @@ class EstimatePdfGenerator(private val context: Context) {
         drawDivider(canvas, y, paint)
         y += 14f
 
-        // Table Grand Subtotal
+        // Table Grand Subtotal (materials + labour including folded markup)
         textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
         textPaint.textSize = 10f
         textPaint.color = COLOR_PRIMARY
         canvas.drawText("Subtotal", MARGIN_LEFT, y, textPaint)
-        val subtotalStr = Money.fmt(presentation.totals.grandTotal)
+        val phasesTotal = Money.round(presentation.totals.materials + presentation.totals.labor)
+        val subtotalStr = Money.fmt(phasesTotal)
         val subW = textPaint.measureText(subtotalStr)
         canvas.drawText(subtotalStr, PAGE_WIDTH - MARGIN_RIGHT - subW, y, textPaint)
-        y += 12f
+        y += 14f
+
+        // Non-markup fees & tax (markup is never shown as a separate line on customer copies)
+        presentation.feesAsShown.filter { it.amount > 0.0 }.forEach { feeRow ->
+            checkPageOverflow(16f)
+            textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+            textPaint.textSize = 9.5f
+            textPaint.color = COLOR_PRIMARY
+            canvas.drawText(feeRow.label, MARGIN_LEFT, y, textPaint)
+            val feeStr = Money.fmt(feeRow.amount)
+            canvas.drawText(feeStr, PAGE_WIDTH - MARGIN_RIGHT - textPaint.measureText(feeStr), y, textPaint)
+            y += 14f
+        }
+        if (presentation.rolledUpHiddenFees > 0.0) {
+            checkPageOverflow(16f)
+            textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+            textPaint.textSize = 9.5f
+            textPaint.color = COLOR_PRIMARY
+            canvas.drawText("Other fees", MARGIN_LEFT, y, textPaint)
+            val feeStr = Money.fmt(presentation.rolledUpHiddenFees)
+            canvas.drawText(feeStr, PAGE_WIDTH - MARGIN_RIGHT - textPaint.measureText(feeStr), y, textPaint)
+            y += 14f
+        }
 
         drawDottedLine(canvas, MARGIN_LEFT, PAGE_WIDTH - MARGIN_RIGHT, y, paint)
         y += 14f
@@ -411,7 +442,7 @@ class EstimatePdfGenerator(private val context: Context) {
 
     private fun calculateTotalPages(
         project: ProjectEntity,
-        estimate: EstimateEntity,
+        displayMode: String,
         narratives: List<PhaseNarrative>,
         presentation: EstimateMath.QuotePresentation,
         profile: ContractorProfile
@@ -429,7 +460,7 @@ class EstimatePdfGenerator(private val context: Context) {
         val narrativePages = if (estHeight > (PAGE_HEIGHT - MARGIN_BOTTOM - 40f)) 2 else 1
 
         var lineItemHeight = 100f
-        if (estimate.displayMode == DisplayMode.ITEMIZED) {
+        if (displayMode == DisplayMode.ITEMIZED) {
             presentation.phases.forEach { p ->
                 lineItemHeight += 30f + p.lines.size * 16f + 30f
             }

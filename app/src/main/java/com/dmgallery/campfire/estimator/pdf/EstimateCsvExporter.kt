@@ -14,7 +14,9 @@ object EstimateCsvExporter {
         project: ProjectEntity,
         estimate: EstimateEntity,
         lines: List<EstimateLineEntity>,
-        scopeItems: List<ScopeItemEntity> = emptyList()
+        scopeItems: List<ScopeItemEntity> = emptyList(),
+        fees: List<EstimateFeeEntity> = emptyList(),
+        displayMode: String = estimate.displayMode
     ): String {
         val sb = StringBuilder()
         sb.appendLine("Estimate_ID,Client,Category,Item_Description,Quantity,Unit,Unit_Price,Total,Project_Breakdown")
@@ -22,14 +24,14 @@ object EstimateCsvExporter {
         val estId = "EST-${estimate.id.take(4)}"
         val client = project.name.ifBlank { "Client" }
         val breakdown = ProjectBreakdownNarrative.buildSummaryString(project, scopeItems, lines)
+        val presentation = EstimateMath.present(lines, fees, displayMode, estimate.hideMarkup)
 
-        if (estimate.displayMode == DisplayMode.PHASE_SUMMARY) {
-            val presentation = EstimateMath.present(lines, emptyList(), DisplayMode.PHASE_SUMMARY, estimate.hideMarkup)
+        if (displayMode == DisplayMode.PHASE_SUMMARY) {
             for (phase in presentation.phases) {
                 val category = Phases.displayCategory(phase.phase)
                 val breakdownText = escapeCsv(breakdown)
 
-                // Labor
+                // Labor (includes this phase's proportional markup share)
                 sb.appendLine(
                     listOf(
                         escapeCsv(estId),
@@ -60,29 +62,40 @@ object EstimateCsvExporter {
                 )
             }
         } else {
-            val sortedLines = lines.sortedWith(compareBy({ Phases.index(it.phase) }, { it.sortOrder }))
+            for (phase in presentation.phases) {
+                val category = Phases.displayCategory(phase.phase)
+                var markupApplied = false
+                for (line in phase.lines) {
+                    val isLabor = line.unit.equals("HRS", ignoreCase = true) || (line.laborTotal > 0.0 && line.materialTotal == 0.0)
+                    val desc = LineNamer.clean(line.description)
+                    val qty = if (line.qty == line.qty.toLong().toDouble()) line.qty.toLong().toString() else line.qty.toString()
+                    val unit = formatUnit(line.unit)
+                    val total = if (isLabor) {
+                        if (!markupApplied) {
+                            markupApplied = true
+                            Money.round(line.laborTotal + phase.markupShare)
+                        } else {
+                            line.laborTotal
+                        }
+                    } else {
+                        line.materialTotal
+                    }
+                    val unitPrice = if (isLabor && line.qty > 0.0) Money.round(total / line.qty) else line.materialUnitCost
 
-            for (line in sortedLines) {
-                val category = Phases.displayCategory(line.phase)
-                val desc = LineNamer.clean(line.description)
-                val qty = if (line.qty == line.qty.toLong().toDouble()) line.qty.toLong().toString() else line.qty.toString()
-                val unit = formatUnit(line.unit)
-                val unitPrice = if (line.unit.equals("HRS", ignoreCase = true)) line.laborUnitCost else line.materialUnitCost
-                val total = line.lineTotal
-
-                sb.appendLine(
-                    listOf(
-                        escapeCsv(estId),
-                        escapeCsv(client),
-                        escapeCsv(category),
-                        escapeCsv(desc),
-                        escapeCsv(qty),
-                        escapeCsv(unit),
-                        escapeCsv(unitPrice.toString()),
-                        escapeCsv(total.toString()),
-                        escapeCsv(breakdown)
-                    ).joinToString(",")
-                )
+                    sb.appendLine(
+                        listOf(
+                            escapeCsv(estId),
+                            escapeCsv(client),
+                            escapeCsv(category),
+                            escapeCsv(desc),
+                            escapeCsv(qty),
+                            escapeCsv(unit),
+                            escapeCsv(unitPrice.toString()),
+                            escapeCsv(total.toString()),
+                            escapeCsv(breakdown)
+                        ).joinToString(",")
+                    )
+                }
             }
         }
 
@@ -94,9 +107,11 @@ object EstimateCsvExporter {
         project: ProjectEntity,
         estimate: EstimateEntity,
         lines: List<EstimateLineEntity>,
-        scopeItems: List<ScopeItemEntity> = emptyList()
+        scopeItems: List<ScopeItemEntity> = emptyList(),
+        fees: List<EstimateFeeEntity> = emptyList(),
+        displayMode: String = estimate.displayMode
     ): File {
-        val csvContent = export(project, estimate, lines, scopeItems)
+        val csvContent = export(project, estimate, lines, scopeItems, fees, displayMode)
         val safeName = project.name.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "Estimate" }
         val outDir = File(context.filesDir, "estimates").apply { mkdirs() }
         val outFile = File(outDir, "${safeName}_EST-${estimate.id.take(4)}.csv")

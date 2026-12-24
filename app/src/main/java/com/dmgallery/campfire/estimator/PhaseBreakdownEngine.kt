@@ -241,13 +241,28 @@ object PhaseBreakdownEngine {
             val activeItems = phase.items.filter { it.isIncluded }
             if (activeItems.isEmpty()) continue
             val trade = activeItems.firstOrNull { it.trade.isNotBlank() }?.trade ?: phase.id
-            val tradeRate = TaskLibrary.rateForTrade(trade, answerEffects)
 
-            // A. Single-Man Labor Line for the entire phase (consolidated into one labor entry per phase)
+            // A. Single-Man Labor Line for the entire phase (task-weighted blended rate for mixed-trade phases)
             if (!isMaterialOnly) {
                 val phaseHoursTotal = allocatedHours[phase.id] ?: 4.0
                 val laborHours = Money.round(phaseHoursTotal).coerceAtLeast(0.5)
-                val laborTotal = Money.round(laborHours * tradeRate)
+                val taskWeightsAndRates = activeItems.map { item ->
+                    val estHrs = ScopeCostCalculator.estimateLaborHours(item, phase.id).coerceAtLeast(0.25)
+                    val rate = TaskLibrary.rateForTask(item, phase.id, answerEffects)
+                    estHrs to rate
+                }
+                val distinctRates = taskWeightsAndRates.map { it.second }.distinct()
+                val (tradeRate, laborTotal) = if (distinctRates.size == 1) {
+                    val r = distinctRates.first()
+                    r to Money.round(laborHours * r)
+                } else {
+                    val weightSum = taskWeightsAndRates.sumOf { it.first }.coerceAtLeast(0.01)
+                    val blendedDollars = Money.round(
+                        taskWeightsAndRates.sumOf { (h, r) -> (laborHours * (h / weightSum)) * r }
+                    )
+                    val effectiveRate = Money.round(blendedDollars / laborHours)
+                    effectiveRate to blendedDollars
+                }
 
                 val laborDesc = if (hasConfirmedDuration) "Labor" else "Labor - est. from tasks, days not set"
 
@@ -771,7 +786,12 @@ object PhaseBreakdownEngine {
     ): List<EstimateFeeEntity> {
         // Only charge permit fee if explicitly confirmed required (never on unsure/unknown).
         val permitFlat = if (answerEffects.flags["permit"] == true) 425.0 else 0.0
-        val markupRate = answerEffects.takeoff[TakeoffKeys.MARKUP_PCT]?.takeIf { it > 0.0 } ?: 0.0
+        // Round Six: default 15% markup on materials only; explicit 0.0 in takeoff honors 0%.
+        val markupRate = if (TakeoffKeys.MARKUP_PCT in answerEffects.takeoff) {
+            (answerEffects.takeoff[TakeoffKeys.MARKUP_PCT] ?: 0.0).coerceAtLeast(0.0)
+        } else {
+            com.dmgallery.campfire.estimator.pdf.ContractorProfile.DEFAULT_MARKUP_PCT
+        }
         val taxRate = answerEffects.takeoff[TakeoffKeys.TAX_PCT]?.takeIf { it > 0.0 } ?: 0.0
         val contingencyRate = answerEffects.takeoff[TakeoffKeys.CONTINGENCY_PCT]?.takeIf { it > 0.0 }
             ?: answerEffects.flags.entries
@@ -786,8 +806,8 @@ object PhaseBreakdownEngine {
                 kind = FeeKinds.MARKUP,
                 label = "Markup",
                 ratePct = markupRate,
-                appliesTo = "subtotal",
-                hiddenFromCustomer = false,
+                appliesTo = "materials",
+                hiddenFromCustomer = true,
                 sortOrder = 10
             )
         )
