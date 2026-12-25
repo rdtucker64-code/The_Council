@@ -69,8 +69,13 @@ class EstimatorRoundEightRegressionTest {
 
         val framingQ = gaps.first { it.id == "q_deck_framing" }
         assertTrue(
-            "q_deck_framing must include explicit rim doubling / blocking option",
-            framingQ.options.any { it.label.contains("double front rim", ignoreCase = true) && it.label.contains("blocking", ignoreCase = true) }
+            "q_deck_framing must offer contractor-language reuse/repair/replace options",
+            framingQ.options.any { it.label.contains("reuse", ignoreCase = true) && it.label.contains("repair", ignoreCase = true) } &&
+                framingQ.options.any { it.label.contains("replace", ignoreCase = true) }
+        )
+        assertFalse(
+            "q_deck_framing must NOT hardcode fixture-derived 'double front rim' option",
+            framingQ.options.any { it.label.contains("double front rim", ignoreCase = true) }
         )
 
         // ScopeGapAnalyzer must preserve q_deck_height even when brief states "raise it 2 inches to the door threshold"
@@ -110,7 +115,7 @@ class EstimatorRoundEightRegressionTest {
             questions,
             mapOf(
                 "q_deck_attachment" to Answer("deck_freestanding"),
-                "q_deck_framing" to Answer("deck_frame_rim_double"),
+                "q_deck_framing" to Answer("custom", "Reuse joists; reuse old ledger as rim, double front rim with new 2x8 & add blocking"),
                 "q_deck_posts" to Answer("custom", "8 posts under 3 ft on 8 deck blocks"),
                 "q_deck_supply" to Answer("deck_sup_mixed"),
                 "q_deck_fasteners" to Answer("fast_stainless")
@@ -542,7 +547,7 @@ class EstimatorRoundEightRegressionTest {
             deckQs,
             mapOf(
                 "q_deck_attachment" to Answer("deck_freestanding"),
-                "q_deck_framing" to Answer("deck_frame_rim_double"),
+                "q_deck_framing" to Answer("custom", "Reuse joists; reuse old ledger as rim, double front rim with new 2x8 & add blocking"),
                 "q_deck_posts" to Answer("custom", "8 posts under 3 ft on 8 deck blocks"),
                 "q_deck_height" to Answer("deck_h_low"),
                 "q_deck_supply" to Answer("deck_sup_mixed"),

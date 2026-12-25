@@ -36,8 +36,7 @@ object AssistantPromptAssembler {
             }
             if (includeClarifyHint) {
                 add(
-                    "When one concrete question forks the answer into 2-4 choices, emit one CLARIFY line:\n" +
-                        "  CLARIFY: symptom | What happens when you try to run it? | Narrows down the cause | Doesn't start, Runs briefly then stops, Grinds | choice"
+                    "If one concrete follow-up question genuinely forks the answer into 2-4 topic-specific options, you may emit at most one CLARIFY line matching the question's answer_type (choice, yes_no, numeric, dimensions, free_text). For open-ended questions (city/state, prices, measurements), just ask in plain text."
                 )
             }
         }

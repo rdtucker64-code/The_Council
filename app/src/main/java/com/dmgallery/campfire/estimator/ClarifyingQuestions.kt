@@ -43,7 +43,15 @@ enum class QuestionKind {
     /** Captures a number for a known takeoff key. */
     MEASUREMENT,
     /** A choice between materials/methods that changes cost. */
-    CHOICE
+    CHOICE,
+    /** Explicit yes/no question. */
+    YES_NO,
+    /** Explicit numeric entry with optional unit presets. */
+    NUMERIC,
+    /** Explicit L x W (x H) dimension entry. */
+    DIMENSIONS,
+    /** Open-ended free-text answer (no fake multiple-choice options). */
+    FREE_TEXT
 }
 
 data class QuestionOption(
@@ -82,7 +90,9 @@ data class Question(
     val recommendedValue: String? = null,
     val slot: String? = null,
     val itemKey: String? = null,
-    val field: String? = null
+    val field: String? = null,
+    /** Structured fact key this question binds to (e.g. "wall.stud_spacing_in"). */
+    val bindsTo: String? = null
 )
 
 /** An answer is either a chosen option value or free text. */
@@ -898,14 +908,36 @@ object QuestionEngine {
                 }
             }
 
-            // Numeric measurement answers
-            if (q.kind == QuestionKind.MEASUREMENT && q.targetKey != null) {
+            // Numeric / measurement / bindsTo answers
+            val effectiveKey = q.targetKey ?: q.bindsTo?.let { BriefIntakeEngine.canonicalTakeoffKey(it) ?: it }
+            if (effectiveKey != null && (q.kind == QuestionKind.MEASUREMENT || q.kind == QuestionKind.NUMERIC || q.bindsTo != null)) {
                 val n = opt?.numeric ?: a.custom?.let { txt ->
                     Regex("""\d+(?:\.\d+)?""").find(txt)?.value?.toDoubleOrNull()
                 } ?: run {
                     Regex("""\d+(?:\.\d+)?""").find(a.value)?.value?.toDoubleOrNull()
                 }
-                if (n != null && n > 0.0) takeoff[q.targetKey] = n
+                if (n != null && n > 0.0) {
+                    takeoff[effectiveKey] = n
+                    if (q.bindsTo != null && q.bindsTo != effectiveKey) {
+                        takeoff[q.bindsTo] = n
+                    }
+                }
+            }
+            if (q.kind == QuestionKind.DIMENSIONS) {
+                val dimText = (a.custom ?: opt?.label ?: a.value).lowercase()
+                val m = Regex("""(\d+(?:\.\d+)?)\s*[xX×]\s*(\d+(?:\.\d+)?)(?:\s*[xX×]\s*(\d+(?:\.\d+)?))?""").find(dimText)
+                if (m != null) {
+                    val l = m.groupValues[1].toDoubleOrNull()
+                    val w = m.groupValues[2].toDoubleOrNull()
+                    val h = m.groupValues[3].toDoubleOrNull()
+                    if (l != null && w != null && l > 0.0 && w > 0.0) {
+                        takeoff["footprint.length_ft"] = l
+                        takeoff["footprint.width_ft"] = w
+                        takeoff[TakeoffKeys.PROJECT_SQFT] = Money.round(l * w)
+                        takeoff[TakeoffKeys.WALL_LINEAR_FT] = Money.round(2.0 * (l + w))
+                        if (h != null && h > 0.0) takeoff["wall.height_ft"] = h
+                    }
+                }
             }
 
             opt?.implies?.forEach { token ->

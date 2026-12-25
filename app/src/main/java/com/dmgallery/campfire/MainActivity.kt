@@ -11597,6 +11597,82 @@ fun ActiveChatScreen(
                         onDispose { researchView.keepScreenOn = false }
                     }
 
+                    // Inline clarifying bubble / quick-reply chips at bottom of general chat (no full-screen popup)
+                    val inlineClarify = if (!isCampaignChat) vm.pendingClarifyRequest else null
+                    val inlineQuestion = inlineClarify?.questionSet?.questions?.firstOrNull()
+                    if (!inExpandedConv && inlineQuestion != null) {
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                            )
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = inlineQuestion.prompt,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = { vm.pendingClarifyRequest = null },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Dismiss", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                                val chipOptions = when (inlineQuestion.kind) {
+                                    com.dmgallery.campfire.estimator.QuestionKind.YES_NO -> {
+                                        if (inlineQuestion.options.isNotEmpty()) inlineQuestion.options
+                                        else listOf(
+                                            com.dmgallery.campfire.estimator.QuestionOption("yes", "Yes"),
+                                            com.dmgallery.campfire.estimator.QuestionOption("no", "No")
+                                        )
+                                    }
+                                    com.dmgallery.campfire.estimator.QuestionKind.CHOICE,
+                                    com.dmgallery.campfire.estimator.QuestionKind.SCOPE -> inlineQuestion.options
+                                    else -> emptyList()
+                                }
+                                if (chipOptions.isNotEmpty()) {
+                                    LazyRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        items(chipOptions) { opt ->
+                                            AssistChip(
+                                                onClick = {
+                                                    vm.pendingClarifyRequest = null
+                                                    vm.nextSendFromClarifySheet = true
+                                                    vm.send(opt.label)
+                                                },
+                                                label = { Text(opt.label) }
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Text(
+                                        text = "Reply directly in the message box below.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     if (!inExpandedConv) Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -11764,6 +11840,7 @@ fun ActiveChatScreen(
                             FloatingActionButton(
                                 onClick = {
                                     if (input.isNotBlank() || !vm.pendingAttachmentPath.isNullOrBlank()) {
+                                        vm.pendingClarifyRequest = null
                                         vm.send(input)
                                         input = ""
                                     }
@@ -12130,47 +12207,7 @@ fun ActiveChatScreen(
     // Coding Approval Gate Dialog in main chat
     com.dmgallery.campfire.coding.CodingApprovalDialog(gate = vm.codingApprovalGate)
 
-    // Clarification Questions Sheet in main chat
-    val activeClarify = vm.pendingClarifyRequest
-    if (activeClarify != null) {
-        androidx.compose.ui.window.Dialog(
-            onDismissRequest = { vm.pendingClarifyRequest = null },
-            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            Surface(
-                modifier = Modifier.fillMaxSize(),
-                color = MaterialTheme.colorScheme.background
-            ) {
-                com.dmgallery.campfire.estimator.ui.ClarifyQuestionsScreen(
-                    questionSet = activeClarify.questionSet,
-                    onBack = { vm.pendingClarifyRequest = null },
-                    skipAllLabel = if (activeClarify.questionSet.questions.size > 1) "Skip all" else "Skip",
-                    finishAnsweredLabel = "Send",
-                    finishSkipLabel = "Skip",
-                    onSkipAll = { vm.pendingClarifyRequest = null },
-                    onGenerate = { answers ->
-                        vm.pendingClarifyRequest = null
-                        if (answers.isNotEmpty()) {
-                            val formattedAnswers = buildString {
-                                answers.forEach { (qId, ans) ->
-                                    val q = activeClarify.questionSet.questions.firstOrNull { it.id == qId }
-                                    val label = ans.custom?.ifBlank { null }
-                                        ?: q?.options?.firstOrNull { it.value == ans.value }?.label
-                                        ?: ans.value
-                                    val heading = q?.prompt ?: qId
-                                    append("$heading: $label\n")
-                                }
-                            }.trim()
-                            if (formattedAnswers.isNotBlank()) {
-                                vm.nextSendFromClarifySheet = true
-                                vm.send(formattedAnswers)
-                            }
-                        }
-                    }
-                )
-            }
-        }
-    }
+    // General-chat clarifying questions now render inline as bottom chips/bubble above the composer (no full-screen popup).
 
     // Session Facts Dialog (per-chat pinned facts; long-press a fact to toggle [OVERRIDE])
     if (vm.showSessionFactsDialog) {

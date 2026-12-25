@@ -256,7 +256,34 @@ object PhaseBreakdownEngine {
             }
         }
 
-        val llmTakeoffResult = if (!isLaborOnly && session != null && unmatchedForLlm.isNotEmpty()) {
+        val detIntake = BriefIntakeEngine.extractDeterministic(scope.brief, answerEffects.takeoff)
+        val jsonTakeoffResult = if (!isLaborOnly && session != null && unmatchedForLlm.isNotEmpty()) {
+            JsonTakeoffEngine.propose(
+                brief = scope.brief,
+                approvedScope = scope,
+                facts = detIntake.facts,
+                exclusions = detIntake.exclusions + excludedDescriptions,
+                answerEffects = answerEffects,
+                session = session
+            )
+        } else {
+            JsonTakeoffEngine.JsonTakeoffResult(emptyList(), succeeded = false)
+        }
+        val validatedJsonTakeoff = if (jsonTakeoffResult.succeeded && jsonTakeoffResult.lines.isNotEmpty()) {
+            TakeoffValidator.validateAndPrice(
+                proposedLines = jsonTakeoffResult.lines,
+                estimateId = estimateId,
+                approvedScope = scope,
+                facts = detIntake.facts,
+                exclusions = detIntake.exclusions + excludedDescriptions,
+                answerEffects = answerEffects,
+                costBookEntries = costBookEntries
+            )
+        } else {
+            null
+        }
+
+        val llmTakeoffResult = if (!isLaborOnly && session != null && unmatchedForLlm.isNotEmpty() && validatedJsonTakeoff == null) {
             LlmTakeoffEngine.extract(
                 brief = scope.brief,
                 unmatchedTasksByPhase = unmatchedForLlm,
@@ -266,7 +293,7 @@ object PhaseBreakdownEngine {
                 session = session
             )
         } else {
-            LlmTakeoffEngine.TakeoffResult(emptyMap(), 0, succeeded = false)
+            LlmTakeoffEngine.TakeoffResult(emptyMap(), 0, succeeded = validatedJsonTakeoff != null)
         }
 
         // 2. Iterate through each phase
@@ -565,7 +592,7 @@ object PhaseBreakdownEngine {
                         val isWeakWallDuplicate = (d.contains("stud") || d.contains("2x6") || d.contains("2x4") ||
                             d.contains("osb") || d.contains("sheathing") || d.contains("plate") ||
                             d.contains("16d") || d.contains("framing nail") || d.contains("8d") || d.contains("sheathing nail")) &&
-                            existing.source != LineSource.MODEL
+                            (existing.source != LineSource.MODEL || existing.qty <= 5.0 || d.contains("tapcon") || d.contains("anchor"))
                         val isExcludedSillOrAnchor = exteriorWallResult.noPtSill &&
                             (d.contains("anchor") || d.contains("tapcon") || d.contains("pt sill") || d.contains("pressure-treated sill"))
                         val isExcludedHeader = exteriorWallResult.excludeHeaders && d.contains("header")
@@ -779,12 +806,29 @@ object PhaseBreakdownEngine {
             }
         }
 
+        // 2.4. Inject validated JSON takeoff lines (when model returned structured JSON takeoff)
+        if (validatedJsonTakeoff != null && validatedJsonTakeoff.lines.isNotEmpty()) {
+            for (vLine in validatedJsonTakeoff.lines) {
+                val alreadyCovered = lines.any { existing ->
+                    existing.phase.equals(vLine.phase, ignoreCase = true) &&
+                        !existing.unit.equals("HRS", ignoreCase = true) &&
+                        (existing.description.equals(vLine.description, ignoreCase = true) ||
+                            (exteriorWallResult.lines.isNotEmpty() && existing.source == LineSource.CALCULATOR &&
+                                (vLine.description.contains("stud", ignoreCase = true) || vLine.description.contains("osb", ignoreCase = true) || vLine.description.contains("plate", ignoreCase = true))))
+                }
+                if (!alreadyCovered) {
+                    lines.add(vLine.copy(sortOrder = sortOrder++))
+                }
+            }
+        }
+
         // 2.5. Cross-phase incidental deduplication & per-phase ordering (Labour first, then Materials high-to-low)
         val dedupedLines = dedupeIncidentalsAcrossPhases(lines)
         val orderedLines = orderPhaseLines(dedupedLines, activePhases.map { it.id })
+        val reconciled = TakeoffReconciler.reconcile(scope, orderedLines)
 
         // 3. Fees: Markup + Supplies & Consumables (when LLM takeoff dropped consumables NOT covered deterministically) + Permit + Contingency + Tax
-        val hasItemizedIncidentals = orderedLines.any { line ->
+        val hasItemizedIncidentals = reconciled.lines.any { line ->
             line.materialUnitCost > 0.0 && (
                 LineNamer.canonicalIncidentalKey(line.description) != null ||
                 line.description.contains("nail", ignoreCase = true) ||
@@ -796,17 +840,29 @@ object PhaseBreakdownEngine {
             )
         }
         val includeSuppliesFee = llmTakeoffResult.droppedConsumableCount > 0 && !isLaborOnly && !hasItemizedIncidentals
+        val extraWarnings = buildList {
+            addAll(deckTakeoffResult.warnings)
+            addAll(exteriorWallResult.warnings)
+            if (!llmTakeoffResult.succeeded) addAll(jsonTakeoffResult.warnings)
+            validatedJsonTakeoff?.warnings?.let { addAll(it) }
+            addAll(reconciled.warnings)
+        }.distinct()
         val (warnings, gaps) = reconcileWarningsAndGaps(
             activePhases = activePhases,
-            lines = orderedLines,
+            lines = reconciled.lines,
             llmTakeoffResult = llmTakeoffResult,
             session = session,
             brief = scope.brief,
             answerEffects = answerEffects,
             supplyContext = supplyContext,
-            extraWarnings = deckTakeoffResult.warnings + exteriorWallResult.warnings
+            extraWarnings = extraWarnings
         )
-        return BreakdownResult(orderedLines, buildFees(estimateId, answerEffects, includeSuppliesFee), warnings, gaps)
+        return BreakdownResult(
+            lines = reconciled.lines,
+            fees = buildFees(estimateId, answerEffects, includeSuppliesFee),
+            warnings = warnings.distinct(),
+            gaps = (gaps + reconciled.gaps).distinct()
+        )
     }
 
     internal fun reconcileWarningsAndGaps(

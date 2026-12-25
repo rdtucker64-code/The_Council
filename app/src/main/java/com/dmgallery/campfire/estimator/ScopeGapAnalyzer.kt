@@ -158,7 +158,7 @@ object ScopeGapAnalyzer {
             .filterNot { q ->
                 val combined = "${q.id} ${q.prompt} ${q.help}".lowercase()
                 val idLower = q.id.lowercase()
-                if (suppressNewJoistQ && combined.contains("spacing") && combined.contains("new joist")) {
+                if (suppressNewJoistQ && combined.contains("joist") && (combined.contains("spacing") || combined.contains("on center") || Regex("""\boc\b""").containsMatchIn(combined))) {
                     return@filterNot true
                 }
                 if (briefHasRaiseTarget && idLower != "q_deck_height" && combined.contains("threshold") && (combined.contains("height") || combined.contains("relative"))) {
@@ -184,9 +184,16 @@ object ScopeGapAnalyzer {
                 }
             }
 
+        val cleanGaps = QuestionHygiene.deduplicateAndFilter(
+            questions = distinctGaps,
+            facts = BriefIntakeEngine.extractDeterministic(effectiveBrief, answerEffects.takeoff).facts,
+            brief = effectiveBrief,
+            answerEffects = answerEffects
+        )
+
         return workflow.copy(
             phases = sortedPhases,
-            gaps = distinctGaps
+            gaps = cleanGaps
         )
     }
 }

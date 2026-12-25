@@ -192,7 +192,7 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         BriefFeedEntity::class,
         BriefEntity::class
     ],
-    version = 34
+    version = 35
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao
@@ -663,5 +663,11 @@ val MIGRATION_33_34 = object : Migration(33, 34) {
     override suspend fun migrate(connection: SQLiteConnection) {
         connection.execSQL("ALTER TABLE `estimate_lines` ADD COLUMN `needsMeasurement` INTEGER NOT NULL DEFAULT 0")
         connection.execSQL("ALTER TABLE `estimate_lines` ADD COLUMN `priceUnverified` INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+val MIGRATION_34_35 = object : Migration(34, 35) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE `estimate_lines` ADD COLUMN `basis` TEXT NOT NULL DEFAULT ''")
     }
 }

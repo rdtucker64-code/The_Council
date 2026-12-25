@@ -408,9 +408,32 @@ object ScopeGenerator {
             - Never output literal placeholder text like "<Option 1>" or "<Prompt question for user>". Provide real, project-specific questions and options only, or output NO clarify lines if all facts are known.
         """.trimIndent()
 
+        val intake = BriefIntakeEngine.extract(
+            brief = brief,
+            manualTakeoff = takeoff,
+            session = session,
+            photoPaths = photoPaths,
+            useVision = useVision
+        )
+        val mergedTakeoffWithIntake = takeoff.toMutableMap().apply {
+            intake.toTakeoffMap().forEach { (k, v) -> if (k !in this) put(k, v) }
+        }
+        val effectiveInputs = TakeoffInputs(mergedTakeoffWithIntake).withWorkContext(brief)
+
         val userPrompt = buildString {
             appendLine("PROJECT NAME: $projectName")
             appendLine("BRIEF: $brief")
+            if (intake.facts.isNotEmpty()) {
+                appendLine("STRUCTURED FACTS ALREADY KNOWN (DO NOT RE-ASK):")
+                intake.facts.forEach { f ->
+                    val u = if (f.unit.isNotBlank()) " ${f.unit}" else ""
+                    appendLine("  - ${f.key} = ${f.value}$u (${f.source})")
+                }
+            }
+            if (intake.exclusions.isNotEmpty()) {
+                appendLine("EXPLICIT EXCLUSIONS (DO NOT INCLUDE):")
+                intake.exclusions.forEach { ex -> appendLine("  - $ex") }
+            }
             if (primaryPhoto != null) {
                 val extraNote = if (photoPaths.size > 1) " (${photoPaths.size} photos attached; primary photo sent for visual inspection)" else ""
                 appendLine("SITE PHOTO ATTACHED: Inspect the attached job-site photo for existing conditions, substrates, access/staging needs, and scope details.$extraNote")
@@ -418,9 +441,9 @@ object ScopeGenerator {
             if (excludedTrades.isNotEmpty()) {
                 appendLine("EXCLUDED TRADES (DO NOT INCLUDE UNDER ANY CIRCUMSTANCES): ${excludedTrades.joinToString(", ") { Phases.display(it) }}")
             }
-            if (takeoff.isNotEmpty()) {
+            if (mergedTakeoffWithIntake.isNotEmpty()) {
                 appendLine("MEASUREMENTS / TAKEOFF:")
-                takeoff.forEach { (k, v) -> appendLine("  $k = $v") }
+                mergedTakeoffWithIntake.forEach { (k, v) -> appendLine("  $k = $v") }
             }
             if (answerEffects.notes.isNotEmpty()) {
                 appendLine("CLARIFIED DETAILS & SCOPE DECISIONS:")
@@ -441,10 +464,16 @@ object ScopeGenerator {
             thinking = false
         )
 
-        val parsed = parseModelOutput(projectId, projectName, brief, raw, takeoff, answerEffects) ?: return null
+        val parsed = parseModelOutput(projectId, projectName, brief, raw, mergedTakeoffWithIntake, answerEffects) ?: return null
         val normalizedPhases = ensureMinimumScopeDetail(parsed.phases)
-        val deterministicGaps = buildDeterministicGaps(brief, normalizedPhases, inputs, answerEffects)
-        val mergedGaps = mergeClarifyingGaps(deterministicGaps, parsed.gaps)
+        val deterministicGaps = buildDeterministicGaps(brief, normalizedPhases, effectiveInputs, answerEffects)
+        val combinedModelGaps = intake.questions + parsed.gaps
+        val mergedGaps = QuestionHygiene.deduplicateAndFilter(
+            questions = mergeClarifyingGaps(deterministicGaps, combinedModelGaps),
+            facts = intake.facts,
+            brief = brief,
+            answerEffects = answerEffects
+        )
 
         return parsed.copy(
             gaps = mergedGaps,
@@ -1213,7 +1242,7 @@ object ScopeGenerator {
                 )
             }
 
-            // 2. Existing framing & rim joist scope (never ask "spacing between new joists" unless replacing)
+            // 2. Existing framing reuse vs repair vs replace (contractor terms, no fixture-noun options)
             val framingKnown = answerEffects.flags["no_new_joists"] != null ||
                 answerEffects.flags["reuse_existing_joists"] != null ||
                 answerEffects.flags["replace_joists"] != null ||
@@ -1222,14 +1251,14 @@ object ScopeGenerator {
                 gaps.add(
                     Question(
                         id = "q_deck_framing",
-                        prompt = "What is the scope for the existing deck joists, rim joists, and blocking?",
-                        help = "Captures rim joist doubling/replacement and blocking while avoiding new joists when reusing existing framing. Use custom answer for exact joist/rim details.",
+                        prompt = "Are you reusing the existing deck framing or replacing joists?",
+                        help = "Determines whether framing scope is hardware/repairs only or full joist replacement. Use custom answer for specific repair details.",
                         kind = QuestionKind.CHOICE,
                         emoji = "🪵",
+                        bindsTo = "deck.framing_scope",
                         options = listOf(
-                            QuestionOption("deck_frame_reuse", "Reuse existing joists & rim (add hangers/hardware only)", implies = listOf("flag:no_new_joists=on", "flag:reuse_existing_joists=on", "flag:deck_joist_hangers=on")),
-                            QuestionOption("deck_frame_rim_double", "Reuse joists; reuse old ledger as rim, double front rim with new 2x8 & add blocking", isRecommended = true, implies = listOf("flag:no_new_joists=on", "flag:reuse_existing_joists=on", "flag:no_new_ledger=on", "flag:deck_partial_reframe=on", "flag:deck_rim_double=on", "flag:deck_blocking=on", "flag:deck_joist_hangers=on")),
-                            QuestionOption("deck_frame_rim_replace", "Reuse joists; replace rim joist(s) & add blocking", implies = listOf("flag:no_new_joists=on", "flag:reuse_existing_joists=on", "flag:deck_partial_reframe=on", "flag:deck_rim_replace=on", "flag:deck_blocking=on")),
+                            QuestionOption("deck_frame_reuse", "Reuse existing framing as-is (hangers/hardware only)", implies = listOf("flag:no_new_joists=on", "flag:reuse_existing_joists=on", "flag:deck_joist_hangers=on")),
+                            QuestionOption("deck_frame_repair", "Reuse existing joists; repair or reinforce framing as needed", isRecommended = true, implies = listOf("flag:no_new_joists=on", "flag:reuse_existing_joists=on", "flag:deck_partial_reframe=on", "flag:deck_blocking=on", "flag:deck_joist_hangers=on")),
                             QuestionOption("deck_frame_replace", "Replace deck joists & framing", implies = listOf("flag:replace_joists=on", "flag:no_new_joists=off"))
                         )
                     )

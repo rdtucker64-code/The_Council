@@ -246,11 +246,17 @@ object LineSource {
     const val CALCULATOR = "calculator"
     const val MANUAL = "manual"
     const val COST_BOOK = "cost_book"
+    const val RECEIPT = "receipt"
+    const val BRIEF = "brief"
+    const val ANSWER = "answer"
 
     fun displayLabel(source: String): String = when (source) {
+        RECEIPT -> "Receipt"
         COST_BOOK -> "Cost book"
         CALCULATOR -> "Formula"
         MANUAL -> "Manual"
+        BRIEF -> "Brief"
+        ANSWER -> "Clarifier"
         MODEL -> "Model estimate"
         else -> "Estimate"
     }
@@ -413,7 +419,9 @@ data class EstimateLineEntity(
     /** Quantity was unknown in scope; blocks final quote approval and grand total until measured. */
     val needsMeasurement: Boolean = false,
     /** Unit price was not matched in the contractor's receipt cost book; must be confirmed. */
-    val priceUnverified: Boolean = false
+    val priceUnverified: Boolean = false,
+    /** Derivation / audit basis text (e.g. "120 lf perimeter at 16 in OC plus corners/waste"). */
+    val basis: String = ""
 ) {
     /** @Ignore is required — Room would otherwise reject a computed property in an @Entity. */
     @get:Ignore

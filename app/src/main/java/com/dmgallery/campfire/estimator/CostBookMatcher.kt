@@ -112,6 +112,37 @@ object CostBookMatcher {
         val queryDims = (searchTokens + descTokens).filter { DIMENSION_TOKEN.matches(it) }.toSet()
         val reqUnit = canonicalUnit(requestedUnit)
 
+        // 0. Exact canonical key lookup first when searchTerm or description matches a CostBook key directly
+        val normKeyCandidate = (searchTerm?.takeIf { it.isNotBlank() } ?: itemDescription)
+            .trim().lowercase().replace(Regex("""[^a-z0-9]+"""), "_").trim('_')
+        if (normKeyCandidate.isNotBlank()) {
+            val exactEntry = entries.firstOrNull { it.key.equals(normKeyCandidate, ignoreCase = true) }
+            if (exactEntry != null) {
+                val entryPrice = exactEntry.lastUnitCost.takeIf { it > 0.0 } ?: exactEntry.medianUnitCost.takeIf { it > 0.0 }
+                if (entryPrice != null) {
+                    val entryUnit = canonicalUnit(exactEntry.unit)
+                    val converted = convertUnits(
+                        itemText = "$itemDescription ${searchTerm.orEmpty()} ${exactEntry.canonicalName}",
+                        requestedQty = requestedQty,
+                        requestedUnit = reqUnit,
+                        entryUnit = entryUnit,
+                        entryName = exactEntry.canonicalName,
+                        entryPrice = entryPrice
+                    )
+                    if (converted != null) {
+                        return PriceMatch(
+                            matchedEntry = exactEntry,
+                            unitCost = converted.unitCost,
+                            effectiveQty = converted.qty,
+                            effectiveUnit = converted.unit,
+                            score = 1.50,
+                            convertedFromUnit = if (converted.unit != reqUnit) reqUnit else null
+                        )
+                    }
+                }
+            }
+        }
+
         var bestMatch: PriceMatch? = null
 
         for (entry in entries) {

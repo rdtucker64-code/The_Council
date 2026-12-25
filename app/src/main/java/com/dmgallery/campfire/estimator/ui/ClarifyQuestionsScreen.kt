@@ -224,12 +224,14 @@ fun ClarifyQuestionsScreen(
                         }
                     }
 
-                    if (q.kind == QuestionKind.MEASUREMENT) {
+                    if (q.kind == QuestionKind.MEASUREMENT || q.kind == QuestionKind.NUMERIC) {
                         val currentNum = qCustom ?: (if (qAnswer?.value != "__num__") qAnswer?.value else "") ?: ""
                         var numDraft by remember(q.id, currentNum) { mutableStateOf(currentNum) }
                         val unitSuffix = when {
-                            q.targetKey?.contains("sqft") == true -> "sq ft"
-                            q.targetKey?.contains("length") == true || q.targetKey?.contains("width") == true || q.targetKey?.contains("height") == true -> "ft"
+                            q.targetKey?.contains("sqft") == true || q.bindsTo?.contains("sqft") == true -> "sq ft"
+                            q.targetKey?.contains("length") == true || q.targetKey?.contains("width") == true || q.targetKey?.contains("height") == true ||
+                                q.bindsTo?.contains("_ft") == true -> "ft"
+                            q.bindsTo?.contains("_in") == true -> "in"
                             else -> ""
                         }
 
@@ -240,7 +242,7 @@ fun ClarifyQuestionsScreen(
                                     numDraft = it
                                     answers = answers + (q.id to Answer("__num__", custom = it))
                                 },
-                                label = { Text("Enter measurement") },
+                                label = { Text(if (q.kind == QuestionKind.NUMERIC) "Enter value" else "Enter measurement") },
                                 suffix = { if (unitSuffix.isNotBlank()) Text(unitSuffix) },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                 shape = RoundedCornerShape(16.dp),
@@ -267,6 +269,62 @@ fun ClarifyQuestionsScreen(
                                 }
                             }
                         }
+                    } else if (q.kind == QuestionKind.DIMENSIONS) {
+                        var lenDraft by remember(q.id) { mutableStateOf("") }
+                        var widDraft by remember(q.id) { mutableStateOf("") }
+                        var hgtDraft by remember(q.id) { mutableStateOf("") }
+                        fun commitDims(l: String, w: String, h: String) {
+                            val parts = listOf(l.trim(), w.trim(), h.trim()).filter { it.isNotBlank() }
+                            if (parts.size >= 2) {
+                                answers = answers + (q.id to Answer("__dims__", custom = parts.joinToString("x")))
+                            }
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                                OutlinedTextField(
+                                    value = lenDraft,
+                                    onValueChange = { lenDraft = it; commitDims(it, widDraft, hgtDraft) },
+                                    label = { Text("Length (ft)") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedTextField(
+                                    value = widDraft,
+                                    onValueChange = { widDraft = it; commitDims(lenDraft, it, hgtDraft) },
+                                    label = { Text("Width (ft)") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    shape = RoundedCornerShape(16.dp),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            OutlinedTextField(
+                                value = hgtDraft,
+                                onValueChange = { hgtDraft = it; commitDims(lenDraft, widDraft, it) },
+                                label = { Text("Height (ft, optional)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    } else if (q.kind == QuestionKind.FREE_TEXT) {
+                        var textDraft by remember(q.id, qCustom) { mutableStateOf(qCustom ?: "") }
+                        OutlinedTextField(
+                            value = textDraft,
+                            onValueChange = {
+                                textDraft = it
+                                if (it.isNotBlank()) {
+                                    answers = answers + (q.id to Answer("__text__", custom = it))
+                                } else {
+                                    answers = answers - q.id
+                                }
+                            },
+                            label = { Text("Your answer") },
+                            placeholder = { Text("Type details here...") },
+                            minLines = 2,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     } else {
                         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                             filteredOptions.forEach { opt ->

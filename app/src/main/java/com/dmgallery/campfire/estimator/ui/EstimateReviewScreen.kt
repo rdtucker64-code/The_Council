@@ -797,6 +797,13 @@ private fun PhaseSectionCard(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (line.needsMeasurement && !isClientSuppliedLine) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    if (line.basis.isNotBlank()) {
+                                        Text(
+                                            "Basis: ${line.basis}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
+                                        )
+                                    }
 
                                     // Status badge placed below subtitle inside weight(1f) column so narrow screens never squeeze description text vertically
                                     when {

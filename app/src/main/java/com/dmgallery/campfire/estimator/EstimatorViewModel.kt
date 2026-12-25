@@ -243,18 +243,24 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val resolvedName = if (name.isNotBlank()) name else ScopeGenerator.generateProjectName(session, brief)
+                val detIntake = BriefIntakeEngine.extractDeterministic(brief, initialTakeoff)
+                val enrichedTakeoff = initialTakeoff.toMutableMap().apply {
+                    detIntake.toTakeoffMap().forEach { (k, v) -> if (k !in this) put(k, v) }
+                }
                 val initialBuildState = EstimatorBuildState(
                     projectId = projId,
                     projectName = resolvedName,
                     originalBrief = brief,
                     explicitTrades = explicitTrades,
                     durationDays = explicitDuration ?: 0.0,
-                    measurements = initialTakeoff,
+                    measurements = enrichedTakeoff,
+                    structuredFacts = detIntake.facts,
+                    exclusions = detIntake.exclusions,
                     roundNumber = 1
                 )
                 persistentBuildState = initialBuildState
-                pendingAnswerEffects = AnswerEffects(takeoff = initialTakeoff)
-                pendingJob = PendingJob(resolvedName, brief, initialTakeoff, photoPaths, useVision)
+                pendingAnswerEffects = AnswerEffects(takeoff = enrichedTakeoff)
+                pendingJob = PendingJob(resolvedName, brief, enrichedTakeoff, photoPaths, useVision)
 
                 // Save initial project entity immediately to DB (DnD CampaignBuilder pattern)
                 val now = System.currentTimeMillis()

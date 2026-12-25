@@ -259,7 +259,9 @@ data class CalcLine(
     val needsMeasurement: Boolean = false,
     val fromMeasuredScope: Boolean = false,
     /** When set, [qty] is raw CONSUMPTION and PackageSizing.finalize converts it to whole retail packages. */
-    val packageKind: String? = null
+    val packageKind: String? = null,
+    /** Derivation / audit basis text for Ryan's internal review. */
+    val basis: String = ""
 ) {
     val materialTotal: Double get() = if (owned || excludeFromTotal) 0.0 else Money.round(qty * (1.0 + wastePct) * materialUnitCost)
     val laborTotal: Double get() = if (owned || excludeFromTotal) 0.0 else Money.round(qty * laborUnitCost)
@@ -282,7 +284,9 @@ data class CalcLine(
         sortOrder = sortOrder,
         generationRunId = runId,
         owned = owned,
-        excludeFromTotal = excludeFromTotal
+        excludeFromTotal = excludeFromTotal,
+        needsMeasurement = needsMeasurement,
+        basis = basis
     )
 }
 

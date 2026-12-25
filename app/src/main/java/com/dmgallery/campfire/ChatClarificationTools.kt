@@ -66,6 +66,7 @@ class ChatClarificationTools(
         )
 
         private val CLARIFY_LINE_REGEX = Regex("""(?i)^\s*(?:[-*]\s*)?[*_`]*CLARIFY:\s*(.+?)[*_`]*\s*$""")
+        private val INLINE_CLARIFY_REGEX = Regex("""(?i)\bCLARIFY:\s*[^\n]+""")
         private val PLACEHOLDER_OPTION_REGEX = Regex("""(?i)^(?:opt(?:ion)?\s*\d+|<[^>]+>|\[[^\]]+\]|choice\s*\d+|item\s*\d+)$""")
         private val PLACEHOLDER_PROMPT_REGEX = Regex("""(?i)^(?:prompt|question|your question|prompt question(?: for user)?|<[^>]+>|\[[^\]]+\]|id)$""")
         private val PLACEHOLDER_HELP_REGEX = Regex("""(?i)^(?:help|help text|help explanation|<[^>]+>|\[[^\]]+\])$""")
@@ -102,6 +103,14 @@ class ChatClarificationTools(
                 val match = CLARIFY_LINE_REGEX.matchEntire(line)
                 if (match != null) {
                     clarifySpecLines.add(match.groupValues[1].trim())
+                } else if (line.contains("CLARIFY:", ignoreCase = true)) {
+                    // Strip inline CLARIFY: prefix/payload so it never leaks into a general-chat bubble
+                    val inlineMatch = INLINE_CLARIFY_REGEX.find(line)
+                    if (inlineMatch != null) {
+                        clarifySpecLines.add(inlineMatch.value.replaceFirst(Regex("(?i)^CLARIFY:\\s*"), "").trim())
+                    }
+                    val stripped = line.replace(INLINE_CLARIFY_REGEX, "").trim()
+                    if (stripped.isNotBlank()) remainingLines.add(stripped)
                 } else {
                     remainingLines.add(line)
                 }
@@ -112,6 +121,7 @@ class ChatClarificationTools(
             val parsed = parseQuestionsSpec(clarifySpecLines.joinToString("\n"))
                 .take(maxQuestions.coerceAtLeast(1))
             val cleaned = remainingLines.joinToString("\n")
+                .replace(Regex("(?i)\\bCLARIFY:\\s*"), "")
                 .replace(Regex("\n{3,}"), "\n\n")
                 .trim()
             return ExtractedClarify(cleaned, parsed, hadMarkers = true)
@@ -142,12 +152,14 @@ class ChatClarificationTools(
                     val helpRaw = parts.getOrNull(2)?.trim().orEmpty()
                     val help = if (PLACEHOLDER_HELP_REGEX.matches(helpRaw)) "" else helpRaw
                     val optionsRaw = parts.getOrNull(3).orEmpty()
-                    val kindStr = parts.getOrNull(4)?.lowercase().orEmpty()
+                    val kindStr = parts.getOrNull(4)?.lowercase()?.trim().orEmpty()
 
-                    val kind = if (kindStr.contains("measur") || kindStr.contains("number")) {
-                        QuestionKind.MEASUREMENT
-                    } else {
-                        QuestionKind.CHOICE
+                    val kind = when {
+                        kindStr.contains("yes_no") || kindStr.contains("yesno") || kindStr == "boolean" -> QuestionKind.YES_NO
+                        kindStr.contains("dim") -> QuestionKind.DIMENSIONS
+                        kindStr.contains("free") || kindStr == "text" -> QuestionKind.FREE_TEXT
+                        kindStr.contains("measur") || kindStr.contains("number") || kindStr.contains("numeric") -> QuestionKind.MEASUREMENT
+                        else -> QuestionKind.CHOICE
                     }
 
                     val options = optionsRaw.split(",")
@@ -168,8 +180,17 @@ class ChatClarificationTools(
                         }
                         .distinctBy { it.label.lowercase() }
 
-                    // Require at least 2 real options for a multiple-choice card so we never pop up
-                    // an empty or placeholder-only wizard.
+                    // Reject leaked diagnostic template options ("Doesn't start / Runs briefly then stops / Grinds")
+                    if (com.dmgallery.campfire.estimator.QuestionHygiene.hasDiagnosticTemplateOptions(
+                            options.map { it.label },
+                            "$prompt $help"
+                        )
+                    ) {
+                        continue
+                    }
+
+                    // Require at least 2 real options for a multiple-choice card so we never render
+                    // an empty or placeholder-only prompt.
                     if (kind == QuestionKind.CHOICE && options.size < 2) continue
 
                     list.add(

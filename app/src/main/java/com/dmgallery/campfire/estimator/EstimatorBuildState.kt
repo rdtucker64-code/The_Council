@@ -27,6 +27,8 @@ data class EstimatorBuildState(
     val flags: Map<String, Boolean> = emptyMap(),
     val rawAnswers: Map<String, String> = emptyMap(),
     val workflowJson: String? = null,
+    val structuredFacts: List<StructuredFact> = emptyList(),
+    val exclusions: List<String> = emptyList(),
     val roundNumber: Int = 1,
     val isComplete: Boolean = false
 ) {
@@ -152,6 +154,14 @@ data class EstimatorBuildState(
         if (!workflowJson.isNullOrBlank()) {
             o.put("workflowJson", workflowJson)
         }
+        if (structuredFacts.isNotEmpty()) {
+            val fArr = JSONArray()
+            structuredFacts.forEach { fArr.put(it.toJson()) }
+            o.put("structuredFacts", fArr)
+        }
+        if (exclusions.isNotEmpty()) {
+            o.put("exclusions", JSONArray(exclusions))
+        }
 
         o.put("roundNumber", roundNumber)
         o.put("isComplete", isComplete)
@@ -188,6 +198,19 @@ data class EstimatorBuildState(
             }
 
             val wfJson = o.optString("workflowJson", "").takeIf { it.isNotBlank() }
+            val factsList = mutableListOf<StructuredFact>()
+            o.optJSONArray("structuredFacts")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { StructuredFact.fromJson(it) }?.let { factsList.add(it) }
+                }
+            }
+            val exclList = mutableListOf<String>()
+            o.optJSONArray("exclusions")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotBlank()) exclList.add(s)
+                }
+            }
 
             return EstimatorBuildState(
                 projectId = o.optString("projectId"),
@@ -204,6 +227,8 @@ data class EstimatorBuildState(
                 flags = flagsMap,
                 rawAnswers = rawMap,
                 workflowJson = wfJson,
+                structuredFacts = factsList,
+                exclusions = exclList,
                 roundNumber = o.optInt("roundNumber", 1),
                 isComplete = o.optBoolean("isComplete", false)
             )
