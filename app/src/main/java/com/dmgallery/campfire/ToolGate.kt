@@ -13,7 +13,8 @@ enum class GatedTool {
     IMAGE_GEN,
     MUSIC_GEN,
     DOCS_OCR,
-    KIWIX_READ_ARTICLE
+    KIWIX_READ_ARTICLE,
+    ESTIMATOR
 }
 
 /**
@@ -76,10 +77,15 @@ object ToolGate {
         """(?i)\b(look\s+up|search(?:\s+(?:online|the\s+web|for))?|find\s+online|check\s+online|deep\s+research|research|prices?\s+(?:of|for)|specs?\s+for|compare|versus|vs\.?|latest|current\s+(?:price|cost|weather|news|specs)|irc\s+(?:code|table)|building\s+code)\b"""
     )
 
+    private val ESTIMATOR_TOOL_REGEX = Regex(
+        """(?i)\b(start\s+(?:an?\s+|new\s+)?(?:estimate|bid|quote|takeoff)|new\s+(?:estimate|bid|quote)|open\s+(?:my\s+|the\s+)?(?:estimate|estimator|bid|quote)|review\s+(?:my\s+|the\s+)?(?:estimate|bid|quote)|estimate\s+for|quote\s+for|bid\s+for|cost\s+estimator)\b"""
+    )
+
     fun selectTools(
         userMessage: String,
         profile: ProfileEntity?,
-        hasAttachment: Boolean = false
+        hasAttachment: Boolean = false,
+        allowEstimatorTool: Boolean = false
     ): Set<GatedTool> {
         val trimmed = userMessage.trim()
         if (trimmed.isBlank()) {
@@ -146,6 +152,11 @@ object ToolGate {
         // 9. Explicit Kiwix article read ("read article 2" / "open result 1")
         if (smartSearchAllowed && KIWIX_READ_ARTICLE_REGEX.containsMatchIn(trimmed)) {
             selected.add(GatedTool.KIWIX_READ_ARTICLE)
+        }
+
+        // 9b. Estimator launch/review tool (opt-in for phone agent overlay; off in general chat)
+        if (allowEstimatorTool && ESTIMATOR_TOOL_REGEX.containsMatchIn(trimmed)) {
+            selected.add(GatedTool.ESTIMATOR)
         }
 
         // 10. Model-callable Web & Reference Search on substantive turns or compound prompts with explicit search intent

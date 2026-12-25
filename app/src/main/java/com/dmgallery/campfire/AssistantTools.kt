@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.provider.CalendarContract
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.dmgallery.campfire.assistant.OutwardActionKind
+import com.dmgallery.campfire.assistant.PhoneActionGate
 import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.google.ai.edge.litertlm.ToolSet
@@ -846,7 +848,9 @@ object HeaderCheckCalculator {
 
 class CalendarTools(
     private val context: Context,
-    private val onSources: (String) -> Unit = {}
+    private val onSources: (String) -> Unit = {},
+    private val turnGuard: TurnGuard? = null,
+    private val actionGate: PhoneActionGate? = null
 ) : ToolSet {
 
     private fun hasReadCalendarPermission(): Boolean {
@@ -973,6 +977,14 @@ class CalendarTools(
         @ToolParam(description = "Duration in minutes, e.g. 60") durationMinutes: Int,
         @ToolParam(description = "Location (optional, leave empty if none)") location: String
     ): String {
+        if (turnGuard?.isWebSearchTurn == true) {
+            actionGate?.recordBlocked(
+                OutwardActionKind.CALENDAR_ADD,
+                "",
+                "Blocked by TurnGuard (web search used in this turn): ${title.trim()}"
+            )
+            return "Refused: Web search was used in this turn. Adding calendar events based on web content requires explicit user confirmation. Ask the user if they would like to add this event."
+        }
         return try {
             val formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
             val ldt = LocalDateTime.parse(startDateTime.trim(), formatter)
@@ -987,19 +999,39 @@ class CalendarTools(
             val dur = if (durationMinutes <= 0) 60 else durationMinutes
             val endMillis = startMillis + dur * 60 * 1000L
 
-            val intent = Intent(Intent.ACTION_INSERT).apply {
-                data = CalendarContract.Events.CONTENT_URI
-                putExtra(CalendarContract.Events.TITLE, title.trim())
-                if (location.isNotBlank()) {
-                    putExtra(CalendarContract.Events.EVENT_LOCATION, location.trim())
+            val openCalendarAction: () -> String = {
+                val intent = Intent(Intent.ACTION_INSERT).apply {
+                    data = CalendarContract.Events.CONTENT_URI
+                    putExtra(CalendarContract.Events.TITLE, title.trim())
+                    if (location.isNotBlank()) {
+                        putExtra(CalendarContract.Events.EVENT_LOCATION, location.trim())
+                    }
+                    putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMillis)
+                    putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMillis)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
                 }
-                putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMillis)
-                putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMillis)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                context.startActivity(intent)
+                onSources("Calendar: event prefilled for user confirmation")
+                "Opened the calendar for the user to confirm. Not saved until they tap Save."
             }
-            context.startActivity(intent)
-            onSources("Calendar: event prefilled for user confirmation")
-            "Opened the calendar for the user to confirm. Not saved until they tap Save."
+
+            if (actionGate != null) {
+                val details = buildString {
+                    append("${title.trim()} at ${startDateTime.trim()} (${dur} min)")
+                    if (location.isNotBlank()) append(" • ${location.trim()}")
+                }
+                actionGate.requestApproval(
+                    kind = OutwardActionKind.CALENDAR_ADD,
+                    title = "Add Calendar Event",
+                    recipient = "Device Calendar",
+                    content = details,
+                    irreversible = false,
+                    irreversibilityLabel = "Reversible — opens calendar event draft",
+                    execute = openCalendarAction
+                )
+            } else {
+                openCalendarAction()
+            }
         } catch (t: Throwable) {
             Log.e("CalendarTools", "calendarAdd error", t)
             "Could not open calendar: ${t.message}"

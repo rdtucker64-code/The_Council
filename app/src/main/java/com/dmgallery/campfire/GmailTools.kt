@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
+import com.dmgallery.campfire.assistant.OutwardActionKind
+import com.dmgallery.campfire.assistant.PhoneActionGate
 import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.google.ai.edge.litertlm.ToolSet
@@ -15,7 +17,8 @@ import com.google.ai.edge.litertlm.ToolSet
 class GmailTools(
     private val context: Context,
     private val turnGuard: TurnGuard? = null,
-    private val onSources: (String) -> Unit = {}
+    private val onSources: (String) -> Unit = {},
+    private val actionGate: PhoneActionGate? = null
 ) : ToolSet {
 
     private val tag = "GmailTools"
@@ -28,43 +31,64 @@ class GmailTools(
         @ToolParam(description = "Email message body content") body: String
     ): String {
         if (turnGuard?.isWebSearchTurn == true) {
+            actionGate?.recordBlocked(
+                OutwardActionKind.COMPOSE_EMAIL,
+                recipient.trim(),
+                "Blocked by TurnGuard (web search used in this turn)"
+            )
             return "Refused: Web search was used in this turn. Composing emails based on web content requires explicit user confirmation. Ask the user if they would like to draft this email."
         }
         if (recipient.isBlank()) return "Recipient email cannot be empty."
 
-        return try {
-            val mailtoUri = Uri.parse("mailto:${recipient.trim()}")
-            val emailIntent = Intent(Intent.ACTION_SENDTO, mailtoUri).apply {
-                putExtra(Intent.EXTRA_EMAIL, arrayOf(recipient.trim()))
-                putExtra(Intent.EXTRA_SUBJECT, subject.trim())
-                putExtra(Intent.EXTRA_TEXT, body.trim())
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-            }
-
-            val pm = context.packageManager
-            val isGmailInstalled = try {
-                pm.getPackageInfo(GMAIL_PACKAGE, 0)
-                true
-            } catch (_: Exception) {
-                false
-            }
-
-            if (isGmailInstalled) {
-                emailIntent.setPackage(GMAIL_PACKAGE)
-                context.startActivity(emailIntent)
-                onSources("Gmail opened: draft for $recipient ('$subject')")
-                "Opened Gmail draft addressed to '$recipient' with subject '$subject'. Please review and tap send."
-            } else {
-                val chooser = Intent.createChooser(emailIntent, "Send Email").apply {
+        val openDraftAction: () -> String = {
+            try {
+                val mailtoUri = Uri.parse("mailto:${recipient.trim()}")
+                val emailIntent = Intent(Intent.ACTION_SENDTO, mailtoUri).apply {
+                    putExtra(Intent.EXTRA_EMAIL, arrayOf(recipient.trim()))
+                    putExtra(Intent.EXTRA_SUBJECT, subject.trim())
+                    putExtra(Intent.EXTRA_TEXT, body.trim())
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK
                 }
-                context.startActivity(chooser)
-                onSources("Email app chooser opened: draft for $recipient ('$subject')")
-                "Opened email draft for '$recipient' with subject '$subject'. Please review and tap send."
+
+                val pm = context.packageManager
+                val isGmailInstalled = try {
+                    pm.getPackageInfo(GMAIL_PACKAGE, 0)
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+
+                if (isGmailInstalled) {
+                    emailIntent.setPackage(GMAIL_PACKAGE)
+                    context.startActivity(emailIntent)
+                    onSources("Gmail opened: draft for $recipient ('$subject')")
+                    "Opened Gmail draft addressed to '$recipient' with subject '$subject'. Please review and tap send."
+                } else {
+                    val chooser = Intent.createChooser(emailIntent, "Send Email").apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                    context.startActivity(chooser)
+                    onSources("Email app chooser opened: draft for $recipient ('$subject')")
+                    "Opened email draft for '$recipient' with subject '$subject'. Please review and tap send."
+                }
+            } catch (t: Throwable) {
+                Log.e(tag, "composeEmail error", t)
+                "Could not compose email: ${t.message}"
             }
-        } catch (t: Throwable) {
-            Log.e(tag, "composeEmail error", t)
-            "Could not compose email: ${t.message}"
+        }
+
+        return if (actionGate != null) {
+            actionGate.requestApproval(
+                kind = OutwardActionKind.COMPOSE_EMAIL,
+                title = "Compose Email Draft",
+                recipient = recipient.trim(),
+                content = "Subject: ${subject.trim()}\n${body.trim()}",
+                irreversible = false,
+                irreversibilityLabel = "Reversible — opens email draft for review",
+                execute = openDraftAction
+            )
+        } else {
+            openDraftAction()
         }
     }
 

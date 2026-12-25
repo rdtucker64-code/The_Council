@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.sp
 fun NewEstimateScreen(
     isModelReady: Boolean,
     errorBanner: String? = null,
+    initialBrief: String = "",
     onPhotosSelected: () -> Unit,
     photoCount: Int,
     onGenerate: (
@@ -37,7 +38,7 @@ fun NewEstimateScreen(
     ) -> Unit,
     onBack: () -> Unit
 ) {
-    var brief by rememberSaveable { mutableStateOf("") }
+    var brief by rememberSaveable(initialBrief) { mutableStateOf(initialBrief) }
     var useVision by rememberSaveable { mutableStateOf(true) }
 
     val canGenerate = brief.isNotBlank() && isModelReady

@@ -2983,7 +2983,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         }
 
                         if (GatedTool.PHONE in effectiveGatedTools) {
-                            safeTool { tool(CalendarTools(context = app, onSources = { recordToolSource("calendar", it) })) }?.let { add(it) }
+                            safeTool { tool(CalendarTools(context = app, onSources = { recordToolSource("calendar", it) }, turnGuard = turnGuard)) }?.let { add(it) }
                             safeTool { tool(AlarmTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("alarm", it) })) }?.let { add(it) }
                             safeTool { tool(ReminderTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("reminder", it) })) }?.let { add(it) }
                             safeTool { tool(SamsungNotesTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("notes", it) })) }?.let { add(it) }
@@ -6600,10 +6600,34 @@ class MainActivity : ComponentActivity() {
     private val receiptVm: com.dmgallery.campfire.estimator.receipts.ReceiptViewModel by viewModels()
     private val codingVm: com.dmgallery.campfire.coding.CodingViewModel by viewModels()
 
+    private var pendingAgentScreen by mutableStateOf<AppScreen?>(null)
+    private var pendingAgentBrief by mutableStateOf("")
+
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleNudgeIntent(intent)
+        handleAgentIntent(intent)
+    }
+
+    private fun handleAgentIntent(intent: android.content.Intent?) {
+        val action = intent?.getStringExtra(com.dmgallery.campfire.assistant.EstimatorAgentTools.EXTRA_AGENT_ACTION)
+            ?: return
+        when (action) {
+            com.dmgallery.campfire.assistant.EstimatorAgentTools.ACTION_ESTIMATOR_NEW_BRIEF -> {
+                pendingAgentBrief = intent.getStringExtra(com.dmgallery.campfire.assistant.EstimatorAgentTools.EXTRA_ESTIMATOR_BRIEF).orEmpty()
+                pendingAgentScreen = AppScreen.ESTIMATE_NEW
+            }
+            com.dmgallery.campfire.assistant.EstimatorAgentTools.ACTION_ESTIMATOR_OPEN_REVIEW -> {
+                val projectId = intent.getStringExtra(com.dmgallery.campfire.assistant.EstimatorAgentTools.EXTRA_PROJECT_ID)
+                if (!projectId.isNullOrBlank()) {
+                    estimatorVm.selectProject(projectId)
+                    pendingAgentScreen = AppScreen.PROJECT_DETAIL
+                } else {
+                    pendingAgentScreen = AppScreen.ESTIMATOR_HOME
+                }
+            }
+        }
     }
 
     private fun handleNudgeIntent(intent: android.content.Intent?) {
@@ -6646,6 +6670,7 @@ class MainActivity : ComponentActivity() {
             notificationManager.createNotificationChannel(channel)
         }
         handleNudgeIntent(intent)
+        handleAgentIntent(intent)
         lifecycleScope.launch(Dispatchers.IO) {
             if (!LlmEngineManager.isAutoLoadSuppressed(applicationContext)) {
                 try {
@@ -6683,7 +6708,12 @@ class MainActivity : ComponentActivity() {
                             estimatorVm = estimatorVm,
                             receiptVm = receiptVm,
                             codingVm = codingVm,
-                            initialScreen = if (vm.ready) AppScreen.HOME else AppScreen.MODEL_MANAGER
+                            initialScreen = pendingAgentScreen ?: if (vm.ready) AppScreen.HOME else AppScreen.MODEL_MANAGER,
+                            pendingAgentScreen = pendingAgentScreen,
+                            pendingAgentBrief = pendingAgentBrief,
+                            onAgentNavigationConsumed = {
+                                pendingAgentScreen = null
+                            }
                         )
                     }
                 }
@@ -6866,9 +6896,20 @@ fun CampfireApp(
     estimatorVm: com.dmgallery.campfire.estimator.EstimatorViewModel,
     receiptVm: com.dmgallery.campfire.estimator.receipts.ReceiptViewModel,
     codingVm: com.dmgallery.campfire.coding.CodingViewModel,
-    initialScreen: AppScreen = AppScreen.HOME
+    initialScreen: AppScreen = AppScreen.HOME,
+    pendingAgentScreen: AppScreen? = null,
+    pendingAgentBrief: String = "",
+    onAgentNavigationConsumed: () -> Unit = {}
 ) {
     var currentScreen by rememberSaveable { mutableStateOf(initialScreen) }
+    var agentBriefDraft by rememberSaveable { mutableStateOf(pendingAgentBrief) }
+    LaunchedEffect(pendingAgentScreen, pendingAgentBrief) {
+        if (pendingAgentScreen != null) {
+            if (pendingAgentBrief.isNotBlank()) agentBriefDraft = pendingAgentBrief
+            currentScreen = pendingAgentScreen
+            onAgentNavigationConsumed()
+        }
+    }
     var highlightProjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var kiwixReaderUrl by rememberSaveable { mutableStateOf("https://campfire.zim/main") }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -7198,9 +7239,11 @@ fun CampfireApp(
                         NewEstimateScreen(
                             isModelReady = vm.ready,
                             errorBanner = specError,
+                            initialBrief = agentBriefDraft,
                             onPhotosSelected = { capture.onPickFromGallery() },
                             photoCount = photos.size,
                             onGenerate = { name, brief, takeoff, useVision, _ ->
+                                agentBriefDraft = ""
                                 val session = if (vm.ready) CampfireLlmSession { needVision -> vm.ensureEngine(vision = if (needVision) LlmEngineManager.VisionRequirement.REQUIRED else LlmEngineManager.VisionRequirement.NOT_NEEDED) } else null
                                 estimatorVm.initiateScopeGeneration(
                                     session = session,

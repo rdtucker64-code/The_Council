@@ -2,12 +2,16 @@ package com.dmgallery.campfire
 
 import android.content.Context
 import android.util.Log
+import com.dmgallery.campfire.assistant.AssistantErrorMapper
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.LlmCapability
 import com.google.ai.edge.litertlm.ModelInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -22,6 +26,20 @@ import java.util.concurrent.ConcurrentHashMap
  * Keyboard Dictation Cleaner, and the Side-Button Assistant).
  */
 object LlmEngineManager {
+    enum class EngineLifecycleState {
+        UNLOADED,
+        LOADING,
+        READY,
+        BUSY,
+        ERROR
+    }
+
+    data class EngineStatus(
+        val state: EngineLifecycleState = EngineLifecycleState.UNLOADED,
+        val modelName: String = "",
+        val message: String = "Model not loaded yet."
+    )
+
     enum class VisionRequirement {
         /** Default: load text-only if unloaded; if already loaded (text-only or vision), reuse resident engine. */
         NOT_NEEDED,
@@ -98,8 +116,71 @@ object LlmEngineManager {
 
     private val capabilityCache = ConcurrentHashMap<String, Pair<Long, ModelCapabilities>>()
 
+    private val _engineStatus = MutableStateFlow(EngineStatus())
+    val engineStatus: StateFlow<EngineStatus> = _engineStatus.asStateFlow()
+
     val isReady: Boolean
         get() = engine != null
+
+    fun markBusy(active: Boolean, message: String = if (active) "Thinking..." else "Ready") {
+        val current = _engineStatus.value
+        if (active && engine != null) {
+            _engineStatus.value = EngineStatus(EngineLifecycleState.BUSY, activeModelName, message)
+        } else if (!active && current.state == EngineLifecycleState.BUSY) {
+            _engineStatus.value = if (engine != null) {
+                EngineStatus(EngineLifecycleState.READY, activeModelName, "Ready")
+            } else {
+                EngineStatus(EngineLifecycleState.UNLOADED, "", "Model not loaded yet.")
+            }
+        }
+    }
+
+    internal fun setStatusForTest(status: EngineStatus) {
+        _engineStatus.value = status
+    }
+
+    /**
+     * One-shot, non-throwing background preload used by CampfireVoiceInteractionService.
+     * Respects auto-load crash suppression and image-gen unload state.
+     */
+    suspend fun preloadIfEligible(
+        context: Context,
+        loadAttempt: suspend (Context) -> Engine = { ensureEngine(it) }
+    ): Boolean {
+        if (isUnloadedForImageGen) {
+            _engineStatus.value = EngineStatus(
+                EngineLifecycleState.UNLOADED,
+                "",
+                "Paused to free memory for image generation."
+            )
+            return false
+        }
+        if (isAutoLoadSuppressed(context)) {
+            _engineStatus.value = EngineStatus(
+                EngineLifecycleState.ERROR,
+                "",
+                "Previous model crashed on load. Open Model Manager to pick another."
+            )
+            return false
+        }
+        if (engine != null) {
+            _engineStatus.value = EngineStatus(EngineLifecycleState.READY, activeModelName, "Ready")
+            return true
+        }
+        return try {
+            _engineStatus.value = EngineStatus(EngineLifecycleState.LOADING, "", "Warming up model...")
+            loadAttempt(context)
+            _engineStatus.value = EngineStatus(EngineLifecycleState.READY, activeModelName, "Ready")
+            true
+        } catch (t: Throwable) {
+            _engineStatus.value = EngineStatus(
+                EngineLifecycleState.ERROR,
+                "",
+                AssistantErrorMapper.toUserSafeMessage(t, "Model could not be preloaded. Try again when ready.")
+            )
+            false
+        }
+    }
 
     /**
      * Checks whether the previous process died while loading a model (e.g., native OOM / LMKD kill).
@@ -191,6 +272,8 @@ object LlmEngineManager {
         loadedContextWindow = 0
         activeModelCapabilities = null
         capabilityCache.clear()
+        isUnloadedForImageGen = false
+        _engineStatus.value = EngineStatus()
     }
 
     /**
@@ -292,6 +375,7 @@ object LlmEngineManager {
 
             val enableVision = vision == VisionRequirement.REQUIRED
             Log.i(TAG, "Initializing LiteRT-LM Engine with model: ${targetFile.name} (ctxSize: $targetCtx, enableVision: $enableVision)")
+            _engineStatus.value = EngineStatus(EngineLifecycleState.LOADING, targetFile.name, "Warming up model...")
             beginModelLoadGuard(context, targetFile.name)
             try {
                 val (created, visionActive, actualCtx) = initEngineWithFallback(context, targetFile.absolutePath, targetCtx, enableVision)
@@ -301,7 +385,15 @@ object LlmEngineManager {
                 isVisionLoaded = visionActive
                 loadedContextWindow = actualCtx
                 activeModelCapabilities = inspectModelCapabilities(targetFile.absolutePath)
+                _engineStatus.value = EngineStatus(EngineLifecycleState.READY, targetFile.name, "Ready")
                 created
+            } catch (t: Throwable) {
+                _engineStatus.value = EngineStatus(
+                    EngineLifecycleState.ERROR,
+                    targetFile.name,
+                    AssistantErrorMapper.toUserSafeMessage(t, "Could not load the model right now.")
+                )
+                throw t
             } finally {
                 endModelLoadGuard(context)
             }
@@ -337,6 +429,7 @@ object LlmEngineManager {
                 activeModelCapabilities = null
 
                 Log.i(TAG, "Loading new model file: ${modelFile.name} (ctxSize: $ctxSize, enableVision: $enableVision)")
+                _engineStatus.value = EngineStatus(EngineLifecycleState.LOADING, modelFile.name, "Warming up model...")
                 beginModelLoadGuard(context, modelFile.name)
                 try {
                     val (created, visionActive, actualCtx) = initEngineWithFallback(context, modelFile.absolutePath, ctxSize, enableVision)
@@ -346,6 +439,7 @@ object LlmEngineManager {
                     isVisionLoaded = visionActive
                     loadedContextWindow = actualCtx
                     activeModelCapabilities = inspectModelCapabilities(modelFile.absolutePath)
+                    _engineStatus.value = EngineStatus(EngineLifecycleState.READY, modelFile.name, "Ready")
 
                     context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                         .edit()
@@ -355,6 +449,13 @@ object LlmEngineManager {
                         .commit()
 
                     created
+                } catch (t: Throwable) {
+                    _engineStatus.value = EngineStatus(
+                        EngineLifecycleState.ERROR,
+                        modelFile.name,
+                        AssistantErrorMapper.toUserSafeMessage(t, "Could not load the model right now.")
+                    )
+                    throw t
                 } finally {
                     endModelLoadGuard(context)
                 }
@@ -382,6 +483,7 @@ object LlmEngineManager {
         isVisionLoaded = false
         loadedContextWindow = 0
         activeModelCapabilities = null
+        _engineStatus.value = EngineStatus(EngineLifecycleState.UNLOADED, "", "Model not loaded yet.")
         System.gc()
         Runtime.getRuntime().gc()
         Log.i(TAG, "Engine unloaded and memory freed")

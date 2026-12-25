@@ -11,6 +11,8 @@ import android.provider.Telephony
 import android.telephony.SmsManager
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.dmgallery.campfire.assistant.OutwardActionKind
+import com.dmgallery.campfire.assistant.PhoneActionGate
 import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.google.ai.edge.litertlm.ToolSet
@@ -25,7 +27,12 @@ import java.util.Locale
 class SmsTools(
     private val context: Context,
     private val turnGuard: TurnGuard? = null,
-    private val onSources: (String) -> Unit = {}
+    private val onSources: (String) -> Unit = {},
+    private val actionGate: PhoneActionGate? = null,
+    private val hasSendSmsPermOverride: (() -> Boolean)? = null,
+    private val resolvePhoneOverride: ((String) -> String?)? = null,
+    private val directSendExecutor: ((number: String, message: String) -> Unit)? = null,
+    private val composerLauncher: ((number: String, message: String) -> Unit)? = null
 ) : ToolSet {
 
     private val tag = "SmsTools"
@@ -34,7 +41,8 @@ class SmsTools(
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
 
     private fun hasSendSmsPermission(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+        hasSendSmsPermOverride?.invoke()
+            ?: (ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED)
 
     private fun hasReadContactsPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
@@ -134,52 +142,83 @@ class SmsTools(
         }
     }
 
-    @Tool(description = "Send a text message (SMS) to a contact name or phone number. If background send permission is granted, sends directly; otherwise opens prefilled message in default SMS app for confirmation.")
+    @Tool(description = "Send a text message (SMS) to a contact name or phone number. Stages for explicit user approval when an approval gate is active; otherwise opens prefilled message in default SMS app.")
     fun sendTextMessage(
         @ToolParam(description = "Contact name (e.g. 'Mom', 'Alice') or phone number (e.g. '+15551234567')") recipient: String,
         @ToolParam(description = "The text message content to send") message: String
     ): String {
         if (turnGuard?.isWebSearchTurn == true) {
+            actionGate?.recordBlocked(
+                OutwardActionKind.SEND_SMS,
+                recipient.trim(),
+                "Blocked by TurnGuard (web search used in this turn)"
+            )
             return "Refused: Web search was used in this turn. Sending text messages based on web content requires explicit user confirmation. Ask the user if they would like to send this message."
         }
         if (recipient.isBlank()) return "Recipient cannot be empty."
         if (message.isBlank()) return "Message text cannot be empty."
 
         return try {
-            val targetNumber = resolvePhoneNumber(recipient.trim())
+            val targetNumber = resolvePhoneOverride?.invoke(recipient.trim())
+                ?: resolvePhoneNumber(recipient.trim())
                 ?: return "Could not find a phone number for '$recipient'. Please verify the contact name or provide the phone number directly."
+            val recipientLabel = if (recipient != targetNumber) "$recipient ($targetNumber)" else targetNumber
+            val canDirectSend = hasSendSmsPermission()
 
-            // Check if direct SEND_SMS is granted
-            if (hasSendSmsPermission()) {
-                val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    context.getSystemService(SmsManager::class.java)
+            val sendAction: () -> String = {
+                if (canDirectSend && actionGate != null) {
+                    if (directSendExecutor != null) {
+                        directSendExecutor.invoke(targetNumber, message)
+                    } else {
+                        val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            context.getSystemService(SmsManager::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            SmsManager.getDefault()
+                        }
+                        val parts = smsManager.divideMessage(message)
+                        if (parts.size > 1) {
+                            smsManager.sendMultipartTextMessage(targetNumber, null, parts, null, null)
+                        } else {
+                            smsManager.sendTextMessage(targetNumber, null, message, null, null)
+                        }
+                    }
+                    onSources("SMS sent to $recipientLabel")
+                    "Text message successfully sent to $recipientLabel: \"$message\""
                 } else {
-                    @Suppress("DEPRECATION")
-                    SmsManager.getDefault()
+                    if (composerLauncher != null) {
+                        composerLauncher.invoke(targetNumber, message)
+                    } else {
+                        val intent = Intent(Intent.ACTION_SENDTO).apply {
+                            data = Uri.parse("smsto:$targetNumber")
+                            putExtra("sms_body", message)
+                            putExtra(Intent.EXTRA_TEXT, message)
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                        }
+                        context.startActivity(intent)
+                    }
+                    onSources("SMS composer opened for $recipientLabel")
+                    "Opened default SMS app prefilled for $recipientLabel. Please tap Send to deliver."
                 }
+            }
 
-                val parts = smsManager.divideMessage(message)
-                if (parts.size > 1) {
-                    smsManager.sendMultipartTextMessage(targetNumber, null, parts, null, null)
-                } else {
-                    smsManager.sendTextMessage(targetNumber, null, message, null, null)
-                }
-
-                val recipientLabel = if (recipient != targetNumber) "$recipient ($targetNumber)" else targetNumber
-                onSources("SMS sent to $recipientLabel")
-                "Text message successfully sent to $recipientLabel: \"$message\""
+            if (actionGate != null) {
+                actionGate.requestApproval(
+                    kind = OutwardActionKind.SEND_SMS,
+                    title = if (canDirectSend) "Send SMS" else "Open SMS Draft",
+                    recipient = recipientLabel,
+                    content = message,
+                    irreversible = canDirectSend,
+                    irreversibilityLabel = if (canDirectSend) {
+                        "Irreversible — sends SMS immediately"
+                    } else {
+                        "Reversible — opens prefilled SMS draft"
+                    },
+                    execute = sendAction
+                )
             } else {
-                // Fallback to launching system SMS composer prefilled
-                val intent = Intent(Intent.ACTION_SENDTO).apply {
-                    data = Uri.parse("smsto:$targetNumber")
-                    putExtra("sms_body", message)
-                    putExtra(Intent.EXTRA_TEXT, message)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                }
-                context.startActivity(intent)
-                val recipientLabel = if (recipient != targetNumber) "$recipient ($targetNumber)" else targetNumber
-                onSources("SMS composer opened for $recipientLabel")
-                "Opened default SMS app prefilled for $recipientLabel. Please tap Send to deliver."
+                // Without an explicit approval gate (e.g. main chat), NEVER silently send via SmsManager.
+                sendAction()
             }
         } catch (t: Throwable) {
             Log.e(tag, "sendTextMessage error", t)

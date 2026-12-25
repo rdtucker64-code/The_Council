@@ -60,5 +60,9 @@ class PhoneToolsTest {
 
         val cancelNotFound = reminderTools.cancelReminder("9999999")
         assertEquals("No reminder found with ID 9999999.", cancelNotFound)
+
+        val calendarTools = CalendarTools(context = object : android.content.ContextWrapper(null) {}, turnGuard = guard)
+        val calendarResult = calendarTools.calendarAdd("Inspect roof", "2027-01-15 10:00", 60, "Main St")
+        assertTrue("CalendarTools.calendarAdd must refuse when TurnGuard web search fired", calendarResult.startsWith("Refused:"))
     }
 }

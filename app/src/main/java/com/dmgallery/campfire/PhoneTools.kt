@@ -12,6 +12,8 @@ import android.os.Build
 import android.provider.AlarmClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.dmgallery.campfire.assistant.OutwardActionKind
+import com.dmgallery.campfire.assistant.PhoneActionGate
 import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.google.ai.edge.litertlm.ToolSet
@@ -95,7 +97,8 @@ object ReminderStore {
 class AlarmTools(
     private val context: Context,
     private val turnGuard: TurnGuard? = null,
-    private val onSources: (String) -> Unit = {}
+    private val onSources: (String) -> Unit = {},
+    private val actionGate: PhoneActionGate? = null
 ) : ToolSet {
 
     private fun parseDaysOfWeek(daysStr: String): ArrayList<Int> {
@@ -122,6 +125,7 @@ class AlarmTools(
         @ToolParam(description = "Days of week comma-separated, e.g. 'Monday,Wednesday,Friday' or empty for once") days: String
     ): String {
         if (turnGuard?.isWebSearchTurn == true) {
+            actionGate?.recordBlocked(OutwardActionKind.SET_ALARM, "", "Blocked by TurnGuard: $time $label")
             return "Refused: Web search was used in this turn. Creating alarms based on web content requires explicit user confirmation. Ask the user if they would like to set this alarm."
         }
         return try {
@@ -130,22 +134,43 @@ class AlarmTools(
             val hour = parts[0].toInt()
             val minute = parts[1].toInt()
 
-            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                putExtra(AlarmClock.EXTRA_HOUR, hour)
-                putExtra(AlarmClock.EXTRA_MINUTES, minute)
-                putExtra(AlarmClock.EXTRA_MESSAGE, label.trim())
-                if (days.isNotBlank()) {
-                    val dayList = parseDaysOfWeek(days)
-                    if (dayList.isNotEmpty()) {
-                        putExtra(AlarmClock.EXTRA_DAYS, dayList)
+            val setAction: () -> String = {
+                val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                    putExtra(AlarmClock.EXTRA_HOUR, hour)
+                    putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                    putExtra(AlarmClock.EXTRA_MESSAGE, label.trim())
+                    if (days.isNotBlank()) {
+                        val dayList = parseDaysOfWeek(days)
+                        if (dayList.isNotEmpty()) {
+                            putExtra(AlarmClock.EXTRA_DAYS, dayList)
+                        }
                     }
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
                 }
-                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                context.startActivity(intent)
+                onSources("Alarm requested for $time: $label")
+                "Requested alarm for $time with label '$label'. The Clock app was triggered."
             }
-            context.startActivity(intent)
-            onSources("Alarm requested for $time: $label")
-            "Requested alarm for $time with label '$label'. The Clock app was triggered."
+
+            if (actionGate != null) {
+                val detail = buildString {
+                    append("$time")
+                    if (label.isNotBlank()) append(" — ${label.trim()}")
+                    if (days.isNotBlank()) append(" (${days.trim()})")
+                }
+                actionGate.requestApproval(
+                    kind = OutwardActionKind.SET_ALARM,
+                    title = "Set Alarm",
+                    recipient = "Device Clock",
+                    content = detail,
+                    irreversible = false,
+                    irreversibilityLabel = "Reversible — can be toggled off or deleted in Clock",
+                    execute = setAction
+                )
+            } else {
+                setAction()
+            }
         } catch (t: Throwable) {
             "Could not set alarm: ${t.message}"
         }
@@ -180,19 +205,36 @@ class AlarmTools(
         @ToolParam(description = "Timer label, e.g. 'Eggs'") label: String
     ): String {
         if (turnGuard?.isWebSearchTurn == true) {
+            actionGate?.recordBlocked(OutwardActionKind.SET_TIMER, "", "Blocked by TurnGuard: ${durationSeconds}s $label")
             return "Refused: Web search was used in this turn. Creating timers based on web content requires explicit user confirmation. Ask the user if they would like to set this timer."
         }
         if (durationSeconds <= 0) return "Duration must be greater than 0 seconds."
         return try {
-            val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
-                putExtra(AlarmClock.EXTRA_LENGTH, durationSeconds)
-                putExtra(AlarmClock.EXTRA_MESSAGE, label.trim())
-                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            val setTimerAction: () -> String = {
+                val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                    putExtra(AlarmClock.EXTRA_LENGTH, durationSeconds)
+                    putExtra(AlarmClock.EXTRA_MESSAGE, label.trim())
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                context.startActivity(intent)
+                onSources("Timer requested for ${durationSeconds}s: $label")
+                "Requested $durationSeconds-second timer for '$label'. The Clock app was triggered."
             }
-            context.startActivity(intent)
-            onSources("Timer requested for ${durationSeconds}s: $label")
-            "Requested $durationSeconds-second timer for '$label'. The Clock app was triggered."
+
+            if (actionGate != null) {
+                actionGate.requestApproval(
+                    kind = OutwardActionKind.SET_TIMER,
+                    title = "Set Timer",
+                    recipient = "Device Clock",
+                    content = "${durationSeconds}s" + if (label.isNotBlank()) " — ${label.trim()}" else "",
+                    irreversible = false,
+                    irreversibilityLabel = "Reversible — can be cancelled in Clock",
+                    execute = setTimerAction
+                )
+            } else {
+                setTimerAction()
+            }
         } catch (t: Throwable) {
             "Could not set timer: ${t.message}"
         }
@@ -215,7 +257,8 @@ class AlarmTools(
 class ReminderTools(
     private val context: Context,
     private val turnGuard: TurnGuard? = null,
-    private val onSources: (String) -> Unit = {}
+    private val onSources: (String) -> Unit = {},
+    private val actionGate: PhoneActionGate? = null
 ) : ToolSet {
 
     private fun getPrimaryCalendarId(): Long? {
@@ -256,6 +299,7 @@ class ReminderTools(
         @ToolParam(description = "Target date and time in 'yyyy-MM-dd HH:mm' format, e.g. '2026-11-03 14:30'") dateTime: String
     ): String {
         if (turnGuard?.isWebSearchTurn == true) {
+            actionGate?.recordBlocked(OutwardActionKind.CALENDAR_REMINDER, "", "Blocked by TurnGuard: ${title.trim()} at ${dateTime.trim()}")
             return "Refused: Web search was used in this turn. Creating reminders based on web content requires explicit user confirmation. Ask the user if they would like to set this reminder."
         }
         return try {
@@ -269,66 +313,82 @@ class ReminderTools(
                 return "Cannot set a reminder in the past. Specified time is $dateTime but current time is ${LocalDateTime.now().format(formatter)}."
             }
 
-            val id = System.currentTimeMillis()
-            val item = ReminderItem(id, title.trim(), targetMillis)
-            ReminderStore.add(context, item)
+            val executeAdd: () -> String = {
+                val id = System.currentTimeMillis()
+                val item = ReminderItem(id, title.trim(), targetMillis)
+                ReminderStore.add(context, item)
 
-            // 1. Native device calendar reminder (syncs with Google Calendar / phone system reminders outside the app)
-            var externalSyncNote = ""
-            val hasWriteCal = ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED
-            val calId = getPrimaryCalendarId()
-            if (hasWriteCal && calId != null) {
-                try {
-                    val eventValues = android.content.ContentValues().apply {
-                        put(android.provider.CalendarContract.Events.DTSTART, targetMillis)
-                        put(android.provider.CalendarContract.Events.DTEND, targetMillis + 15 * 60 * 1000L)
-                        put(android.provider.CalendarContract.Events.TITLE, title.trim())
-                        put(android.provider.CalendarContract.Events.DESCRIPTION, "Reminder created by Campfire Assistant")
-                        put(android.provider.CalendarContract.Events.CALENDAR_ID, calId)
-                        put(android.provider.CalendarContract.Events.EVENT_TIMEZONE, java.util.TimeZone.getDefault().id)
-                        put(android.provider.CalendarContract.Events.HAS_ALARM, 1)
-                    }
-                    val eventUri = context.contentResolver.insert(android.provider.CalendarContract.Events.CONTENT_URI, eventValues)
-                    val eventId = eventUri?.lastPathSegment?.toLongOrNull()
-                    if (eventId != null) {
-                        val remValues = android.content.ContentValues().apply {
-                            put(android.provider.CalendarContract.Reminders.EVENT_ID, eventId)
-                            put(android.provider.CalendarContract.Reminders.METHOD, android.provider.CalendarContract.Reminders.METHOD_ALERT)
-                            put(android.provider.CalendarContract.Reminders.MINUTES, 0)
+                // 1. Native device calendar reminder (syncs with Google Calendar / phone system reminders outside the app)
+                var externalSyncNote = ""
+                val hasWriteCal = ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_CALENDAR) == PackageManager.PERMISSION_GRANTED
+                val calId = getPrimaryCalendarId()
+                if (hasWriteCal && calId != null) {
+                    try {
+                        val eventValues = android.content.ContentValues().apply {
+                            put(android.provider.CalendarContract.Events.DTSTART, targetMillis)
+                            put(android.provider.CalendarContract.Events.DTEND, targetMillis + 15 * 60 * 1000L)
+                            put(android.provider.CalendarContract.Events.TITLE, title.trim())
+                            put(android.provider.CalendarContract.Events.DESCRIPTION, "Reminder created by Campfire Assistant")
+                            put(android.provider.CalendarContract.Events.CALENDAR_ID, calId)
+                            put(android.provider.CalendarContract.Events.EVENT_TIMEZONE, java.util.TimeZone.getDefault().id)
+                            put(android.provider.CalendarContract.Events.HAS_ALARM, 1)
                         }
-                        context.contentResolver.insert(android.provider.CalendarContract.Reminders.CONTENT_URI, remValues)
-                        externalSyncNote = " (Scheduled in system Calendar with native alert)"
+                        val eventUri = context.contentResolver.insert(android.provider.CalendarContract.Events.CONTENT_URI, eventValues)
+                        val eventId = eventUri?.lastPathSegment?.toLongOrNull()
+                        if (eventId != null) {
+                            val remValues = android.content.ContentValues().apply {
+                                put(android.provider.CalendarContract.Reminders.EVENT_ID, eventId)
+                                put(android.provider.CalendarContract.Reminders.METHOD, android.provider.CalendarContract.Reminders.METHOD_ALERT)
+                                put(android.provider.CalendarContract.Reminders.MINUTES, 0)
+                            }
+                            context.contentResolver.insert(android.provider.CalendarContract.Reminders.CONTENT_URI, remValues)
+                            externalSyncNote = " (Scheduled in system Calendar with native alert)"
+                        }
+                    } catch (ce: Throwable) {
+                        android.util.Log.w("ReminderTools", "Could not sync reminder to system calendar: ${ce.message}")
                     }
-                } catch (ce: Throwable) {
-                    android.util.Log.w("ReminderTools", "Could not sync reminder to system calendar: ${ce.message}")
                 }
+
+                // 2. Local AlarmManager fallback
+                val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                val intent = Intent(context, ReminderReceiver::class.java).apply {
+                    putExtra("REMINDER_ID", id)
+                    putExtra("REMINDER_TITLE", title.trim())
+                }
+                val pendingIntent = PendingIntent.getBroadcast(
+                    context,
+                    id.toInt(),
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+
+                val exactAllowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    alarmManager.canScheduleExactAlarms()
+                } else true
+
+                if (exactAllowed) {
+                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, targetMillis, pendingIntent)
+                } else {
+                    alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, targetMillis, pendingIntent)
+                }
+
+                onSources("Reminder added: '$title' at $dateTime$externalSyncNote")
+                "Added reminder '$title' for $dateTime.$externalSyncNote"
             }
 
-            // 2. Local AlarmManager fallback
-            val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            val intent = Intent(context, ReminderReceiver::class.java).apply {
-                putExtra("REMINDER_ID", id)
-                putExtra("REMINDER_TITLE", title.trim())
-            }
-            val pendingIntent = PendingIntent.getBroadcast(
-                context,
-                id.toInt(),
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-
-            val exactAllowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                alarmManager.canScheduleExactAlarms()
-            } else true
-
-            if (exactAllowed) {
-                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, targetMillis, pendingIntent)
+            if (actionGate != null) {
+                actionGate.requestApproval(
+                    kind = OutwardActionKind.CALENDAR_REMINDER,
+                    title = "Add Reminder",
+                    recipient = "Reminders & Calendar",
+                    content = "${title.trim()} at ${dateTime.trim()}",
+                    irreversible = false,
+                    irreversibilityLabel = "Reversible — can be cancelled anytime",
+                    execute = executeAdd
+                )
             } else {
-                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, targetMillis, pendingIntent)
+                executeAdd()
             }
-
-            onSources("Reminder added: '$title' at $dateTime$externalSyncNote")
-            "Added reminder '$title' for $dateTime.$externalSyncNote"
         } catch (t: Throwable) {
             "Could not set reminder: ${t.message}"
         }
@@ -376,7 +436,8 @@ class ReminderTools(
 class SamsungNotesTools(
     private val context: Context,
     private val turnGuard: TurnGuard? = null,
-    private val onSources: (String) -> Unit = {}
+    private val onSources: (String) -> Unit = {},
+    private val actionGate: PhoneActionGate? = null
 ) : ToolSet {
 
     @Tool(description = "Save text to Samsung Notes (or phone notes app). Opens prefilled note for user confirmation.")
@@ -385,36 +446,52 @@ class SamsungNotesTools(
         @ToolParam(description = "Note body text") body: String
     ): String {
         if (turnGuard?.isWebSearchTurn == true) {
+            actionGate?.recordBlocked(OutwardActionKind.SAVE_NOTE, "", "Blocked by TurnGuard: ${title.trim()}")
             return "Refused: Web search was used in this turn. Creating notes based on web content requires explicit user confirmation. Ask the user if they would like to save this note."
         }
-        return try {
-            val content = if (title.isNotBlank()) "# $title\n\n$body" else body
-            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, title)
-                putExtra(Intent.EXTRA_TEXT, content)
-                setPackage("com.samsung.android.app.notes")
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
-            }
-            val pm = context.packageManager
-            if (sendIntent.resolveActivity(pm) != null) {
-                context.startActivity(sendIntent)
-                onSources("Samsung Notes opened: '$title'")
-                "Opened Samsung Notes with prefilled title '$title'. The note requires user confirmation to save."
-            } else {
-                val chooser = Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+        val openNotesAction: () -> String = {
+            try {
+                val content = if (title.isNotBlank()) "# $title\n\n$body" else body
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_SUBJECT, title)
                     putExtra(Intent.EXTRA_TEXT, content)
-                }, "Save Note").apply {
+                    setPackage("com.samsung.android.app.notes")
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK
                 }
-                context.startActivity(chooser)
-                onSources("Notes app chooser opened: '$title'")
-                "Samsung Notes app not directly found. Opened system app chooser to save note."
+                val pm = context.packageManager
+                if (sendIntent.resolveActivity(pm) != null) {
+                    context.startActivity(sendIntent)
+                    onSources("Samsung Notes opened: '$title'")
+                    "Opened Samsung Notes with prefilled title '$title'. The note requires user confirmation to save."
+                } else {
+                    val chooser = Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, title)
+                        putExtra(Intent.EXTRA_TEXT, content)
+                    }, "Save Note").apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                    context.startActivity(chooser)
+                    onSources("Notes app chooser opened: '$title'")
+                    "Samsung Notes app not directly found. Opened system app chooser to save note."
+                }
+            } catch (t: Throwable) {
+                "Could not open notes app: ${t.message}"
             }
-        } catch (t: Throwable) {
-            "Could not open notes app: ${t.message}"
+        }
+        return if (actionGate != null) {
+            actionGate.requestApproval(
+                kind = OutwardActionKind.SAVE_NOTE,
+                title = "Save Note Draft",
+                recipient = "Samsung Notes",
+                content = if (title.isNotBlank()) "$title\n$body" else body,
+                irreversible = false,
+                irreversibilityLabel = "Reversible — opens note draft for confirmation",
+                execute = openNotesAction
+            )
+        } else {
+            openNotesAction()
         }
     }
 }

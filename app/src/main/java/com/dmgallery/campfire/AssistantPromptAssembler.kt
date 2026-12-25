@@ -108,6 +108,9 @@ object AssistantPromptAssembler {
             if (GatedTool.KIWIX_READ_ARTICLE in gatedTools) {
                 append("- Offline Library Reader: Call readKiwixArticle(number) to read the requested article.\n")
             }
+            if (GatedTool.ESTIMATOR in gatedTools) {
+                append("- Cost Estimator (launch/review only): Call startEstimatorBrief(projectName, brief) to prefill a new brief, or openEstimateReview(projectQuery) to view an existing estimate. You cannot approve scope or send customer copies.\n")
+            }
         }
     }
 
