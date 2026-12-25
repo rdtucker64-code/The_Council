@@ -388,8 +388,10 @@ object DeckTakeoff {
         if (postsInScope && answerEffects.flags["reuse_existing_posts"] != true) {
             val effectivePostCount = postCount ?: 4.0
             val explicitPurchased8ft = answerEffects.takeoff["deck.purchased_4x4_8ft"]?.takeIf { it > 0.0 }
-            val postHeightFt = answerEffects.takeoff["deck.post_height_ft"]?.takeIf { it > 0.0 }
-            val shortPostStated = (postHeightFt != null && postHeightFt <= 3.5) ||
+            val postHeightFt = (answerEffects.takeoff["deck.post_height_ft"]
+                ?: answerEffects.takeoff["deck.height_ft"])?.takeIf { it > 0.0 }
+            val shortPostStated = answerEffects.flags["deck_short_posts"] == true ||
+                (postHeightFt != null && postHeightFt <= 3.5) ||
                 combined.contains("under 3 ft") || combined.contains("short post") ||
                 combined.contains("cut from 8-ft") || combined.contains("four 8-ft 4x4")
 
@@ -447,13 +449,18 @@ object DeckTakeoff {
             )
         }
 
-        // 3. Consolidated 2x8 front rim doubling / blocking lumber (when partial reframe / rim doubling / blocking stated)
-        val needsRimOrBlocking = combined.contains("double the front rim") || combined.contains("front rim") ||
-            combined.contains("rim doubling") || combined.contains("blocking") ||
-            answerEffects.flags["deck_partial_reframe"] == true
+        // 3. Consolidated 2x8 front rim doubling / replacement / blocking lumber (even if LLM scope text omitted repeating it)
+        val rawAnswersText = answerEffects.raw.values.joinToString(" ").lowercase()
+        val needsRimOrBlocking = combined.contains("double the front rim") || combined.contains("double front rim") ||
+            combined.contains("front rim") || combined.contains("rim doubling") || combined.contains("blocking") ||
+            combined.contains("replace rim") || rawAnswersText.contains("rim") || rawAnswersText.contains("blocking") ||
+            answerEffects.flags["deck_partial_reframe"] == true ||
+            answerEffects.flags["deck_rim_double"] == true ||
+            answerEffects.flags["deck_rim_replace"] == true ||
+            answerEffects.flags["deck_blocking"] == true
         if (needsRimOrBlocking) {
             val rimBoards = if (deckLengthFt != null) Math.ceil(deckLengthFt / 12.0).coerceAtLeast(2.0) else 2.0
-            val blockingBoards = if (combined.contains("blocking")) 2.0 else 0.0
+            val blockingBoards = if (combined.contains("blocking") || rawAnswersText.contains("blocking") || answerEffects.flags["deck_blocking"] == true) 2.0 else 0.0
             lines += CalcLine(
                 phase = targetFramingPhase,
                 trade = "carpenter",
@@ -462,7 +469,7 @@ object DeckTakeoff {
                 unit = "ea",
                 materialUnitCost = 22.50,
                 wastePct = 0.0,
-                confidence = 0.80,
+                confidence = 0.85,
                 source = LineSource.CALCULATOR,
                 fromMeasuredScope = true
             )
@@ -522,33 +529,45 @@ object DeckTakeoff {
             }
         }
 
-        // 5. New stairs materials (when in scope and contractor supplies stairs)
+        // 5. New stairs materials — named lumber when height/rise or steps are known; flagged allowance only when unknown (Round Eight Fix 2)
         val stairsInScope = answerEffects.flags["deck_stairs_new"] == true ||
             Regex("""\b(?:new|build)\s+(?:set\s+of\s+)?stairs?\b""").containsMatchIn(combined)
         if (stairsInScope && answerEffects.flags["client_supplies_stairs"] != true) {
-            val stairSteps = answerEffects.takeoff["deck.stair_steps"]?.takeIf { it > 0.0 }
-            if (stairSteps != null) {
+            val explicitSteps = answerEffects.takeoff["deck.stair_steps"]?.takeIf { it > 0.0 }
+            val knownDeckHeightFt = answerEffects.takeoff["deck.height_ft"]?.takeIf { it > 0.0 }
+            val derivedSteps = explicitSteps ?: knownDeckHeightFt?.let { hFt ->
+                Math.round(hFt * 12.0 / 7.5).toDouble().coerceAtLeast(2.0)
+            }
+            if (derivedSteps != null) {
+                val stairWidthFt = answerEffects.takeoff["deck.stair_width_ft"]?.takeIf { it > 0.0 } ?: 4.0
+                val stringerCount = if (stairWidthFt <= 4.0) 3.0 else (Math.ceil(stairWidthFt * 12.0 / 16.0) + 1.0)
+                val (stringerDesc, stringerCost) = when {
+                    derivedSteps <= 5.0 -> "2x12x8 Pressure-Treated Stair Stringer Lumber" to 24.50
+                    derivedSteps <= 8.0 -> "2x12x12 Pressure-Treated Stair Stringer Lumber" to 34.00
+                    else -> "2x12x16 Pressure-Treated Stair Stringer Lumber" to 46.00
+                }
                 lines += CalcLine(
                     phase = targetFramingPhase,
                     trade = "carpenter",
-                    description = "2x12x12 Pressure-Treated Stair Stringer Lumber",
-                    qty = 3.0,
+                    description = stringerDesc,
+                    qty = stringerCount,
                     unit = "ea",
-                    materialUnitCost = 34.00,
+                    materialUnitCost = stringerCost,
                     wastePct = 0.0,
-                    confidence = 0.75,
+                    confidence = 0.80,
                     source = LineSource.CALCULATOR,
                     fromMeasuredScope = true
                 )
+                val treadBoards = Math.ceil((derivedSteps * 2.0 * stairWidthFt) / 8.0).coerceAtLeast(2.0)
                 lines += CalcLine(
                     phase = targetFramingPhase,
                     trade = "carpenter",
-                    description = "Pressure-Treated Stair Treads, Risers & Fasteners",
-                    qty = stairSteps,
+                    description = "5/4x6x8 Pressure-Treated Stair Tread Boards",
+                    qty = treadBoards,
                     unit = "ea",
-                    materialUnitCost = 18.00,
+                    materialUnitCost = 14.50,
                     wastePct = 0.0,
-                    confidence = 0.70,
+                    confidence = 0.75,
                     source = LineSource.CALCULATOR,
                     fromMeasuredScope = true
                 )
@@ -556,7 +575,7 @@ object DeckTakeoff {
                 lines += CalcLine(
                     phase = targetFramingPhase,
                     trade = "carpenter",
-                    description = "New deck stair materials allowance (stringers, treads, risers & fasteners — confirm rise & width)",
+                    description = "New deck stair materials allowance (stringers, treads, risers & fasteners — confirm deck height/rise & stair width)",
                     qty = 1.0,
                     unit = "lot",
                     materialUnitCost = 225.00,
@@ -565,10 +584,250 @@ object DeckTakeoff {
                     source = LineSource.CALCULATOR,
                     fromMeasuredScope = true
                 )
-                warnings += "New stairs in scope with unknown rise/width — confirm stair dimensions to replace allowance."
+                warnings += "New stairs in scope with unknown deck height/rise & width — confirm stair dimensions to replace allowance."
             }
         }
 
         return DeckTakeoffResult(lines, warnings)
+    }
+}
+
+/**
+ * DETERMINISTIC EXTERIOR WALL FRAMING TAKEOFF (Round Eight Fix 6)
+ * ─────────────────────────────────────────────────────────────────────────────
+ * Computes perimeter-scale studs, named bottom & double top plate lumber, wall sheathing sheets,
+ * and scaled 16d framing + 8d sheathing nails from footprint/perimeter, wall height, and stud spacing.
+ * Respects KD bottom plate / no PT sill, header exclusions, and exterior-only constraints.
+ */
+object ExteriorWallTakeoff {
+
+    data class WallTakeoffResult(
+        val lines: List<CalcLine>,
+        val warnings: List<String> = emptyList(),
+        val noPtSill: Boolean = false,
+        val excludeHeaders: Boolean = false,
+        val exteriorOnly: Boolean = false
+    )
+
+    fun isExteriorWallFramingJob(brief: String, activePhases: List<WorkflowPhase> = emptyList()): Boolean {
+        if (ScopeGenerator.isExistingDeckOrRedeck(brief)) return false
+        val combined = (brief + " " + activePhases.flatMap { it.items }.joinToString(" ") { it.description }).lowercase()
+        val hasWallContext = combined.contains("exterior wall") || combined.contains("frame wall") ||
+            combined.contains("wall framing") ||
+            (combined.contains("wall") && (combined.contains("2x6") || combined.contains("2x4") || combined.contains("stud") || combined.contains("sheath") || combined.contains("top plate") || combined.contains("bottom plate")))
+        if (!hasWallContext) return false
+        val hasFootprintOrPerimeter = Regex("""\b\d+(?:\.\d+)?\s*(?:ft|'|feet)?\s*[xX×]\s*\d+(?:\.\d+)?\b""").containsMatchIn(combined) ||
+            Regex("""\b\d+(?:\.\d+)?\s*(?:lf|lnft|linear\s*(?:ft|feet))\b""").containsMatchIn(combined)
+        return hasFootprintOrPerimeter
+    }
+
+    fun compute(
+        brief: String,
+        activePhases: List<WorkflowPhase>,
+        answerEffects: AnswerEffects = AnswerEffects()
+    ): WallTakeoffResult {
+        if (!isExteriorWallFramingJob(brief, activePhases)) return WallTakeoffResult(emptyList())
+
+        val combined = buildString {
+            append(brief).append(' ')
+            append(answerEffects.notes.joinToString(" ")).append(' ')
+            append(answerEffects.raw.values.joinToString(" ")).append(' ')
+            for (p in activePhases) {
+                append(p.name).append(' ')
+                for (it in p.items.filter { it.isIncluded }) append(it.description).append(' ')
+            }
+        }.lowercase()
+
+        // 1. Perimeter linear feet: explicit WALL_LINEAR_FT or 2*(L+W) from footprint (e.g. 28x32 -> 120 lf)
+        val explicitLf = answerEffects.takeoff[TakeoffKeys.WALL_LINEAR_FT]?.takeIf { it > 0.0 }
+            ?: Regex("""\b(\d+(?:\.\d+)?)\s*(?:lf|lnft|linear\s*(?:ft|feet))\b""").find(combined)?.groupValues?.get(1)?.toDoubleOrNull()?.takeIf { it > 0.0 }
+        val footprintMatch = Regex("""\b(\d+(?:\.\d+)?)\s*(?:ft|'|feet)?\s*[xX×]\s*(\d+(?:\.\d+)?)\s*(?:ft|'|feet)?\b""").find(combined)
+        val footprintPerimeter = if (footprintMatch != null) {
+            val l = footprintMatch.groupValues[1].toDoubleOrNull()
+            val w = footprintMatch.groupValues[2].toDoubleOrNull()
+            // Ignore lumber dimensions like 2x6 or 4x8
+            if (l != null && w != null && l >= 8.0 && w >= 8.0) 2.0 * (l + w) else null
+        } else null
+        val perimeterLf = explicitLf ?: footprintPerimeter ?: return WallTakeoffResult(emptyList())
+
+        val targetPhase = activePhases.firstOrNull {
+            it.id == Phases.FRAMING || it.id.contains("fram", ignoreCase = true) || it.id.contains("struct", ignoreCase = true) || it.id.contains("wall", ignoreCase = true)
+        }?.id ?: Phases.FRAMING
+
+        val lines = mutableListOf<CalcLine>()
+        val warnings = mutableListOf<String>()
+
+        // 2. Wall height (explicit takeoff, brief regex like "9 ft", or default 8 ft with warning)
+        val heightMatch = Regex("""\b(8|9|10|12)\s*(?:ft|'|feet|-ft|-foot)\s*(?:tall\s+|high\s+)?(?:2x[46]\s+)?(?:exterior\s+)?walls?\b|\bwalls?\s+(?:are\s+)?(8|9|10|12)\s*(?:ft|'|feet)\b|\b(8|9|10|12)\s*(?:ft|'|feet)\s+(?:high|tall|wall\s+height)\b""").find(combined)
+        val parsedHeight = heightMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }?.toDoubleOrNull()
+        val heightFromTakeoff = (answerEffects.takeoff["wall.height_ft"]
+            ?: answerEffects.takeoff["walls.height_ft"]
+            ?: answerEffects.takeoff["ceiling.height_ft"])?.takeIf { it > 0.0 }
+        val wallHeightFt = heightFromTakeoff ?: parsedHeight ?: 8.0
+        if (heightFromTakeoff == null && parsedHeight == null) {
+            warnings += "Wall height not stated — assumed 8 ft wall height for stud length and sheathing area."
+        }
+
+        // 3. Stud spacing (ask/warn if unknown; never silently assume without warning)
+        val spacingFromTakeoff = answerEffects.takeoff["wall.stud_spacing_in"]?.takeIf { it > 0.0 }
+        val spacingFromText = Regex("""\b(12|16|24)\s*(?:in\.?|\")?\s*(?:o\.?c\.?|on\s+center)\b""").find(combined)?.groupValues?.get(1)?.toDoubleOrNull()
+        val spacingConfirmed = spacingFromTakeoff != null || spacingFromText != null
+        val spacingIn = spacingFromTakeoff ?: spacingFromText ?: 16.0
+        if (!spacingConfirmed) {
+            warnings += "Wall stud spacing not confirmed — provisionally calculated at 16 in. OC (confirm 16 in. vs 24 in. OC)."
+        }
+
+        // 4. Stud size, exclusions, plate type, sheathing type
+        val is2x4 = combined.contains("2x4") && !combined.contains("2x6")
+        val studNominal = if (is2x4) "2x4" else "2x6"
+        val kdBottomPlate = Regex("""\bkd\s+bottom\s+plate\b|\bkd\s+sill\b|\bno\s+pt\s+sill\b|\bno\s+pressure[\s-]?treated\b""").containsMatchIn(combined)
+        val ptSillRequested = !kdBottomPlate && Regex("""\bpt\s+sill\b|\bpressure[\s-]?treated\s+(?:sill|bottom)\s+plate\b|\bconcrete\s+slab\b""").containsMatchIn(combined)
+        val noPtSill = kdBottomPlate || !ptSillRequested
+        val excludeHeaders = Regex("""\bheader(?:s|\s+material)?\s+(?:excluded|omitted|not\s+included|by\s+others)\b|\bno\s+header(?:s|\s+material)?\b|\bexclude\s+header""").containsMatchIn(combined)
+        val exteriorOnly = Regex("""\bexterior\s+walls?\s+only\b|\bexterior\s+only\b|\bno\s+interior\s+walls?\b""").containsMatchIn(combined)
+        val doubleTopPlate = !Regex("""\bsingle\s+top\s+plate\b""").containsMatchIn(combined)
+
+        // 5. Studs: perimeter / spacing + 1 + 15% corners/ends/intersections
+        val rawStuds = Math.ceil(perimeterLf * 12.0 / spacingIn) + 1.0
+        val totalStuds = Math.ceil(rawStuds * 1.15)
+        val (studDesc, studPrice) = when {
+            is2x4 && wallHeightFt <= 8.5 -> "2 in. x 4 in. x 8 ft. Prime Wood Stud" to 7.31
+            is2x4 -> "2x4 x 104-5/8 in. (9 ft) KD Framing Stud" to 8.25
+            wallHeightFt <= 8.5 -> "2x6 x 92-5/8 in. (8 ft) KD Framing Stud" to 8.25
+            wallHeightFt <= 9.5 -> "2x6 x 104-5/8 in. (9 ft) KD Framing Stud" to 9.50
+            else -> "2x6x10 Framing Lumber" to 18.00
+        }
+        lines += CalcLine(
+            phase = targetPhase,
+            trade = "carpenter",
+            description = studDesc,
+            qty = totalStuds,
+            unit = "ea",
+            materialUnitCost = studPrice,
+            wastePct = 0.0,
+            confidence = if (spacingConfirmed) 0.90 else 0.70,
+            source = LineSource.CALCULATOR,
+            fromMeasuredScope = true
+        )
+
+        // 6. Named Bottom Plate & Top Plate Lumber (12-ft boards, 8% cut waste)
+        val bottomPlateBoards = Math.ceil((perimeterLf * 1.08) / 12.0).coerceAtLeast(1.0)
+        val topPlateMultiplier = if (doubleTopPlate) 2.0 else 1.0
+        val topPlateBoards = Math.ceil((perimeterLf * topPlateMultiplier * 1.08) / 12.0).coerceAtLeast(1.0)
+        val platePrice = if (is2x4) 7.50 else 12.50
+
+        if (ptSillRequested) {
+            lines += CalcLine(
+                phase = targetPhase,
+                trade = "carpenter",
+                description = "${studNominal}x12 Pressure-Treated Sill Plate Lumber",
+                qty = bottomPlateBoards,
+                unit = "ea",
+                materialUnitCost = if (is2x4) 9.50 else 15.50,
+                wastePct = 0.0,
+                confidence = 0.85,
+                source = LineSource.CALCULATOR,
+                fromMeasuredScope = true
+            )
+            lines += CalcLine(
+                phase = targetPhase,
+                trade = "carpenter",
+                description = "1/2 in. x 7 in. wedge anchor bolts / Tapcon concrete screws",
+                qty = Math.ceil(perimeterLf / 4.0).coerceAtLeast(4.0),
+                unit = "ea",
+                materialUnitCost = 2.15,
+                wastePct = 0.0,
+                confidence = 0.85,
+                source = LineSource.CALCULATOR,
+                fromMeasuredScope = true
+            )
+        } else {
+            lines += CalcLine(
+                phase = targetPhase,
+                trade = "carpenter",
+                description = "${studNominal}x12 KD Bottom Plate Lumber",
+                qty = bottomPlateBoards,
+                unit = "ea",
+                materialUnitCost = platePrice,
+                wastePct = 0.0,
+                confidence = 0.90,
+                source = LineSource.CALCULATOR,
+                fromMeasuredScope = true
+            )
+        }
+
+        lines += CalcLine(
+            phase = targetPhase,
+            trade = "carpenter",
+            description = if (doubleTopPlate) "${studNominal}x12 KD Double Top Plate Lumber" else "${studNominal}x12 KD Top Plate Lumber",
+            qty = topPlateBoards,
+            unit = "ea",
+            materialUnitCost = platePrice,
+            wastePct = 0.0,
+            confidence = 0.90,
+            source = LineSource.CALCULATOR,
+            fromMeasuredScope = true
+        )
+
+        // 7. Wall Sheathing (OSB or Zip System, when sheathing is in scope)
+        val sheathingInScope = combined.contains("sheath") || combined.contains("osb") || combined.contains("zip") || combined.contains("plywood")
+        var sheathingSheets = 0.0
+        if (sheathingInScope) {
+            val wallAreaSqft = perimeterLf * wallHeightFt
+            sheathingSheets = Math.ceil((wallAreaSqft * 1.05) / 32.0).coerceAtLeast(1.0)
+            val isZip = combined.contains("zip")
+            lines += CalcLine(
+                phase = targetPhase,
+                trade = "carpenter",
+                description = if (isZip) "7/16 Zip System" else "7/16 in. x 4 ft. x 8 ft. OSB Wall Sheathing",
+                qty = sheathingSheets,
+                unit = "sheet",
+                materialUnitCost = if (isZip) 45.00 else 16.50,
+                wastePct = 0.0,
+                confidence = 0.90,
+                source = LineSource.CALCULATOR,
+                fromMeasuredScope = true
+            )
+        }
+
+        // 8. Scaled Framing Nails (16d) & Sheathing Nails (8d ring-shank)
+        val framingNailLbs = Math.max(5.0, Math.ceil(perimeterLf * 0.05))
+        lines += CalcLine(
+            phase = targetPhase,
+            trade = "carpenter",
+            description = "3-1/2 in. 16d framing nails",
+            qty = framingNailLbs,
+            unit = "lbs",
+            materialUnitCost = 3.25,
+            wastePct = 0.0,
+            confidence = 0.90,
+            source = LineSource.CALCULATOR,
+            fromMeasuredScope = true,
+            packageKind = "nails_lbs"
+        )
+        if (sheathingSheets > 0.0) {
+            val sheathingNailLbs = Math.max(5.0, Math.ceil(sheathingSheets * 0.25))
+            lines += CalcLine(
+                phase = targetPhase,
+                trade = "carpenter",
+                description = "8d ring-shank common sheathing nails",
+                qty = sheathingNailLbs,
+                unit = "lbs",
+                materialUnitCost = 3.25,
+                wastePct = 0.0,
+                confidence = 0.90,
+                source = LineSource.CALCULATOR,
+                fromMeasuredScope = true,
+                packageKind = "nails_lbs"
+            )
+        }
+
+        return WallTakeoffResult(
+            lines = lines,
+            warnings = warnings,
+            noPtSill = noPtSill,
+            excludeHeaders = excludeHeaders,
+            exteriorOnly = exteriorOnly
+        )
     }
 }

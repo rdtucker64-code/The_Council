@@ -18,7 +18,13 @@ object CostBookDefaults {
         "fasteners.deck.coated_5lb",
         "fasteners.deck.hidden_clip_box",
         "lumber.stair_stringer.2x12x12_pt",
-        "lumber.framing.2x8x12_pt"
+        "lumber.stair_stringer.2x12x8_pt",
+        "lumber.stair_tread.5_4x6x8_pt",
+        "lumber.framing.2x8x12_pt",
+        "lumber.stud.2x6x9_precut",
+        "lumber.stud.2x6x8_precut",
+        "lumber.plate.2x6x12_kd",
+        "sheathing.osb.7_16_wall"
     )
 
     private fun entry(
@@ -76,12 +82,18 @@ object CostBookDefaults {
         entry("nails.framing.8d_ring", "2-3/8 in. 8D Ring-Shank Framing / Sheathing Nails", "box", "framing", 37.52),
         entry("nails.framing.3_5in", "3 1/2\" Framing Nails", "box", "framing", 120.00),
         entry("nails.sheathing.2_5in", "2 1/2\" Ring Shank Sheathing Nails", "box", "framing", 120.00),
-        // UNVERIFIED PLACEHOLDER prices (Round Seven) — visibly unverified until Ryan replaces from receipts.
+        // UNVERIFIED PLACEHOLDER prices (Round Seven / Eight) — visibly unverified until Ryan replaces from receipts.
         entry("fasteners.deck.stainless_350ct", "316 Stainless Steel Deck Screws (350-ct box)", "box", "framing", 115.00),
         entry("fasteners.deck.coated_5lb", "Exterior Coated Deck Screws (5 lb box)", "box", "framing", 34.00),
         entry("fasteners.deck.hidden_clip_box", "Hidden Deck Fastener Clips & Screws (90-ct box)", "box", "framing", 49.00),
         entry("lumber.stair_stringer.2x12x12_pt", "2x12x12 Pressure-Treated Stair Stringer Lumber", "ea", "framing", 34.00),
+        entry("lumber.stair_stringer.2x12x8_pt", "2x12x8 Pressure-Treated Stair Stringer Lumber", "ea", "framing", 24.50),
+        entry("lumber.stair_tread.5_4x6x8_pt", "5/4x6x8 Pressure-Treated Stair Tread Boards", "ea", "framing", 14.50),
         entry("lumber.framing.2x8x12_pt", "2x8x12 Pressure-Treated Framing / Rim Lumber", "ea", "framing", 22.50),
+        entry("lumber.stud.2x6x9_precut", "2x6 x 104-5/8 in. (9 ft) KD Framing Stud", "ea", "framing", 9.50),
+        entry("lumber.stud.2x6x8_precut", "2x6 x 92-5/8 in. (8 ft) KD Framing Stud", "ea", "framing", 8.25),
+        entry("lumber.plate.2x6x12_kd", "2x6x12 KD Plate Lumber", "ea", "framing", 12.50),
+        entry("sheathing.osb.7_16_wall", "7/16 in. x 4 ft. x 8 ft. OSB Wall Sheathing", "sheet", "framing", 16.50),
         entry("hardware.structural_lot", "Structural Hardware", "lot", "framing", 75.00),
 
         // ── Roof Sheathing, Siding & Insulation ──

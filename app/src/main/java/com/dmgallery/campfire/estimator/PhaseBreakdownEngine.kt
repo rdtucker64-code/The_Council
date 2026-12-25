@@ -34,7 +34,7 @@ object PriceSanity {
                 "${LineNamer.clean(description)}: ${Money.fmt(unitCost)}/sqft looks like an installed rate — confirm material-only price."
             u == "sqft" && unitCost > 18.0 ->
                 "${LineNamer.clean(description)}: ${Money.fmt(unitCost)}/sqft is unusually high for material-only — confirm price."
-            (u == "ea" || u == "lot") && (d.contains("drain assembly") || d.contains("drain kit") || d.contains("shower drain")) && unitCost >= 100.0 ->
+            (u == "ea" || u == "lot") && (d.contains("drain assembly") || d.contains("drain kit") || d.contains("shower drain") || d.contains("drain relocation") || d.contains("pvc drain")) && unitCost >= 100.0 ->
                 "${LineNamer.clean(description)}: ${Money.fmt(unitCost)} looks like an installed rate — confirm material-only price."
             u == "lf" && !d.contains("beam") && !d.contains("lvl") && !d.contains("railing") && !d.contains("countertop") && !d.contains("cabinet") && unitCost > 35.0 ->
                 "${LineNamer.clean(description)}: ${Money.fmt(unitCost)}/lf is unusually high for material-only — confirm price."
@@ -73,7 +73,7 @@ object PhaseBreakdownEngine {
 
         val activePhases = scope.phases
             .filter { it.isIncluded && it.items.any { item -> item.isIncluded } }
-            .sortedBy { it.order }
+            .sortedWith(compareBy<WorkflowPhase> { Phases.index(it.id) }.thenBy { it.order })
 
         // Deterministic excluded-concept filter for user-removed phases, unchecked tasks, and deleted removedItems
         val excludedDescriptions = scope.phases.flatMap { p ->
@@ -146,8 +146,26 @@ object PhaseBreakdownEngine {
                 phase.id to w
             }.toMutableMap()
 
-            // When 2+ core trade phases exist across 3+ active phases, cap any single phase at 50% share
+            // Cap cleanup phase share at <= 8% when 3+ phases exist with core work so cleanup never inflates on multi-day jobs
             val corePhases = activePhases.filter { !isPrepDemoOrCleanupPhase(it.id) }
+            if (activePhases.size >= 3 && corePhases.isNotEmpty()) {
+                val cleanupKeys = weights.keys.filter { it == Phases.CLEANUP || it.lowercase().contains("clean") || it.lowercase().contains("final") || it.lowercase().contains("handover") }
+                for (ck in cleanupKeys) {
+                    val cur = weights[ck] ?: continue
+                    if (cur > 0.08) {
+                        val excess = cur - 0.08
+                        weights[ck] = 0.08
+                        val receivers = weights.filter { it.key !in cleanupKeys }
+                        val recSum = receivers.values.sum()
+                        if (recSum > 0.0) {
+                            for ((rk, rw) in receivers) {
+                                weights[rk] = rw + excess * (rw / recSum)
+                            }
+                        }
+                    }
+                }
+            }
+            // When 2+ core trade phases exist across 3+ active phases, cap any single phase at 50% share
             if (activePhases.size >= 3 && corePhases.size >= 2) {
                 repeat(3) {
                     val overCap = weights.filter { it.value > 0.50 }
@@ -203,6 +221,13 @@ object PhaseBreakdownEngine {
             DeckTakeoff.DeckTakeoffResult(emptyList())
         }
         val deckLinesByPhase = deckTakeoffResult.lines.groupBy { it.phase }
+
+        val exteriorWallResult = if (!isLaborOnly) {
+            ExteriorWallTakeoff.compute(scope.brief, activePhases, answerEffects)
+        } else {
+            ExteriorWallTakeoff.WallTakeoffResult(emptyList())
+        }
+        val wallLinesByPhase = exteriorWallResult.lines.groupBy { it.phase }
 
         // Pre-load receipt cost book once for fast token-scored matching & unit conversion
         val costBookEntries = if (!isLaborOnly) CostBookMatcher.loadPricedEntries(costBookDao) else emptyList()
@@ -528,6 +553,28 @@ object PhaseBreakdownEngine {
                     phaseCalcLines.addAll(phaseDeckLines)
                 }
 
+                // Inject deterministic ExteriorWallTakeoff lines for this phase (Round Eight Fix 6)
+                val phaseWallLines = wallLinesByPhase[phase.id].orEmpty()
+                if (phaseWallLines.isNotEmpty()) {
+                    phaseCalcLines.removeAll { existing ->
+                        val d = existing.description.lowercase()
+                        val isGenericWallFallback = d == "framing materials & lumber" ||
+                            d == "hardware and components" ||
+                            d == "project materials and supplies allowance" ||
+                            d.startsWith("framing lumber and backing")
+                        val isWeakWallDuplicate = (d.contains("stud") || d.contains("2x6") || d.contains("2x4") ||
+                            d.contains("osb") || d.contains("sheathing") || d.contains("plate") ||
+                            d.contains("16d") || d.contains("framing nail") || d.contains("8d") || d.contains("sheathing nail")) &&
+                            existing.source != LineSource.MODEL
+                        val isExcludedSillOrAnchor = exteriorWallResult.noPtSill &&
+                            (d.contains("anchor") || d.contains("tapcon") || d.contains("pt sill") || d.contains("pressure-treated sill"))
+                        val isExcludedHeader = exteriorWallResult.excludeHeaders && d.contains("header")
+                        val isExcludedInterior = exteriorWallResult.exteriorOnly && (d.contains("2x4") || d.contains("interior wall") || d.contains("partition"))
+                        isGenericWallFallback || isWeakWallDuplicate || isExcludedSillOrAnchor || isExcludedHeader || isExcludedInterior
+                    }
+                    phaseCalcLines.addAll(phaseWallLines)
+                }
+
                 // Consolidated Primary Material Deduplication before pricing against CostBookDao
                 val preferCustomerPhaseLabel = LineNamer.prefersCustomerSuppliedLabel(scope.brief) ||
                     answerEffects.flags["customer_supplied_fixtures"] == true ||
@@ -654,12 +701,23 @@ object PhaseBreakdownEngine {
                         }
                     }
 
-                    // Price sanity check: flag installed-rate / absurd unit prices as unverified
+                    // Price sanity check: flag installed-rate / absurd unit prices as unverified,
+                    // and normalize inflated $100+ MODEL shower drain assemblies to material-only PVC DWV assortment (Round Eight Fix 5)
                     val sanityWarning = if (!isClientSupplied && !isExcludedLine && source != LineSource.COST_BOOK) {
                         PriceSanity.installedRateWarning(displayDesc, effectiveUnit, unitCost)
                     } else null
+                    var resolvedDisplayDesc = displayDesc
                     if (sanityWarning != null) {
                         priceUnverified = true
+                        val dLower = displayDesc.lowercase()
+                        val isInflatedModelDrain = source == LineSource.MODEL && unitCost >= 100.0 &&
+                            (dLower.contains("drain assembly") || dLower.contains("drain kit") || dLower.contains("shower drain") || dLower.contains("drain relocation") || dLower.contains("pvc drain"))
+                        if (isInflatedModelDrain) {
+                            resolvedDisplayDesc = "2 in. PVC DWV Drain Pipe and Fittings Assortment"
+                            unitCost = 49.20
+                            effectiveUnit = "lot"
+                            effectiveQty = 1.0
+                        }
                     }
 
                     val isUnpriceableZero = !isClientSupplied && calcLine.needsMeasurement && unitCost <= 0.0
@@ -678,10 +736,10 @@ object PhaseBreakdownEngine {
                     }
 
                     val isUnknownZeroPrice = !isClientSupplied && !isExcludedLine && unitCost <= 0.0
-                    val rawFinalDesc = if (isUnknownZeroPrice && !displayDesc.contains("price needed", ignoreCase = true)) {
-                        "$displayDesc - Price needed"
+                    val rawFinalDesc = if (isUnknownZeroPrice && !resolvedDisplayDesc.contains("price needed", ignoreCase = true)) {
+                        "$resolvedDisplayDesc - Price needed"
                     } else {
-                        displayDesc
+                        resolvedDisplayDesc
                     }
                     val finalDesc = LineNamer.clean(rawFinalDesc)
                     val finalConfidence = when {
@@ -746,7 +804,7 @@ object PhaseBreakdownEngine {
             brief = scope.brief,
             answerEffects = answerEffects,
             supplyContext = supplyContext,
-            extraWarnings = deckTakeoffResult.warnings
+            extraWarnings = deckTakeoffResult.warnings + exteriorWallResult.warnings
         )
         return BreakdownResult(orderedLines, buildFees(estimateId, answerEffects, includeSuppliesFee), warnings, gaps)
     }
@@ -1062,6 +1120,17 @@ object PhaseBreakdownEngine {
                         needsMeasurement = existing.needsMeasurement || line.needsMeasurement,
                         fromMeasuredScope = existing.fromMeasuredScope || line.fromMeasuredScope
                     )
+                } else if (key == "plumbing_shower_drain") {
+                    // Never stack multiple $150 drain-assembly model estimates; prefer deterministic/CostBook material-only line
+                    val existingIsModel = existing.source == LineSource.MODEL
+                    val lineIsModel = line.source == LineSource.MODEL
+                    if (existingIsModel && !lineIsModel) {
+                        grouped[key] = line.copy(description = cleanDesc)
+                    } else if (!existingIsModel && lineIsModel) {
+                        // keep existing deterministic/CostBook line
+                    } else if (line.materialUnitCost in 1.0..existing.materialUnitCost) {
+                        grouped[key] = line.copy(description = cleanDesc)
+                    }
                 } else if (isPrimaryBulkMaterialKey(key)) {
                     if (line.confidence > existing.confidence || line.qty > existing.qty) {
                         grouped[key] = line.copy(description = cleanDesc)
@@ -1193,6 +1262,14 @@ object PhaseBreakdownEngine {
             p.contains("siding") && (d.contains("siding") || d.contains("clapboard") || d.contains("hardie") || d.contains("vinyl siding")) &&
                 !d.contains("fastener") && !d.contains("nail") && !d.contains("screw") && !d.contains("staple") && !d.contains("caulk") -> "primary_siding_bulk"
             (d.contains("sheathing") || d.contains("osb") || d.contains("plywood")) && !d.contains("nail") && !d.contains("screw") && !d.contains("fastener") && !d.contains("staple") -> "primary_sheathing_bulk"
+            d.contains("bottom plate") || d.contains("sill plate") -> "framing_bottom_plate"
+            d.contains("top plate") -> "framing_top_plate"
+            d.contains("stringer") -> "framing_stair_stringer"
+            d.contains("tread") -> "framing_stair_tread"
+            d.contains("timber post") || d.contains("support post") || d.contains("ground contact") -> "framing_support_post"
+            Regex("""\brim\b""").containsMatchIn(d) && !d.contains("hanger") -> "framing_rim_lumber"
+            d.contains("104-5/8") || d.contains("92-5/8") || d.contains("framing stud") -> "framing_wall_studs"
+            (d.contains("drain assembly") || d.contains("drain kit") || d.contains("shower drain") || d.contains("drain relocation") || d.contains("pvc dwv") || d.contains("p-trap")) && !d.contains("cement") && !d.contains("primer") -> "plumbing_shower_drain"
             (p.contains("framing") || p.contains("carpentry") || d.contains("framing") || d.contains("lumber")) &&
                 (d.contains("stud") || d.contains("joist") || d.contains("rafter") || d.contains("beam") || d.contains("post") || d.contains("ledger") || Regex("""\b[1246]x[24681012]+\b""").containsMatchIn(d)) &&
                 !d.contains("nail") && !d.contains("screw") && !d.contains("fastener") && !d.contains("anchor") && !d.contains("adhesive") && !d.contains("glue") -> "primary_framing_bulk"

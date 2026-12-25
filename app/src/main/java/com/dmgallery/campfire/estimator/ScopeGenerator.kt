@@ -1213,7 +1213,7 @@ object ScopeGenerator {
                 )
             }
 
-            // 2. Existing framing reuse / repair / replace (never ask "spacing between new joists" unless replacing)
+            // 2. Existing framing & rim joist scope (never ask "spacing between new joists" unless replacing)
             val framingKnown = answerEffects.flags["no_new_joists"] != null ||
                 answerEffects.flags["reuse_existing_joists"] != null ||
                 answerEffects.flags["replace_joists"] != null ||
@@ -1222,14 +1222,15 @@ object ScopeGenerator {
                 gaps.add(
                     Question(
                         id = "q_deck_framing",
-                        prompt = "What is the scope for the existing deck joists and framing?",
-                        help = "Avoids billing new joists when reusing existing framing. Use custom answer for existing joist size, spacing, or count.",
+                        prompt = "What is the scope for the existing deck joists, rim joists, and blocking?",
+                        help = "Captures rim joist doubling/replacement and blocking while avoiding new joists when reusing existing framing. Use custom answer for exact joist/rim details.",
                         kind = QuestionKind.CHOICE,
                         emoji = "🪵",
                         options = listOf(
-                            QuestionOption("deck_frame_reuse", "Reuse existing joists/rim (add hangers/hardware only)", isRecommended = true, implies = listOf("flag:no_new_joists=on", "flag:reuse_existing_joists=on")),
-                            QuestionOption("deck_frame_repair", "Reuse joists; repair/double selected rim or blocking", implies = listOf("flag:no_new_joists=on", "flag:reuse_existing_joists=on", "flag:deck_partial_reframe=on")),
-                            QuestionOption("deck_frame_replace", "Replace deck joists / framing", implies = listOf("flag:replace_joists=on", "flag:no_new_joists=off"))
+                            QuestionOption("deck_frame_reuse", "Reuse existing joists & rim (add hangers/hardware only)", implies = listOf("flag:no_new_joists=on", "flag:reuse_existing_joists=on", "flag:deck_joist_hangers=on")),
+                            QuestionOption("deck_frame_rim_double", "Reuse joists; reuse old ledger as rim, double front rim with new 2x8 & add blocking", isRecommended = true, implies = listOf("flag:no_new_joists=on", "flag:reuse_existing_joists=on", "flag:no_new_ledger=on", "flag:deck_partial_reframe=on", "flag:deck_rim_double=on", "flag:deck_blocking=on", "flag:deck_joist_hangers=on")),
+                            QuestionOption("deck_frame_rim_replace", "Reuse joists; replace rim joist(s) & add blocking", implies = listOf("flag:no_new_joists=on", "flag:reuse_existing_joists=on", "flag:deck_partial_reframe=on", "flag:deck_rim_replace=on", "flag:deck_blocking=on")),
+                            QuestionOption("deck_frame_replace", "Replace deck joists & framing", implies = listOf("flag:replace_joists=on", "flag:no_new_joists=off"))
                         )
                     )
                 )
@@ -1346,6 +1347,56 @@ object ScopeGenerator {
                             QuestionOption("stairs_reuse", "Reuse existing stairs as-is", implies = listOf("flag:deck_stairs_reuse=on")),
                             QuestionOption("stairs_repair", "Repair / re-tread existing stairs", implies = listOf("flag:deck_stairs_repair=on")),
                             QuestionOption("stairs_new", "Build new stairs (contractor supplies stair materials)", implies = listOf("flag:deck_stairs_new=on", "flag:contractor_supplies_stairs=on"))
+                        )
+                    )
+                )
+            }
+
+            // 7. Finished deck height above grade / stair rise (for support posts and stair stringers — Round Eight Fix 1)
+            val heightRelevant = lowerBrief.contains("stair") || lowerBrief.contains("post") ||
+                lowerBrief.contains("footing") || lowerBrief.contains("reframe") ||
+                lowerBrief.contains("jack") || lowerBrief.contains("rim") ||
+                answerEffects.flags["deck_stairs_new"] == true || answerEffects.flags["deck_replace_posts"] == true
+            val heightKnown = answerEffects.takeoff["deck.height_ft"]?.let { it > 0.0 } == true ||
+                answerEffects.takeoff["deck.post_height_ft"]?.let { it > 0.0 } == true ||
+                answerEffects.raw["q_deck_height"] != null
+            if (heightRelevant && !heightKnown) {
+                gaps.add(
+                    Question(
+                        id = "q_deck_height",
+                        prompt = "What is the finished deck height above grade (for support posts and stair rise)?",
+                        help = "Used to size 4x4 post stock and named 2x12 stair stringer lumber. Use custom answer for exact height, steps, or stair width (e.g. '28 inches, 4 ft wide stairs').",
+                        kind = QuestionKind.CHOICE,
+                        emoji = "📏",
+                        targetKey = "deck.height_ft",
+                        options = listOf(
+                            QuestionOption("deck_h_low", "Low deck: 1–2.5 ft above grade (2–4 steps, short posts cut from 8-ft 4x4s)", numeric = 2.0, isRecommended = true, implies = listOf("flag:deck_short_posts=on")),
+                            QuestionOption("deck_h_mid", "Mid-height deck: 3–4 ft above grade (5–6 steps)", numeric = 3.5),
+                            QuestionOption("deck_h_high", "Elevated deck: 5–8 ft above grade (7+ steps)", numeric = 6.0)
+                        )
+                    )
+                )
+            }
+        }
+
+        // 6B-Wall. Exterior Wall Framing Stud Spacing (Round Eight Fix 6 — never fires on decks or non-wall jobs)
+        if (!isExistingDeck && ExteriorWallTakeoff.isExteriorWallFramingJob(brief, phases)) {
+            val spacingInBrief = Regex("""\b(12|16|24)\s*(?:in\.?|\")?\s*(?:o\.?c\.?|on\s+center)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lowerBrief)
+            val spacingKnown = spacingInBrief ||
+                answerEffects.takeoff["wall.stud_spacing_in"]?.let { it > 0.0 } == true ||
+                answerEffects.raw["q_wall_stud_spacing"] != null
+            if (!spacingKnown) {
+                gaps.add(
+                    Question(
+                        id = "q_wall_stud_spacing",
+                        prompt = "What is the stud spacing for the exterior walls?",
+                        help = "Determines exact stud count along the wall perimeter.",
+                        kind = QuestionKind.CHOICE,
+                        emoji = "📐",
+                        targetKey = "wall.stud_spacing_in",
+                        options = listOf(
+                            QuestionOption("stud_16oc", "16 in. OC (standard residential)", numeric = 16.0, isRecommended = true),
+                            QuestionOption("stud_24oc", "24 in. OC (advanced framing)", numeric = 24.0)
                         )
                     )
                 )

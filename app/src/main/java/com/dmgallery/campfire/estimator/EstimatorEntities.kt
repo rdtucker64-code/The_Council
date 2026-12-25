@@ -132,7 +132,31 @@ object Phases {
         else -> p.uppercase().replace('_', ' ')
     }
 
-    fun index(p: String): Int = ORDER.indexOf(p).let { if (it < 0) 999 else it }
+    fun index(p: String): Int {
+        val exact = ORDER.indexOf(p)
+        if (exact >= 0) return exact
+        val lower = p.lowercase()
+        return when {
+            lower.contains("clean") || lower.contains("final") || lower.contains("handover") || lower.contains("punch") -> ORDER.indexOf(CLEANUP)
+            lower.contains("site_prep") || lower.contains("siteprep") || lower.contains("protect") || lower.contains("mobiliz") || lower.startsWith("prep") -> ORDER.indexOf(SITEPREP)
+            lower.contains("demo") || lower.contains("tear") || lower.contains("remov") -> ORDER.indexOf(DEMO)
+            lower.contains("found") || lower.contains("footing") -> ORDER.indexOf(FOUNDATION)
+            lower.contains("decking") || lower.contains("railing") || lower.contains("stair") || lower.contains("trim") || lower.contains("finish_carp") -> ORDER.indexOf(FINISH_CARPENTRY)
+            lower.contains("fram") || lower.contains("struct") || lower.contains("refram") || lower.contains("joist") || lower.contains("rim") || lower.contains("carpentry") -> ORDER.indexOf(FRAMING)
+            lower.contains("roof") -> ORDER.indexOf(ROOFING)
+            lower.contains("siding") -> ORDER.indexOf(SIDING)
+            lower.contains("window") || lower.contains("door") -> ORDER.indexOf(WINDOWS_DOORS)
+            lower.contains("elect") -> ORDER.indexOf(ELECTRICAL)
+            lower.contains("plumb") -> ORDER.indexOf(PLUMBING)
+            lower.contains("hvac") -> ORDER.indexOf(HVAC)
+            lower.contains("insul") -> ORDER.indexOf(INSULATION)
+            lower.contains("drywall") || lower.contains("sheetrock") -> ORDER.indexOf(DRYWALL)
+            lower.contains("floor") -> ORDER.indexOf(FLOORING)
+            lower.contains("paint") -> ORDER.indexOf(PAINT)
+            lower.contains("fixture") || lower.contains("shower") || lower.contains("enclosure") -> ORDER.indexOf(FIXTURES)
+            else -> ORDER.indexOf(CLEANUP) - 1
+        }
+    }
 
     private val FINISH_FLOORING_PHRASE = Regex(
         """\b(?:tile|wood|vinyl|plank|laminate|hardwood|lvp|carpet|finish)\s+floor(?:s|ing)?\b""",

@@ -1238,6 +1238,57 @@ object QuestionEngine {
             }
             if (Regex("""\bunder\s+3\s*ft\b|\bshort\s+posts?\b""").containsMatchIn(customOrAns)) {
                 takeoff["deck.post_height_ft"] = 2.5
+                takeoff.putIfAbsent("deck.height_ft", 2.5)
+                flags["deck_short_posts"] = true
+            }
+
+            // Round Eight Fix 1: Deck height / stair rise / width & rim/blocking binding answers
+            if (q.id == "q_deck_height") {
+                val chosenNumeric = opt?.numeric
+                if (chosenNumeric != null && a.custom.isNullOrBlank()) {
+                    takeoff["deck.height_ft"] = chosenNumeric
+                    takeoff["deck.post_height_ft"] = chosenNumeric
+                    if (chosenNumeric <= 3.0) flags["deck_short_posts"] = true
+                } else {
+                    Regex("""(\d+(?:\.\d+)?)\s*(?:in\.?|inch(?:es)?|")""").find(customOrAns)?.groupValues?.get(1)?.toDoubleOrNull()?.let { inches ->
+                        if (inches > 0.0) {
+                            val ft = inches / 12.0
+                            takeoff["deck.height_ft"] = ft
+                            takeoff["deck.post_height_ft"] = ft
+                            if (ft <= 3.5) flags["deck_short_posts"] = true
+                        }
+                    } ?: Regex("""(\d+(?:\.\d+)?)\s*(?:ft|feet|')""").find(customOrAns)?.groupValues?.get(1)?.toDoubleOrNull()?.let { ft ->
+                        if (ft > 0.0) {
+                            takeoff["deck.height_ft"] = ft
+                            takeoff["deck.post_height_ft"] = ft
+                            if (ft <= 3.5) flags["deck_short_posts"] = true
+                        }
+                    }
+                }
+            }
+            Regex("""\b(\d+)\s*(?:steps?|risers?|treads?)\b""").find(customOrAns)?.groupValues?.get(1)?.toDoubleOrNull()?.let { steps ->
+                if (steps > 0.0) takeoff["deck.stair_steps"] = steps
+            }
+            Regex("""(\d+(?:\.\d+)?)\s*(?:ft|feet|')\s*wide\b""").find(customOrAns)?.groupValues?.get(1)?.toDoubleOrNull()?.let { w ->
+                if (w > 0.0) takeoff["deck.stair_width_ft"] = w
+            }
+            if (Regex("""\bdouble\s+(?:the\s+)?(?:front\s+)?rim\b|\bnew\s+2x8\b|\brim\s+doubling\b""").containsMatchIn(customOrAns)) {
+                flags["deck_rim_double"] = true
+                flags["deck_partial_reframe"] = true
+            }
+            if (Regex("""\breplace\s+(?:the\s+)?rim\b""").containsMatchIn(customOrAns)) {
+                flags["deck_rim_replace"] = true
+                flags["deck_partial_reframe"] = true
+            }
+            if (customOrAns.contains("blocking")) {
+                flags["deck_blocking"] = true
+                flags["deck_partial_reframe"] = true
+            }
+            if (q.id == "q_wall_stud_spacing") {
+                val sp = opt?.numeric ?: Regex("""\b(12|16|24)\b""").find(customOrAns)?.groupValues?.get(1)?.toDoubleOrNull()
+                if (sp != null && sp > 0.0) {
+                    takeoff["wall.stud_spacing_in"] = sp
+                }
             }
         }
 

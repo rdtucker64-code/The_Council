@@ -161,7 +161,7 @@ object ScopeGapAnalyzer {
                 if (suppressNewJoistQ && combined.contains("spacing") && combined.contains("new joist")) {
                     return@filterNot true
                 }
-                if (briefHasRaiseTarget && combined.contains("threshold") && (combined.contains("height") || combined.contains("relative"))) {
+                if (briefHasRaiseTarget && idLower != "q_deck_height" && combined.contains("threshold") && (combined.contains("height") || combined.contains("relative"))) {
                     return@filterNot true
                 }
                 val mentionedTrade = when {

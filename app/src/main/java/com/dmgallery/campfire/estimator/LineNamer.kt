@@ -100,13 +100,16 @@ object LineNamer {
         val lower = desc.lowercase()
 
         // Sheet goods, panels, drywall, cement board, underlayment, sheathing, hardware (hangers),
-        // and specialty deck posts/rims/stringers are NOT generic dimension lumber.
+        // and specialty deck posts/rims/stringers or named wall studs/plates are NOT generic dimension lumber.
         if (lower.contains("sheet") || lower.contains("drywall") || lower.contains("backer") ||
             lower.contains("greenboard") || lower.contains("cement") || lower.contains("plywood") ||
             lower.contains("osb") || lower.contains("panel") || lower.contains("underlayment") ||
             lower.contains("sheath") || lower.contains("sheathing") || lower.contains("hanger") ||
             lower.contains("timber post") || lower.contains("support post") || lower.contains("ground contact") ||
-            lower.contains("stringer") || Regex("""\brim\b""").containsMatchIn(lower)
+            lower.contains("stringer") || lower.contains("tread") ||
+            lower.contains("precut") || lower.contains("104-5/8") || lower.contains("92-5/8") ||
+            lower.contains("bottom plate") || lower.contains("top plate") || lower.contains("sill plate") ||
+            Regex("""\brim\b""").containsMatchIn(lower)
         ) {
             return null
         }

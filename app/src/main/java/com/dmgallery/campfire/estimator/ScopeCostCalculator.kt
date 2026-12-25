@@ -287,12 +287,43 @@ object ScopeCostCalculator {
 
             // Finish Carpentry & Trim
             phase == Phases.FINISH_CARPENTRY || desc.contains("baseboard") || desc.contains("trim") || desc.contains("molding") -> {
-                if (item.unit == "lf") (item.qty * 0.06).coerceAtLeast(2.0) else 3.5
+                when {
+                    (desc.contains("decking") || desc.contains("deck board") || desc.contains("redeck") || desc.contains("re-deck")) &&
+                        !desc.contains("remove") && !desc.contains("demo") -> {
+                        if (item.unit.equals("sqft", ignoreCase = true) && item.qty > 0.0) (item.qty * 0.075).coerceIn(6.0, 32.0) else 12.0
+                    }
+                    (desc.contains("railing") || desc.contains("baluster") || desc.contains("handrail")) &&
+                        !desc.contains("remove") && !desc.contains("demo") -> {
+                        if (item.unit.equals("lf", ignoreCase = true) && item.qty > 0.0) (item.qty * 0.25).coerceIn(4.0, 20.0) else 8.0
+                    }
+                    (desc.contains("stair") || desc.contains("stringer") || desc.contains("tread")) &&
+                        !desc.contains("remove") && !desc.contains("demo") -> 6.0
+                    item.unit == "lf" -> (item.qty * 0.06).coerceAtLeast(2.0)
+                    else -> 3.5
+                }
             }
+
+            // Decking, Railings & Stairs (when placed in framing/decking/carpentry phase)
+            (desc.contains("decking") || desc.contains("deck board") || desc.contains("redeck") || desc.contains("re-deck")) &&
+                !desc.contains("remove") && !desc.contains("demo") && !phase.contains("demo") -> {
+                if (item.unit.equals("sqft", ignoreCase = true) && item.qty > 0.0) (item.qty * 0.075).coerceIn(6.0, 32.0) else 12.0
+            }
+            (desc.contains("railing") || desc.contains("baluster") || desc.contains("handrail")) &&
+                !desc.contains("remove") && !desc.contains("demo") && !phase.contains("demo") -> {
+                if (item.unit.equals("lf", ignoreCase = true) && item.qty > 0.0) (item.qty * 0.25).coerceIn(4.0, 20.0) else 8.0
+            }
+            (desc.contains("stair") || desc.contains("stringer") || desc.contains("tread")) &&
+                !desc.contains("remove") && !desc.contains("demo") && !phase.contains("demo") -> 6.0
 
             // Framing / Structural
             phase == Phases.FRAMING || phase.contains("framing") || phase.contains("structural") || desc.contains("rafter") || desc.contains("sheathing") || desc.contains("ledger") || desc.contains("beam") -> {
                 when {
+                    desc.contains("jack") || (desc.contains("raise") && desc.contains("deck")) -> 4.0
+                    desc.contains("hanger") -> if (item.qty > 1.0) (item.qty * 0.12).coerceIn(2.0, 6.0) else 4.0
+                    desc.contains("front rim") || desc.contains("rim joist") || desc.contains("blocking") || desc.contains("cut back") -> 6.0
+                    desc.contains("post") && (desc.contains("install") || desc.contains("replace") || desc.contains("support")) -> {
+                        if (item.qty > 1.0) (item.qty * 0.75).coerceIn(2.0, 10.0) else 4.0
+                    }
                     desc.contains("rafter") -> (item.qty * 0.35).coerceIn(1.5, 8.0)
                     desc.contains("sheathing") -> (item.qty * 0.025).coerceIn(1.0, 6.0)
                     desc.contains("ledger") -> (item.qty * 0.12).coerceIn(1.0, 4.0)
@@ -364,7 +395,13 @@ object ScopeCostCalculator {
                     else -> 1.0
                 }
             }
-            phase == Phases.DEMO || phase.contains("demo") || desc.contains("demo") || desc.contains("tear out") -> if (desc.contains("tub") || desc.contains("shower")) 5.0 else 3.5
+            phase == Phases.DEMO || phase.contains("demo") || desc.contains("demo") || desc.contains("tear out") -> when {
+                desc.contains("tub") || desc.contains("shower") -> 5.0
+                (desc.contains("deck") || desc.contains("railing")) && item.unit.equals("sqft", ignoreCase = true) && item.qty > 0.0 ->
+                    (item.qty * 0.025).coerceIn(4.0, 10.0)
+                desc.contains("deck") || desc.contains("railing") -> 2.5
+                else -> 3.5
+            }
             phase == Phases.FIXTURES || phase.contains("fixture") || phase.contains("shower") || phase.contains("enclosure") ||
                 ((desc.contains("shower") || desc.contains("enclosure") || desc.contains("shower pan")) &&
                     (desc.contains("install") || desc.contains("set") || desc.contains("mount") || desc.contains("assemble") || desc.contains("secure") || desc.contains("seal") || desc.contains("hardware"))) -> {

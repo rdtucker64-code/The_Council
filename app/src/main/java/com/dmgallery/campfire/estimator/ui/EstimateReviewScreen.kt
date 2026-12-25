@@ -266,7 +266,7 @@ fun EstimateReviewScreen(
                             Column {
                                 Text("Hide markup among fees", style = MaterialTheme.typography.bodyMedium)
                                 Text(
-                                    if (hideMarkup) "Markup folded into a single “Other costs & fees” figure"
+                                    if (hideMarkup) "Markup folded into phase labour"
                                     else "Markup shown as its own line",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -363,24 +363,28 @@ fun EstimateReviewScreen(
                 )
             }
 
-            // ─── "OTHER" Section (Markup & Custom Fees) ─────────────────────
-            item {
-                val otherFees = resolvedFees.filter { it.kind == FeeKinds.MARKUP || it.kind == FeeKinds.OTHER }
-                val isCollapsed = "other" in collapsedSections
-                val otherTotal = otherFees.sumOf { it.computedAmount }
+            // ─── "OTHER" Section (Custom non-markup fees; markup lives in MarkupAuditCard when hideMarkup is on) ──
+            val otherFees = resolvedFees.filter {
+                it.kind == FeeKinds.OTHER || (!hideMarkup && it.kind == FeeKinds.MARKUP)
+            }
+            if (otherFees.isNotEmpty() || !hideMarkup) {
+                item {
+                    val isCollapsed = "other" in collapsedSections
+                    val otherTotal = otherFees.sumOf { it.computedAmount }
 
-                FeeSectionCard(
-                    title = "Other",
-                    sectionTotal = otherTotal,
-                    fees = otherFees,
-                    isCollapsed = isCollapsed,
-                    onToggleCollapse = {
-                        collapsedSections = if (isCollapsed) collapsedSections - "other" else collapsedSections + "other"
-                    },
-                    onEditFee = { editingFee = it },
-                    onDeleteFee = onDeleteFee,
-                    onAddFee = { onAddFee(FeeKinds.OTHER, "Markup") }
-                )
+                    FeeSectionCard(
+                        title = "Other",
+                        sectionTotal = otherTotal,
+                        fees = otherFees,
+                        isCollapsed = isCollapsed,
+                        onToggleCollapse = {
+                            collapsedSections = if (isCollapsed) collapsedSections - "other" else collapsedSections + "other"
+                        },
+                        onEditFee = { editingFee = it },
+                        onDeleteFee = onDeleteFee,
+                        onAddFee = { onAddFee(FeeKinds.OTHER, "Custom Fee") }
+                    )
+                }
             }
 
             // ─── "TAX & FEES" Section ───────────────────────────────────────
