@@ -169,7 +169,7 @@ object QuestionEngine {
                 emoji = "⏱️",
                 options = listOf(
                     QuestionOption("dur_1d", "1 day", numeric = 1.0),
-                    QuestionOption("dur_2d", "2 days", isRecommended = true, numeric = 2.0),
+                    QuestionOption("dur_2d", "2 days", numeric = 2.0),
                     QuestionOption("dur_3d", "3 days", numeric = 3.0),
                     QuestionOption("dur_4d", "4 days", numeric = 4.0),
                     QuestionOption("dur_5d", "5 days", numeric = 5.0),
@@ -288,7 +288,7 @@ object QuestionEngine {
                 emoji = "⏱️",
                 options = listOf(
                     QuestionOption("dur_1d", "1 day", numeric = 1.0),
-                    QuestionOption("dur_2d", "2 days", isRecommended = true, numeric = 2.0),
+                    QuestionOption("dur_2d", "2 days", numeric = 2.0),
                     QuestionOption("dur_3d", "3 days", numeric = 3.0),
                     QuestionOption("dur_4d", "4 days", numeric = 4.0),
                     QuestionOption("dur_5d", "5 days", numeric = 5.0),

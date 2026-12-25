@@ -314,7 +314,10 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
                 persistentQuestions = null
                 _pendingScopeWorkflow.value = null
                 persistentPendingScope = null
-                _specError.value = t.message ?: "AI model failed to generate a scope. Please try again."
+                _specError.value = EstimatorErrorMapper.toUserSafeMessage(
+                    t,
+                    fallback = "Could not generate the scope of work right now. Please try again."
+                )
             } finally {
                 _questionsLoading.value = false
             }
@@ -440,7 +443,10 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
                 Log.w("EstimatorVM", "LLM scope generation failed: ${t.message}")
                 _pendingScopeWorkflow.value = null
                 persistentPendingScope = null
-                _specError.value = t.message ?: "AI model failed to generate a scope. Please try again."
+                _specError.value = EstimatorErrorMapper.toUserSafeMessage(
+                    t,
+                    fallback = "Could not generate the scope of work right now. Please try again."
+                )
             } finally {
                 _questionsLoading.value = false
             }
@@ -651,7 +657,9 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
 
                 _progress.value = GenerationProgress("Ready for review", 1, 1)
             } catch (t: Throwable) {
-                _progress.value = GenerationProgress("Cost calculation failed: ${t.message}")
+                _progress.value = GenerationProgress(
+                    EstimatorErrorMapper.toUserSafeMessage(t, fallback = "Could not finish calculating costs. Please try again.")
+                )
             } finally {
                 _generating.value = false
             }
@@ -682,12 +690,12 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val result = SpecExtractor.extract(brief, session, photoPaths, enableVision)
                 _pendingSpec.value = result.spec
-                _specError.value = result.error
+                _specError.value = result.error?.let { EstimatorErrorMapper.sanitizeMessage(it) }
                 pendingJob = pendingJob?.copy(spec = result.spec)
             } catch (t: Throwable) {
                 val fallback = BriefFacts.extract(brief)
                 _pendingSpec.value = fallback
-                _specError.value = "Extraction error: ${t.message}"
+                _specError.value = EstimatorErrorMapper.toUserSafeMessage(t, fallback = "Could not read all brief details. Review and continue.")
                 pendingJob = pendingJob?.copy(spec = fallback)
             } finally {
                 _questionsLoading.value = false
@@ -871,7 +879,9 @@ class EstimatorViewModel(app: Application) : AndroidViewModel(app) {
                     .putString("pending_review_estimate_id", result.estimateId)
                     .apply()
             } catch (t: Throwable) {
-                _progress.value = GenerationProgress("Failed: ${t.message ?: "unknown error"}")
+                _progress.value = GenerationProgress(
+                    EstimatorErrorMapper.toUserSafeMessage(t, fallback = "Estimate generation was interrupted. Please try again.")
+                )
             } finally {
                 _generating.value = false
             }

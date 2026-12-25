@@ -156,57 +156,79 @@ object ScopeGenerator {
         return if (allowBareFallback) bareSqft else null
     }
 
-    fun computeBaselineDays(phases: List<WorkflowPhase>): Double {
-        val totalTaskHours = phases.filter { it.isIncluded }.sumOf { phase ->
+    fun hasCureOrMultiPhaseComplexity(phases: List<WorkflowPhase>, brief: String = ""): Boolean {
+        val activePhases = phases.filter { it.isIncluded && it.items.any { t -> t.isIncluded } }
+        val coreCount = activePhases.count { p ->
+            val id = p.id.lowercase()
+            !id.contains("site_prep") && !id.contains("demo") && !id.contains("clean")
+        }
+        return coreCount >= 3
+    }
+
+    fun computeBaselineDays(phases: List<WorkflowPhase>, brief: String = ""): Double {
+        val activePhases = phases.filter { it.isIncluded && it.items.any { t -> t.isIncluded } }
+        val totalTaskHours = activePhases.sumOf { phase ->
             phase.items.filter { it.isIncluded }.sumOf { item ->
                 ScopeCostCalculator.estimateLaborHours(item, phase.id)
             }
         }
-        val rawDays = if (totalTaskHours > 0.0) totalTaskHours / 8.0 else 1.0
+        val corePhases = activePhases.count { p ->
+            val id = p.id.lowercase()
+            !id.contains("site_prep") && !id.contains("demo") && !id.contains("clean")
+        }
+        val combined = (brief + " " + activePhases.joinToString(" ") { it.name }).lowercase()
+        // Account for solo-crew mobilization/phase transitions + drying/cure time on finish work
+        val transitionDays = if (corePhases >= 2) (corePhases - 1) * 0.35 else 0.0
+        val cureDays = (if (combined.contains("drywall") || combined.contains("sheetrock")) 1.0 else 0.0) +
+            (if (combined.contains("paint") || combined.contains("prime")) 0.5 else 0.0) +
+            (if (combined.contains("tile") || combined.contains("grout")) 0.5 else 0.0)
+
+        val rawDays = (if (totalTaskHours > 0.0) totalTaskHours / 8.0 else 1.0) + transitionDays + cureDays
         return when {
             rawDays <= 0.6 -> 0.5
             rawDays <= 1.3 -> 1.0
-            else -> Math.round(rawDays).toDouble().coerceAtLeast(1.0)
+            else -> Math.ceil(rawDays).coerceAtLeast(1.0)
         }
     }
 
-    fun makeDurationQuestion(baselineDays: Double = 2.0): Question {
+    fun makeDurationQuestion(baselineDays: Double = 2.0, neutralNoRecommendation: Boolean = false): Question {
         val base = Math.max(0.5, Money.round(baselineDays))
         val options = mutableListOf<QuestionOption>()
+        val rec = !neutralNoRecommendation
 
         when {
             base <= 0.5 -> {
-                options.add(QuestionOption("dur_half_day", "Half day (4 single-man hours) - Standard pace", numeric = 0.5, isRecommended = true))
-                options.add(QuestionOption("dur_1d", "1 day (8 single-man hours) - With contingency buffer", numeric = 1.0))
-                options.add(QuestionOption("dur_2d", "2 days (16 single-man hours) - Extended/phased", numeric = 2.0))
+                options.add(QuestionOption("dur_half_day", "Half day (4 single-man hours)", numeric = 0.5, isRecommended = rec))
+                options.add(QuestionOption("dur_1d", "1 day (8 single-man hours)", numeric = 1.0))
+                options.add(QuestionOption("dur_2d", "2 days (16 single-man hours)", numeric = 2.0))
             }
             base <= 1.0 -> {
-                options.add(QuestionOption("dur_half_day", "Half day (4 single-man hours) - Fast track", numeric = 0.5))
-                options.add(QuestionOption("dur_1d", "1 day (8 single-man hours) - Standard pace", numeric = 1.0, isRecommended = true))
-                options.add(QuestionOption("dur_2d", "2 days (16 single-man hours) - With buffer/idle time", numeric = 2.0))
-                options.add(QuestionOption("dur_3d", "3 days (24 single-man hours) - Relaxed pace", numeric = 3.0))
+                options.add(QuestionOption("dur_half_day", "Half day (4 single-man hours)", numeric = 0.5))
+                options.add(QuestionOption("dur_1d", "1 day (8 single-man hours)", numeric = 1.0, isRecommended = rec))
+                options.add(QuestionOption("dur_2d", "2 days (16 single-man hours)", numeric = 2.0))
+                options.add(QuestionOption("dur_3d", "3 days (24 single-man hours)", numeric = 3.0))
             }
             base <= 2.0 -> {
-                options.add(QuestionOption("dur_1d", "1 day (8 single-man hours) - Fast track", numeric = 1.0))
-                options.add(QuestionOption("dur_2d", "2 days (16 single-man hours) - Standard pace", numeric = 2.0, isRecommended = true))
-                options.add(QuestionOption("dur_3d", "3 days (24 single-man hours) - With buffer/idle time", numeric = 3.0))
-                options.add(QuestionOption("dur_4d", "4 days (32 single-man hours) - Phased/relaxed", numeric = 4.0))
+                options.add(QuestionOption("dur_1d", "1 day (8 single-man hours)", numeric = 1.0))
+                options.add(QuestionOption("dur_2d", "2 days (16 single-man hours)", numeric = 2.0, isRecommended = rec))
+                options.add(QuestionOption("dur_3d", "3 days (24 single-man hours)", numeric = 3.0))
+                options.add(QuestionOption("dur_4d", "4 days (32 single-man hours)", numeric = 4.0))
             }
             base <= 3.0 -> {
-                options.add(QuestionOption("dur_2d", "2 days (16 single-man hours) - Fast track", numeric = 2.0))
-                options.add(QuestionOption("dur_3d", "3 days (24 single-man hours) - Standard pace", numeric = 3.0, isRecommended = true))
-                options.add(QuestionOption("dur_4d", "4 days (32 single-man hours) - With buffer/idle time", numeric = 4.0))
-                options.add(QuestionOption("dur_5d", "5 days / 1 week (40 single-man hours) - Phased pace", numeric = 5.0))
+                options.add(QuestionOption("dur_2d", "2 days (16 single-man hours)", numeric = 2.0))
+                options.add(QuestionOption("dur_3d", "3 days (24 single-man hours)", numeric = 3.0, isRecommended = rec))
+                options.add(QuestionOption("dur_4d", "4 days (32 single-man hours)", numeric = 4.0))
+                options.add(QuestionOption("dur_5d", "5 days / 1 week (40 single-man hours)", numeric = 5.0))
             }
             base <= 6.0 -> {
                 val bInt = base.toInt()
                 val fastTrack = Math.max(1, bInt - 1)
                 val buffer = bInt + 1
                 val extended = bInt + 2
-                options.add(QuestionOption("dur_${fastTrack}d", "$fastTrack ${if (fastTrack == 1) "day" else "days"} (${fastTrack * 8} single-man hours) - Fast track", numeric = fastTrack.toDouble()))
-                options.add(QuestionOption("dur_${bInt}d", "$bInt days (${bInt * 8} single-man hours) - Standard pace", numeric = bInt.toDouble(), isRecommended = true))
-                options.add(QuestionOption("dur_${buffer}d", "$buffer days (${buffer * 8} single-man hours) - With contingency buffer", numeric = buffer.toDouble()))
-                options.add(QuestionOption("dur_${extended}d", "$extended days (${extended * 8} single-man hours) - Extended/phased", numeric = extended.toDouble()))
+                options.add(QuestionOption("dur_${fastTrack}d", "$fastTrack ${if (fastTrack == 1) "day" else "days"} (${fastTrack * 8} single-man hours)", numeric = fastTrack.toDouble()))
+                options.add(QuestionOption("dur_${bInt}d", "$bInt days (${bInt * 8} single-man hours)", numeric = bInt.toDouble(), isRecommended = rec))
+                options.add(QuestionOption("dur_${buffer}d", "$buffer days (${buffer * 8} single-man hours)", numeric = buffer.toDouble()))
+                options.add(QuestionOption("dur_${extended}d", "$extended days (${extended * 8} single-man hours)", numeric = extended.toDouble()))
             }
             else -> {
                 val bInt = base.toInt()
@@ -214,17 +236,17 @@ object ScopeGenerator {
                 val buffer = bInt + 2
                 val extended = bInt + 5
                 val weeksStr = if (bInt % 5 == 0) "${bInt / 5} weeks" else "~${Math.round(bInt / 5.0)} weeks"
-                options.add(QuestionOption("dur_${fastTrack}d", "$fastTrack days (${fastTrack * 8} single-man hours) - Accelerated", numeric = fastTrack.toDouble()))
-                options.add(QuestionOption("dur_${bInt}d", "$bInt days / $weeksStr (${bInt * 8} single-man hours) - Standard pace", numeric = bInt.toDouble(), isRecommended = true))
-                options.add(QuestionOption("dur_${buffer}d", "$buffer days (${buffer * 8} single-man hours) - With buffer", numeric = buffer.toDouble()))
-                options.add(QuestionOption("dur_${extended}d", "$extended days (${extended * 8} single-man hours) - Extended/relaxed", numeric = extended.toDouble()))
+                options.add(QuestionOption("dur_${fastTrack}d", "$fastTrack days (${fastTrack * 8} single-man hours)", numeric = fastTrack.toDouble()))
+                options.add(QuestionOption("dur_${bInt}d", "$bInt days / $weeksStr (${bInt * 8} single-man hours)", numeric = bInt.toDouble(), isRecommended = rec))
+                options.add(QuestionOption("dur_${buffer}d", "$buffer days (${buffer * 8} single-man hours)", numeric = buffer.toDouble()))
+                options.add(QuestionOption("dur_${extended}d", "$extended days (${extended * 8} single-man hours)", numeric = extended.toDouble()))
             }
         }
 
         return Question(
             id = "q_duration",
-            prompt = "How long do you expect this project to take to complete, including any idle time?",
-            help = "Determines single-man crew labor hours (8 hours per day) for the project.",
+            prompt = "How long do you expect this project to take to complete, including drying/cure and setup time?",
+            help = "Your picked duration sets single-man crew labour hours (8 hours per day).",
             kind = QuestionKind.CHOICE,
             options = options,
             emoji = "⏱️",
@@ -1511,8 +1533,9 @@ object ScopeGenerator {
         val effectiveDuration = if (explicitDuration != null) explicitDuration else if (durationFromInputs > 0.0) durationFromInputs else null
 
         if (effectiveDuration == null && TakeoffKeys.DURATION_DAYS !in answerEffects.takeoff && gaps.none { it.id == "q_duration" }) {
-            val baselineDays = computeBaselineDays(phases)
-            gaps.add(0, makeDurationQuestion(baselineDays))
+            val baselineDays = computeBaselineDays(phases, brief)
+            val isComplex = hasCureOrMultiPhaseComplexity(phases, brief)
+            gaps.add(0, makeDurationQuestion(baselineDays, neutralNoRecommendation = isComplex))
         }
         if (shouldCheckPermit(brief, phases) && answerEffects.flags["permit"] == null && answerEffects.flags["permit_off"] == null && gaps.none { it.id == "q_permit" }) {
             val insertIdx = if (gaps.any { it.id == "q_duration" }) 1 else 0

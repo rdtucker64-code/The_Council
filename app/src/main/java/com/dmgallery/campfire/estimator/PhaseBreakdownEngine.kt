@@ -213,6 +213,7 @@ object PhaseBreakdownEngine {
         // Brief-level supply status (Round Five Fix 1 + Round Seven Fix 3): who supplies which PRIMARY is decided from the brief,
         // clarifier notes and answer flags — never from whether each task repeats "customer-supplied".
         val supplyContext = SupplyContext.from(scope.brief, answerEffects)
+        val reuseContext = ReuseContext.from(scope.brief, answerEffects)
         val noNewJoists = ScopeGapAnalyzer.hasNoNewJoistsConstraint(scope.brief, answerEffects)
         val noNewLedger = ScopeGapAnalyzer.hasNoNewLedgerConstraint(scope.brief, answerEffects)
         val deckTakeoffResult = if (!isLaborOnly) {
@@ -351,8 +352,9 @@ object PhaseBreakdownEngine {
             if (!isLaborOnly) {
                 val phaseCalcLines = mutableListOf<CalcLine>()
                 val briefOrPhaseLower = (scope.brief + " " + activeItems.joinToString(" ") { it.description }).lowercase()
-                val isBaseboardSalvagedInPhase = (phase.id == Phases.FINISH_CARPENTRY || phase.id == Phases.FLOORING || briefOrPhaseLower.contains("baseboard") || briefOrPhaseLower.contains("trim")) &&
-                    (briefOrPhaseLower.contains("reinstall") || briefOrPhaseLower.contains("salvage") || briefOrPhaseLower.contains("reuse") || briefOrPhaseLower.contains("keep existing") || briefOrPhaseLower.contains("repurpose"))
+                val isBaseboardSalvagedInPhase = reuseContext.reuseTrim ||
+                    ((phase.id == Phases.FINISH_CARPENTRY || phase.id == Phases.FLOORING || briefOrPhaseLower.contains("baseboard") || briefOrPhaseLower.contains("trim")) &&
+                        (briefOrPhaseLower.contains("reinstall") || briefOrPhaseLower.contains("salvage") || briefOrPhaseLower.contains("reuse") || briefOrPhaseLower.contains("keep existing") || briefOrPhaseLower.contains("repurpose")))
 
                 val unmappedLlmItems = llmTakeoffResult.majorByPhase[phase.id].orEmpty().toMutableList()
 
@@ -822,13 +824,17 @@ object PhaseBreakdownEngine {
             }
         }
 
-        // 2.5. Cross-phase incidental deduplication & per-phase ordering (Labour first, then Materials high-to-low)
-        val dedupedLines = dedupeIncidentalsAcrossPhases(lines)
-        val orderedLines = orderPhaseLines(dedupedLines, activePhases.map { it.id })
-        val reconciled = TakeoffReconciler.reconcile(scope, orderedLines)
+        // 2.5. Enforce per-category reuse suppression, cross-phase dedupe, reconciliation, and per-phase ordering
+        val reuseFilteredLines = lines.filterNot { line ->
+            !line.unit.equals("HRS", ignoreCase = true) && reuseContext.isSuppressedByReuse(line.description, line.phase)
+        }
+        val dedupedLines = dedupeIncidentalsAcrossPhases(reuseFilteredLines)
+        val preReconcileOrdered = orderPhaseLines(dedupedLines, activePhases.map { it.id })
+        val reconciled = TakeoffReconciler.reconcile(scope, preReconcileOrdered, scope.brief, answerEffects)
+        val finalOrderedLines = orderPhaseLines(reconciled.lines, activePhases.map { it.id })
 
         // 3. Fees: Markup + Supplies & Consumables (when LLM takeoff dropped consumables NOT covered deterministically) + Permit + Contingency + Tax
-        val hasItemizedIncidentals = reconciled.lines.any { line ->
+        val hasItemizedIncidentals = finalOrderedLines.any { line ->
             line.materialUnitCost > 0.0 && (
                 LineNamer.canonicalIncidentalKey(line.description) != null ||
                 line.description.contains("nail", ignoreCase = true) ||
@@ -849,7 +855,7 @@ object PhaseBreakdownEngine {
         }.distinct()
         val (warnings, gaps) = reconcileWarningsAndGaps(
             activePhases = activePhases,
-            lines = reconciled.lines,
+            lines = finalOrderedLines,
             llmTakeoffResult = llmTakeoffResult,
             session = session,
             brief = scope.brief,
@@ -858,7 +864,7 @@ object PhaseBreakdownEngine {
             extraWarnings = extraWarnings
         )
         return BreakdownResult(
-            lines = reconciled.lines,
+            lines = finalOrderedLines,
             fees = buildFees(estimateId, answerEffects, includeSuppliesFee),
             warnings = warnings.distinct(),
             gaps = (gaps + reconciled.gaps).distinct()

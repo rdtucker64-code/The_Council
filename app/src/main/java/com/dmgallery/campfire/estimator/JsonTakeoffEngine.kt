@@ -132,7 +132,7 @@ object JsonTakeoffEngine {
             return JsonTakeoffResult(
                 lines = emptyList(),
                 succeeded = false,
-                warnings = listOf("Model takeoff failed (${t.message}) — fell back visibly to code estimator.")
+                warnings = listOf(EstimatorErrorMapper.toUserSafeMessage(t, "Model takeoff was temporarily unavailable — fell back visibly to code estimator."))
             )
         }
 
@@ -157,7 +157,7 @@ object JsonTakeoffEngine {
                 lines = emptyList(),
                 succeeded = false,
                 retried = true,
-                warnings = listOf("Model takeoff JSON was invalid and retry failed (${t.message}) — fell back visibly.")
+                warnings = listOf(EstimatorErrorMapper.toUserSafeMessage(t, "Model takeoff was temporarily unavailable — fell back visibly to code estimator."))
             )
         }
 

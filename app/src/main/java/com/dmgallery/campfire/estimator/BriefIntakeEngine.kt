@@ -528,7 +528,7 @@ object BriefIntakeEngine {
             )
         } catch (t: Throwable) {
             Log.w(TAG, "Brief intake model call failed: ${t.message}")
-            return det.copy(parseWarnings = listOf("Brief intake model call failed: ${t.message}"))
+            return det.copy(parseWarnings = listOf(EstimatorErrorMapper.toUserSafeMessage(t, "Brief intake fell back to local extraction — review questions carefully.")))
         }
 
         var parsed = parseIntakeJson(raw)
@@ -545,7 +545,7 @@ object BriefIntakeEngine {
                     thinking = false
                 )
             } catch (t: Throwable) {
-                return det.copy(parseWarnings = listOf("Brief intake JSON invalid and retry failed: ${t.message}"))
+                return det.copy(parseWarnings = listOf(EstimatorErrorMapper.toUserSafeMessage(t, "Brief intake fell back to local extraction — review questions carefully.")))
             }
             parsed = parseIntakeJson(raw)
         }

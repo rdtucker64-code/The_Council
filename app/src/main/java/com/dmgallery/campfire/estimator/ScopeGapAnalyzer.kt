@@ -140,8 +140,12 @@ object ScopeGapAnalyzer {
         // 2. Deduplicate tasks within phases
         val dedupedPhases = ScopeNormalizer.dedupe(cleanedPhases)
 
+        // 2.5. Conservative primary install phase check: only when brief clearly states remove/replace/install
+        //      and drafted scope omitted the install phase/task for that primary.
+        val withInstallPhases = ensurePrimaryInstallPhase(dedupedPhases, effectiveBrief, answerEffects)
+
         // 3. Sort phases in chronological order
-        val sortedPhases = dedupedPhases
+        val sortedPhases = withInstallPhases
             .filter { it.id !in answerEffects.excludePhases }
             .sortedBy { Phases.index(it.id) }
             .mapIndexed { idx, phase -> phase.copy(order = idx + 1) }
@@ -195,5 +199,79 @@ object ScopeGapAnalyzer {
             phases = sortedPhases,
             gaps = cleanGaps
         )
+    }
+
+    /**
+     * Conservative install phase injection: ONLY adds a missing install phase/task when the brief
+     * explicitly specifies removing & replacing (or installing) a primary (e.g. LVP flooring,
+     * shower stall, vanity, door) and the drafted phases omitted any non-demo install task for it.
+     */
+    internal fun ensurePrimaryInstallPhase(
+        phases: List<WorkflowPhase>,
+        brief: String,
+        answerEffects: AnswerEffects = AnswerEffects()
+    ): List<WorkflowPhase> {
+        if (phases.isEmpty() || brief.isBlank()) return phases
+        val required = TakeoffReconciler.extractRequiredPrimaries(brief, null, answerEffects)
+            .filter { it.isRemoveAndReplace && !it.isExcluded && !it.isReused }
+        if (required.isEmpty()) return phases
+
+        val mutable = phases.toMutableList()
+        for (req in required) {
+            if (req.expectedPhase in answerEffects.excludePhases) continue
+            val hasInstallTask = mutable.any { p ->
+                val pLower = p.id.lowercase()
+                val isNonDemoPhase = !pLower.contains("demo") && !pLower.contains("clean") && !pLower.contains("site_prep")
+                isNonDemoPhase && (
+                    p.id.equals(req.expectedPhase, ignoreCase = true) ||
+                        p.items.any { it.isIncluded && isInstallTaskForPrimary(it.description, req.category) }
+                    )
+            }
+            if (!hasInstallTask) {
+                val trade = when (req.expectedPhase) {
+                    Phases.FLOORING -> "flooring"
+                    Phases.FIXTURES, Phases.PLUMBING -> "plumbing"
+                    Phases.WINDOWS_DOORS, Phases.FINISH_CARPENTRY -> "carpenter"
+                    else -> req.expectedPhase
+                }
+                val installTask = ScopeTaskItem(
+                    phaseId = req.expectedPhase,
+                    description = "Install new ${req.displayName}",
+                    trade = trade,
+                    qty = if (req.qtyKnown && req.qty > 0.0) req.qty else 1.0,
+                    unit = req.unit,
+                    qtyKnown = req.qtyKnown,
+                    qtySource = if (req.qtyKnown) QtySource.MEASURED else QtySource.UNKNOWN,
+                    isIncluded = true
+                )
+                mutable.add(
+                    WorkflowPhase(
+                        id = req.expectedPhase,
+                        name = "${Phases.display(req.expectedPhase)} Installation",
+                        order = mutable.size + 1,
+                        isIncluded = true,
+                        items = listOf(installTask)
+                    )
+                )
+            }
+        }
+        return mutable
+    }
+
+    private fun isInstallTaskForPrimary(desc: String, category: String): Boolean {
+        val d = desc.lowercase()
+        val isInstallVerb = d.contains("install") || d.contains("lay ") || d.contains("set ") || d.contains("hang ") || d.contains("mount")
+        if (!isInstallVerb || d.contains("remove") || d.contains("demo") || d.contains("tear out")) return false
+        return when (category) {
+            "flooring" -> d.contains("lvp") || d.contains("vinyl") || d.contains("flooring") || d.contains("tile") || d.contains("hardwood") || d.contains("plank")
+            "door" -> d.contains("door") && !d.contains("rough opening")
+            "window" -> d.contains("window")
+            "vanity" -> d.contains("vanity")
+            "sink" -> d.contains("sink")
+            "shower" -> d.contains("shower")
+            "toilet" -> d.contains("toilet")
+            "trim" -> d.contains("trim") || d.contains("baseboard") || d.contains("casing")
+            else -> d.contains(category)
+        }
     }
 }

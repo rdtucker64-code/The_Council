@@ -73,6 +73,7 @@ object TakeoffValidator {
         var sortOrder = startSortOrder
 
         val supplyContext = SupplyContext.from(approvedScope.brief, answerEffects)
+        val reuseContext = ReuseContext.from(approvedScope.brief, answerEffects)
         val combinedExclusions = (exclusions + approvedScope.removedItems)
             .map { it.trim().lowercase() }
             .filter { it.isNotBlank() }
@@ -97,9 +98,13 @@ object TakeoffValidator {
                 continue
             }
 
-            // 2. Enforce explicit exclusions (headers, PT sill/Tapcons, removed concepts)
+            // 2. Enforce explicit exclusions (headers, PT sill/Tapcons, removed concepts) & per-category reuse
             if (matchesExclusion(dLower, combinedExclusions)) {
                 rejected.add("$cleanDesc (excluded by scope/brief)")
+                continue
+            }
+            if (reuseContext.isSuppressedByReuse(cleanDesc, raw.phase)) {
+                rejected.add("$cleanDesc (suppressed: reusing existing item)")
                 continue
             }
 

@@ -844,17 +844,28 @@ object ScopeCostCalculator {
                 }
             }
 
-            // Universal graceful fallback based on unit (never default to screws or bill phantom materials on labor-only yard work)
+            // Universal graceful fallback: prefer brief-named primary over generic "Materials and supplies"
             else -> {
                 val yardMaterialTerms = listOf("mulch", "topsoil", "soil", "seed", "sod", "fertilizer", "gravel", "stone", "paver", "fabric", "bag")
+                val ctxLower = contextBrief.lowercase()
                 if (isYardOrLandscapingTask && yardMaterialTerms.none { desc.contains(it) }) {
                     MaterialSpec("", "", 0.0, 0.0)
+                } else if (item.unit.equals("sqft", ignoreCase = true) &&
+                    (ctxLower.contains("lvp") || ctxLower.contains("vinyl plank") || ctxLower.contains("luxury vinyl")) &&
+                    !desc.contains("demo") && !desc.contains("remove") && !desc.contains("prep") && !desc.contains("clean")
+                ) {
+                    MaterialSpec("LVP click-lock flooring", "sqft", item.qty.coerceAtLeast(1.0), 3.50)
+                } else if (item.unit.equals("sqft", ignoreCase = true) &&
+                    (ctxLower.contains("porcelain tile") || ctxLower.contains("ceramic tile") || ctxLower.contains("floor tile")) &&
+                    !desc.contains("demo") && !desc.contains("remove") && !desc.contains("prep") && !desc.contains("clean")
+                ) {
+                    MaterialSpec("Porcelain / ceramic floor tile", "sqft", item.qty.coerceAtLeast(1.0), 4.50)
                 } else {
                     when (item.unit.lowercase()) {
                         "sqft" -> MaterialSpec("Materials and supplies", "sqft", item.qty.coerceAtLeast(1.0), 3.50)
                         "lf" -> MaterialSpec("Materials and supplies", "lf", item.qty.coerceAtLeast(1.0), 3.00)
                         "ea" -> MaterialSpec("Hardware and components", "ea", item.qty.coerceAtLeast(1.0), 25.00)
-                        else -> MaterialSpec("Project materials and supplies allowance", "lot", 1.0, 50.00)
+                        else -> MaterialSpec("Incidentals allowance", "lot", 1.0, GENERIC_ALLOWANCE_CAP)
                     }
                 }
             }
