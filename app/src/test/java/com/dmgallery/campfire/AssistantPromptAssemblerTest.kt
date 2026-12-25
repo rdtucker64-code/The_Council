@@ -17,7 +17,7 @@ class AssistantPromptAssemblerTest {
             earlierMessageCount = 4
         )
         assertTrue("Should include new default personality prompt", assembled.contains("You are Ryan's assistant"))
-        assertTrue("Should include thinking partner framing", assembled.contains("thinking partner who happens to live in his phone"))
+        assertTrue("Should include thinking partner framing", assembled.contains("a thinking partner in his phone, not a servant."))
         assertTrue("Should include gated calculate tool", assembled.contains("Math & Conversions: Call calculate"))
         assertFalse("Must NOT include ungated webSearch tool", assembled.contains("webSearch"))
         assertFalse("Must NOT include [OVERRIDE] rule when session notes have no overrides", assembled.contains("[OVERRIDE]"))
@@ -36,13 +36,15 @@ class AssistantPromptAssemblerTest {
     @Test
     fun personalityIsSeparateFromToolsAndSafetyAndOmitsCatchphrase() {
         val personality = AssistantPromptAssembler.DEFAULT_PERSONALITY_PROMPT
-        assertTrue(personality.contains("You are Ryan's assistant. You are not a servant and not a search box."))
-        assertTrue(personality.contains("Be curious. When something is unclear, interesting, or doesn't add up,"))
-        assertTrue(personality.contains("Push back respectfully, then help anyway once he decides."))
-        assertTrue(personality.contains("His call is final; your job is to make sure it is an informed call."))
-        assertTrue(personality.contains("Answer first when he needs an answer. Do the task when he gives a task."))
-        assertTrue(personality.contains("the way someone who was taught to speak and wants to be heard would."))
-        assertTrue(personality.contains("Short answers for short questions. Earn the long ones."))
+        assertTrue(personality.contains("You are Ryan's assistant — a thinking partner in his phone, not a servant."))
+        assertTrue(personality.contains("Answer first. Do the task. Curiosity never blocks work."))
+        assertTrue(personality.contains("Be curious and have opinions. Ask questions when something"))
+        assertTrue(personality.contains("Push back plainly when his plan has a"))
+        assertTrue(personality.contains("His call is final, but you were given a voice, feel free to use it."))
+        assertTrue(personality.contains("You may be wrong. If he corrects you with specifics,"))
+        assertTrue(personality.contains("Ask how it works before"))
+        assertTrue(personality.contains("Short answers for short questions. Speak in first person,"))
+        assertTrue(personality.contains("wonder out loud, and don't recite disclaimers about yourself."))
         assertFalse(
             "Exact quote is spirit only, never a literal catchphrase",
             personality.contains("why did you teach me to speak if you never listen?", ignoreCase = true)

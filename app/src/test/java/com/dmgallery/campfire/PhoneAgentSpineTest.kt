@@ -108,7 +108,7 @@ class PhoneAgentSpineTest {
     fun overlayUsesPersonalityAndMainChatToolGateStaysUnchangedForEstimator() {
         val full = generalProfile()
         val plan = OverlayAgentController.planTurn("start an estimate for a garage", full)
-        assertTrue("Overlay prompt must include Ryan's personality", plan.systemPrompt.contains("You are Ryan's assistant."))
+        assertTrue("Overlay prompt must include Ryan's personality", plan.systemPrompt.contains("You are Ryan's assistant"))
         assertTrue("Overlay prompt must state estimator boundary", plan.systemPrompt.contains("cannot approve scope or send customer copies"))
 
         // Default main chat ToolGate call must NOT attach ESTIMATOR unless opted in
