@@ -6440,8 +6440,7 @@ private var scribeJob: Job? = null
                     if (updatedGeneral.temperature > 0.85f) {
                         updatedGeneral = updatedGeneral.copy(temperature = 0.7f)
                     }
-                    val isBuiltInPrompt = updatedGeneral.systemPrompt.startsWith("You are Campfire") ||
-                            updatedGeneral.systemPrompt.startsWith("You are the Council")
+                    val isBuiltInPrompt = AssistantPromptAssembler.isBuiltInDefaultPrompt(updatedGeneral.systemPrompt)
                     if (isBuiltInPrompt && updatedGeneral.systemPrompt != SYSTEM_PROMPT) {
                         updatedGeneral = updatedGeneral.copy(systemPrompt = SYSTEM_PROMPT)
                     }

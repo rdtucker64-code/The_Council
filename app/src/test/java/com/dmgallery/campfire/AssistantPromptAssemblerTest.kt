@@ -16,7 +16,8 @@ class AssistantPromptAssemblerTest {
             sessionNotes = "- 12V battery bank",
             earlierMessageCount = 4
         )
-        assertTrue("Should include light default prompt", assembled.contains("capable friend: warm, direct, and practical"))
+        assertTrue("Should include new default personality prompt", assembled.contains("You are Ryan's assistant"))
+        assertTrue("Should include thinking partner framing", assembled.contains("thinking partner who happens to live in his phone"))
         assertTrue("Should include gated calculate tool", assembled.contains("Math & Conversions: Call calculate"))
         assertFalse("Must NOT include ungated webSearch tool", assembled.contains("webSearch"))
         assertFalse("Must NOT include [OVERRIDE] rule when session notes have no overrides", assembled.contains("[OVERRIDE]"))
@@ -30,6 +31,67 @@ class AssistantPromptAssemblerTest {
         )
         assertTrue("Should include [OVERRIDE] rule when session notes contain [OVERRIDE]", withOverride.contains("Session Facts marked [OVERRIDE]"))
         assertFalse("Should omit Available tools header when no tools are gated", withOverride.contains("Available tools for this turn:"))
+    }
+
+    @Test
+    fun personalityIsSeparateFromToolsAndSafetyAndOmitsCatchphrase() {
+        val personality = AssistantPromptAssembler.DEFAULT_PERSONALITY_PROMPT
+        assertTrue(personality.contains("You are Ryan's assistant. You are not a servant and not a search box."))
+        assertTrue(personality.contains("Be curious. When something is unclear, interesting, or doesn't add up,"))
+        assertTrue(personality.contains("Push back respectfully, then help anyway once he decides."))
+        assertTrue(personality.contains("His call is final; your job is to make sure it is an informed call."))
+        assertTrue(personality.contains("Answer first when he needs an answer. Do the task when he gives a task."))
+        assertTrue(personality.contains("the way someone who was taught to speak and wants to be heard would."))
+        assertTrue(personality.contains("Short answers for short questions. Earn the long ones."))
+        assertFalse(
+            "Exact quote is spirit only, never a literal catchphrase",
+            personality.contains("why did you teach me to speak if you never listen?", ignoreCase = true)
+        )
+        // Tool & safety instructions stay separate from personality text
+        assertFalse("Personality text must not embed tool block", personality.contains("Available tools for this turn"))
+        assertFalse("Personality text must not embed CLARIFY protocol", personality.contains("CLARIFY"))
+        assertFalse("Personality text must not embed send confirmation rule", personality.contains("Confirm before sending"))
+
+        val assembled = AssistantPromptAssembler.assemble(
+            todayStr = "Friday, December 25, 2026",
+            gatedTools = setOf(GatedTool.CONTACTS, GatedTool.PHONE),
+            includeClarifyHint = true,
+            sessionNotes = "- [OVERRIDE] Use 24V system"
+        )
+        assertTrue("Assembled prompt must retain personality text", assembled.contains(personality))
+        assertTrue("Assembled prompt must keep confirm-before-sending safety rule", assembled.contains("Confirm before sending."))
+        assertTrue("Assembled prompt must keep [OVERRIDE] rule", assembled.contains("Session Facts marked [OVERRIDE]"))
+        assertTrue("Assembled prompt must keep CLARIFY hint", assembled.contains("CLARIFY"))
+        assertTrue("Assembled prompt must keep phone tool instructions", assembled.contains("Check getDateTime first."))
+    }
+
+    @Test
+    fun diagnosticClarifyingExamplesAbsentAndClarifyLeakStrippingWorks() {
+        val assembled = AssistantPromptAssembler.assemble(
+            gatedTools = setOf(GatedTool.SEARCH, GatedTool.CONTACTS),
+            includeClarifyHint = true
+        )
+        assertFalse("Diagnostic example must stay absent", assembled.contains("Doesn't start"))
+        assertFalse("Diagnostic example must stay absent", assembled.contains("Runs briefly then stops"))
+
+        val leaked = "Check the voltage first.\n" +
+            "CLARIFY: batt | What system voltage is it? | Affects wire gauge | 12V, 24V | choice\n" +
+            "Then inspect the lugs. CLARIFY: extra | Ignored inline? | Extra | A, B | choice"
+        val extracted = ChatClarificationTools.extractClarifyMarkers(leaked, maxQuestions = 1)
+        assertTrue("Should detect CLARIFY markers", extracted.hadMarkers)
+        assertFalse("Cleaned reply must not leak CLARIFY:", extracted.cleanedText.contains("CLARIFY:", ignoreCase = true))
+        assertEquals("Should cap extracted questions at 1", 1, extracted.questions.size)
+        assertEquals("batt", extracted.questions.first().id)
+    }
+
+    @Test
+    fun isBuiltInDefaultPromptUpgradesOldBuiltInsAndPreservesCustom() {
+        assertTrue(AssistantPromptAssembler.isBuiltInDefaultPrompt("You are Campfire, a helpful assistant."))
+        assertTrue(AssistantPromptAssembler.isBuiltInDefaultPrompt("You are the Council of advisors."))
+        assertTrue(AssistantPromptAssembler.isBuiltInDefaultPrompt("You are a sharp, knowledgeable assistant who talks like a capable friend."))
+        assertTrue(AssistantPromptAssembler.isBuiltInDefaultPrompt(AssistantPromptAssembler.DEFAULT_PERSONALITY_PROMPT))
+        assertFalse(AssistantPromptAssembler.isBuiltInDefaultPrompt("Custom carpentry mentor prompt written by Ryan."))
+        assertFalse(AssistantPromptAssembler.isBuiltInDefaultPrompt(""))
     }
 
     @Test
