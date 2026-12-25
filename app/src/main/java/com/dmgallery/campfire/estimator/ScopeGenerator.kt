@@ -848,6 +848,19 @@ object ScopeGenerator {
 
     // ─── Deterministic Universal Generator ───────────────────────────────────
 
+    /** True when the brief describes work on an existing deck (redeck, partial reframe, jack/raise, replace decking/railings). */
+    fun isExistingDeckOrRedeck(brief: String): Boolean {
+        val b = brief.lowercase()
+        val mentionsDeck = b.contains("deck") || b.contains("redeck") || b.contains("re-deck")
+        if (!mentionsDeck) return false
+        val existingSignals = listOf(
+            "existing", "redeck", "re-deck", "partial reframe", "reframe",
+            "raise", "jack", "tear off", "old trex", "old decking",
+            "replace decking", "replace with", "under deck framing", "existing framing"
+        )
+        return existingSignals.any { b.contains(it) }
+    }
+
     fun buildDeterministicGaps(
         brief: String,
         phases: List<WorkflowPhase>,
@@ -1176,7 +1189,170 @@ object ScopeGenerator {
             }
         }
 
-        // 6C. Generic Material Supplier Question (for any material-bearing trade)
+        // 6B-Deck. Existing Deck / Redeck Focused Questions (Round Seven Fix 1)
+        val isExistingDeck = isExistingDeckOrRedeck(brief)
+        if (isExistingDeck) {
+            // 1. Attached vs freestanding
+            val attachmentKnown = lowerBrief.contains("freestanding") || lowerBrief.contains("free-standing") ||
+                lowerBrief.contains("free standing") || lowerBrief.contains("attached to house") ||
+                answerEffects.flags["deck_freestanding"] != null || answerEffects.flags["deck_attached"] != null ||
+                answerEffects.raw["q_deck_attachment"] != null
+            if (!attachmentKnown) {
+                gaps.add(
+                    Question(
+                        id = "q_deck_attachment",
+                        prompt = "Is the deck attached to the house or freestanding?",
+                        help = "Determines whether ledger board and house flashing apply.",
+                        kind = QuestionKind.CHOICE,
+                        emoji = "🏠",
+                        options = listOf(
+                            QuestionOption("deck_freestanding", "Freestanding (no house ledger)", implies = listOf("flag:deck_freestanding=on", "flag:no_new_ledger=on")),
+                            QuestionOption("deck_attached", "Attached to house (ledger board)", implies = listOf("flag:deck_attached=on"))
+                        )
+                    )
+                )
+            }
+
+            // 2. Existing framing reuse / repair / replace (never ask "spacing between new joists" unless replacing)
+            val framingKnown = answerEffects.flags["no_new_joists"] != null ||
+                answerEffects.flags["reuse_existing_joists"] != null ||
+                answerEffects.flags["replace_joists"] != null ||
+                answerEffects.raw["q_deck_framing"] != null
+            if (!framingKnown) {
+                gaps.add(
+                    Question(
+                        id = "q_deck_framing",
+                        prompt = "What is the scope for the existing deck joists and framing?",
+                        help = "Avoids billing new joists when reusing existing framing. Use custom answer for existing joist size, spacing, or count.",
+                        kind = QuestionKind.CHOICE,
+                        emoji = "🪵",
+                        options = listOf(
+                            QuestionOption("deck_frame_reuse", "Reuse existing joists/rim (add hangers/hardware only)", isRecommended = true, implies = listOf("flag:no_new_joists=on", "flag:reuse_existing_joists=on")),
+                            QuestionOption("deck_frame_repair", "Reuse joists; repair/double selected rim or blocking", implies = listOf("flag:no_new_joists=on", "flag:reuse_existing_joists=on", "flag:deck_partial_reframe=on")),
+                            QuestionOption("deck_frame_replace", "Replace deck joists / framing", implies = listOf("flag:replace_joists=on", "flag:no_new_joists=off"))
+                        )
+                    )
+                )
+            }
+
+            // 3. Posts & footings/blocks
+            val postsKnown = answerEffects.takeoff[TakeoffKeys.POST_COUNT]?.let { it > 0.0 } == true ||
+                answerEffects.raw["q_deck_posts"] != null ||
+                answerEffects.flags["reuse_existing_posts"] == true
+            if (!postsKnown) {
+                gaps.add(
+                    Question(
+                        id = "q_deck_posts",
+                        prompt = "What is the scope for support posts and footings/deck blocks?",
+                        help = "Use custom answer for exact post count, finished height, or block count (e.g. '8 posts under 3 ft on 8 deck blocks').",
+                        kind = QuestionKind.CHOICE,
+                        emoji = "🧱",
+                        options = listOf(
+                            QuestionOption("deck_posts_blocks", "Replace posts on deck blocks (specify count in custom)", isRecommended = true, implies = listOf("flag:deck_blocks=on", "flag:deck_replace_posts=on")),
+                            QuestionOption("deck_posts_footings", "Replace posts on concrete footings", implies = listOf("flag:deck_concrete_footings=on", "flag:deck_replace_posts=on")),
+                            QuestionOption("deck_posts_reuse", "Reuse existing posts and footings", implies = listOf("flag:reuse_existing_posts=on"))
+                        )
+                    )
+                )
+            }
+
+            // 4. Separate supply for decking/railings vs framing/posts/stairs/fasteners (UI-native mixed supply!)
+            val deckSupplyAnswered = answerEffects.raw["q_deck_supply"] != null ||
+                (answerEffects.flags["contractor_supplies_fasteners"] != null &&
+                    (answerEffects.flags["client_supplies_decking"] != null || answerEffects.flags["contractor_supplies_decking"] != null))
+            if (!deckSupplyAnswered) {
+                val briefSaysCustDeck = LineNamer.isCustomerSupplied(brief)
+                gaps.add(
+                    Question(
+                        id = "q_deck_supply",
+                        prompt = "Who supplies decking/railings vs framing, posts, stairs, and fasteners?",
+                        help = "Customer-supplied decking/railings never assumes customer-supplied screws, hangers, posts, or framing.",
+                        kind = QuestionKind.CHOICE,
+                        emoji = "📦",
+                        options = listOf(
+                            QuestionOption(
+                                "deck_sup_mixed",
+                                "Customer supplies decking & railings; contractor supplies framing, posts, stairs & fasteners",
+                                isRecommended = briefSaysCustDeck,
+                                implies = listOf(
+                                    "flag:client_supplies_decking=on",
+                                    "flag:client_supplies_railings=on",
+                                    "flag:contractor_supplies_framing=on",
+                                    "flag:contractor_supplies_posts=on",
+                                    "flag:contractor_supplies_stairs=on",
+                                    "flag:contractor_supplies_fasteners=on"
+                                )
+                            ),
+                            QuestionOption(
+                                "deck_sup_contractor",
+                                "Contractor supplies all deck materials and fasteners",
+                                isRecommended = !briefSaysCustDeck,
+                                implies = listOf(
+                                    "flag:contractor_supplies_decking=on",
+                                    "flag:contractor_supplies_railings=on",
+                                    "flag:contractor_supplies_framing=on",
+                                    "flag:contractor_supplies_fasteners=on"
+                                )
+                            ),
+                            QuestionOption(
+                                "deck_sup_cust_all_primary",
+                                "Customer supplies decking, railings & lumber; contractor supplies fasteners & hardware only",
+                                implies = listOf(
+                                    "flag:client_supplies_decking=on",
+                                    "flag:client_supplies_railings=on",
+                                    "flag:client_supplies_framing=on",
+                                    "flag:contractor_supplies_fasteners=on"
+                                )
+                            )
+                        )
+                    )
+                )
+            }
+
+            // 5. Decking/railing fastener type
+            val fastenerKnown = lowerBrief.contains("stainless") || lowerBrief.contains("hidden fastener") ||
+                answerEffects.flags["fastener_stainless"] != null || answerEffects.flags["fastener_coated"] != null ||
+                answerEffects.flags["fastener_hidden"] != null || answerEffects.raw["q_deck_fasteners"] != null
+            if (!fastenerKnown) {
+                gaps.add(
+                    Question(
+                        id = "q_deck_fasteners",
+                        prompt = "What fastener type is used for the decking and railings?",
+                        help = "Stainless steel and hidden fasteners cost significantly more than standard coated screws.",
+                        kind = QuestionKind.CHOICE,
+                        emoji = "🔩",
+                        options = listOf(
+                            QuestionOption("fast_stainless", "Stainless-steel deck screws (recommended for cedar)", isRecommended = lowerBrief.contains("cedar"), implies = listOf("flag:fastener_stainless=on")),
+                            QuestionOption("fast_coated", "Standard exterior coated deck screws", isRecommended = !lowerBrief.contains("cedar"), implies = listOf("flag:fastener_coated=on")),
+                            QuestionOption("fast_hidden", "Hidden deck fasteners / clips", implies = listOf("flag:fastener_hidden=on"))
+                        )
+                    )
+                )
+            }
+
+            // 6. Stairs / ramp scope
+            val stairsKnown = answerEffects.flags["deck_stairs_new"] != null || answerEffects.flags["deck_stairs_none"] != null ||
+                answerEffects.flags["deck_stairs_reuse"] != null || answerEffects.raw["q_deck_stairs"] != null
+            if (!stairsKnown) {
+                gaps.add(
+                    Question(
+                        id = "q_deck_stairs",
+                        prompt = "Are stairs or a ramp included in scope?",
+                        help = "Use custom answer for approximate rise/steps and stair width if building new stairs.",
+                        kind = QuestionKind.CHOICE,
+                        emoji = "🪜",
+                        options = listOf(
+                            QuestionOption("stairs_none", "No stairs / ramp in scope", implies = listOf("flag:deck_stairs_none=on")),
+                            QuestionOption("stairs_reuse", "Reuse existing stairs as-is", implies = listOf("flag:deck_stairs_reuse=on")),
+                            QuestionOption("stairs_repair", "Repair / re-tread existing stairs", implies = listOf("flag:deck_stairs_repair=on")),
+                            QuestionOption("stairs_new", "Build new stairs (contractor supplies stair materials)", implies = listOf("flag:deck_stairs_new=on", "flag:contractor_supplies_stairs=on"))
+                        )
+                    )
+                )
+            }
+        }
+
+        // 6C. Generic Material Supplier Question (for any material-bearing trade, skipped when q_deck_supply handles it)
         val hasMaterialTrade = phaseIds.any { pid ->
             pid in setOf(
                 Phases.FLOORING, Phases.SIDING, Phases.ROOFING, Phases.DRYWALL,
@@ -1190,7 +1366,8 @@ object ScopeGenerator {
         val supplierAlreadyAnswered = answerEffects.flags["client_supplies_materials"] != null ||
             answerEffects.flags["contractor_supplies_materials"] != null ||
             answerEffects.flags["mixed_material_supply"] != null ||
-            answerEffects.raw["q_material_supplier"] != null
+            answerEffects.raw["q_material_supplier"] != null ||
+            isExistingDeck
         if (hasMaterialTrade && !supplierSpecifiedInBrief && !supplierAlreadyAnswered && gaps.none { it.id == "q_material_supplier" }) {
             gaps.add(
                 Question(

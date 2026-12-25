@@ -1193,6 +1193,52 @@ object QuestionEngine {
                     flags["client_supplies_transitions"] = false
                 }
             }
+
+            // Round Seven Fix 1: Binding scope constraints from deck questions & free-text custom answers
+            val customOrAns = (a.custom ?: opt?.label ?: a.value).lowercase()
+            if (Regex("""\bno\s+new\s+(?:deck\s+)?joists?\b|\bjust\s+adding\s+hardware\b|\breuse\s+(?:existing\s+)?joists?\b|\bexisting\s+joists?\s+reused\b""").containsMatchIn(customOrAns)) {
+                flags["no_new_joists"] = true
+                flags["reuse_existing_joists"] = true
+                flags["replace_joists"] = false
+            }
+            if (customOrAns.contains("joist hanger") || customOrAns.contains("just adding hardware")) {
+                flags["deck_joist_hangers"] = true
+            }
+            if (Regex("""\bfree[\s-]?standing\b|\bnot\s+attached\b""").containsMatchIn(customOrAns)) {
+                flags["deck_freestanding"] = true
+                flags["deck_attached"] = false
+                flags["no_new_ledger"] = true
+            }
+            if (Regex("""\bno\s+(?:new\s+)?ledger\b|\bold\s+ledger\s+reused\b|\breuse\s+(?:old\s+)?ledger\b""").containsMatchIn(customOrAns)) {
+                flags["no_new_ledger"] = true
+            }
+            if (customOrAns.contains("stainless")) {
+                flags["fastener_stainless"] = true
+            }
+            if (customOrAns.contains("hidden fastener")) {
+                flags["fastener_hidden"] = true
+            }
+            if (Regex("""\b(?:new|build)\s+stairs?\b""").containsMatchIn(customOrAns)) {
+                flags["deck_stairs_new"] = true
+            }
+            Regex("""\b(\d+)\s*(?:replacement\s+)?(?:4x4\s+)?posts?\b""").find(customOrAns)?.groupValues?.get(1)?.toDoubleOrNull()?.let { n ->
+                if (n > 0.0) takeoff[TakeoffKeys.POST_COUNT] = n
+            }
+            Regex("""\b(\d+)\s*(?:concrete\s+)?(?:deck|pier)\s*blocks?\b""").find(customOrAns)?.groupValues?.get(1)?.toDoubleOrNull()?.let { n ->
+                if (n > 0.0) {
+                    takeoff["deck.blocks"] = n
+                    flags["deck_blocks"] = true
+                }
+            }
+            Regex("""\b(\d+)\s*(?:existing\s+)?joists?\b""").find(customOrAns)?.groupValues?.get(1)?.toDoubleOrNull()?.let { n ->
+                if (n > 0.0) takeoff[TakeoffKeys.JOIST_COUNT] = n
+            }
+            Regex("""\b(12|16|24)\s*(?:in\.?|\")?\s*(?:o\.?c\.?|on\s+center)\b""").find(customOrAns)?.groupValues?.get(1)?.toDoubleOrNull()?.let { sp ->
+                takeoff["deck.joist_spacing_in"] = sp
+            }
+            if (Regex("""\bunder\s+3\s*ft\b|\bshort\s+posts?\b""").containsMatchIn(customOrAns)) {
+                takeoff["deck.post_height_ft"] = 2.5
+            }
         }
 
         // Propagate per-item JobSpec suppliers into canonical trade flags

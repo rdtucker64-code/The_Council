@@ -276,3 +276,299 @@ object TradeFormulas {
         return null
     }
 }
+
+/**
+ * DETERMINISTIC EXISTING-DECK / REDECK HARDWARE & FRAMING TAKEOFF (Round Seven Fix 4)
+ * Produces coherent, named material lines for stated deck work:
+ *  - Joist hangers (both ends of each joist) + 10d hanger nails
+ *  - Replacement posts (stock-cut 8-ft 4x4 ONLY when short post height/cutting is stated) + deck blocks
+ *  - 5-inch structural lag screws for posts
+ *  - Consolidated 2x8 front rim doubling / blocking lumber
+ *  - Specialty stainless / coated / hidden deck fasteners scaled to area & railings
+ *  - New stair materials (named stringers/treads when rise/width known, else flagged allowance)
+ */
+object DeckTakeoff {
+
+    data class DeckTakeoffResult(
+        val lines: List<CalcLine>,
+        val warnings: List<String> = emptyList()
+    )
+
+    fun compute(
+        brief: String,
+        activePhases: List<WorkflowPhase>,
+        answerEffects: AnswerEffects
+    ): DeckTakeoffResult {
+        val allTaskText = activePhases.flatMap { it.items.filter { i -> i.isIncluded } }.joinToString(" ") { it.description }
+        val combined = "$brief $allTaskText ${answerEffects.notes.joinToString(" ")} ${answerEffects.raw.values.joinToString(" ")}".lowercase()
+        val isDeckJob = combined.contains("deck") || combined.contains("redeck") || combined.contains("re-deck")
+        if (!isDeckJob) return DeckTakeoffResult(emptyList())
+
+        val lines = mutableListOf<CalcLine>()
+        val warnings = mutableListOf<String>()
+        val targetFramingPhase = activePhases.firstOrNull {
+            val p = it.id.lowercase()
+            p == Phases.FRAMING || p.contains("fram") || p.contains("reframe") || p.contains("deck") || p.contains("carpent")
+        }?.id ?: activePhases.firstOrNull {
+            val p = it.id.lowercase()
+            !p.contains("demo") && !p.contains("site_prep") && !p.contains("clean")
+        }?.id ?: Phases.FRAMING
+
+        // Extract deck dimensions (e.g. "24x12")
+        val dimMatch = Regex("""\b(\d+(?:\.\d+)?)\s*(?:ft|'|feet)?\s*[xX×]\s*(\d+(?:\.\d+)?)\s*(?:ft|'|feet)?\b""").find(combined)
+        val dimA = dimMatch?.groupValues?.get(1)?.toDoubleOrNull()
+        val dimB = dimMatch?.groupValues?.get(2)?.toDoubleOrNull()
+        val deckLengthFt = if (dimA != null && dimB != null) maxOf(dimA, dimB) else null
+        val deckSqft = answerEffects.takeoff[TakeoffKeys.DECK_SQFT]?.takeIf { it > 0.0 }
+            ?: (if (dimA != null && dimB != null) dimA * dimB else 0.0)
+
+        // 1. Joist hangers + hanger nails (when hangers are stated in brief, tasks, or answers)
+        val hangersStated = combined.contains("joist hanger") || combined.contains("hangers to each end") ||
+            combined.contains("hanger at each") || answerEffects.flags["deck_joist_hangers"] == true
+        if (hangersStated) {
+            val spacingIn = answerEffects.takeoff["deck.joist_spacing_in"]?.takeIf { it > 0.0 }
+                ?: Regex("""\b(12|16|24)\s*(?:in\.?|\")?\s*(?:o\.?c\.?|on\s+center)\b""").find(combined)?.groupValues?.get(1)?.toDoubleOrNull()
+                ?: 16.0
+            val explicitJoistCount = (answerEffects.takeoff[TakeoffKeys.JOIST_COUNT]
+                ?: answerEffects.takeoff["deck.joist_count"])?.takeIf { it > 0.0 }
+            val explicitRimFt = answerEffects.takeoff["deck.rim_length_ft"]?.takeIf { it > 0.0 }
+            val bothEnds = combined.contains("each end") || combined.contains("both end") ||
+                answerEffects.flags["deck_hangers_both_ends"] != false
+
+            val (joistCount, orientationConfirmed) = when {
+                explicitJoistCount != null -> explicitJoistCount to true
+                explicitRimFt != null -> (Math.floor(explicitRimFt * 12.0 / spacingIn) + 1.0) to true
+                deckLengthFt != null -> (Math.floor(deckLengthFt * 12.0 / spacingIn) + 1.0) to false
+                else -> 0.0 to false
+            }
+
+            if (joistCount > 0.0) {
+                val hangerCount = if (bothEnds) joistCount * 2.0 else joistCount
+                if (!orientationConfirmed) {
+                    warnings += "Joist hanger count (${hangerCount.toInt()} ea for ${joistCount.toInt()} joists at ${spacingIn.toInt()} in. OC) assumed along ${deckLengthFt?.toInt()} ft dimension — confirm joist orientation/count."
+                }
+                lines += CalcLine(
+                    phase = targetFramingPhase,
+                    trade = "carpenter",
+                    description = "Simpson Strong-Tie joist hangers (2x8 / 2x10 galvanized)",
+                    qty = hangerCount,
+                    unit = "ea",
+                    materialUnitCost = 2.45,
+                    wastePct = 0.0,
+                    confidence = if (orientationConfirmed) 0.95 else 0.70,
+                    source = LineSource.CALCULATOR,
+                    fromMeasuredScope = true,
+                    packageKind = "hangers_ea"
+                )
+                val hangerNailLbs = Math.max(0.5, hangerCount * 0.15)
+                lines += CalcLine(
+                    phase = targetFramingPhase,
+                    trade = "carpenter",
+                    description = "10d 1-1/2 in. structural connector joist hanger nails",
+                    qty = hangerNailLbs,
+                    unit = "lbs",
+                    materialUnitCost = 4.50,
+                    wastePct = 0.05,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR,
+                    fromMeasuredScope = true,
+                    packageKind = "nails_lbs"
+                )
+            } else {
+                warnings += "Joist hangers requested, but deck dimension/joist count is unknown — confirm joist count."
+            }
+        }
+
+        // 2. Replacement 4x4 support posts, deck blocks, and 5-inch structural lags
+        val postCount = answerEffects.takeoff[TakeoffKeys.POST_COUNT]?.takeIf { it > 0.0 }
+            ?: Regex("""\b(\d+)\s*(?:replacement\s+)?(?:4x4\s+)?posts?\b""").find(combined)?.groupValues?.get(1)?.toDoubleOrNull()
+        val postsInScope = (postCount != null && postCount > 0.0) ||
+            answerEffects.flags["deck_replace_posts"] == true ||
+            (combined.contains("new 4x4 post") || combined.contains("replacement post"))
+        if (postsInScope && answerEffects.flags["reuse_existing_posts"] != true) {
+            val effectivePostCount = postCount ?: 4.0
+            val explicitPurchased8ft = answerEffects.takeoff["deck.purchased_4x4_8ft"]?.takeIf { it > 0.0 }
+            val postHeightFt = answerEffects.takeoff["deck.post_height_ft"]?.takeIf { it > 0.0 }
+            val shortPostStated = (postHeightFt != null && postHeightFt <= 3.5) ||
+                combined.contains("under 3 ft") || combined.contains("short post") ||
+                combined.contains("cut from 8-ft") || combined.contains("four 8-ft 4x4")
+
+            // Condition #3: only convert to fewer purchased 8-ft sticks when short height or cutting is actually stated
+            val purchasedPosts = when {
+                explicitPurchased8ft != null -> explicitPurchased8ft
+                shortPostStated -> Math.ceil(effectivePostCount / 2.0).coerceAtLeast(1.0)
+                else -> effectivePostCount
+            }
+            lines += CalcLine(
+                phase = targetFramingPhase,
+                trade = "carpenter",
+                description = "4 in. x 4 in. x 8 ft. Ground Contact Pressure-Treated Timber Post",
+                qty = purchasedPosts,
+                unit = "ea",
+                materialUnitCost = 31.09,
+                wastePct = 0.0,
+                confidence = if (postCount != null) 0.95 else 0.65,
+                source = LineSource.CALCULATOR,
+                fromMeasuredScope = true
+            )
+
+            // Deck blocks (when deck blocks are selected or stated)
+            val blockCount = answerEffects.takeoff["deck.blocks"]?.takeIf { it > 0.0 }
+                ?: Regex("""\b(\d+)\s*(?:concrete\s+)?(?:deck|pier)\s*blocks?\b""").find(combined)?.groupValues?.get(1)?.toDoubleOrNull()
+                ?: if (answerEffects.flags["deck_blocks"] == true || combined.contains("deck block")) effectivePostCount else null
+            if (blockCount != null && blockCount > 0.0) {
+                lines += CalcLine(
+                    phase = targetFramingPhase,
+                    trade = "carpenter",
+                    description = "Concrete Deck Block 10 in. x 10 in. x 8 in.",
+                    qty = blockCount,
+                    unit = "ea",
+                    materialUnitCost = 18.34,
+                    wastePct = 0.0,
+                    confidence = 0.95,
+                    source = LineSource.CALCULATOR,
+                    fromMeasuredScope = true
+                )
+            }
+
+            // 5-inch structural lags/screws scaled to post count (4 lags per post, 40 per pack)
+            val lagPacks = Math.ceil((effectivePostCount * 4.0) / 40.0).coerceAtLeast(1.0)
+            lines += CalcLine(
+                phase = targetFramingPhase,
+                trade = "carpenter",
+                description = "5/16 in. x 5 in. Exterior Structural Wood Screws",
+                qty = lagPacks,
+                unit = "pack",
+                materialUnitCost = 46.02,
+                wastePct = 0.0,
+                confidence = 0.90,
+                source = LineSource.CALCULATOR,
+                fromMeasuredScope = true
+            )
+        }
+
+        // 3. Consolidated 2x8 front rim doubling / blocking lumber (when partial reframe / rim doubling / blocking stated)
+        val needsRimOrBlocking = combined.contains("double the front rim") || combined.contains("front rim") ||
+            combined.contains("rim doubling") || combined.contains("blocking") ||
+            answerEffects.flags["deck_partial_reframe"] == true
+        if (needsRimOrBlocking) {
+            val rimBoards = if (deckLengthFt != null) Math.ceil(deckLengthFt / 12.0).coerceAtLeast(2.0) else 2.0
+            val blockingBoards = if (combined.contains("blocking")) 2.0 else 0.0
+            lines += CalcLine(
+                phase = targetFramingPhase,
+                trade = "carpenter",
+                description = "2x8x12 Pressure-Treated Framing / Rim Lumber",
+                qty = rimBoards + blockingBoards,
+                unit = "ea",
+                materialUnitCost = 22.50,
+                wastePct = 0.0,
+                confidence = 0.80,
+                source = LineSource.CALCULATOR,
+                fromMeasuredScope = true
+            )
+        }
+
+        // 4. Decking / railing fasteners (stainless, hidden, or coated — scaled to deck area + railings)
+        val hasDeckingOrRailings = combined.contains("decking") || combined.contains("redeck") ||
+            combined.contains("re-deck") || combined.contains("railing")
+        if (hasDeckingOrRailings && deckSqft > 0.0) {
+            val railingBonusScrews = if (combined.contains("railing")) 42.0 else 0.0
+            when {
+                answerEffects.flags["fastener_stainless"] == true || combined.contains("stainless") -> {
+                    val boxes = Math.ceil((deckSqft * 3.5 + railingBonusScrews) / 350.0).coerceAtLeast(1.0)
+                    lines += CalcLine(
+                        phase = targetFramingPhase,
+                        trade = "carpenter",
+                        description = "316 Stainless Steel Deck Screws (350-ct box)",
+                        qty = boxes,
+                        unit = "box",
+                        materialUnitCost = 115.00,
+                        wastePct = 0.0,
+                        confidence = 0.75,
+                        source = LineSource.CALCULATOR,
+                        fromMeasuredScope = true
+                    )
+                }
+                answerEffects.flags["fastener_hidden"] == true || combined.contains("hidden fastener") -> {
+                    val boxes = Math.ceil(deckSqft / 50.0).coerceAtLeast(1.0)
+                    lines += CalcLine(
+                        phase = targetFramingPhase,
+                        trade = "carpenter",
+                        description = "Hidden Deck Fastener Clips & Screws (90-ct box)",
+                        qty = boxes,
+                        unit = "box",
+                        materialUnitCost = 49.00,
+                        wastePct = 0.0,
+                        confidence = 0.75,
+                        source = LineSource.CALCULATOR,
+                        fromMeasuredScope = true
+                    )
+                }
+                answerEffects.flags["fastener_coated"] == true -> {
+                    val boxes = Math.ceil(deckSqft / 175.0).coerceAtLeast(1.0)
+                    lines += CalcLine(
+                        phase = targetFramingPhase,
+                        trade = "carpenter",
+                        description = "Exterior Coated Deck Screws (5 lb box)",
+                        qty = boxes,
+                        unit = "box",
+                        materialUnitCost = 34.00,
+                        wastePct = 0.0,
+                        confidence = 0.75,
+                        source = LineSource.CALCULATOR,
+                        fromMeasuredScope = true
+                    )
+                }
+            }
+        }
+
+        // 5. New stairs materials (when in scope and contractor supplies stairs)
+        val stairsInScope = answerEffects.flags["deck_stairs_new"] == true ||
+            Regex("""\b(?:new|build)\s+(?:set\s+of\s+)?stairs?\b""").containsMatchIn(combined)
+        if (stairsInScope && answerEffects.flags["client_supplies_stairs"] != true) {
+            val stairSteps = answerEffects.takeoff["deck.stair_steps"]?.takeIf { it > 0.0 }
+            if (stairSteps != null) {
+                lines += CalcLine(
+                    phase = targetFramingPhase,
+                    trade = "carpenter",
+                    description = "2x12x12 Pressure-Treated Stair Stringer Lumber",
+                    qty = 3.0,
+                    unit = "ea",
+                    materialUnitCost = 34.00,
+                    wastePct = 0.0,
+                    confidence = 0.75,
+                    source = LineSource.CALCULATOR,
+                    fromMeasuredScope = true
+                )
+                lines += CalcLine(
+                    phase = targetFramingPhase,
+                    trade = "carpenter",
+                    description = "Pressure-Treated Stair Treads, Risers & Fasteners",
+                    qty = stairSteps,
+                    unit = "ea",
+                    materialUnitCost = 18.00,
+                    wastePct = 0.0,
+                    confidence = 0.70,
+                    source = LineSource.CALCULATOR,
+                    fromMeasuredScope = true
+                )
+            } else {
+                lines += CalcLine(
+                    phase = targetFramingPhase,
+                    trade = "carpenter",
+                    description = "New deck stair materials allowance (stringers, treads, risers & fasteners — confirm rise & width)",
+                    qty = 1.0,
+                    unit = "lot",
+                    materialUnitCost = 225.00,
+                    wastePct = 0.0,
+                    confidence = 0.45,
+                    source = LineSource.CALCULATOR,
+                    fromMeasuredScope = true
+                )
+                warnings += "New stairs in scope with unknown rise/width — confirm stair dimensions to replace allowance."
+            }
+        }
+
+        return DeckTakeoffResult(lines, warnings)
+    }
+}

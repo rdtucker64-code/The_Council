@@ -192,9 +192,17 @@ object PhaseBreakdownEngine {
             }
         }
 
-        // Brief-level supply status (Round Five Fix 1): who supplies which PRIMARY is decided from the brief,
+        // Brief-level supply status (Round Five Fix 1 + Round Seven Fix 3): who supplies which PRIMARY is decided from the brief,
         // clarifier notes and answer flags — never from whether each task repeats "customer-supplied".
         val supplyContext = SupplyContext.from(scope.brief, answerEffects)
+        val noNewJoists = ScopeGapAnalyzer.hasNoNewJoistsConstraint(scope.brief, answerEffects)
+        val noNewLedger = ScopeGapAnalyzer.hasNoNewLedgerConstraint(scope.brief, answerEffects)
+        val deckTakeoffResult = if (!isLaborOnly) {
+            DeckTakeoff.compute(scope.brief, activePhases, answerEffects)
+        } else {
+            DeckTakeoff.DeckTakeoffResult(emptyList())
+        }
+        val deckLinesByPhase = deckTakeoffResult.lines.groupBy { it.phase }
 
         // Pre-load receipt cost book once for fast token-scored matching & unit conversion
         val costBookEntries = if (!isLaborOnly) CostBookMatcher.loadPricedEntries(costBookDao) else emptyList()
@@ -299,6 +307,9 @@ object PhaseBreakdownEngine {
                 // Check dimensional calculators, LLM takeoff, fallback & deterministic incidentals for each task
                 for (item in activeItems) {
                     if (!ScopeCostCalculator.isMaterialRequired(item, phase.id)) {
+                        continue
+                    }
+                    if (ScopeGapAnalyzer.isSuppressedByDeckConstraints(item, scope.brief, answerEffects)) {
                         continue
                     }
 
@@ -496,19 +507,55 @@ object PhaseBreakdownEngine {
                     }
                 }
 
+                // Inject deterministic DeckTakeoff lines for this phase (Round Seven Fix 4)
+                val phaseDeckLines = deckLinesByPhase[phase.id].orEmpty()
+                if (phaseDeckLines.isNotEmpty()) {
+                    // Remove weaker fallback duplicates of posts/blocks/hangers/lags/generic framing lumber that DeckTakeoff covers cleanly
+                    val deckKeys = phaseDeckLines.map { LineNamer.canonicalIncidentalKey(it.description) ?: it.description.lowercase() }.toSet()
+                    phaseCalcLines.removeAll { existing ->
+                        val d = existing.description.lowercase()
+                        val isGenericFramingFallback = d == "framing materials & lumber" ||
+                            d == "hardware and components" ||
+                            d == "project materials and supplies allowance" ||
+                            d.startsWith("framing lumber and backing")
+                        val isReplacedByDeck = (d.contains("joist hanger") && phaseDeckLines.any { it.description.contains("joist hanger", ignoreCase = true) }) ||
+                            (d.contains("deck block") && phaseDeckLines.any { it.description.contains("deck block", ignoreCase = true) }) ||
+                            (d.contains("4x4") && d.contains("post") && !d.contains("railing") && phaseDeckLines.any { it.description.contains("4 in. x 4 in.", ignoreCase = true) }) ||
+                            (d.contains("2x8") && !d.contains("hanger") && phaseDeckLines.any { it.description.contains("2x8", ignoreCase = true) })
+                        isGenericFramingFallback || isReplacedByDeck ||
+                            (LineNamer.canonicalIncidentalKey(existing.description) in deckKeys && existing.source == LineSource.CALCULATOR && !existing.fromMeasuredScope)
+                    }
+                    phaseCalcLines.addAll(phaseDeckLines)
+                }
+
                 // Consolidated Primary Material Deduplication before pricing against CostBookDao
                 val preferCustomerPhaseLabel = LineNamer.prefersCustomerSuppliedLabel(scope.brief) ||
                     answerEffects.flags["customer_supplied_fixtures"] == true ||
                     answerEffects.flags["homeowner_supplies_shower"] == true ||
+                    answerEffects.flags["customer_supplied_decking"] == true ||
+                    answerEffects.flags["customer_supplied_railings"] == true ||
                     answerEffects.raw["q_fixtures_supply"]?.contains("customer", ignoreCase = true) == true
                 val phaseSuppliedSuffix = if (preferCustomerPhaseLabel) "Customer supplied" else "Client Supplied"
+
+                val hasNamedFramingInPhase = phaseCalcLines.any {
+                    val d = it.description.lowercase()
+                    (d.contains("2x8") || d.contains("2x10") || d.contains("2x12") || d.contains("4 in. x 4 in.") || d.contains("4x4")) &&
+                        !d.contains("hanger")
+                }
 
                 val distinctLines = consolidatePhaseMaterialLines(phaseCalcLines, phase.id)
                     .map { PackageSizing.finalize(it) }
                     .filterNot {
+                        val d = it.description.lowercase()
+                        val isSuppressedJoist = noNewJoists && d.contains("joist") && !d.contains("hanger")
+                        val isSuppressedLedger = noNewLedger && d.contains("ledger")
+                        val isDuplicateGenericFraming = hasNamedFramingInPhase && d == "framing materials & lumber"
                         isExcludedByUser(it.description, phase.id) ||
                             isProtectionMaterialLine(it.description) ||
-                            (!hasApprovedFlooringScope && isFlooringMaterialLine(it.description))
+                            (!hasApprovedFlooringScope && isFlooringMaterialLine(it.description)) ||
+                            isSuppressedJoist ||
+                            isSuppressedLedger ||
+                            isDuplicateGenericFraming
                     }
                 for (calcLine in distinctLines) {
                     val primaryKey = primaryMaterialCategoryKey(calcLine.description, phase.id)
@@ -568,7 +615,9 @@ object PhaseBreakdownEngine {
                             effectiveQty = cbMatch.effectiveQty
                             effectiveUnit = cbMatch.effectiveUnit
                             source = LineSource.COST_BOOK
-                            priceUnverified = false
+                            // Unverified placeholder seeds stay visibly unverified until Ryan updates them from a receipt (sampleCount > 1)
+                            priceUnverified = cbMatch.matchedEntry.key in CostBookDefaults.UNVERIFIED_PLACEHOLDER_KEYS &&
+                                cbMatch.matchedEntry.sampleCount <= 1
                         } else {
                             // Legacy single-token fallback when costBookEntries is empty (e.g. mock DAOs in older tests)
                             val legacyPrice = if (costBookEntries.isEmpty() && calcLine.materialUnitCost > 0.0) {
@@ -587,7 +636,15 @@ object PhaseBreakdownEngine {
                     }
 
                     // Cap unverified hardware / generic allowance fallbacks so small hardware tasks never bill whole-unit prices
-                    if (!isClientSupplied && source != LineSource.COST_BOOK) {
+                    // Exempt specialty deck fasteners (stainless/coated/hidden), structural lags, joist hangers, and stair allowances.
+                    val isExemptSpecialtyLine = displayDesc.contains("stainless", ignoreCase = true) ||
+                        displayDesc.contains("deck screw", ignoreCase = true) ||
+                        displayDesc.contains("hidden deck fastener", ignoreCase = true) ||
+                        displayDesc.contains("structural wood screw", ignoreCase = true) ||
+                        displayDesc.contains("lag screw", ignoreCase = true) ||
+                        displayDesc.contains("joist hanger", ignoreCase = true) ||
+                        displayDesc.contains("stair", ignoreCase = true)
+                    if (!isClientSupplied && source != LineSource.COST_BOOK && !isExemptSpecialtyLine) {
                         if (ScopeCostCalculator.isHardwareOrAccessoryOnlyTask(displayDesc) && unitCost > ScopeCostCalculator.HARDWARE_ALLOWANCE_CAP) {
                             unitCost = ScopeCostCalculator.HARDWARE_ALLOWANCE_CAP
                             priceUnverified = true
@@ -681,18 +738,32 @@ object PhaseBreakdownEngine {
             )
         }
         val includeSuppliesFee = llmTakeoffResult.droppedConsumableCount > 0 && !isLaborOnly && !hasItemizedIncidentals
-        val (warnings, gaps) = reconcileWarningsAndGaps(activePhases, orderedLines, llmTakeoffResult, session)
+        val (warnings, gaps) = reconcileWarningsAndGaps(
+            activePhases = activePhases,
+            lines = orderedLines,
+            llmTakeoffResult = llmTakeoffResult,
+            session = session,
+            brief = scope.brief,
+            answerEffects = answerEffects,
+            supplyContext = supplyContext,
+            extraWarnings = deckTakeoffResult.warnings
+        )
         return BreakdownResult(orderedLines, buildFees(estimateId, answerEffects, includeSuppliesFee), warnings, gaps)
     }
 
-    private fun reconcileWarningsAndGaps(
+    internal fun reconcileWarningsAndGaps(
         activePhases: List<WorkflowPhase>,
         lines: List<EstimateLineEntity>,
         llmTakeoffResult: LlmTakeoffEngine.TakeoffResult,
-        session: LlmSession?
+        session: LlmSession?,
+        brief: String = "",
+        answerEffects: AnswerEffects = AnswerEffects(),
+        supplyContext: SupplyContext = SupplyContext.NONE,
+        extraWarnings: List<String> = emptyList()
     ): Pair<List<String>, List<String>> {
         val warnings = mutableListOf<String>()
         val gaps = mutableListOf<String>()
+        warnings.addAll(extraWarnings)
 
         if (session != null && !llmTakeoffResult.succeeded) {
             warnings.add("LLM takeoff unavailable or unparseable — used deterministic fallback.")
@@ -759,6 +830,32 @@ object PhaseBreakdownEngine {
                 val sanity = PriceSanity.installedRateWarning(line.description, line.unit, line.materialUnitCost)
                 if (sanity != null) warnings.add(sanity)
             }
+        }
+
+        // 4. Round Seven Fix 2: Scope/pricing contradiction checks
+        val noNewJoists = ScopeGapAnalyzer.hasNoNewJoistsConstraint(brief, answerEffects)
+        if (noNewJoists) {
+            val badJoistMat = allMaterialLines.any {
+                val d = it.description.lowercase()
+                d.contains("joist") && !d.contains("hanger") && it.materialTotal > 0.0
+            }
+            if (badJoistMat) {
+                warnings.add("Contradiction: scope/answers state no new joists, but a new joist material line is priced.")
+            }
+        }
+        if (supplyContext.supplies(SupplyContext.Category.DECKING_RAILING)) {
+            val pricedDecking = allMaterialLines.filter {
+                SupplyContext.categoryOfText(it.description) == SupplyContext.Category.DECKING_RAILING && it.materialTotal > 0.0
+            }
+            if (pricedDecking.isNotEmpty()) {
+                warnings.add("Contradiction: customer supplies decking/railings, but ${pricedDecking.first().description} is priced > $0.")
+            }
+        }
+        val combinedText = "$brief ${answerEffects.notes.joinToString(" ")}".lowercase()
+        val hangersStated = combinedText.contains("joist hanger") || combinedText.contains("hangers to each end") ||
+            answerEffects.flags["deck_joist_hangers"] == true
+        if (hangersStated && allMaterialLines.none { it.description.contains("joist hanger", ignoreCase = true) }) {
+            warnings.add("Contradiction: joist hangers were stated in brief/answers, but no joist hanger material line was generated.")
         }
 
         return Pair(warnings.distinct(), gaps.distinct())
@@ -940,6 +1037,16 @@ object PhaseBreakdownEngine {
                     if (existing.packageKind == null && line.packageKind != null) {
                         grouped[key] = line.copy(description = cleanDesc)
                         continue
+                    }
+                    // Deterministic DeckTakeoff joist hangers override generic per-task joist hanger incidentals (no stacking)
+                    if (incKey == "incidental_joist_hangers") {
+                        if (line.source == LineSource.CALCULATOR && existing.source != LineSource.CALCULATOR) {
+                            grouped[key] = line.copy(description = cleanDesc)
+                            continue
+                        }
+                        if (existing.source == LineSource.CALCULATOR && line.source != LineSource.CALCULATOR) {
+                            continue
+                        }
                     }
                     // Same canonical incidental: sum only when both come from distinct measured dimensional scope;
                     // otherwise take max so unmeasured / 1-lot sub-steps don't stack duplicate buckets or boxes.

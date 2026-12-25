@@ -6,6 +6,21 @@ package com.dmgallery.campfire.estimator
  */
 object CostBookDefaults {
 
+    /**
+     * Keys whose default seed prices are unverified public-retail placeholders (Round Five / Seven).
+     * PhaseBreakdownEngine keeps these visibly marked priceUnverified = true until Ryan scans a receipt
+     * (which raises sampleCount > 1 or updates the entry).
+     */
+    val UNVERIFIED_PLACEHOLDER_KEYS: Set<String> = setOf(
+        "drywall.compound.quart",
+        "drywall.compound.gallon",
+        "fasteners.deck.stainless_350ct",
+        "fasteners.deck.coated_5lb",
+        "fasteners.deck.hidden_clip_box",
+        "lumber.stair_stringer.2x12x12_pt",
+        "lumber.framing.2x8x12_pt"
+    )
+
     private fun entry(
         key: String,
         name: String,
@@ -61,6 +76,12 @@ object CostBookDefaults {
         entry("nails.framing.8d_ring", "2-3/8 in. 8D Ring-Shank Framing / Sheathing Nails", "box", "framing", 37.52),
         entry("nails.framing.3_5in", "3 1/2\" Framing Nails", "box", "framing", 120.00),
         entry("nails.sheathing.2_5in", "2 1/2\" Ring Shank Sheathing Nails", "box", "framing", 120.00),
+        // UNVERIFIED PLACEHOLDER prices (Round Seven) — visibly unverified until Ryan replaces from receipts.
+        entry("fasteners.deck.stainless_350ct", "316 Stainless Steel Deck Screws (350-ct box)", "box", "framing", 115.00),
+        entry("fasteners.deck.coated_5lb", "Exterior Coated Deck Screws (5 lb box)", "box", "framing", 34.00),
+        entry("fasteners.deck.hidden_clip_box", "Hidden Deck Fastener Clips & Screws (90-ct box)", "box", "framing", 49.00),
+        entry("lumber.stair_stringer.2x12x12_pt", "2x12x12 Pressure-Treated Stair Stringer Lumber", "ea", "framing", 34.00),
+        entry("lumber.framing.2x8x12_pt", "2x8x12 Pressure-Treated Framing / Rim Lumber", "ea", "framing", 22.50),
         entry("hardware.structural_lot", "Structural Hardware", "lot", "framing", 75.00),
 
         // ── Roof Sheathing, Siding & Insulation ──

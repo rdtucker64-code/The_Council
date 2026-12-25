@@ -99,11 +99,14 @@ object LineNamer {
     fun parseLumberKey(desc: String): LumberKey? {
         val lower = desc.lowercase()
 
-        // Sheet goods, panels, drywall, cement board, underlayment, and sheathing are NOT lumber
+        // Sheet goods, panels, drywall, cement board, underlayment, sheathing, hardware (hangers),
+        // and specialty deck posts/rims/stringers are NOT generic dimension lumber.
         if (lower.contains("sheet") || lower.contains("drywall") || lower.contains("backer") ||
             lower.contains("greenboard") || lower.contains("cement") || lower.contains("plywood") ||
             lower.contains("osb") || lower.contains("panel") || lower.contains("underlayment") ||
-            lower.contains("sheath") || lower.contains("sheathing")
+            lower.contains("sheath") || lower.contains("sheathing") || lower.contains("hanger") ||
+            lower.contains("timber post") || lower.contains("support post") || lower.contains("ground contact") ||
+            lower.contains("stringer") || Regex("""\brim\b""").containsMatchIn(lower)
         ) {
             return null
         }
@@ -159,8 +162,8 @@ object LineNamer {
             d.contains("brad nail") || d.contains("finish nail") -> "incidental_brad_nails"
             d.contains("16d") || d.contains("framing nail") || d.contains("sinker nail") -> "incidental_framing_nails"
             d.contains("8d") || d.contains("sheathing nail") -> "incidental_sheathing_nails"
-            d.contains("joist hanger") -> "incidental_joist_hangers"
             d.contains("hanger nail") || d.contains("strong-drive") || d.contains("connector screw") -> "incidental_hanger_nails"
+            d.contains("joist hanger") -> "incidental_joist_hangers"
             d.contains("hurricane tie") || d.contains("rafter tie") -> "incidental_hurricane_ties"
             d.contains("drywall screw") || d.contains("coarse-thread") || d.contains("sheetrock screw") -> "incidental_drywall_screws"
             d.contains("corner bead") -> "incidental_corner_bead"
@@ -192,7 +195,7 @@ object LineNamer {
  */
 class SupplyContext private constructor(private val supplied: Set<Category>) {
 
-    enum class Category { FIXTURE, APPLIANCE, FLOORING, PAINT, DRYWALL, FRAMING }
+    enum class Category { FIXTURE, APPLIANCE, FLOORING, DECKING_RAILING, PAINT, DRYWALL, FRAMING }
 
     fun supplies(category: Category): Boolean = category in supplied
 
@@ -206,7 +209,8 @@ class SupplyContext private constructor(private val supplied: Set<Category>) {
         val NONE = SupplyContext(emptySet())
 
         private val NON_PRIMARY = Regex(
-            """\b(?:fasten\w*|nails?|screws?|anchors?|adhesive|caulk\w*|silicone|sealant|seal|tape|hardware|hinges?|handles?|pulls?|knobs?|""" +
+            """\b(?:fasten\w*|nails?|screws?|lags?|bolts?|anchors?|hangers?|brackets?|post\s+(?:base|cap)s?|deck\s+blocks?|footings?|""" +
+                """concrete|stringers?|rim\b|blocking|adhesive|caulk\w*|silicone|sealant|seal|tape|hardware|hinges?|handles?|pulls?|knobs?|""" +
                 """curtains?|rods?|valves?|drain\w*|traps?|fittings?|underlayment|transitions?|thresholds?|sponges?|brush(?:es)?|rollers?|""" +
                 """compound|mud|trim\s*kit|faceplate|head|labor|labour)\b""",
             RegexOption.IGNORE_CASE
@@ -214,6 +218,15 @@ class SupplyContext private constructor(private val supplied: Set<Category>) {
         private val FIXTURE = Regex("""\b(?:shower|bath\s?tub|tub|vanity|toilet|sink|faucet|stall|enclosure|surround)\b|\bpan\b""", RegexOption.IGNORE_CASE)
         private val APPLIANCE = Regex("""\b(?:appliances?|refrigerator|fridge|dishwasher|range|oven|washer|dryer|microwave|water\s+heater)\b""", RegexOption.IGNORE_CASE)
         private val FLOORING = Regex("""\b(?:flooring|lvp|vinyl\s+plank|laminate|hardwood|carpet)\b""", RegexOption.IGNORE_CASE)
+        private val DECKING_RAILING = Regex(
+            """\b(?:decking|deck\s+boards?|cedar\s+(?:deck\w*|railing\w*|rail\w*|baluster\w*|spindle\w*|post\w*)|trex|composite\s+deck\w*|""" +
+                """railing\w*|handrail\w*|top\s+rail\w*|bottom\s+rail\w*|railing\s+posts?|balusters?|spindles?|pickets?)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val STRUCTURAL_SUPPORT_POST = Regex(
+            """\b(?:4x4|6x6|pressure[\s-]?treated|ground[\s-]?contact|support\s+post|timber\s+post|deck\s+post)\b""",
+            RegexOption.IGNORE_CASE
+        )
         private val PAINT = Regex("""\b(?:paint|primer|latex)\b""", RegexOption.IGNORE_CASE)
         private val DRYWALL = Regex("""\b(?:drywall|sheetrock|backer\s*board|cement\s+board|greenboard)\b""", RegexOption.IGNORE_CASE)
         private val FRAMING = Regex("""\b(?:studs?|joists?|rafters?|lumber|beams?|ledger)\b|\b[1246]x\d+\b""", RegexOption.IGNORE_CASE)
@@ -234,6 +247,7 @@ class SupplyContext private constructor(private val supplied: Set<Category>) {
             if (FIXTURE.containsMatchIn(text)) out += Category.FIXTURE
             if (APPLIANCE.containsMatchIn(text)) out += Category.APPLIANCE
             if (FLOORING.containsMatchIn(text)) out += Category.FLOORING
+            if (DECKING_RAILING.containsMatchIn(text)) out += Category.DECKING_RAILING
             if (PAINT.containsMatchIn(text)) out += Category.PAINT
             if (DRYWALL.containsMatchIn(text)) out += Category.DRYWALL
             if (FRAMING.containsMatchIn(text)) out += Category.FRAMING
@@ -243,10 +257,14 @@ class SupplyContext private constructor(private val supplied: Set<Category>) {
         /** Primary category of a material LINE/task name, or null for consumables/hardware/labour. */
         fun categoryOfText(text: String): Category? {
             if (NON_PRIMARY.containsMatchIn(text)) return null
+            // Structural 4x4/6x6 PT support posts belong to FRAMING, not DECKING_RAILING (unless explicitly a railing post)
+            if (STRUCTURAL_SUPPORT_POST.containsMatchIn(text) && !text.contains("railing", ignoreCase = true)) {
+                return Category.FRAMING
+            }
             val cats = categoriesIn(text)
             return listOf(
                 Category.FIXTURE, Category.APPLIANCE, Category.FLOORING,
-                Category.PAINT, Category.DRYWALL, Category.FRAMING
+                Category.DECKING_RAILING, Category.PAINT, Category.DRYWALL, Category.FRAMING
             ).firstOrNull { it in cats }
         }
 
@@ -278,11 +296,16 @@ class SupplyContext private constructor(private val supplied: Set<Category>) {
                 f["client_supplies_fixtures"] == true
             ) customer += Category.FIXTURE
             if (f["client_supplies_flooring"] == true) customer += Category.FLOORING
+            if (f["client_supplies_decking"] == true || f["customer_supplied_decking"] == true ||
+                f["client_supplies_railings"] == true || f["customer_supplied_railings"] == true
+            ) customer += Category.DECKING_RAILING
             if (f["client_supplies_drywall"] == true) customer += Category.DRYWALL
             if (f["client_supplies_paint"] == true) customer += Category.PAINT
             if (f["client_supplies_framing"] == true) customer += Category.FRAMING
             if (f["client_supplies_appliances"] == true) customer += Category.APPLIANCE
             if (f["contractor_supplies_fixtures"] == true || f["contractor_supplies_shower"] == true) contractor += Category.FIXTURE
+            if (f["contractor_supplies_decking"] == true || f["contractor_supplies_railings"] == true) contractor += Category.DECKING_RAILING
+            if (f["contractor_supplies_framing"] == true) contractor += Category.FRAMING
             if (f["contractor_supplies_materials"] == true) contractor += Category.values().toSet()
             return SupplyContext(customer - contractor)
         }
