@@ -94,6 +94,69 @@ class DndRollSystemTest {
     }
 
     @Test
+    fun testLabeledReinforcementsSpawnMidCombatAndPreserveNamedDedupe() {
+        val initialGoblin = Enemy(
+            id = "e1",
+            baseName = "Goblin",
+            label = "Goblin 1",
+            hpMax = 15,
+            hp = 5,
+            ac = 12,
+            attackName = "Attack",
+            attackBonus = 3,
+            damageExpr = "1d6+1",
+            initMod = 1,
+            initiative = 15
+        )
+        val namedBoss = Enemy(
+            id = "b1",
+            baseName = "Captain Vex",
+            label = "Captain Vex",
+            hpMax = 30,
+            hp = 18,
+            ac = 15,
+            attackName = "Saber",
+            attackBonus = 5,
+            damageExpr = "1d8+3",
+            initMod = 2,
+            initiative = 16
+        )
+        val activeCombat = CombatState(
+            active = true,
+            round = 3,
+            enemies = listOf(initialGoblin, namedBoss),
+            turnOrder = listOf("player", "b1", "e1"),
+            turnIndex = 1,
+            playerInitiative = 18
+        )
+
+        // Labeled [REINFORCEMENTS: Goblin x2] adds 2 Goblins without resetting HP or round
+        val parsed = CombatEngine.parseReinforcementsTag("Horns blare! [REINFORCEMENTS: Goblin x2]")
+        assertEquals(listOf("Goblin" to 2), parsed)
+
+        val afterReinforcements = CombatEngine.startOrUpdateCombat(
+            currentState = activeCombat,
+            encounterPairs = parsed,
+            isReinforcements = true
+        )
+        assertTrue(afterReinforcements.active)
+        assertEquals(3, afterReinforcements.round)
+        assertEquals(4, afterReinforcements.enemies.size)
+        assertEquals(5, afterReinforcements.enemies.first { it.id == "e1" }.hp)
+        assertEquals(18, afterReinforcements.enemies.first { it.id == "b1" }.hp)
+
+        // Named-character deduplication is preserved even for labeled reinforcements
+        val namedReinf = CombatEngine.startOrUpdateCombat(
+            currentState = afterReinforcements,
+            encounterPairs = listOf("Captain Vex" to 1),
+            namedNpcList = listOf("Captain Vex"),
+            isReinforcements = true
+        )
+        assertEquals(4, namedReinf.enemies.size)
+        assertEquals(1, namedReinf.enemies.count { it.baseName == "Captain Vex" })
+    }
+
+    @Test
     fun testLongTextOverlapCheck() {
         val text1 = "The rain falls heavily against the stone walls of the tavern as the guard steps forward slowly."
         val text2 = "The rain falls heavily against the stone walls of the tavern as the guard steps forward slowly and looks around."

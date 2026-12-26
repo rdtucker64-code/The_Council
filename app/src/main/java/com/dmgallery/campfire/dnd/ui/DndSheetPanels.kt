@@ -1361,7 +1361,7 @@ fun PhoneFramePreview(content: @Composable () -> Unit) {
 @Composable
 fun PreviewHeaderHealthyPhone() {
     val sheet = CharacterSheet(
-        name = "Kaelen", race = "Human", cls = "Fighter", level = 3,
+        name = "Adventurer", race = "Human", cls = "Fighter", level = 3,
         hpMax = 28, hp = 28, ac = 16, speed = 30, gold = 45, xp = 900
     )
     PhoneFramePreview {
@@ -1374,7 +1374,7 @@ fun PreviewHeaderHealthyPhone() {
 @Composable
 fun PreviewHeaderHurtPhone() {
     val sheet = CharacterSheet(
-        name = "Kaelen", race = "Human", cls = "Fighter", level = 3,
+        name = "Adventurer", race = "Human", cls = "Fighter", level = 3,
         hpMax = 28, hp = 10, ac = 16, speed = 30, gold = 45, xp = 900,
         conditions = listOf("bloodied")
     )
@@ -1388,7 +1388,7 @@ fun PreviewHeaderHurtPhone() {
 @Composable
 fun PreviewHeaderDownedInCombatPhone() {
     val sheet = CharacterSheet(
-        name = "Kaelen", race = "Human", cls = "Fighter", level = 3,
+        name = "Adventurer", race = "Human", cls = "Fighter", level = 3,
         hpMax = 28, hp = 0, ac = 16, speed = 30, gold = 45, xp = 900,
         deathSaveSuccesses = 1, deathSaveFailures = 1,
         conditions = listOf("unconscious", "bleeding")
@@ -1403,7 +1403,7 @@ fun PreviewHeaderDownedInCombatPhone() {
 @Composable
 fun PreviewHeaderDownedOutsideCombatPhone() {
     val sheet = CharacterSheet(
-        name = "Kaelen", race = "Human", cls = "Fighter", level = 3,
+        name = "Adventurer", race = "Human", cls = "Fighter", level = 3,
         hpMax = 28, hp = 0, ac = 16, speed = 30, gold = 45, xp = 900,
         deathSaveSuccesses = 0, deathSaveFailures = 0,
         conditions = listOf("unconscious")

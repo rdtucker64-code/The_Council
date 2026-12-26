@@ -5,7 +5,8 @@ data class DmParsedReply(
     val pendingRoll: Pair<String, Difficulty>?,
     val encounter: String?,
     val combatEnd: Boolean,
-    val unrecognizedBrackets: List<String> = emptyList()
+    val unrecognizedBrackets: List<String> = emptyList(),
+    val reinforcements: String? = null
 )
 
 object SkillResolver {
@@ -125,8 +126,16 @@ object DmReplyParser {
                 trimmed.startsWith("(Note:", ignoreCase = true)
     }
 
+    private val NUMBERED_OPTION_PREFIX_REGEX = Regex("^\\s*\\d+[.)]\\s+")
+    private val ENCOUNTER_TAG_REGEX = Regex("\\[ENCOUNTER:\\s*([^\\]]+)\\]", RegexOption.IGNORE_CASE)
+    private val REINFORCEMENTS_TAG_REGEX = Regex("\\[REINFORCEMENTS:\\s*([^\\]]+)\\]", RegexOption.IGNORE_CASE)
+    private val COMBAT_END_TAG_REGEX = Regex("\\[COMBAT\\s+END\\]", RegexOption.IGNORE_CASE)
+    private val ROLL_TAG_REGEX = Regex("\\[ROLL:\\s*([^,\\]]+)(?:,\\s*([^\\]]+))?\\]", RegexOption.IGNORE_CASE)
+    private val OPTION_SKILL_BRACKET_REGEX = Regex("\\[\\s*[A-Za-z][A-Za-z\\s']+?\\s*,\\s*(?:Easy|Medium|Hard|Very\\s+Hard|DC\\s*\\d+)\\s*\\]", RegexOption.IGNORE_CASE)
+
     fun parse(reply: String): DmParsedReply {
         var encounter: String? = null
+        var reinforcements: String? = null
         var combatEnd = false
         var pendingRoll: Pair<String, Difficulty>? = null
         val narrationLines = mutableListOf<String>()
@@ -135,26 +144,57 @@ object DmReplyParser {
         val lines = reply.lines()
         for (line in lines) {
             val trimmed = line.trim().replace(Regex("\\*\\*"), "") // strip bold
-            if (trimmed.startsWith("[ENCOUNTER:", ignoreCase = true)) {
-                encounter = trimmed.substringAfter(":").substringBefore("]").trim()
-                continue
+            val isNumberedOption = NUMBERED_OPTION_PREFIX_REGEX.containsMatchIn(trimmed)
+            val withoutNumPrefix = if (isNumberedOption) {
+                trimmed.replaceFirst(NUMBERED_OPTION_PREFIX_REGEX, "").trim()
+            } else {
+                trimmed
             }
-            if (trimmed.equals("[COMBAT END]", ignoreCase = true)) {
+
+            ENCOUNTER_TAG_REGEX.find(withoutNumPrefix)?.let { m ->
+                if (encounter == null) encounter = m.groupValues[1].trim()
+            }
+            REINFORCEMENTS_TAG_REGEX.find(withoutNumPrefix)?.let { m ->
+                if (reinforcements == null) reinforcements = m.groupValues[1].trim()
+            }
+            if (COMBAT_END_TAG_REGEX.containsMatchIn(withoutNumPrefix)) {
                 combatEnd = true
+            }
+            ROLL_TAG_REGEX.find(withoutNumPrefix)?.let { rollMatch ->
+                if (pendingRoll == null) {
+                    val skillRaw = rollMatch.groupValues[1].trim()
+                    val diffStr = rollMatch.groupValues.getOrNull(2)?.trim()
+                    val resolved = SkillResolver.resolve(skillRaw) ?: skillRaw
+                    pendingRoll = resolved to Difficulty.parse(diffStr)
+                }
+            }
+
+            // Strip any game/option tags anywhere on the line
+            var cleanedLine = line
+                .replace(ENCOUNTER_TAG_REGEX, "")
+                .replace(REINFORCEMENTS_TAG_REGEX, "")
+                .replace(COMBAT_END_TAG_REGEX, "")
+                .replace(ROLL_TAG_REGEX, "")
+                .replace(OPTION_SKILL_BRACKET_REGEX, "")
+                .trimEnd()
+
+            // Drop numbered option lines that carried a bracket tag/option or became empty after stripping
+            val strippedContent = cleanedLine.trim().replace(Regex("\\*\\*"), "")
+            val lineHadGameOrOptionTag = ENCOUNTER_TAG_REGEX.containsMatchIn(trimmed) ||
+                REINFORCEMENTS_TAG_REGEX.containsMatchIn(trimmed) ||
+                COMBAT_END_TAG_REGEX.containsMatchIn(trimmed) ||
+                ROLL_TAG_REGEX.containsMatchIn(trimmed) ||
+                OPTION_SKILL_BRACKET_REGEX.containsMatchIn(trimmed)
+
+            if (isNumberedOption && (lineHadGameOrOptionTag || NUMBERED_OPTION_PREFIX_REGEX.replace(strippedContent, "").isBlank())) {
+                continue
+            }
+            if (lineHadGameOrOptionTag && strippedContent.isBlank()) {
                 continue
             }
 
-            val rollMatch = Regex("^\\[ROLL:\\s*(.*?)(?:,\\s*(.*?))?\\]", RegexOption.IGNORE_CASE).find(trimmed)
-            if (rollMatch != null) {
-                val skillRaw = rollMatch.groupValues[1].trim()
-                val diffStr = rollMatch.groupValues.getOrNull(2)?.trim()
-                val resolved = SkillResolver.resolve(skillRaw) ?: skillRaw
-                pendingRoll = resolved to Difficulty.parse(diffStr)
-                continue
-            }
-
-            if (trimmed.isNotBlank() || narrationLines.isNotEmpty()) {
-                narrationLines.add(line)
+            if (strippedContent.isNotBlank() || narrationLines.isNotEmpty()) {
+                narrationLines.add(cleanedLine)
             }
         }
 
@@ -167,7 +207,8 @@ object DmReplyParser {
             pendingRoll,
             encounter,
             combatEnd,
-            unrecognizedBrackets
+            unrecognizedBrackets,
+            reinforcements
         )
     }
 }

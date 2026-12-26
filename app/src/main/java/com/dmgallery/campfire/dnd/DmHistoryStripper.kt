@@ -3,8 +3,14 @@ package com.dmgallery.campfire
 object DmHistoryStripper {
     private val SENTENCE_BOUNDARY_REGEX = Regex("(?<=[.!?])\\s+(?=[A-Z\"'])")
 
+    private val NUMBERED_CHOICE_LINE_REGEX = Regex("^\\s*\\d+[.)]\\s+.*")
+
     fun stripMessage(text: String): String {
-        return DmReplyParser.parse(text).narration
+        val parsed = DmReplyParser.parse(text).narration
+        return parsed.lines()
+            .filterNot { NUMBERED_CHOICE_LINE_REGEX.matches(it) }
+            .joinToString("\n")
+            .trim()
     }
 
     fun trimToSentences(text: String, count: Int): String {

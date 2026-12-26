@@ -440,7 +440,8 @@ fun ChatViewModel.beginOrUpdateCombatOnActiveMap(
     npcStatsMap: Map<String, EnemyStats>,
     namedNpcList: List<String>,
     sceneLocation: String,
-    sceneDescription: String
+    sceneDescription: String,
+    isReinforcements: Boolean = false
 ) {
     val wasActive = combatState.active
     if (!wasActive) {
@@ -468,7 +469,8 @@ fun ChatViewModel.beginOrUpdateCombatOnActiveMap(
         initialPlayerX = room?.playerX,
         initialPlayerY = room?.playerY,
         initialPlayerElevatedObjectId = room?.playerElevatedObjectId.orEmpty(),
-        knownNpcPositions = knownPositions
+        knownNpcPositions = knownPositions,
+        isReinforcements = isReinforcements
     )
     if (!wasActive && combatState.active && sheet != null) {
         val opened = CombatTurns.openCombat(combatState, turnState, sheet!!)

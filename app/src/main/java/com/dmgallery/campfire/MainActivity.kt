@@ -4747,17 +4747,21 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         }
                     }
 
+                    val reinforcementTags = CombatEngine.parseReinforcementsTag(cleanReply)
                     val encounterTags = CombatEngine.parseEncounterTag(cleanReply)
-                    if (encounterTags.isNotEmpty()) {
+                    if (reinforcementTags.isNotEmpty() || encounterTags.isNotEmpty()) {
+                        val isReinforcements = reinforcementTags.isNotEmpty()
+                        val pairsToSpawn = if (isReinforcements) reinforcementTags else encounterTags
                         val allNotes = if (currentCampaignId != null) kbEntryDao.getAllForKb(campaignKbId(currentCampaignId!!)) else emptyList()
                         val namedNpcList = allNotes.map { it.title }
                         val sceneTriple = extractSceneAndNpcStats(allNotes, sheet?.level ?: 1)
                         beginOrUpdateCombatOnActiveMap(
-                            encounterPairs = encounterTags,
+                            encounterPairs = pairsToSpawn,
                             npcStatsMap = sceneTriple.third,
                             namedNpcList = namedNpcList,
                             sceneLocation = sceneTriple.first,
-                            sceneDescription = sceneTriple.second
+                            sceneDescription = sceneTriple.second,
+                            isReinforcements = isReinforcements
                         )
                     } else if (CombatEngine.parseCombatEndTag(cleanReply)) {
                         syncRoomMapFromCombatState(combatState)
@@ -11063,6 +11067,7 @@ fun ActiveChatScreen(
                         }
 
                         if (!m.fromUser) {
+                            val reinforcementTags = remember(m.text) { CombatEngine.parseReinforcementsTag(m.text) }
                             val encounterTags = remember(m.text) { CombatEngine.parseEncounterTag(m.text) }
                             val isCombatEnd = remember(m.text) { CombatEngine.parseCombatEndTag(m.text) }
                             val hasScribeUpdate = remember(m.stats) { m.stats.contains("Scribe:") }
@@ -11073,7 +11078,23 @@ fun ActiveChatScreen(
                                     .padding(top = 4.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                if (parsedReply.encounter != null) {
+                                if (parsedReply.reinforcements != null || reinforcementTags.isNotEmpty()) {
+                                    val reinfLabel = parsedReply.reinforcements
+                                        ?: reinforcementTags.joinToString(", ") { "${it.first} x${it.second}" }
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f))
+                                    ) {
+                                        Text(
+                                            text = "⚔️ Reinforcements: $reinfLabel",
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                } else if (parsedReply.encounter != null) {
                                     Surface(
                                         shape = RoundedCornerShape(6.dp),
                                         color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f),

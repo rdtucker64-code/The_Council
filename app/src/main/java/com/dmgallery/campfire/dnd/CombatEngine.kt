@@ -386,7 +386,16 @@ object CombatEngine {
     fun parseEncounterTag(text: String): List<Pair<String, Int>> {
         val regex = Regex("\\[ENCOUNTER:\\s*([^\\]]+)\\]", RegexOption.IGNORE_CASE)
         val match = regex.find(text) ?: return emptyList()
-        val content = match.groupValues[1]
+        return parseEnemyCountList(match.groupValues[1])
+    }
+
+    fun parseReinforcementsTag(text: String): List<Pair<String, Int>> {
+        val regex = Regex("\\[REINFORCEMENTS:\\s*([^\\]]+)\\]", RegexOption.IGNORE_CASE)
+        val match = regex.find(text) ?: return emptyList()
+        return parseEnemyCountList(match.groupValues[1])
+    }
+
+    private fun parseEnemyCountList(content: String): List<Pair<String, Int>> {
         val parts = content.split(",").map { it.trim() }.filter { it.isNotBlank() }
         val result = mutableListOf<Pair<String, Int>>()
         var totalCount = 0
@@ -458,10 +467,16 @@ object CombatEngine {
         initialPlayerX: Int? = null,
         initialPlayerY: Int? = null,
         initialPlayerElevatedObjectId: String = "",
-        knownNpcPositions: Map<String, GridPos> = emptyMap()
+        knownNpcPositions: Map<String, GridPos> = emptyMap(),
+        isReinforcements: Boolean = false
     ): CombatState {
-        val existingEnemies = currentState.enemies.toMutableList()
         val isAlreadyActive = currentState.active
+        // Labeled-reinforcements ruling: unlabeled repeat [ENCOUNTER: ...] while combat is active
+        // is treated as a duplicate and ignored without resetting HP, round, or spawning extra foes.
+        if (isAlreadyActive && !isReinforcements) {
+            return currentState
+        }
+        val existingEnemies = currentState.enemies.toMutableList()
         val battleGrid = when {
             isAlreadyActive -> currentState.grid
             existingRoomGrid != null -> existingRoomGrid

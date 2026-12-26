@@ -42,7 +42,7 @@ class ScribeUndoTest {
 
         val rendered = noteData.render()
         assertTrue(rendered.contains("Role: Mayor"))
-        assertTrue(rendered.contains("Attitude: friendly (+3)"))
+        assertTrue(rendered.contains("Attitude: devoted (+3)"))
         assertTrue(rendered.contains("Recent: Met player at inn | Discussed taxes"))
     }
 }

@@ -128,18 +128,33 @@ object DndTownService {
 
         val shops: List<ShopSpec> = if (generatedSpecs.size >= 2) {
             generatedSpecs
-        } else if (isWastelandOrScifi) {
-            listOf(
-                ShopSpec("The Rust & Gear Depot", "Scrap & Equipment", "Kaelen Vex"),
-                ShopSpec("${settlement.name} Stim & Med Supply", "Apothecary & Stims", "Dr. Mara Sol"),
-                ShopSpec("The Sunken Tankard", "Saloon & Rations", "Brin O'Connell")
-            )
         } else {
-            listOf(
-                ShopSpec("${settlement.name} Smithy & Forge", "Blacksmith", "Orin Stonehammer"),
-                ShopSpec("The Healing Phial", "Apothecary", "Elowen Reed"),
-                ShopSpec("The Wayfarer's Rest", "Tavern", "Barnaby Finch")
-            )
+            val seed = "${campaignId}_${settlement.id}".hashCode().toLong()
+            val rand = java.util.Random(seed)
+            val tradition = NameGenerator.selectTradition("", rand)
+            val usedOwners = HashSet<String>()
+            fun nextProceduralOwner(): String {
+                repeat(20) {
+                    val first = tradition.firstNames[rand.nextInt(tradition.firstNames.size)]
+                    val last = tradition.surnames[rand.nextInt(tradition.surnames.size)]
+                    val full = "$first $last"
+                    if (usedOwners.add(full.lowercase())) return full
+                }
+                return "${tradition.firstNames.first()} ${tradition.surnames.last()}"
+            }
+            if (isWastelandOrScifi) {
+                listOf(
+                    ShopSpec("${settlement.name} Gear & Salvage", "Scrap & Equipment", nextProceduralOwner()),
+                    ShopSpec("${settlement.name} Med & Stim Supply", "Apothecary & Stims", nextProceduralOwner()),
+                    ShopSpec("${settlement.name} Cantina", "Saloon & Rations", nextProceduralOwner())
+                )
+            } else {
+                listOf(
+                    ShopSpec("${settlement.name} Smithy & Forge", "Blacksmith", nextProceduralOwner()),
+                    ShopSpec("${settlement.name} Apothecary", "Apothecary", nextProceduralOwner()),
+                    ShopSpec("${settlement.name} Common Tavern", "Tavern", nextProceduralOwner())
+                )
+            }
         }
 
         val result = mutableListOf<ShopEntity>()

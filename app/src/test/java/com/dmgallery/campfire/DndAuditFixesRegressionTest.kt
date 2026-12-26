@@ -182,7 +182,8 @@ class DndAuditFixesRegressionTest {
             currentState = initial,
             encounterPairs = listOf("Goblin" to 2),
             namedNpcList = listOf("Baroness Vex"),
-            playerLevel = 1
+            playerLevel = 1,
+            isReinforcements = true
         )
         assertEquals("Reinforcement wave should add 2 more goblins", 4, reinforced.enemies.size)
         assertEquals(setOf("Goblin 1", "Goblin 2", "Goblin 3", "Goblin 4"), reinforced.enemies.map { it.label }.toSet())

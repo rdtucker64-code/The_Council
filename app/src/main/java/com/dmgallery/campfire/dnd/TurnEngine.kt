@@ -1502,7 +1502,7 @@ class TurnEngine(
                     presentNpcNames.isNotEmpty() ->
                         "Try questioning ${presentNpcNames.first()} or coming back with a different tool or approach."
                     exits.isNotEmpty() ->
-                        "Try checking the ${exits.first().second} or questioning someone aboard for another angle."
+                        "Try checking the ${exits.first().second} or questioning someone nearby for another angle."
                     else ->
                         "Try a different skill, a tool, or questioning someone nearby for an alternate route."
                 }

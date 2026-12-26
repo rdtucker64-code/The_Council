@@ -190,14 +190,16 @@ class PersonalizationTest {
         assertTrue(profObj.getJSONArray("favorite_openings").toString().contains("Italian Game"))
         assertTrue(profObj.getJSONArray("blindspots").toString().contains("Hanging pieces in middlegame"))
 
-        // Verify flavorful fallback
+        // Verify coaching fallback behavior (mentions played move, undefended material, and best move)
         val fallback = ChessCoachPromptBuilder.getFallbackTemplate(ply)
-        assertTrue(fallback.contains("I guess you don't care about that piece... You left it completely undefended!"))
-        assertTrue(fallback.contains("Playing e4 would have kept everything protected."))
+        assertTrue(fallback.contains("Nf3"))
+        assertTrue(fallback.contains("undefended", ignoreCase = true))
+        assertTrue(fallback.contains("e4"))
 
-        // Test boring move fallback
+        // Test inaccuracy fallback (mentions played move and best move)
         val boringPly = ply.copy(tacticalTags = emptyList(), classification = MoveClassification.INACCURACY)
         val boringFallback = ChessCoachPromptBuilder.getFallbackTemplate(boringPly)
-        assertTrue(boringFallback.contains("That move was boring — it let your advantage slip away. Here's a much sharper idea: e4."))
+        assertTrue(boringFallback.contains("Nf3"))
+        assertTrue(boringFallback.contains("e4"))
     }
 }

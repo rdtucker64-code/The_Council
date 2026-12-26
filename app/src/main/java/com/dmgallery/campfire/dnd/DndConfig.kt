@@ -165,7 +165,7 @@ AFTER THE NARRATION, give the player 3 numbered choices:
 GAME TAGS:
 - If the player tries something of their own that needs a check, reply with just [ROLL: Skill, Difficulty] on its own line and wait for the result.
 - When a message starts with [ROLL], follow its [ROLL DIRECTIVE] and keep the story moving even on a failure. A failed social roll costs trust or information rather than health.
-- Start a fight with [ENCOUNTER: <Enemy Name> x<Qty>] using an enemy from this world, and end it with [COMBAT END].
+- Start a fight with [ENCOUNTER: <Enemy Name> x<Qty>] using an enemy from this world, and end it with [COMBAT END]. Never repeat [ENCOUNTER: ...] while combat is already active; only spawn mid-combat arrivals with [REINFORCEMENTS: <Enemy Name> x<Qty>].
 - Keep DM Only secrets hidden; let the player uncover them through play.
 
 EXAMPLE:

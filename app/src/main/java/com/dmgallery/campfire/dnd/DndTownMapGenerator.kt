@@ -725,7 +725,7 @@ object DndTownMapGenerator {
                     ),
                     BuildingBlueprint(
                         idSuffix = "warehouse",
-                        name = "Dockside Warehouse",
+                        name = "Supply Warehouse",
                         floor0Template = RoomTemplateType.WAREHOUSE,
                         upperTemplate = RoomTemplateType.WAREHOUSE,
                         floorCount = 1,
@@ -1143,15 +1143,18 @@ object DndTownMapGenerator {
         )
         val marketNames = listOf(
             "Market Exchange", "Wayfarer's Bazaar", "Crossroads Market", "Old Town Market",
-            "Provision Market", "Riverbend Market", "Salt & Spice Market"
+            "Provision Market", "Central Market", "Salt & Spice Market"
         )
         val shopNames = listOf(
             "General Store", "Tinker's Goods", "Greenleaf Apothecary", "Weaver's Shop",
             "Traveler's Outfitters", "Hearth & Home Goods", "Cobbler's Corner"
         )
         val warehouseNames = listOf(
-            "Granary Store", "Dockside Warehouse", "River Warehouse", "Weaver's Storehouse",
-            "Toll Barn", "Merchant's Warehouse", "Northgate Granary", "Ferryman's Storehouse"
+            "Granary Store", "Supply Warehouse", "Timber Storehouse", "Weaver's Storehouse",
+            "Toll Barn", "Merchant's Warehouse", "Northgate Granary", "Trade Storehouse"
+        )
+        val waterWarehouseNames = listOf(
+            "Harbor Warehouse", "Wharf Storehouse", "Cargo Warehouse"
         )
         val officeNames = listOf(
             "Town Hall", "Magistrate's Office", "Elder's Hall", "Council House",
@@ -1163,7 +1166,7 @@ object DndTownMapGenerator {
             "Shepherd's Cottage", "Carter's House"
         )
         val townhouseNames = listOf(
-            "Merchant Townhouse", "Guild Master's House", "Riverfront Townhouse",
+            "Merchant Townhouse", "Guild Master's House", "Corner Townhouse",
             "Councilor's Townhouse", "Cobbler's Townhouse", "Vintner's Townhouse"
         )
         val keepNames = listOf(
@@ -1228,8 +1231,8 @@ object DndTownMapGenerator {
                 if (mentions("temple", "chapel", "church", "shrine", "abbey")) {
                     keywordExtras += spec("chapel", chapelNames, RoomTemplateType.GREAT_HALL, RoomTemplateType.OFFICE, 1)
                 }
-                if (mentions("dock", "harbor", "harbour", "wharf", "port")) {
-                    keywordExtras += spec("dockside", warehouseNames, RoomTemplateType.WAREHOUSE, RoomTemplateType.WAREHOUSE, 1)
+                if (mentions("dock", "harbor", "harbour", "wharf", "port", "river", "coast")) {
+                    keywordExtras += spec("dockside", waterWarehouseNames, RoomTemplateType.WAREHOUSE, RoomTemplateType.WAREHOUSE, 1)
                 }
                 val randomExtras = listOf("shop", "townhouse", "chapel", "office").shuffled(rand).map { kind ->
                     when (kind) {

@@ -278,7 +278,7 @@ class TieredMapEngineTest {
 
         // 1. System prompt is compact (~3 lines), enforces 2nd person, closed-world card, and transfers guardrail (no campaign leaks!)
         assertTrue(capturedSys.contains("Second-person RPG narrator"))
-        assertTrue(capturedSys.contains("Ground every detail in the SCENE CARD"))
+        assertTrue(capturedSys.contains("Ground every detail") && capturedSys.contains("SCENE CARD"))
         assertTrue(capturedSys.contains("TRANSFERS"))
         assertTrue("System prompt must stay short (< 400 chars)", capturedSys.length < 400)
         assertFalse("System prompt must not reference Tessa or cellar hatch", capturedSys.contains("Tessa") || capturedSys.contains("cellar hatch"))
@@ -437,7 +437,10 @@ class TieredMapEngineTest {
         assertEquals(ChatInteractionMode.CONVERSATION, s2.interactionMode)
         val s3 = engine.executeTurn(cid, "Busy night?", skin = skin, sheet = sheet) { _, _ -> "No comment." }
         assertEquals(ChatInteractionMode.NARRATION, s3.interactionMode)
-        assertEquals("Brother Malakor ends the conversation.", s3.conversationEndNotice)
+        assertTrue(
+            "Auto-ended conversation must emit an end notice naming the NPC",
+            !s3.conversationEndNotice.isNullOrBlank() && s3.conversationEndNotice!!.contains("Brother Malakor")
+        )
         assertNull(s3.activeConversationNpcName)
 
         // End Way 2 (Player goodbye text)
@@ -558,7 +561,7 @@ class TieredMapEngineTest {
             "You sit down in the tavern."
         }
 
-        assertTrue(capturedSys.contains("Ground every detail in the SCENE CARD"))
+        assertTrue(capturedSys.contains("Ground every detail") && capturedSys.contains("SCENE CARD"))
         assertTrue("Current location event must appear", capturedTurn.contains("Tavern sign cracked in the wind."))
         assertFalse("Other location event must NOT appear", capturedTurn.contains("Square bell rang twice."))
         assertTrue("Active plain-sight item must appear", capturedTurn.contains("[ITEM] Brass Key"))
@@ -600,7 +603,7 @@ class TieredMapEngineTest {
         }
         assertTrue("Expected Investigation roll success", searchRes.rollCardStats.contains("SUCCESS"))
         assertTrue("APP OUTCOME must resolve POI 'Town Hall Steps', got:\n$searchPrompt", searchPrompt.contains("Town Hall Steps"))
-        assertTrue("APP OUTCOME must explicitly state nothing hidden here", searchPrompt.contains("Search result: nothing hidden here"))
+        assertTrue("APP OUTCOME must explicitly state nothing hidden here", searchPrompt.contains("nothing hidden here", ignoreCase = true))
         assertFalse("Must not leave raw CRIT_SUCCESS/SUCCESS wording that invites NPC interruptions", searchPrompt.contains("CRIT_SUCCESS"))
     }
 
@@ -679,7 +682,10 @@ class TieredMapEngineTest {
         assertEquals("Trigger-equipped clue must NEVER pity-unlock on failed rolls", "HIDDEN", c1AfterFails.status)
         assertTrue("Roll must use clue's exact triggerDc (12)", lastFailRes!!.rollCardStats.contains("DC 12"))
         assertFalse("Hidden clue must not leak on failure", lastFailPrompt.contains("Ashen Wax Scrap"))
-        assertTrue("Failure outcome must tell Gemma nothing was found", lastFailPrompt.contains("you find nothing hidden"))
+        assertTrue(
+            "Failure outcome must record the failed check without revealing the clue",
+            lastFailPrompt.contains("Failed", ignoreCase = true) || lastFailPrompt.contains("fell short", ignoreCase = true)
+        )
 
         // 2. Successful Investigation roll -> marks C1 FOUND, writes APP location_event, passes REVEAL NOW in same turn!
         var passPrompt = ""

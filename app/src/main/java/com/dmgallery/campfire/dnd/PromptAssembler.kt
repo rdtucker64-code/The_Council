@@ -3,12 +3,16 @@ package com.dmgallery.campfire
 object PromptAssembler {
 
     fun buildNarratorSystemPrompt(tone: String, skin: CampaignSkin, canonHint: String = ""): String {
+        val currency = skin.currencySingular.ifBlank { "gold" }
+        val sampleEnemy = skin.enemyNames["minion"]?.firstOrNull()?.takeIf { it.isNotBlank() }
+            ?: skin.enemyNames.values.flatten().firstOrNull { it.isNotBlank() }
+            ?: ""
+        val settingTerms = if (sampleEnemy.isNotBlank()) "$currency, $sampleEnemy." else "$currency."
         val canonLine = if (canonHint.isNotBlank()) "\nWORLD CANON (honor tone, themes, and lore): $canonHint" else ""
-        return """Second-person RPG narrator ("you"/"your"). Tone: $tone.
-Write 3-5 concise sentences of concrete prose reacting to PLAYER ACTION.
-On room entry, describe what and who you see. On an action, describe the attempt and result plainly (e.g., "You struggle to open the ornate box, but the latch holds fast").
-Ground every detail in SCENE CARD and APP OUTCOME; items/money change only via TRANSFERS, and Time is quoted as shown.
-Give NPCs posture and action; their spoken words belong to conversation mode.$canonLine"""
+        return """Second-person RPG narrator ("you"/"your"). Tone: $tone. Terms: $settingTerms
+Write 3-5 concise sentences. On room entry, describe the scene; on an action, state attempt and result.
+Ground every detail in SCENE CARD/APP OUTCOME; items/money change only via TRANSFERS; quote Time.
+Give NPCs posture; spoken words belong to conversation mode.$canonLine"""
     }
 
     fun buildNarratorTurnPrompt(beat: Beat): String {

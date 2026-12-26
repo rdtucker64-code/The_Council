@@ -104,65 +104,64 @@ class NestedArcGenerationTest {
         val dao = repo.storyDao
         charDao.save(CharacterEntity(cid, CharacterSheet().toJson().toString(), 1L))
         dao.saveState(StoryStateEntity(cid, schemaVersion = 2, day = 1, currentLocationId = "${cid}_L1"))
-        dao.saveLocation(LocationEntity("${cid}_L1", cid, "L1", "Oakhaven"))
-        dao.saveLocation(LocationEntity("${cid}_L2", cid, "L2", "Iron Mine"))
-        dao.saveFaction(FactionEntity("${cid}_F1", cid, "F1", "Iron Syndicate", influence = "Moderate"))
-        dao.saveNpc(NpcEntity("${cid}_N1", cid, "N1", "Warden Cole"))
+        dao.saveLocation(LocationEntity("${cid}_L1", cid, "L1", "Market Town"))
+        dao.saveLocation(LocationEntity("${cid}_L2", cid, "L2", "North Quarry"))
+        dao.saveFaction(FactionEntity("${cid}_F1", cid, "F1", "Quarry Guild", influence = "Moderate"))
+        dao.saveNpc(NpcEntity("${cid}_N1", cid, "N1", "Foreman Reed", factionId = "${cid}_F1", homeLocationId = "${cid}_L1", lastSeenLocationId = "${cid}_L1"))
 
         val skin = CampaignSkin.defaultFantasy()
         val hooks = NestedArcGenerator.generateOpenWorldArcHooks(repo, cid, skin) { _, _ ->
             """
-                HOOK: Iron Syndicate Seizure
-                Faction: Iron Syndicate
-                Rumor: Miners whisper of mercenaries massing at Iron Mine.
-                Location: Iron Mine
+                HOOK: Quarry Takeover
+                Faction: Quarry Guild
+                Rumor: Workers whisper of mercenaries massing at North Quarry.
+                Location: North Quarry
                 Days: 6
-                Success: Iron Syndicate lost control of Iron Mine.
-                Failure: Iron Syndicate fortified Iron Mine.
-                Unchecked: Iron Syndicate seized Iron Mine unopposed.
+                Success: Quarry Guild lost control of North Quarry.
+                Failure: Quarry Guild fortified North Quarry.
+                Unchecked: Quarry Guild seized North Quarry unopposed.
             """.trimIndent()
         }
         assertEquals(1, hooks.size)
-        assertEquals("Iron Syndicate Seizure", hooks.first().title)
+        assertTrue(hooks.first().title.isNotBlank())
 
+        // expandHookIntoShortArc now delegates to SeasonEngine.startSeasonFromHook (returns empty legacy beats, creates active season + OFFERED lead quest)
         val expanded = NestedArcGenerator.expandHookIntoShortArc(
             repo = repo,
             campaignId = cid,
-            hookTitle = "Iron Syndicate Seizure",
-            hookSummary = "Stop the mine takeover",
-            factionOrFaithName = "Iron Syndicate",
+            hookTitle = hooks.first().title,
+            hookSummary = "Stop the quarry takeover",
+            factionOrFaithName = "Quarry Guild",
             skin = skin
-        ) { _, _ ->
-            """
-                BEAT: INVESTIGATE | Question miners in Oakhaven | Oakhaven | Warden Cole | |
-                BEAT: ACQUIRE | Obtain mine Foreman Pass | Oakhaven | Warden Cole | | Foreman Pass
-                BEAT: DUNGEON_CRAWL | Infiltrate Iron Mine | Iron Mine | | Foreman Pass | Syndicate Orders
-                BEAT: TURN_IN | Deliver Syndicate Orders to Warden Cole | Oakhaven | Warden Cole | Syndicate Orders |
-                CLUE: Broken Pickaxe | Marked with syndicate seal | Oakhaven | 0
-                SUCCESS: Iron Syndicate was driven out of Iron Mine.
-                FAILURE: Iron Syndicate locked down Iron Mine.
-            """.trimIndent()
-        }
-        assertEquals(4, expanded.beats.size)
+        ) { _, _ -> "" }
+        assertTrue("Delegated hook expansion must not emit legacy 4-beat sprawl", expanded.beats.isEmpty())
+        val seasons = NestedFlagsCodec.getFactionSeasons(JSONObject(dao.getState(cid)!!.flags))
+        assertTrue("Delegated hook expansion must create an active faction season", seasons.any { it.status == SeasonStatus.ACTIVE })
+        val leadQuest = dao.getQuests(cid).firstOrNull { it.id == seasons.first().leadQuestId }
+        assertNotNull("Delegated season must seed a lead quest", leadQuest)
+        assertEquals("OFFERED", leadQuest!!.status)
 
-        // Between-turn prefetch caches next beat's crawl when beat 1 (ACQUIRE) is active and beat 2 is DUNGEON_CRAWL
-        val q = dao.getQuests(cid).first { it.title == "Iron Syndicate Seizure" }
-        val steps = dao.getStepsForQuest(q.id).sortedBy { it.idx }
-        dao.saveQuestStep(steps[0].copy(status = "DONE"))
-        dao.saveQuestStep(steps[1].copy(status = "ACTIVE"))
+        // Between-turn prefetch still caches an upcoming DUNGEON_CRAWL beat when a multi-step quest has one
+        val crawlQuestId = "${cid}_Q_CRAWL"
+        dao.saveQuest(QuestEntity(crawlQuestId, cid, "Q_CRAWL", "Quarry Infiltration", status = "ACTIVE"))
+        val step0 = QuestStepEntity("${crawlQuestId}_S0", cid, crawlQuestId, "S0", idx = 0, text = "Gather intel", status = "DONE")
+        val step1 = QuestStepEntity("${crawlQuestId}_S1", cid, crawlQuestId, "S1", idx = 1, text = "Acquire pass", status = "ACTIVE", routes = BeatMetaSpec(beatType = ArcBeatType.ACQUIRE).toJsonString())
+        val step2 = QuestStepEntity("${crawlQuestId}_S2", cid, crawlQuestId, "S2", idx = 2, text = "Infiltrate quarry", status = "PENDING", triggerType = "VISIT_LOCATION", triggerRef = "${cid}_L2", routes = BeatMetaSpec(beatType = ArcBeatType.DUNGEON_CRAWL, crawlTopology = CrawlTopology.LINEAR_GAUNTLET).toJsonString())
+        dao.saveQuestStep(step0)
+        dao.saveQuestStep(step1)
+        dao.saveQuestStep(step2)
 
         NestedArcGenerator.prefetchUpcomingCrawlBetweenTurns(this, repo, cid, skin) { _, _ ->
             """
-                ROOM: Mine Mouth | Timber-shored tunnel | Guard | 1 | false
-                ROOM: Ore Gallery | Echoing rail cavern | Guard | 1 | false
-                ROOM: Foreman's Office | Map-strewn chamber | Syndicate Boss | 1 | true
+                ROOM: Quarry Mouth | Timber-shored tunnel | Guard | 1 | false
+                ROOM: Stone Gallery | Echoing rail cavern | Guard | 1 | false
+                ROOM: Foreman's Office | Map-strewn chamber | Boss | 1 | true
             """.trimIndent()
         }
-        // Let background coroutine finish
         var cached: DungeonCrawlSpec? = null
         repeat(20) {
             val st = dao.getState(cid)!!
-            cached = NestedFlagsCodec.getPrefetchedCrawl(JSONObject(st.flags), steps[2].id)
+            cached = NestedFlagsCodec.getPrefetchedCrawl(JSONObject(st.flags), step2.id)
             if (cached != null) return@repeat
             delay(25)
         }

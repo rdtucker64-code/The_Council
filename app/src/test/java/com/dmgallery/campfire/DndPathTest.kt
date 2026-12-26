@@ -23,6 +23,12 @@ class DndPathTest {
         // For summarizer, all DM turns are stripped
         val forSummary = DmHistoryStripper.prepareHistory(listOf(msg1, msg2, msg3), forSummarizer = true)
         assertEquals("You step into the hallway.", forSummary[2].text)
+
+        // [REINFORCEMENTS: ...] tags are also stripped from older DM turns
+        val reinfMsg = MessageEntity("4", "chat1", false, "Footsteps thunder down the hall.\n[REINFORCEMENTS: Bandit x2]", "stats", 103)
+        val playerFollow = MessageEntity("5", "chat1", true, "I raise my shield.", "stats", 104)
+        val reinfPrepared = DmHistoryStripper.prepareHistory(listOf(reinfMsg, playerFollow), forSummarizer = false)
+        assertEquals("Footsteps thunder down the hall.", reinfPrepared[0].text)
     }
 
     @Test
