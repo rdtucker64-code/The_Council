@@ -53,7 +53,8 @@ class MovementTimeAndRoutineTest {
             InMemoryKbEntryDao(),
             InMemoryCampaignDao(),
             InMemoryCharacterDao(),
-            InMemoryRelationDao()
+            InMemoryRelationDao(),
+            roomMapDao = roomMapDao
         )
         val townLoc = LocationEntity(
             id = "${cid}_L1",
@@ -72,8 +73,7 @@ class MovementTimeAndRoutineTest {
             campaignId = cid,
             settlementLocation = townLoc,
             townTypeOverride = TownLayoutType.FARMING_TOWN,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao
+            storyRepository = repo
         )
         assertNotNull(townMap)
 
@@ -91,7 +91,6 @@ class MovementTimeAndRoutineTest {
             repo = repo,
             campaignId = cid,
             deltaHalfSeconds = 12,
-            roomMapDao = roomMapDao,
             activeMapId = townMap.mapId
         )
         assertTrue("Town guard should walk ambient waypoints instead of standing static", tick.npcMoveAnimations.isNotEmpty())
@@ -102,6 +101,7 @@ class MovementTimeAndRoutineTest {
         val cid = "dm_chat_walk_sync_test"
         val storyDao = InMemoryStoryDao()
         val roomMapDao = InMemoryRoomMapDao()
+        val repo = StoryRepository(storyDao, InMemoryKbEntryDao(), roomMapDao = roomMapDao)
         val townLoc = LocationEntity(
             id = "${cid}_L1",
             campaignId = cid,
@@ -118,8 +118,7 @@ class MovementTimeAndRoutineTest {
             campaignId = cid,
             settlementLocation = townLoc,
             townTypeOverride = TownLayoutType.FARMING_TOWN,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao
+            storyRepository = repo
         )!!
         val buildingExit = townMap.exits.first { it.destMapId.isNotBlank() }
         val buildingMap = ActiveRoomMapState.fromEntity(roomMapDao.getById(buildingExit.destMapId)!!)!!
@@ -155,6 +154,7 @@ class MovementTimeAndRoutineTest {
         val cid = "town_unique_pop_test"
         val storyDao = InMemoryStoryDao()
         val roomMapDao = InMemoryRoomMapDao()
+        val repo = StoryRepository(storyDao, InMemoryKbEntryDao(), roomMapDao = roomMapDao)
         val townLoc = LocationEntity(
             id = "${cid}_L1",
             campaignId = cid,
@@ -172,8 +172,7 @@ class MovementTimeAndRoutineTest {
             campaignId = cid,
             settlementLocation = townLoc,
             townTypeOverride = TownLayoutType.FARMING_TOWN,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao
+            storyRepository = repo
         )
         assertNotNull(townMap)
 
@@ -207,6 +206,7 @@ class MovementTimeAndRoutineTest {
         val cid = "hop_by_hop_routing_test"
         val storyDao = InMemoryStoryDao()
         val roomMapDao = InMemoryRoomMapDao()
+        val repo = StoryRepository(storyDao, InMemoryKbEntryDao(), roomMapDao = roomMapDao)
         val townLoc = LocationEntity(
             id = "${cid}_L1",
             campaignId = cid,
@@ -222,8 +222,7 @@ class MovementTimeAndRoutineTest {
             campaignId = cid,
             settlementLocation = townLoc,
             townTypeOverride = TownLayoutType.FARMING_TOWN,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao
+            storyRepository = repo
         )!!
         val allMaps = roomMapDao.getAllForCampaign(cid).mapNotNull { ActiveRoomMapState.fromEntity(it) }
         val upperFloor = allMaps.firstOrNull { it.floorIndex > 0 }
@@ -232,18 +231,18 @@ class MovementTimeAndRoutineTest {
         val otherBuildingGround = allMaps.first { it.mapId != townMap.mapId && it.mapId != groundOfUpper.mapId && it.floorIndex == 0 }
 
         // Hop 1: Upper floor -> ground floor via STAIRS_DOWN
-        val hop1 = NpcRoutineEngine.findNextHopExitTowardMap(cid, upperFloor!!, otherBuildingGround.mapId, roomMapDao)
+        val hop1 = NpcRoutineEngine.findNextHopExitTowardMap(cid, upperFloor!!, otherBuildingGround.mapId, repo)
         assertNotNull("Must find hop 1 from upper floor", hop1)
         assertEquals(MapExitKind.STAIRS_DOWN, hop1!!.kind)
         assertEquals(groundOfUpper.mapId, hop1.destMapId)
 
         // Hop 2: Ground floor -> town street via DOOR
-        val hop2 = NpcRoutineEngine.findNextHopExitTowardMap(cid, groundOfUpper, otherBuildingGround.mapId, roomMapDao)
+        val hop2 = NpcRoutineEngine.findNextHopExitTowardMap(cid, groundOfUpper, otherBuildingGround.mapId, repo)
         assertNotNull("Must find hop 2 from ground floor", hop2)
         assertEquals(townMap.mapId, hop2!!.destMapId)
 
         // Hop 3: Town street -> target building ground floor
-        val hop3 = NpcRoutineEngine.findNextHopExitTowardMap(cid, townMap, otherBuildingGround.mapId, roomMapDao)
+        val hop3 = NpcRoutineEngine.findNextHopExitTowardMap(cid, townMap, otherBuildingGround.mapId, repo)
         assertNotNull("Must find hop 3 from town street", hop3)
         assertEquals(otherBuildingGround.mapId, hop3!!.destMapId)
     }

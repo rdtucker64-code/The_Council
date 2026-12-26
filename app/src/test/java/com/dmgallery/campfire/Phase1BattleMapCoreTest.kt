@@ -442,14 +442,15 @@ class Phase1BattleMapCoreTest {
     @Test
     fun `unified map combat keeps furniture and NPC positions, persists via RoomMapDao, and skips Debug 1-4 one-shots`() = runBlocking {
         val storyDao = InMemoryStoryDao()
+        val roomMapDao = InMemoryRoomMapDao()
         val repo = StoryRepository(
             storyDao = storyDao,
             kbDao = InMemoryKbEntryDao(),
             campaignDao = InMemoryCampaignDao(),
             characterDao = InMemoryCharacterDao(),
-            relationDao = InMemoryRelationDao()
+            relationDao = InMemoryRelationDao(),
+            roomMapDao = roomMapDao
         )
-        val roomMapDao = InMemoryRoomMapDao()
 
         val campId = "camp_phase1"
         storyDao.saveLocation(
@@ -484,7 +485,7 @@ class Phase1BattleMapCoreTest {
         )
 
         // 1. Resolve room map & place custom furniture + walk player to (3, 5) -> simulate Force-Stop & Restart
-        val createdMap = resolveOrCreatePersistentRoomMap(campId, repo, roomMapDao)
+        val createdMap = resolveOrCreatePersistentRoomMap(campId, repo)
         assertNotNull(createdMap)
         assertEquals(1, createdMap!!.npcs.size)
         assertEquals("Marta", createdMap.npcs.single().name)
@@ -501,7 +502,7 @@ class Phase1BattleMapCoreTest {
         roomMapDao.save(savedBeforeRestart.toEntity())
 
         // Simulate app restart with fresh resolveOrCreatePersistentRoomMap call
-        val reloadedMap = resolveOrCreatePersistentRoomMap(campId, repo, roomMapDao)
+        val reloadedMap = resolveOrCreatePersistentRoomMap(campId, repo)
         assertNotNull(reloadedMap)
         assertEquals(3, reloadedMap!!.playerX)
         assertEquals(5, reloadedMap.playerY)
@@ -547,7 +548,7 @@ class Phase1BattleMapCoreTest {
                 flags = "{}"
             )
         )
-        val roomMap2 = resolveOrCreatePersistentRoomMap(campId2, repo, roomMapDao)
+        val roomMap2 = resolveOrCreatePersistentRoomMap(campId2, repo)
         assertNotNull("Campaign must generate a persistent RoomMap", roomMap2)
         assertTrue(roomMapDao.getAllForCampaign(campId2).isNotEmpty())
 

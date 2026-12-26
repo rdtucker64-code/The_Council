@@ -56,15 +56,15 @@ fun syncNpcsOntoRoomGrid(
 suspend fun syncEpisodeLocationExits(
     campaignId: String,
     map: ActiveRoomMapState,
-    storyDao: StoryDao
+    storyRepository: StoryRepository
 ): ActiveRoomMapState {
     if (map.locationId.isBlank()) return map
-    val state = storyDao.getState(campaignId) ?: return map
+    val state = storyRepository.getState(campaignId) ?: return map
     val flagsObj = runCatching { JSONObject(state.flags.orEmpty()) }.getOrDefault(JSONObject())
     val runtime = NestedFlagsCodec.getActiveEpisode(flagsObj) ?: return map
     if (runtime.completed) return map
-    val locations = storyDao.getLocations(campaignId)
-    val edges = storyDao.getEdges(campaignId)
+    val locations = storyRepository.getLocations(campaignId)
+    val edges = storyRepository.getEdges(campaignId)
     return attachLocationNeighborExits(map, map.locationId, locations, edges)
 }
 
@@ -247,16 +247,15 @@ fun buildDefaultRoomExits(
 suspend fun resolveOrCreatePersistentRoomMap(
     campaignId: String,
     storyRepository: StoryRepository,
-    roomMapDao: RoomMapDao,
     campaignDao: CampaignDao? = null,
     floorIndex: Int = 0,
     llmProposalCall: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
 ): ActiveRoomMapState? {
+    if (!storyRepository.hasRoomMapStorage) return null
     storyRepository.ensureImported(campaignId)
-    val storyDao = storyRepository.storyDao
 
-    val state = storyDao.getState(campaignId)
-    val locations = storyDao.getLocations(campaignId)
+    val state = storyRepository.getState(campaignId)
+    val locations = storyRepository.getLocations(campaignId)
     val curLoc = locations.firstOrNull { it.id == state?.currentLocationId }
         ?: locations.firstOrNull { it.visited }
         ?: locations.firstOrNull()
@@ -268,7 +267,7 @@ suspend fun resolveOrCreatePersistentRoomMap(
     val activeMapId = NestedFlagsCodec.getActiveRoomMapId(flagsObj)
     val activeEpisodeLocation = curLoc != null && EpisodeRunner.isActiveEpisodeLocation(flagsObj, curLoc.id)
     if (activeMapId.isNotBlank() && floorIndex == 0) {
-        val savedEntity = roomMapDao.getById(activeMapId)
+        val savedEntity = storyRepository.getRoomMap(activeMapId)
         val expectedEpisodeMapId = curLoc?.let { "rm_${campaignId}_${it.id}_f0" }.orEmpty()
         val staleEpisodeSite = activeEpisodeLocation && savedEntity != null && savedEntity.id != expectedEpisodeMapId
         if (savedEntity != null && savedEntity.campaignId == campaignId && (curLoc == null || savedEntity.locationId == curLoc.id) && !staleEpisodeSite) {
@@ -277,9 +276,9 @@ suspend fun resolveOrCreatePersistentRoomMap(
                 val synced = if (EpisodeTownMap.isExteriorLocation(curLoc)) {
                     loaded
                 } else {
-                    syncEpisodeLocationExits(campaignId, loaded, storyDao)
+                    syncEpisodeLocationExits(campaignId, loaded, storyRepository)
                 }
-                if (synced != loaded) roomMapDao.save(synced.toEntity())
+                if (synced != loaded) storyRepository.saveRoomMap(synced.toEntity())
                 return synced
             }
         }
@@ -290,16 +289,14 @@ suspend fun resolveOrCreatePersistentRoomMap(
         EpisodeTownMap.resolveOrCreateExteriorTownMap(
             campaignId = campaignId,
             location = curLoc,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
+            storyRepository = storyRepository,
             skin = skin
         )
     } else if (curLoc != null && com.dmgallery.campfire.dnd.DndTownMapGenerator.isSettlementOrTownLocation(curLoc) && floorIndex == 0) {
         val townMap = com.dmgallery.campfire.dnd.DndTownMapGenerator.resolveOrCreateTownMaps(
             campaignId = campaignId,
             settlementLocation = curLoc,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
+            storyRepository = storyRepository,
             campaignDao = campaignDao,
             skin = skin
         )
@@ -327,7 +324,7 @@ suspend fun resolveOrCreatePersistentRoomMap(
                     grid = townMap.grid.copy(rows = updatedRows),
                     exits = townMap.exits + gateExit
                 )
-                roomMapDao.save(withOutskirts.toEntity())
+                storyRepository.saveRoomMap(withOutskirts.toEntity())
                 withOutskirts
             } else {
                 townMap
@@ -340,8 +337,7 @@ suspend fun resolveOrCreatePersistentRoomMap(
             campaignId = campaignId,
             location = curLoc,
             floorIndex = floorIndex,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
+            storyRepository = storyRepository,
             campaignDao = campaignDao,
             skin = skin,
             llmProposalCall = llmProposalCall
@@ -350,26 +346,31 @@ suspend fun resolveOrCreatePersistentRoomMap(
 
     if (resolved != null && state != null) {
         if (activeMapId != resolved.mapId) {
-            val updatedFlags = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
-            NestedFlagsCodec.setActiveRoomMapId(updatedFlags, resolved.mapId)
-            storyDao.saveState(state.copy(flags = updatedFlags.toString()))
+            storyRepository.updateStateFlags(campaignId) { stNow, updatedFlags ->
+                NestedFlagsCodec.setActiveRoomMapId(updatedFlags, resolved.mapId)
+                stNow
+            }
         }
-        val allClues = storyDao.getClues(campaignId)
+        val allClues = storyRepository.getClues(campaignId)
         val anchored = PropInteraction.anchorCluesToProps(allClues, resolved.locationId, resolved.grid, resolved.seed)
         anchored.zip(allClues).forEach { (after, before) ->
-            if (after != before) storyDao.saveClue(after)
+            if (after != before) storyRepository.saveClue(after)
         }
     }
     return resolved
 }
 
 fun ChatViewModel.refreshActiveRoomMap(campaignId: String? = currentCampaignId) {
+    if (!walkableExplorationEnabled) {
+        activeRoomMap = null
+        activeTownTroops = emptyList()
+        return
+    }
     val cid = campaignId ?: return
     scope.launch {
         val resolved = resolveOrCreatePersistentRoomMap(
             campaignId = cid,
             storyRepository = storyRepository,
-            roomMapDao = roomMapDao,
             campaignDao = campaignDao
         )
         activeRoomMap = resolved
@@ -382,18 +383,18 @@ internal suspend fun ChatViewModel.refreshActiveTownTroops(
     room: ActiveRoomMapState? = activeRoomMap
 ) {
     val cid = campaignId
-    if (cid == null) {
+    if (cid == null || !walkableExplorationEnabled) {
         activeTownTroops = emptyList()
         return
     }
-    val st = storyDao.getState(cid)
+    val st = storyRepository.getState(cid)
     val fl = runCatching { JSONObject(st?.flags.orEmpty()) }.getOrDefault(JSONObject())
     val eng = NestedFlagsCodec.getTroopEngagement(fl)
     activeTroopEngagement = eng
     val townId = eng?.townMapId
         ?: room?.takeIf { com.dmgallery.campfire.dnd.DndTownMapGenerator.isTownMapType(it.roomType) }?.mapId
     activeTownTroops = if (!townId.isNullOrBlank()) {
-        troopDao.getForTownMap(cid, townId)
+        storyRepository.getTroopsForTownMap(cid, townId)
     } else {
         emptyList()
     }
@@ -401,7 +402,7 @@ internal suspend fun ChatViewModel.refreshActiveTownTroops(
 
 internal suspend fun ChatViewModel.persistActiveRoomMapState(updated: ActiveRoomMapState) {
     activeRoomMap = updated
-    roomMapDao.save(updated.toEntity())
+    storyRepository.saveRoomMap(updated.toEntity())
 }
 
 internal fun ChatViewModel.syncRoomMapFromCombatState(combat: CombatState) {
@@ -414,7 +415,7 @@ internal fun ChatViewModel.syncRoomMapFromCombatState(combat: CombatState) {
     )
     activeRoomMap = updated
     scope.launch {
-        roomMapDao.save(updated.toEntity())
+        storyRepository.saveRoomMap(updated.toEntity())
     }
 }
 
@@ -498,9 +499,8 @@ internal suspend fun ChatViewModel.stepBackgroundNpcsOnActiveMap(stepsPerNpc: In
     val (stepped, anims) = com.dmgallery.campfire.dnd.NpcRoutineEngine.stepActiveMapNpcs(
         campaignId = cid,
         roomMap = room,
-        storyDao = storyDao,
-        stepsPerNpc = stepsPerNpc,
-        roomMapDao = roomMapDao
+        storyRepository = storyRepository,
+        stepsPerNpc = stepsPerNpc
     )
     if (stepped != room) {
         persistActiveRoomMapState(stepped)
@@ -568,21 +568,20 @@ fun ChatViewModel.walkPlayerOnRoomMap(destX: Int, destY: Int) {
 
             // If walking on a 10-ft town map with an attached allied troop, move that troop along with @
             val isTown = com.dmgallery.campfire.dnd.DndTownMapGenerator.isTownMapType(updated.roomType)
-                currentTroops = if (isTown) troopDao.getForTownMap(cid, updated.mapId) else emptyList()
+                currentTroops = if (isTown) storyRepository.getTroopsForTownMap(cid, updated.mapId) else emptyList()
 
                 if (isTown && currentTroops.isNotEmpty()) {
                     val attachedIdx = currentTroops.indexOfFirst { it.playerAttached && it.isActive() }
                     if (attachedIdx >= 0) {
                         val attached = currentTroops[attachedIdx].copy(x = destX, y = destY)
-                        troopDao.save(attached)
+                        storyRepository.saveTroop(attached)
                         movedAnims.add(ActorMoveAnimation(attached.id, pathRes.path))
                     }
                     val roundsElapsed = ((elapsedHalfSecs + 11) / 12).coerceIn(1, 4)
                     val stepRes = TroopEngine.stepBackgroundTownTroops(
                         campaignId = cid,
                         townMap = updated,
-                        troopDao = troopDao,
-                        storyDao = storyDao,
+                        storyRepository = storyRepository,
                         campaignDao = campaignDao,
                         rounds = roundsElapsed,
                         playerOutOfCombat = true,
@@ -601,7 +600,6 @@ fun ChatViewModel.walkPlayerOnRoomMap(destX: Int, destY: Int) {
                 repo = storyRepository,
                 campaignId = cid,
                 deltaHalfSeconds = elapsedHalfSecs,
-                roomMapDao = roomMapDao,
                 activeMapId = updated.mapId
             )
             tick.updatedRoomMap?.let { activeRoomMap = it }
@@ -693,7 +691,6 @@ fun ChatViewModel.climbFurnitureOnRoomMap(furniture: FurnitureObject, targetX: I
                 repo = storyRepository,
                 campaignId = cid,
                 deltaHalfSeconds = approachHalf + com.dmgallery.campfire.dnd.NpcRoutineEngine.ACTION_ROUND_HALF_SECONDS,
-                roomMapDao = roomMapDao,
                 activeMapId = updated.mapId
             )
             tick.updatedRoomMap?.let { activeRoomMap = it }
@@ -822,7 +819,6 @@ fun ChatViewModel.walkToAndTalkToNpcOnRoomMap(npcToken: MapNpcToken) {
                     repo = storyRepository,
                     campaignId = cid,
                     deltaHalfSeconds = walkHalf,
-                    roomMapDao = roomMapDao,
                     activeMapId = room.mapId
                 )
                 refreshHudStatus(cid)
@@ -836,8 +832,8 @@ fun ChatViewModel.walkToAndTalkToNpcOnRoomMap(npcToken: MapNpcToken) {
 fun ChatViewModel.lookAtNpcOnRoomMap(npcToken: MapNpcToken) {
     val cid = currentCampaignId ?: return
     scope.launch {
-        val npc = storyDao.getNpcs(cid).firstOrNull { it.id == npcToken.npcId }
-        val flagsObj = runCatching { JSONObject(storyDao.getState(cid)?.flags.orEmpty()) }.getOrDefault(JSONObject())
+        val npc = storyRepository.getNpcs(cid).firstOrNull { it.id == npcToken.npcId }
+        val flagsObj = runCatching { JSONObject(storyRepository.getState(cid)?.flags.orEmpty()) }.getOrDefault(JSONObject())
         val profile = npc?.let { NestedFlagsCodec.getNpcProfile(flagsObj, it.id) }
         val desc = buildString {
             append(npcToken.name)
@@ -881,15 +877,13 @@ fun ChatViewModel.openShopOverlayForNpc(npcToken: MapNpcToken) {
         val settlement = com.dmgallery.campfire.dnd.DndTownService.resolveOrCreateSettlement(
             campaignId = cid,
             locationName = room.locationName,
-            storyDao = storyDao,
-            settlementDao = settlementDao,
+            storyRepository = storyRepository,
             skin = skin
         )
         val shops = com.dmgallery.campfire.dnd.DndTownService.ensureShopsForSettlement(
             campaignId = cid,
             settlement = settlement,
-            shopDao = shopDao,
-            storyDao = storyDao,
+            storyRepository = storyRepository,
             kbDao = kbEntryDao,
             skin = skin
         )
@@ -920,13 +914,12 @@ fun ChatViewModel.buyShopItem(shop: ShopEntity, item: ShopItem) {
     scope.launch {
         val updated = current.copy(gold = current.gold - item.costGp).withItemAdded(item.name, 1)
         sheet = updated
-        characterDao.save(CharacterEntity(cid, updated.toJson().toString(), System.currentTimeMillis()))
+        storyRepository.saveCharacterEntity(CharacterEntity(cid, updated.toJson().toString(), System.currentTimeMillis()))
         syncPlayerStateFromSheet(cid, updated)
         val shopTick = com.dmgallery.campfire.dnd.NpcRoutineEngine.advanceWorldTimeByHalfSeconds(
             repo = storyRepository,
             campaignId = cid,
             deltaHalfSeconds = com.dmgallery.campfire.dnd.NpcRoutineEngine.ACTION_ROUND_HALF_SECONDS,
-            roomMapDao = roomMapDao,
             activeMapId = activeRoomMap?.mapId
         )
         shopTick.updatedRoomMap?.let { activeRoomMap = it }
@@ -943,13 +936,12 @@ fun ChatViewModel.sellInventoryItem(item: ItemEntry, sellPriceGp: Int) {
         val price = sellPriceGp.coerceAtLeast(1)
         val updated = current.copy(gold = current.gold + price).withoutItem(ItemEntry(item.name, 1))
         sheet = updated
-        characterDao.save(CharacterEntity(cid, updated.toJson().toString(), System.currentTimeMillis()))
+        storyRepository.saveCharacterEntity(CharacterEntity(cid, updated.toJson().toString(), System.currentTimeMillis()))
         syncPlayerStateFromSheet(cid, updated)
         val shopTick = com.dmgallery.campfire.dnd.NpcRoutineEngine.advanceWorldTimeByHalfSeconds(
             repo = storyRepository,
             campaignId = cid,
             deltaHalfSeconds = com.dmgallery.campfire.dnd.NpcRoutineEngine.ACTION_ROUND_HALF_SECONDS,
-            roomMapDao = roomMapDao,
             activeMapId = activeRoomMap?.mapId
         )
         shopTick.updatedRoomMap?.let { activeRoomMap = it }
@@ -1024,7 +1016,7 @@ fun ChatViewModel.resolveFurnitureInteraction(
         )
 
         val skin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
-        val allClues = storyDao.getClues(cid)
+        val allClues = storyRepository.getClues(cid)
         val anchored = allClues.firstOrNull { it.anchorObjectId == furniture.id && !it.found }
         val rngSeed = room.seed xor furniture.id.hashCode().toLong() xor (rollKind?.ordinal?.toLong() ?: 0L)
         val outcome = PropInteraction.resolve(
@@ -1043,7 +1035,6 @@ fun ChatViewModel.resolveFurnitureInteraction(
                     repo = storyRepository,
                     campaignId = cid,
                     deltaHalfSeconds = approachHalfSecs,
-                    roomMapDao = roomMapDao,
                     activeMapId = room.mapId
                 )
                 walkTick.updatedRoomMap?.let { activeRoomMap = it }
@@ -1058,7 +1049,6 @@ fun ChatViewModel.resolveFurnitureInteraction(
             repo = storyRepository,
             campaignId = cid,
             deltaHalfSeconds = approachHalfSecs + com.dmgallery.campfire.dnd.NpcRoutineEngine.ACTION_ROUND_HALF_SECONDS,
-            roomMapDao = roomMapDao,
             activeMapId = room.mapId
         )
         actionTick.updatedRoomMap?.let { activeRoomMap = it }
@@ -1088,7 +1078,7 @@ fun ChatViewModel.resolveFurnitureInteraction(
                 nextSheet = nextSheet.copy(hp = (nextSheet.hp - outcome.trapDamage).coerceAtLeast(0))
             }
             sheet = nextSheet
-            characterDao.save(CharacterEntity(cid, nextSheet.toJson().toString(), System.currentTimeMillis()))
+            storyRepository.saveCharacterEntity(CharacterEntity(cid, nextSheet.toJson().toString(), System.currentTimeMillis()))
             syncPlayerStateFromSheet(cid, nextSheet)
         }
 
@@ -1184,8 +1174,8 @@ fun ChatViewModel.stepThroughMapExit(exit: MapExit) {
         val currentRoomNow = activeRoomMap ?: room
         val skin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
         if (exit.destMapId.isNotBlank()) {
-            if (roomMapDao.getById(exit.destMapId) == null) {
-                val allLocs = storyDao.getLocations(cid)
+            if (storyRepository.getRoomMap(exit.destMapId) == null) {
+                val allLocs = storyRepository.getLocations(cid)
                 val targetLoc = allLocs.firstOrNull {
                     it.id == exit.destLocationId.ifBlank { currentRoomNow.locationId }
                 }
@@ -1193,16 +1183,13 @@ fun ChatViewModel.stepThroughMapExit(exit: MapExit) {
                     campaignId = cid,
                     targetSpaceId = exit.destMapId,
                     location = targetLoc,
-                    roomMapDao = roomMapDao,
-                    storyDao = storyDao,
+                    storyRepository = storyRepository,
                     skin = skin
                 )
             }
             val res = com.dmgallery.campfire.dnd.DndRoomService.traverseMapExit(
                 currentMap = currentRoomNow,
                 exit = exit,
-                roomMapDao = roomMapDao,
-                storyDao = storyDao,
                 sheet = sheet,
                 storyRepository = storyRepository
             )
@@ -1218,11 +1205,11 @@ fun ChatViewModel.stepThroughMapExit(exit: MapExit) {
                 val dispersalNote: String? = null
                 run {
                     // Enforce single-map ownership: every living NPC belongs to strictly one currentMapId
-                    val stNow = storyDao.getState(cid)
+                    val stNow = storyRepository.getState(cid)
                     val flNow = runCatching { JSONObject(stNow?.flags.orEmpty()) }.getOrDefault(JSONObject())
                     var flagsChanged = false
-                    val allAlive = storyDao.getNpcs(cid).filter { it.status == "ALIVE" }
-                    val npcIdsOnOtherMapsSameLoc = roomMapDao.getAllForCampaign(cid)
+                    val allAlive = storyRepository.getNpcs(cid).filter { it.status == "ALIVE" }
+                    val npcIdsOnOtherMapsSameLoc = storyRepository.getRoomMapsForCampaign(cid)
                         .filter { it.id != destMap.mapId && it.locationId == destMap.locationId }
                         .flatMap { ent -> ActiveRoomMapState.fromEntity(ent)?.npcs.orEmpty().map { it.npcId } }
                         .toSet()
@@ -1259,19 +1246,18 @@ fun ChatViewModel.stepThroughMapExit(exit: MapExit) {
                         }
                     }
                     if (flagsChanged && stNow != null) {
-                        storyDao.saveState(stNow.copy(flags = flNow.toString()))
+                        storyRepository.saveStateLocked(cid, stNow.copy(flags = flNow.toString()))
                     }
                     val syncedTokens = syncNpcsOntoRoomGrid(destMap.grid, destMap.playerX, destMap.playerY, presentHere, destMap.npcs)
                     if (syncedTokens != destMap.npcs) {
                         destMap = destMap.copy(npcs = syncedTokens)
-                        roomMapDao.save(destMap.toEntity())
+                        storyRepository.saveRoomMap(destMap.toEntity())
                     }
                 }
                 val doorTick = com.dmgallery.campfire.dnd.NpcRoutineEngine.advanceWorldTimeByHalfSeconds(
                     repo = storyRepository,
                     campaignId = cid,
                     deltaHalfSeconds = doorHalf,
-                    roomMapDao = roomMapDao,
                     activeMapId = destMap.mapId
                 )
                 destMap = doorTick.updatedRoomMap ?: destMap
@@ -1285,9 +1271,9 @@ fun ChatViewModel.stepThroughMapExit(exit: MapExit) {
                     }.distinct()
                     if (adjExits.isNotEmpty()) {
                         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                            val locs = storyDao.getLocations(cid)
+                            val locs = storyRepository.getLocations(cid)
                             for (adjId in adjExits) {
-                                if (roomMapDao.getById(adjId) == null) {
+                                if (storyRepository.getRoomMap(adjId) == null) {
                                     val adjExit = destMap.exits.firstOrNull { it.destMapId == adjId }
                                     val adjLoc = locs.firstOrNull {
                                         it.id == adjExit?.destLocationId?.ifBlank { destMap.locationId }
@@ -1296,8 +1282,7 @@ fun ChatViewModel.stepThroughMapExit(exit: MapExit) {
                                         campaignId = cid,
                                         targetSpaceId = adjId,
                                         location = adjLoc,
-                                        roomMapDao = roomMapDao,
-                                        storyDao = storyDao,
+                                        storyRepository = storyRepository,
                                         skin = skin
                                     )
                                 }
@@ -1307,23 +1292,23 @@ fun ChatViewModel.stepThroughMapExit(exit: MapExit) {
                 }
                 if (res.updatedSheet != null && res.updatedSheet != sheet) {
                     sheet = res.updatedSheet
-                    characterDao.save(CharacterEntity(cid, res.updatedSheet.toJson().toString(), System.currentTimeMillis()))
+                    storyRepository.saveCharacterEntity(CharacterEntity(cid, res.updatedSheet.toJson().toString(), System.currentTimeMillis()))
                     syncPlayerStateFromSheet(cid, res.updatedSheet)
                 }
             } else {
                 walkMapMessage = res.message.ifBlank { "That way is blocked." }
             }
         } else if (exit.destLocationId.isNotBlank()) {
-            val stNow = storyDao.getState(cid)
+            val stNow = storyRepository.getState(cid)
             val curLocNow = stNow?.currentLocationId.orEmpty()
-            val edgesNow = storyDao.getEdges(cid)
+            val edgesNow = storyRepository.getEdges(cid)
             val lockedEdge = edgesNow.any {
                 !it.hidden && it.locked &&
                     ((it.fromId == curLocNow && it.toId == exit.destLocationId) ||
                         (it.toId == curLocNow && it.fromId == exit.destLocationId))
             }
             if (lockedEdge) {
-                val destName = storyDao.getLocations(cid).firstOrNull { it.id == exit.destLocationId }?.name
+                val destName = storyRepository.getLocations(cid).firstOrNull { it.id == exit.destLocationId }?.name
                     ?: exit.label
                 val check = EpisodeRunner.findLocationUnlockCheck(storyRepository, cid, exit.destLocationId)
                 if (check != null) {
@@ -1345,7 +1330,6 @@ fun ChatViewModel.stepThroughMapExit(exit: MapExit) {
                 val nextMap = resolveOrCreatePersistentRoomMap(
                     campaignId = cid,
                     storyRepository = storyRepository,
-                    roomMapDao = roomMapDao,
                     campaignDao = campaignDao
                 )
                 clearMapMoveAnimations()
@@ -1375,8 +1359,7 @@ fun ChatViewModel.spawnTownSkirmishTroopsOnActiveMap() {
         val spawned = TroopEngine.spawnDefaultTownSkirmishTroops(
             campaignId = cid,
             townMap = room,
-            troopDao = troopDao,
-            storyDao = storyDao,
+            storyRepository = storyRepository,
             campaignDao = campaignDao
         )
         activeTownTroops = spawned
@@ -1394,7 +1377,7 @@ fun ChatViewModel.toggleAttachToTroopOnTownMap(troop: TroopEntity) {
     if (!troop.isAllied || !troop.isActive()) return
     val attach = !troop.playerAttached
     scope.launch {
-        val updated = TroopEngine.attachOrDetachPlayer(cid, troop.id, attach, troopDao)
+        val updated = TroopEngine.attachOrDetachPlayer(cid, troop.id, attach, storyRepository)
         if (updated.isNotEmpty()) {
             activeTownTroops = updated
             walkMapMessage = if (attach) {
@@ -1423,7 +1406,7 @@ internal suspend fun ChatViewModel.engageEnemyTroopInternal(
     if (!enemyTroop.isActive()) return
     val currentSheet = ensureSheet(campaignId) ?: sheet ?: CharacterSheet()
     sheet = currentSheet
-    val currentTroops = troopDao.getForTownMap(campaignId, townMap.mapId)
+    val currentTroops = storyRepository.getTroopsForTownMap(campaignId, townMap.mapId)
     val attachedAlly = currentTroops.firstOrNull { it.isAllied && it.isActive() && it.playerAttached }
         ?: currentTroops.firstOrNull {
             it.isAllied && it.isActive() &&
@@ -1438,15 +1421,13 @@ internal suspend fun ChatViewModel.engageEnemyTroopInternal(
         enemyTroop = enemyTroop,
         sheet = currentSheet,
         existingCompanions = turnState.allies,
-        storyDao = storyDao,
-        roomMapDao = roomMapDao,
-        troopDao = troopDao,
+        storyRepository = storyRepository,
         campaignDao = campaignDao
     ) ?: return
 
     activeTroopEngagement = started.engagement
     activeRoomMap = started.waveMap
-    activeTownTroops = troopDao.getForTownMap(campaignId, townMap.mapId)
+    activeTownTroops = storyRepository.getTroopsForTownMap(campaignId, townMap.mapId)
     combatState = started.combatState
     turnState = started.turnState
     saveCombatAndTurnState(campaignId)

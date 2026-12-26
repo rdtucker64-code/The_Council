@@ -506,14 +506,13 @@ object TroopEngine {
     suspend fun spawnDefaultTownSkirmishTroops(
         campaignId: String,
         townMap: ActiveRoomMapState,
-        troopDao: TroopDao,
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         campaignDao: CampaignDao? = null
     ): List<TroopEntity> {
-        val stateFlags = runCatching { JSONObject(storyDao.getState(campaignId)?.flags.orEmpty()) }.getOrNull() ?: JSONObject()
+        val stateFlags = runCatching { JSONObject(storyRepository.getState(campaignId)?.flags.orEmpty()) }.getOrNull() ?: JSONObject()
         if (EpisodeRunner.isClosedCircleActive(stateFlags)) return emptyList()
 
-        val existing = troopDao.getForTownMap(campaignId, townMap.mapId)
+        val existing = storyRepository.getTroopsForTownMap(campaignId, townMap.mapId)
         if (existing.any { it.isActive() }) return existing
 
         val grid = townMap.grid
@@ -564,7 +563,7 @@ object TroopEngine {
             mix = TroopMix.of(TroopClass.FOOT to 10, TroopClass.ARCHER to 4, TroopClass.CASTER to 2),
             playerAttached = false
         )
-        troopDao.saveAll(listOf(allied, enemy))
+        storyRepository.saveTroops(campaignId, listOf(allied, enemy))
         return listOf(allied, enemy)
     }
 
@@ -572,10 +571,10 @@ object TroopEngine {
         campaignId: String,
         troopId: String,
         attach: Boolean,
-        troopDao: TroopDao
+        storyRepository: StoryRepository
     ): List<TroopEntity> {
-        val target = troopDao.getById(troopId) ?: return emptyList()
-        val all = troopDao.getForTownMap(campaignId, target.townMapId)
+        val target = storyRepository.getTroop(troopId) ?: return emptyList()
+        val all = storyRepository.getTroopsForTownMap(campaignId, target.townMapId)
         val updated = all.map { t ->
             when {
                 t.id == troopId -> t.copy(playerAttached = attach && t.isAllied && t.isActive())
@@ -583,7 +582,7 @@ object TroopEngine {
                 else -> t
             }
         }
-        troopDao.saveAll(updated)
+        storyRepository.saveTroops(campaignId, updated)
         return updated
     }
 
@@ -766,9 +765,7 @@ object TroopEngine {
         enemyTroop: TroopEntity,
         sheet: CharacterSheet,
         existingCompanions: List<Enemy> = emptyList(),
-        storyDao: StoryDao,
-        roomMapDao: RoomMapDao,
-        troopDao: TroopDao,
+        storyRepository: StoryRepository,
         campaignDao: CampaignDao? = null,
         random: Random = Random.Default
     ): WaveStartResult? {
@@ -819,7 +816,7 @@ object TroopEngine {
             add(updatedEnemyTroop)
             if (updatedAlliedTroop != null) add(updatedAlliedTroop)
         }
-        troopDao.saveAll(troopsToSave)
+        storyRepository.saveTroops(campaignId, troopsToSave)
 
         // Persist dedicated 5-ft wave battlemap (never touches the 10-ft town map!)
         val waveMap = ActiveRoomMapState(
@@ -837,7 +834,7 @@ object TroopEngine {
             npcs = emptyList(),
             exits = emptyList()
         )
-        roomMapDao.save(waveMap.toEntity())
+        storyRepository.saveRoomMap(waveMap.toEntity())
 
         val savedCompJson = JSONArray(existingCompanions.map { it.toJson() }).toString()
         val engagement = TroopEngagementState(
@@ -852,11 +849,11 @@ object TroopEngine {
         )
 
         // Save activeRoomMapId + troopEngagement flags
-        val st = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId, flags = "{}")
+        val st = storyRepository.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId, flags = "{}")
         val fl = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
         NestedFlagsCodec.setActiveRoomMapId(fl, waveMapId)
         NestedFlagsCodec.setTroopEngagement(fl, engagement)
-        storyDao.saveState(st.copy(flags = fl.toString()))
+        storyRepository.saveStateLocked(campaignId, st.copy(flags = fl.toString()))
 
         val playerInit = random.nextInt(1, 21) + sheet.mod(1)
         val rawCombat = CombatState(
@@ -910,13 +907,11 @@ object TroopEngine {
         combat: CombatState,
         turn: TurnState,
         sheet: CharacterSheet,
-        storyDao: StoryDao,
-        roomMapDao: RoomMapDao,
-        troopDao: TroopDao,
+        storyRepository: StoryRepository,
         random: Random = Random.Default
     ): WaveReplenishResult {
-        val enemyTroop = troopDao.getById(engagement.enemyTroopId)
-        val alliedTroop = engagement.alliedTroopId.takeIf { it.isNotBlank() }?.let { troopDao.getById(it) }
+        val enemyTroop = storyRepository.getTroop(engagement.enemyTroopId)
+        val alliedTroop = engagement.alliedTroopId.takeIf { it.isNotBlank() }?.let { storyRepository.getTroop(it) }
         val livingAllies = turn.allies.filter { !it.isDown }
 
         if (enemyTroop != null && enemyTroop.poolCount > 0) {
@@ -964,13 +959,13 @@ object TroopEngine {
                 add(savedEnemy)
                 if (savedAllied != null) add(savedAllied)
             }
-            troopDao.saveAll(toSave)
+            storyRepository.saveTroops(campaignId, toSave)
 
             val updatedEng = engagement.copy(waveNumber = nextWave)
-            storyDao.getState(campaignId)?.let { st ->
+            storyRepository.getState(campaignId)?.let { st ->
                 val fl = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
                 NestedFlagsCodec.setTroopEngagement(fl, updatedEng)
-                storyDao.saveState(st.copy(flags = fl.toString()))
+                storyRepository.saveStateLocked(campaignId, st.copy(flags = fl.toString()))
             }
 
             val refreshedCombat = CombatTurns.withOrder(
@@ -1006,7 +1001,7 @@ object TroopEngine {
             poolCount = 0,
             mixJson = TroopMix().toJsonString(),
             status = TroopStatus.WIPED.name
-        )?.also { troopDao.save(it) }
+        )?.also { storyRepository.saveTroop(it) }
 
         val finalAllied = alliedTroop?.let { a ->
             val returnedClasses = livingAllies.map { TroopClass.fromUnitBaseNameOrLabel(it.baseName, it.label) }
@@ -1015,10 +1010,10 @@ object TroopEngine {
                 poolCount = nextMix.totalCount,
                 mixJson = nextMix.toJsonString(),
                 status = if (nextMix.totalCount > 0) TroopStatus.ACTIVE.name else TroopStatus.WIPED.name
-            ).also { troopDao.save(it) }
+            ).also { storyRepository.saveTroop(it) }
         }
 
-        val restoredTown = restoreTownMapFromEngagement(campaignId, engagement, storyDao, roomMapDao)
+        val restoredTown = restoreTownMapFromEngagement(campaignId, engagement, storyRepository)
         val restoredCompanions = parseSavedCompanions(engagement.savedCompanionsJson)
 
         return WaveReplenishResult(
@@ -1044,36 +1039,34 @@ object TroopEngine {
         engagement: TroopEngagementState,
         combat: CombatState,
         turn: TurnState,
-        storyDao: StoryDao,
-        roomMapDao: RoomMapDao,
-        troopDao: TroopDao
+        storyRepository: StoryRepository
     ): WaveFleeResult {
         val livingAllies = turn.allies.filter { !it.isDown }
         val livingEnemies = combat.enemies.filter { !it.isDown }
 
-        val updatedEnemy = troopDao.getById(engagement.enemyTroopId)?.let { e ->
+        val updatedEnemy = storyRepository.getTroop(engagement.enemyTroopId)?.let { e ->
             val returned = livingEnemies.map { TroopClass.fromUnitBaseNameOrLabel(it.baseName, it.label) }
             val nextMix = e.mix().returnUnits(returned)
             e.copy(
                 poolCount = nextMix.totalCount,
                 mixJson = nextMix.toJsonString(),
                 status = if (nextMix.totalCount > 0) TroopStatus.ACTIVE.name else TroopStatus.WIPED.name
-            ).also { troopDao.save(it) }
+            ).also { storyRepository.saveTroop(it) }
         }
 
         val updatedAllied = engagement.alliedTroopId.takeIf { it.isNotBlank() }?.let { id ->
-            troopDao.getById(id)?.let { a ->
+            storyRepository.getTroop(id)?.let { a ->
                 val returned = livingAllies.map { TroopClass.fromUnitBaseNameOrLabel(it.baseName, it.label) }
                 val nextMix = a.mix().returnUnits(returned)
                 a.copy(
                     poolCount = nextMix.totalCount,
                     mixJson = nextMix.toJsonString(),
                     status = if (nextMix.totalCount > 0) TroopStatus.ACTIVE.name else TroopStatus.WIPED.name
-                ).also { troopDao.save(it) }
+                ).also { storyRepository.saveTroop(it) }
             }
         }
 
-        val restoredTown = restoreTownMapFromEngagement(campaignId, engagement, storyDao, roomMapDao)
+        val restoredTown = restoreTownMapFromEngagement(campaignId, engagement, storyRepository)
         val restoredCompanions = parseSavedCompanions(engagement.savedCompanionsJson)
 
         return WaveFleeResult(
@@ -1088,21 +1081,20 @@ object TroopEngine {
     private suspend fun restoreTownMapFromEngagement(
         campaignId: String,
         engagement: TroopEngagementState,
-        storyDao: StoryDao,
-        roomMapDao: RoomMapDao
+        storyRepository: StoryRepository
     ): ActiveRoomMapState? {
-        storyDao.getState(campaignId)?.let { st ->
+        storyRepository.getState(campaignId)?.let { st ->
             val fl = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
             NestedFlagsCodec.setTroopEngagement(fl, null)
             NestedFlagsCodec.setActiveRoomMapId(fl, engagement.townMapId)
-            storyDao.saveState(st.copy(flags = fl.toString()))
+            storyRepository.saveStateLocked(campaignId, st.copy(flags = fl.toString()))
         }
-        val townEntity = roomMapDao.getById(engagement.townMapId) ?: return null
+        val townEntity = storyRepository.getRoomMap(engagement.townMapId) ?: return null
         val loaded = ActiveRoomMapState.fromEntity(townEntity) ?: return null
         val rx = engagement.returnX.coerceIn(0, (loaded.grid.width - 1).coerceAtLeast(0))
         val ry = engagement.returnY.coerceIn(0, (loaded.grid.height - 1).coerceAtLeast(0))
         val restored = loaded.copy(playerX = rx, playerY = ry, playerElevatedObjectId = "")
-        roomMapDao.save(restored.toEntity())
+        storyRepository.saveRoomMap(restored.toEntity())
         return restored
     }
 
@@ -1268,20 +1260,19 @@ object TroopEngine {
     suspend fun stepBackgroundTownTroops(
         campaignId: String,
         townMap: ActiveRoomMapState,
-        troopDao: TroopDao,
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         campaignDao: CampaignDao? = null,
         rounds: Int = 1,
         engagedTroopIds: Set<String> = emptySet(),
         playerOutOfCombat: Boolean = false,
         stepSeed: Long = 0L
     ): TownTroopStepResult {
-        val stateFlags = runCatching { JSONObject(storyDao.getState(campaignId)?.flags.orEmpty()) }.getOrNull() ?: JSONObject()
+        val stateFlags = runCatching { JSONObject(storyRepository.getState(campaignId)?.flags.orEmpty()) }.getOrNull() ?: JSONObject()
         if (EpisodeRunner.isClosedCircleActive(stateFlags)) {
             return TownTroopStepResult(emptyList(), emptyList(), emptyList())
         }
 
-        val allTroops = troopDao.getForTownMap(campaignId, townMap.mapId).toMutableList()
+        val allTroops = storyRepository.getTroopsForTownMap(campaignId, townMap.mapId).toMutableList()
         if (allTroops.isEmpty()) {
             return TownTroopStepResult(emptyList(), emptyList(), emptyList())
         }
@@ -1375,7 +1366,7 @@ object TroopEngine {
             }
         }
 
-        troopDao.saveAll(allTroops)
+        storyRepository.saveTroops(campaignId, allTroops)
         return TownTroopStepResult(
             updatedTroops = allTroops,
             moveAnimations = anims,

@@ -8,11 +8,7 @@ import java.util.UUID
 
 class DndTools(
     private val campaignId: String,
-    private val playerStateDao: PlayerStateDao,
-    private val settlementDao: SettlementDao,
-    private val shopDao: ShopDao,
-    private val jobDao: JobDao,
-    private val storyDao: StoryDao,
+    private val storyRepository: StoryRepository,
     private val onAction: (String) -> Unit = {}
 ) : ToolSet {
 
@@ -34,12 +30,12 @@ class DndTools(
             controllingFaction = controllingFaction.trim(),
             description = description.trim()
         )
-        settlementDao.save(entity)
+        storyRepository.saveSettlement(entity)
 
         // Seed default tavern and general store
         val tavernId = "shop_${UUID.randomUUID().toString().take(8)}"
         val storeId = "shop_${UUID.randomUUID().toString().take(8)}"
-        shopDao.save(
+        storyRepository.saveShop(
             ShopEntity(
                 id = tavernId,
                 campaignId = campaignId,
@@ -50,7 +46,7 @@ class DndTools(
                 inventoryJson = ShopItem.toJson(DndRulesEngine.tavernCatalog())
             )
         )
-        shopDao.save(
+        storyRepository.saveShop(
             ShopEntity(
                 id = storeId,
                 campaignId = campaignId,
@@ -73,7 +69,7 @@ class DndTools(
         @ToolParam(description = "Type: Blacksmith, Apothecary, General Store, Tavern, Magic Curios") shopType: String,
         @ToolParam(description = "Name of the merchant or proprietor") shopkeeperName: String
     ): String = runBlocking {
-        val settlements = settlementDao.getAllForCampaign(campaignId)
+        val settlements = storyRepository.getSettlements(campaignId)
         val matchedSettlement = settlements.firstOrNull { it.name.contains(settlementName, ignoreCase = true) }
         val settlementId = matchedSettlement?.id ?: "unknown"
 
@@ -88,7 +84,7 @@ class DndTools(
             shopkeeperName = shopkeeperName.trim(),
             inventoryJson = ShopItem.toJson(catalog)
         )
-        shopDao.save(shop)
+        storyRepository.saveShop(shop)
         onAction("Opened shop: $shopName ($shopType) in $settlementName")
         "Shop '$shopName' ($shopType) operated by $shopkeeperName registered with ${catalog.size} standard wares."
     }
@@ -102,7 +98,7 @@ class DndTools(
         @ToolParam(description = "Personality traits and voice") personality: String,
         @ToolParam(description = "Current goal or motivation") motivation: String
     ): String = runBlocking {
-        val settlements = settlementDao.getAllForCampaign(campaignId)
+        val settlements = storyRepository.getSettlements(campaignId)
         val settlementId = settlements.firstOrNull { it.name.contains(settlementName, ignoreCase = true) }?.id.orEmpty()
         val id = "npc_${UUID.randomUUID().toString().take(8)}"
         val npc = NpcEntity(
@@ -124,7 +120,7 @@ class DndTools(
             personality = personality.trim(),
             motivation = motivation.trim()
         )
-        storyDao.saveNpc(npc)
+        storyRepository.saveNpc(npc)
         onAction("Invented NPC: $name ($role)")
         "NPC '$name' ($role) registered in $settlementName."
     }
@@ -138,7 +134,7 @@ class DndTools(
         @ToolParam(description = "Details of the objective") description: String,
         @ToolParam(description = "Gold pieces reward") rewardGp: Int
     ): String = runBlocking {
-        val settlements = settlementDao.getAllForCampaign(campaignId)
+        val settlements = storyRepository.getSettlements(campaignId)
         val settlementId = settlements.firstOrNull { it.name.contains(settlementName, ignoreCase = true) }?.id.orEmpty()
         val id = "job_${UUID.randomUUID().toString().take(8)}"
         val job = JobEntity(
@@ -153,7 +149,7 @@ class DndTools(
             rewardXp = (rewardGp * 10).coerceAtLeast(50),
             status = "AVAILABLE"
         )
-        jobDao.save(job)
+        storyRepository.saveJob(job)
         onAction("Posted job: $title ($rewardGp GP)")
         "Job '$title' posted on notice board in $settlementName for $rewardGp GP."
     }
@@ -166,7 +162,7 @@ class DndTools(
         @ToolParam(description = "True if player has advantage") advantage: Boolean,
         @ToolParam(description = "True if player has disadvantage") disadvantage: Boolean
     ): String = runBlocking {
-        val hero = playerStateDao.getForCampaign(campaignId)
+        val hero = storyRepository.getPlayerState(campaignId)
         val score = when (ability.trim().uppercase()) {
             "STR" -> hero?.str ?: 10
             "DEX" -> hero?.dex ?: 10
@@ -193,12 +189,12 @@ class DndTools(
     fun modifyHp(
         @ToolParam(description = "HP delta, e.g. -5 for 5 damage, +8 for 8 healing") delta: Int
     ): String = runBlocking {
-        val hero = playerStateDao.getForCampaign(campaignId)
+        val hero = storyRepository.getPlayerState(campaignId)
         if (hero == null) {
             "No player state found."
         } else {
             val newHp = (hero.hpCurrent + delta).coerceIn(0, hero.hpMax)
-            playerStateDao.save(hero.copy(hpCurrent = newHp))
+            storyRepository.savePlayerState(hero.copy(hpCurrent = newHp))
             onAction("HP updated: $newHp / ${hero.hpMax} (delta $delta)")
             "Player HP is now $newHp / ${hero.hpMax} (change: $delta)."
         }
@@ -208,12 +204,12 @@ class DndTools(
     fun modifyGold(
         @ToolParam(description = "Gold delta, e.g. +25 for reward, -10 for buying an item") deltaGp: Int
     ): String = runBlocking {
-        val hero = playerStateDao.getForCampaign(campaignId)
+        val hero = storyRepository.getPlayerState(campaignId)
         if (hero == null) {
             "No player state found."
         } else {
             val newGold = (hero.goldGp + deltaGp).coerceAtLeast(0)
-            playerStateDao.save(hero.copy(goldGp = newGold))
+            storyRepository.savePlayerState(hero.copy(goldGp = newGold))
             onAction("Gold updated: $newGold GP (delta $deltaGp)")
             "Player now has $newGold GP (change: $deltaGp)."
         }

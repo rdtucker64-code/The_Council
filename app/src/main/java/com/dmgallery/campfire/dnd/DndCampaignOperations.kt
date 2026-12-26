@@ -8,9 +8,9 @@ import java.util.UUID
 
 fun ChatViewModel.loadCampaignState(campaignId: String) {
     scope.launch {
-        var player = playerStateDao.getForCampaign(campaignId)
+        var player = storyRepository.getPlayerState(campaignId)
         if (player == null) {
-            val char = characterDao.getForCampaign(campaignId)
+            val char = storyRepository.getCharacterEntity(campaignId)
             val sheet = char?.let { CharacterSheet.fromJson(JSONObject(it.json)) }
                 ?: DndData.buildCharacterSheet(name = "Adventurer", baseClass = "Fighter", baseRace = "Human", level = 1)
             player = PlayerStateEntity(
@@ -32,29 +32,25 @@ fun ChatViewModel.loadCampaignState(campaignId: String) {
                 goldGp = sheet.gold.coerceAtLeast(10),
                 inventoryJson = "[]"
             )
-            playerStateDao.save(player)
+            storyRepository.savePlayerState(player)
         }
         activePlayerState = player
 
         // One-time cleanup: remove any old dummy "Oakhaven" mock seed from earlier versions
-        val existingOakhaven = settlementDao.getAllForCampaign(campaignId).filter {
+        val existingOakhaven = storyRepository.getSettlements(campaignId).filter {
             it.id.startsWith("mock_", ignoreCase = true) && it.name.equals("Oakhaven", ignoreCase = true)
         }
         for (oak in existingOakhaven) {
-            settlementDao.delete(oak.id)
-            val oakShops = shopDao.getForSettlement(oak.id)
-            for (s in oakShops) shopDao.delete(s.id)
-            val oakJobs = jobDao.getForSettlement(oak.id)
-            for (j in oakJobs) jobDao.delete(j.id)
+            storyRepository.deleteSettlementCascade(campaignId, oak.id)
         }
 
-        activeSettlements = settlementDao.getAllForCampaign(campaignId)
-        activeJobs = jobDao.getAllForCampaign(campaignId)
-        activeShops = shopDao.getAllForCampaign(campaignId)
+        activeSettlements = storyRepository.getSettlements(campaignId)
+        activeJobs = storyRepository.getJobsForCampaign(campaignId)
+        activeShops = storyRepository.getShopsForCampaign(campaignId)
         syncCampaignCompanions(campaignId)
 
         // Restore mid-conversation, mid-combat, and room-lockout UI state on restart
-        val storyState = storyDao.getState(campaignId)
+        val storyState = storyRepository.getState(campaignId)
         val flagsObj = runCatching { JSONObject(storyState?.flags.orEmpty()) }.getOrDefault(JSONObject())
         val convState = NestedFlagsCodec.getConversationState(flagsObj)
         if (convState.mode == ChatInteractionMode.CONVERSATION && !convState.activeNpcName.isNullOrBlank()) {
@@ -66,20 +62,21 @@ fun ChatViewModel.loadCampaignState(campaignId: String) {
             conversationBubbles.clear()
         }
         presentSceneNpcs = storyRepository.getPresentNpcsAtCurrentLocation(campaignId)
-        val resolvedRoomMap = resolveOrCreatePersistentRoomMap(
-            campaignId = campaignId,
-            storyRepository = storyRepository,
-            roomMapDao = roomMapDao,
-            campaignDao = campaignDao
-        )
+        val resolvedRoomMap = if (walkableExplorationEnabled) {
+            resolveOrCreatePersistentRoomMap(
+                campaignId = campaignId,
+                storyRepository = storyRepository,
+                campaignDao = campaignDao
+            )
+        } else null
         clearMapMoveAnimations()
         activeRoomMap = resolvedRoomMap
         walkMapMessage = ""
         activeTroopEngagement = NestedFlagsCodec.getTroopEngagement(flagsObj)
         val troopTownId = activeTroopEngagement?.townMapId
             ?: resolvedRoomMap?.takeIf { com.dmgallery.campfire.dnd.DndTownMapGenerator.isTownMapType(it.roomType) }?.mapId
-        activeTownTroops = if (troopTownId != null) {
-            troopDao.getForTownMap(campaignId, troopTownId)
+        activeTownTroops = if (walkableExplorationEnabled && troopTownId != null) {
+            storyRepository.getTroopsForTownMap(campaignId, troopTownId)
         } else {
             emptyList()
         }
@@ -118,7 +115,7 @@ fun ChatViewModel.loadCampaignState(campaignId: String) {
         dndOverlay = when {
             combatState.active -> DndOverlay.Combat
             !activeConversationNpcName.isNullOrBlank() -> {
-                val npcId = storyDao.getNpcs(campaignId)
+                val npcId = storyRepository.getNpcs(campaignId)
                     .firstOrNull { it.name.equals(activeConversationNpcName, ignoreCase = true) }?.id.orEmpty()
                 DndOverlay.Dialogue(npcId, activeConversationNpcName.orEmpty())
             }
@@ -166,7 +163,7 @@ fun ChatViewModel.modifyHeroHp(delta: Int) {
     scope.launch {
         val newHp = (hero.hpCurrent + delta).coerceIn(0, hero.hpMax)
         val updated = hero.copy(hpCurrent = newHp)
-        playerStateDao.save(updated)
+        storyRepository.savePlayerState(updated)
         activePlayerState = updated
     }
 }
@@ -176,7 +173,7 @@ fun ChatViewModel.modifyHeroGold(deltaGp: Int) {
     scope.launch {
         val newGold = (hero.goldGp + deltaGp).coerceAtLeast(0)
         val updated = hero.copy(goldGp = newGold)
-        playerStateDao.save(updated)
+        storyRepository.savePlayerState(updated)
         activePlayerState = updated
     }
 }
@@ -259,8 +256,8 @@ fun ChatViewModel.deleteCampaign(id: String) {
             kbEntryDao.deleteAllForKb(campaignKbId(id))
             relationDao.deleteAllForKb(campaignKbId(id))
             storyRepository.clearStoryData(id)
-            roomMapDao.deleteForCampaign(id)
-            troopDao.deleteForCampaign(id)
+            storyRepository.deleteRoomMapsForCampaign(id)
+            storyRepository.deleteTroopsForCampaign(id)
             if (currentCampaignId == id) {
                 currentCampaignId = null
                 activeRoomMap = null
@@ -275,7 +272,7 @@ fun ChatViewModel.deleteCampaign(id: String) {
                     conversation = newConversation(eng)
                 }
             }
-            characterDao.deleteForCampaign(id)
+            storyRepository.deleteCharacterForCampaign(id)
             campaignDao.delete(id)
             if (selectedCampaignId == id) selectedCampaignId = null
         } catch (t: Throwable) {
@@ -350,8 +347,11 @@ fun ChatViewModel.launchDevEpisodeSkeleton(
                     updatedAt = now
                 )
             )
-            storyRepository.saveCharacterSheet(cid, devRogueSheet())
-            storyDao.saveState(StoryStateEntity(campaignId = cid, day = 1, minuteOfDay = 1200))
+            storyRepository.createCampaignWorld(
+                campaignId = cid,
+                initialState = StoryStateEntity(campaignId = cid, day = 1, minuteOfDay = 1200),
+                sheet = devRogueSheet()
+            )
 
             // Normal EpisodeRunner.startEpisode path with defaultFallback text (0 LLM calls)
             EpisodeRunner.startEpisode(
@@ -425,122 +425,112 @@ fun ChatViewModel.launchDevFactionSeason(
                     updatedAt = now
                 )
             )
-            storyRepository.saveCharacterSheet(cid, devRogueSheet())
-            storyDao.saveState(
-                StoryStateEntity(
+            storyRepository.createCampaignWorld(
+                campaignId = cid,
+                initialState = StoryStateEntity(
                     campaignId = cid,
                     schemaVersion = 2,
                     day = 1,
                     minuteOfDay = 540,
                     currentLocationId = "${cid}_oakhaven"
-                )
-            )
-
-            // 2 Towns connected by road
-            storyDao.saveLocation(
-                LocationEntity(
-                    id = "${cid}_oakhaven",
-                    campaignId = cid,
-                    rosterId = "L1",
-                    name = "Oakhaven Square",
-                    baseDescription = "A bustling harbor town square framed by timber warehouses.",
-                    visited = true,
-                    firstVisitedDay = 1
-                )
-            )
-            storyDao.saveLocation(
-                LocationEntity(
-                    id = "${cid}_millbrook",
-                    campaignId = cid,
-                    rosterId = "L2",
-                    name = "Millbrook Crossing",
-                    baseDescription = "A quiet riverside crossing two hours inland from the harbor.",
-                    visited = false
-                )
-            )
-            storyDao.saveEdge(LocationEdgeEntity("${cid}_e1", cid, "${cid}_oakhaven", "${cid}_millbrook", travelMinutes = 120))
-            storyDao.saveEdge(LocationEdgeEntity("${cid}_e2", cid, "${cid}_millbrook", "${cid}_oakhaven", travelMinutes = 120))
-
-            // 2 Rival Factions + 2 Named NPCs
-            storyDao.saveFaction(
-                FactionEntity(
-                    id = "${cid}_fac_watch",
-                    campaignId = cid,
-                    rosterId = "F1",
-                    name = "Oakhaven Watch",
-                    standing = 1,
-                    ideology = "Civic law and harbor defense",
-                    influence = "Moderate",
-                    goals = "Purge raiders from Millbrook Crossing and hold the harbor",
-                    rivals = "Dockside Syndicate"
-                )
-            )
-            storyDao.saveFaction(
-                FactionEntity(
-                    id = "${cid}_fac_syndicate",
-                    campaignId = cid,
-                    rosterId = "F2",
-                    name = "Dockside Syndicate",
-                    standing = 0,
-                    ideology = "Smuggling and back-alley leverage",
-                    influence = "Moderate",
-                    goals = "Seize control of Oakhaven warehouses through shadow leverage",
-                    rivals = "Oakhaven Watch"
-                )
-            )
-            storyDao.saveNpc(
-                NpcEntity(
-                    id = "${cid}_npc_warden",
-                    campaignId = cid,
-                    rosterId = "N1",
-                    name = "Captain Helga",
-                    factionId = "${cid}_fac_watch",
-                    homeLocationId = "${cid}_oakhaven",
-                    lastSeenLocationId = "${cid}_oakhaven",
-                    metState = "MET",
-                    attitude = 1,
-                    status = "ALIVE",
-                    role = "Watch Captain",
-                    personality = "Direct and watchful."
-                )
-            )
-            storyDao.saveNpc(
-                NpcEntity(
-                    id = "${cid}_npc_broker",
-                    campaignId = cid,
-                    rosterId = "N2",
-                    name = "Vesper Cole",
-                    factionId = "${cid}_fac_syndicate",
-                    homeLocationId = "${cid}_oakhaven",
-                    lastSeenLocationId = "${cid}_oakhaven",
-                    metState = "MET",
-                    attitude = 0,
-                    status = "ALIVE",
-                    role = "Harbor Broker",
-                    personality = "Smooth-talking and pragmatic."
-                )
-            )
-
-            settlementDao.save(
-                SettlementEntity(
-                    id = "${cid}_set_oakhaven",
-                    campaignId = cid,
-                    name = "Oakhaven Square",
-                    type = "Town",
-                    region = "Harbor Coast",
-                    controllingFaction = "Oakhaven Watch",
-                    description = "A bustling harbor town square framed by timber warehouses."
-                )
-            )
-            settlementDao.save(
-                SettlementEntity(
-                    id = "${cid}_set_millbrook",
-                    campaignId = cid,
-                    name = "Millbrook Crossing",
-                    type = "Village",
-                    region = "North River",
-                    controllingFaction = "Dockside Syndicate",
-                    description = "A quiet riverside crossing two hours inland from the harbor."
+                ),
+                sheet = devRogueSheet(),
+                locations = listOf(
+                    LocationEntity(
+                        id = "${cid}_oakhaven",
+                        campaignId = cid,
+                        rosterId = "L1",
+                        name = "Oakhaven Square",
+                        baseDescription = "A bustling harbor town square framed by timber warehouses.",
+                        visited = true,
+                        firstVisitedDay = 1
+                    ),
+                    LocationEntity(
+                        id = "${cid}_millbrook",
+                        campaignId = cid,
+                        rosterId = "L2",
+                        name = "Millbrook Crossing",
+                        baseDescription = "A quiet riverside crossing two hours inland from the harbor.",
+                        visited = false
+                    )
+                ),
+                edges = listOf(
+                    LocationEdgeEntity("${cid}_e1", cid, "${cid}_oakhaven", "${cid}_millbrook", travelMinutes = 120),
+                    LocationEdgeEntity("${cid}_e2", cid, "${cid}_millbrook", "${cid}_oakhaven", travelMinutes = 120)
+                ),
+                factions = listOf(
+                    FactionEntity(
+                        id = "${cid}_fac_watch",
+                        campaignId = cid,
+                        rosterId = "F1",
+                        name = "Oakhaven Watch",
+                        standing = 1,
+                        ideology = "Civic law and harbor defense",
+                        influence = "Moderate",
+                        goals = "Purge raiders from Millbrook Crossing and hold the harbor",
+                        rivals = "Dockside Syndicate"
+                    ),
+                    FactionEntity(
+                        id = "${cid}_fac_syndicate",
+                        campaignId = cid,
+                        rosterId = "F2",
+                        name = "Dockside Syndicate",
+                        standing = 0,
+                        ideology = "Smuggling and back-alley leverage",
+                        influence = "Moderate",
+                        goals = "Seize control of Oakhaven warehouses through shadow leverage",
+                        rivals = "Oakhaven Watch"
+                    )
+                ),
+                npcs = listOf(
+                    NpcEntity(
+                        id = "${cid}_npc_warden",
+                        campaignId = cid,
+                        rosterId = "N1",
+                        name = "Captain Helga",
+                        factionId = "${cid}_fac_watch",
+                        homeLocationId = "${cid}_oakhaven",
+                        lastSeenLocationId = "${cid}_oakhaven",
+                        metState = "MET",
+                        attitude = 1,
+                        status = "ALIVE",
+                        role = "Watch Captain",
+                        personality = "Direct and watchful."
+                    ),
+                    NpcEntity(
+                        id = "${cid}_npc_broker",
+                        campaignId = cid,
+                        rosterId = "N2",
+                        name = "Vesper Cole",
+                        factionId = "${cid}_fac_syndicate",
+                        homeLocationId = "${cid}_oakhaven",
+                        lastSeenLocationId = "${cid}_oakhaven",
+                        metState = "MET",
+                        attitude = 0,
+                        status = "ALIVE",
+                        role = "Harbor Broker",
+                        personality = "Smooth-talking and pragmatic."
+                    )
+                ),
+                settlements = listOf(
+                    SettlementEntity(
+                        id = "${cid}_set_oakhaven",
+                        campaignId = cid,
+                        name = "Oakhaven Square",
+                        type = "Town",
+                        region = "Harbor Coast",
+                        controllingFaction = "Oakhaven Watch",
+                        description = "A bustling harbor town square framed by timber warehouses."
+                    ),
+                    SettlementEntity(
+                        id = "${cid}_set_millbrook",
+                        campaignId = cid,
+                        name = "Millbrook Crossing",
+                        type = "Village",
+                        region = "North River",
+                        controllingFaction = "Dockside Syndicate",
+                        description = "A quiet riverside crossing two hours inland from the harbor."
+                    )
                 )
             )
 
@@ -613,35 +603,34 @@ fun ChatViewModel.launchLayoutLabSample(
                     updatedAt = now
                 )
             )
-            storyRepository.saveCharacterSheet(cid, devRogueSheet())
-            val flags = JSONObject().apply {
-                NestedFlagsCodec.setActiveRoomMapId(this, sample.floors.first().mapId)
-            }
-            storyDao.saveState(
-                StoryStateEntity(
+            val flags = JSONObject().also { NestedFlagsCodec.setActiveRoomMapId(it, sample.floors.first().mapId) }
+            storyRepository.createCampaignWorld(
+                campaignId = cid,
+                initialState = StoryStateEntity(
                     campaignId = cid,
                     day = 1,
                     minuteOfDay = 1200,
                     currentLocationId = locId,
                     flags = flags.toString()
-                )
-            )
-            storyDao.saveLocation(
-                LocationEntity(
-                    id = locId,
-                    campaignId = cid,
-                    rosterId = "layout_lab",
-                    name = kind.label,
-                    region = "Dev Layout Lab sample",
-                    baseDescription = kind.limitation,
-                    visited = true,
-                    firstVisitedDay = 1,
-                    layoutType = "",
-                    dangerLevel = 0
+                ),
+                sheet = devRogueSheet(),
+                locations = listOf(
+                    LocationEntity(
+                        id = locId,
+                        campaignId = cid,
+                        rosterId = "layout_lab",
+                        name = kind.label,
+                        region = "Dev Layout Lab sample",
+                        baseDescription = kind.limitation,
+                        visited = true,
+                        firstVisitedDay = 1,
+                        layoutType = "",
+                        dangerLevel = 0
+                    )
                 )
             )
             for (floor in sample.floors) {
-                roomMapDao.save(floor.toEntity())
+                storyRepository.saveRoomMap(floor.toEntity())
             }
 
             val chatId = UUID.randomUUID().toString()

@@ -101,9 +101,9 @@ class NestedArcGenerationTest {
     fun testGeneratorExpandsHookAndPrefetchesCrawlBetweenTurns() = runBlocking {
         val (repo, _, charDao) = setupRepo()
         val cid = "camp_gen_test"
-        val dao = repo.storyDao
+        val dao = repo
         charDao.save(CharacterEntity(cid, CharacterSheet().toJson().toString(), 1L))
-        dao.saveState(StoryStateEntity(cid, schemaVersion = 2, day = 1, currentLocationId = "${cid}_L1"))
+        dao.saveStateLocked(cid, StoryStateEntity(cid, schemaVersion = 2, day = 1, currentLocationId = "${cid}_L1"))
         dao.saveLocation(LocationEntity("${cid}_L1", cid, "L1", "Market Town"))
         dao.saveLocation(LocationEntity("${cid}_L2", cid, "L2", "North Quarry"))
         dao.saveFaction(FactionEntity("${cid}_F1", cid, "F1", "Quarry Guild", influence = "Moderate"))

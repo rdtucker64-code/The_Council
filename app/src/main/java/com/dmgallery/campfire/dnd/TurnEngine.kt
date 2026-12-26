@@ -27,7 +27,7 @@ class TurnEngine(
     val storyRepository: StoryRepository,
     private val clueDirector: ClueDirector = ClueDirector(pityThreshold = 2),
     private val actionClassifier: ActionClassifier = ActionClassifier(),
-    private val roomMapDao: RoomMapDao? = null
+    private val walkableExplorationEnabled: Boolean = false
 ) {
     /**
      * Validates a proposed entity expansion (Clarified Design gate):
@@ -45,7 +45,7 @@ class TurnEngine(
     ): Boolean {
         val cleanName = name.trim()
         if (cleanName.isBlank()) return false
-        val dao = storyRepository.storyDao
+        val dao = storyRepository
 
         val existingLocs = dao.getLocations(campaignId)
         val existingNpcs = dao.getNpcs(campaignId)
@@ -96,28 +96,27 @@ class TurnEngine(
         }
     }
 
-    private suspend fun clearActiveRoomMapIdOnMove(dao: StoryDao, campaignId: String) {
-        val stNow = dao.getState(campaignId) ?: return
-        val flNow = runCatching { JSONObject(stNow.flags) }.getOrDefault(JSONObject())
-        NestedFlagsCodec.setActiveRoomMapId(flNow, null)
-        dao.saveState(stNow.copy(flags = flNow.toString()))
+    private suspend fun clearActiveRoomMapIdOnMove(dao: StoryRepository, campaignId: String) {
+        storyRepository.updateStateFlags(campaignId, createIfMissing = false) { stNow, flNow ->
+            NestedFlagsCodec.setActiveRoomMapId(flNow, null)
+            stNow
+        }
     }
 
     private suspend fun resolveRoomLayoutNotesForTurn(
-        dao: StoryDao,
+        dao: StoryRepository,
         campaignId: String,
         locId: String,
         activeSkin: CampaignSkin,
         fallbackNotes: String
     ): String {
-        val rmd = roomMapDao ?: return fallbackNotes
+        if (!walkableExplorationEnabled || !dao.hasRoomMapStorage) return fallbackNotes
         val curLocEntity = dao.getLocations(campaignId).firstOrNull { it.id == locId }
         if (DndTownMapGenerator.isSettlementOrTownLocation(curLocEntity)) {
             DndTownMapGenerator.resolveOrCreateTownMaps(
                 campaignId = campaignId,
                 settlementLocation = curLocEntity,
-                roomMapDao = rmd,
-                storyDao = dao,
+                storyRepository = dao,
                 skin = activeSkin
             )
         } else {
@@ -125,8 +124,7 @@ class TurnEngine(
                 campaignId = campaignId,
                 location = curLocEntity,
                 floorIndex = 0,
-                roomMapDao = rmd,
-                storyDao = dao,
+                storyRepository = dao,
                 skin = activeSkin
             )
         }
@@ -184,7 +182,7 @@ class TurnEngine(
     ): TurnResult {
 
         storyRepository.ensureImported(campaignId)
-        val dao = storyRepository.storyDao
+        val dao = storyRepository
         val state = dao.getState(campaignId) ?: StoryStateEntity(campaignId)
         val locations = dao.getLocations(campaignId)
         val edges = dao.getEdges(campaignId)
@@ -636,11 +634,11 @@ class TurnEngine(
             val curSt = dao.getState(campaignId) ?: state
             val curFlags = runCatching { JSONObject(curSt.flags) }.getOrDefault(JSONObject())
             NestedFlagsCodec.setActiveConversationNpcId(curFlags, activeConvNpcObj?.id)
-            dao.saveState(curSt.copy(flags = curFlags.toString()))
+            storyRepository.saveStateLocked(campaignId, curSt.copy(flags = curFlags.toString()))
         }
 
         // Resolve/persist saved room/town layout & sync LocationEntity.layoutNotes BEFORE narration runs
-        if (roomMapDao != null) {
+        if (walkableExplorationEnabled && dao.hasRoomMapStorage) {
             locLayoutNotes = resolveRoomLayoutNotesForTurn(dao, campaignId, locId, activeSkin, locLayoutNotes)
         }
 
@@ -684,7 +682,7 @@ class TurnEngine(
         flagsMutable.put("turnsIn_${locId}", turnsInLoc)
         flagsMutable.put("turnsSinceClueReveal", turnsSinceReveal + 1)
         NestedFlagsCodec.setActiveConversationNpcId(flagsMutable, activeConvNpcObj?.id)
-        dao.saveState(freshStateForFlags.copy(flags = flagsMutable.toString()))
+        storyRepository.saveStateLocked(campaignId, freshStateForFlags.copy(flags = flagsMutable.toString()))
 
         val isInvestigatingAction = !justMoved && actionLooksLikeSearch
         val discovery = resolveClueDiscovery(
@@ -898,7 +896,7 @@ class TurnEngine(
     }
 
     private suspend fun finalizeNarrationAndResult(
-        dao: StoryDao,
+        dao: StoryRepository,
         state: StoryStateEntity,
         campaignId: String,
         flagsMutable: JSONObject,
@@ -939,7 +937,7 @@ class TurnEngine(
             val stNow = dao.getState(campaignId) ?: state
             val flNow = runCatching { JSONObject(stNow.flags) }.getOrDefault(JSONObject())
             flNow.put("lastSeenEventCount_${locId}", locationEventTexts.size)
-            dao.saveState(stNow.copy(flags = flNow.toString()))
+            storyRepository.saveStateLocked(campaignId, stNow.copy(flags = flNow.toString()))
         }
 
         val isRepeatQuietTravel = justMoved &&
@@ -1101,7 +1099,7 @@ class TurnEngine(
     }
 
     private suspend fun buildEmptySearchOutcome(
-        dao: StoryDao,
+        dao: StoryRepository,
         campaignId: String,
         locId: String,
         locName: String,
@@ -1161,7 +1159,7 @@ class TurnEngine(
     )
 
     private suspend fun buildEnrichedBeat(
-        dao: StoryDao,
+        dao: StoryRepository,
         state: StoryStateEntity,
         campaignId: String,
         npcs: List<NpcEntity>,
@@ -1388,7 +1386,7 @@ class TurnEngine(
     }
 
     private suspend fun resolveClueDiscovery(
-        dao: StoryDao,
+        dao: StoryRepository,
         state: StoryStateEntity,
         campaignId: String,
         locId: String,
@@ -1513,7 +1511,7 @@ class TurnEngine(
             val flMut = runCatching { JSONObject(freshSt.flags) }.getOrDefault(JSONObject())
             val searchTurnsInLoc = flMut.optInt("searchTurnsIn_${locId}", 0) + 1
             flMut.put("searchTurnsIn_${locId}", searchTurnsInLoc)
-            dao.saveState(freshSt.copy(flags = flMut.toString()))
+            storyRepository.saveStateLocked(campaignId, freshSt.copy(flags = flMut.toString()))
             val clueEval = clueDirector.evaluateClueReveal(
                 clues = trackedClues,
                 currentLocationId = locId,
@@ -1547,7 +1545,7 @@ class TurnEngine(
                 val latestState = dao.getState(campaignId) ?: state
                 val latestFlags = runCatching { JSONObject(latestState.flags) }.getOrDefault(JSONObject())
                 latestFlags.put("turnsSinceClueReveal", 0)
-                dao.saveState(latestState.copy(flags = latestFlags.toString()))
+                storyRepository.saveStateLocked(campaignId, latestState.copy(flags = latestFlags.toString()))
                 val foundSpot = pois.firstOrNull() ?: locName
                 revealLine = "Found at $foundSpot: ${clueEval.eligibleClue.clueText}"
             }
@@ -1556,7 +1554,7 @@ class TurnEngine(
     }
 
     private suspend fun tryResolveNpcInitiation(
-        dao: StoryDao,
+        dao: StoryRepository,
         state: StoryStateEntity,
         campaignId: String,
         locId: String,
@@ -1590,7 +1588,7 @@ class TurnEngine(
             if (validDmTalkNpc != null) {
                 val updatedList = alreadyInitiatedHere.toMutableList().apply { add(initiatorNpc.id) }
                 freshFlForTalk.put(talkTriggeredKey, org.json.JSONArray(updatedList))
-                dao.saveState(freshStForTalk.copy(flags = freshFlForTalk.toString()))
+                storyRepository.saveStateLocked(campaignId, freshStForTalk.copy(flags = freshFlForTalk.toString()))
             }
             val approach = "${initiatorNpc.name} approaches you."
             val entered = NpcConversationEngine.enterConversation(
@@ -1826,8 +1824,8 @@ class TurnEngine(
         }
 
         if (!classified.isMovementIntent && !classified.isAttackIntent) {
-            val allNpcsNow = storyRepository.storyDao.getNpcs(campaignId)
-            val allLocsNow = storyRepository.storyDao.getLocations(campaignId)
+            val allNpcsNow = storyRepository.getNpcs(campaignId)
+            val allLocsNow = storyRepository.getLocations(campaignId)
             val looksLikeTalkOrAddress = forceConversationNpc == null && (
                 NpcConversationEngine.PLAYER_START_REGEX.containsMatchIn(lowerAction) ||
                     actionText.contains('?') ||

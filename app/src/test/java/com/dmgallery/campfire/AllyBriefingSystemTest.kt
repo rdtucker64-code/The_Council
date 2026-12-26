@@ -29,7 +29,7 @@ class AllyBriefingSystemTest {
         soraLocationSuffix: String = "L1",
         turnsPerBell: Int = 4
     ): CharacterSheet {
-        val dao = repo.storyDao
+        val dao = repo
         val l1Id = "${campaignId}_L1"
         val l2Id = "${campaignId}_L2"
         val q1Id = "${campaignId}_Q1"
@@ -59,7 +59,8 @@ class AllyBriefingSystemTest {
             )
         )
 
-        dao.saveState(
+        dao.saveStateLocked(
+            campaignId,
             StoryStateEntity(
                 campaignId = campaignId,
                 day = 1,
@@ -74,6 +75,7 @@ class AllyBriefingSystemTest {
             )
         )
         dao.saveLocations(
+            campaignId,
             listOf(
                 LocationEntity(
                     id = l1Id,
@@ -107,6 +109,7 @@ class AllyBriefingSystemTest {
             )
         )
         dao.saveNpcs(
+            campaignId,
             listOf(
                 NpcEntity(
                     id = soraId,
@@ -203,7 +206,7 @@ class AllyBriefingSystemTest {
         val sheet = seedSciFiStub(repo, cid)
 
         // 1. Briefing step is seeded at distinct idx = -1 / BRIEFING without overwriting Q1.1 at idx = 0
-        val steps = repo.storyDao.getStepsForQuest("${cid}_Q1").sortedBy { it.idx }
+        val steps = repo.getStepsForQuest("${cid}_Q1").sortedBy { it.idx }
         assertTrue("Expected BRIEFING step at idx -1", steps.any { it.rosterId == AllyBriefingEngine.BRIEFING_STEP_ROSTER_ID && it.idx == -1 && it.status == "DONE" })
         assertTrue("Expected original Q1.1 step at idx 0 intact", steps.any { it.rosterId == "Q1.1" && it.idx == 0 })
 
@@ -219,9 +222,9 @@ class AllyBriefingSystemTest {
         assertTrue("Expected Mission Briefing KB note", kbEntries.any { it.title == "Mission Briefing" })
 
         // 4. Even at hostile attitude (-2), asking "What's the plan again?" returns briefing + journal pointer
-        val sora = repo.storyDao.getNpcs(cid).first { it.rosterId == "N1" }
+        val sora = repo.getNpcs(cid).first { it.rosterId == "N1" }
         val hostileSora = sora.copy(attitude = -2)
-        repo.storyDao.saveNpc(hostileSora)
+        repo.saveNpc(hostileSora)
         NpcConversationEngine.enterConversation(repo, cid, hostileSora.id)
         val convRes = NpcConversationEngine.handleConversationTurn(
             repo = repo,
@@ -257,7 +260,7 @@ class AllyBriefingSystemTest {
             "Expected absent-ally redirect naming both rooms, got: ${res.narrationText}",
             res.narrationText.contains("Sora Lin isn't in Docking Bay — they're in Reactor Bay", ignoreCase = true)
         )
-        val flags = JSONObject(repo.storyDao.getState(cid)!!.flags)
+        val flags = JSONObject(repo.getState(cid)!!.flags)
         assertTrue("No task should be created when ally is absent", NestedFlagsCodec.getAllyTasks(flags).isEmpty())
     }
 
@@ -276,7 +279,7 @@ class AllyBriefingSystemTest {
         ) { _, _ -> "Unused" }
         assertTrue("Order should be accepted: ${orderRes.narrationText}", orderRes.narrationText.contains("Sora Lin", ignoreCase = true))
 
-        val flagsAfterOrder = JSONObject(repo.storyDao.getState(cid)!!.flags)
+        val flagsAfterOrder = JSONObject(repo.getState(cid)!!.flags)
         val tasks = NestedFlagsCodec.getAllyTasks(flagsAfterOrder)
         assertEquals(1, tasks.size)
         assertEquals(AllyTaskStatus.ORDERED, tasks.first().status)
@@ -292,14 +295,14 @@ class AllyBriefingSystemTest {
 
         // Trigger ally task resolution on the next phase tick (Bell 1)
         AllyBriefingEngine.runAllyTurns(repo, cid, newBell = 1, sheet = sheet)
-        val flagsAfterBell = JSONObject(repo.storyDao.getState(cid)!!.flags)
+        val flagsAfterBell = JSONObject(repo.getState(cid)!!.flags)
         val tasksAfterBell = NestedFlagsCodec.getAllyTasks(flagsAfterBell)
         assertTrue("Task should have been evaluated on Bell 1", tasksAfterBell.first().status != AllyTaskStatus.ORDERED)
 
         // Verify LocationEvent and world fact (ALLY_ACTION) were written
-        val locEvents = repo.storyDao.getLocationEvents(cid, "${cid}_L1")
+        val locEvents = repo.getLocationEvents(cid, "${cid}_L1")
         assertTrue("Expected LocationEvent for ally action", locEvents.any { it.text.contains("Sora Lin") })
-        val worldEvents = repo.storyDao.getEvents(cid)
+        val worldEvents = repo.getEvents(cid)
         assertTrue("Expected ALLY_ACTION world fact", worldEvents.any { it.type == "ALLY_ACTION" && it.payload.contains("Sora Lin") })
 
         // Verify narrator prompt includes ALLY ACTIONS THIS BELL line
@@ -338,7 +341,7 @@ class AllyBriefingSystemTest {
         val nearMissOut = AllyBriefingEngine.runAllyTurns(repo, cid, newBell = 1, sheet = sheet, random = nearMissRandom)
         assertEquals(1, nearMissOut.size)
         assertEquals(AllyTaskStatus.IN_PROGRESS, nearMissOut.first().status)
-        val flagsMid = JSONObject(repo.storyDao.getState(cid)!!.flags)
+        val flagsMid = JSONObject(repo.getState(cid)!!.flags)
         assertTrue("Near-miss partial flag should be set", flagsMid.optBoolean("bulkhead_half_wired", false))
 
         // Next bell: DC reduced by 2 (14 -> 12), roll of 10 + 3 = 13 >= 12 -> DONE!
@@ -350,7 +353,7 @@ class AllyBriefingSystemTest {
         assertEquals(1, winOut.size)
         assertEquals(AllyTaskStatus.DONE, winOut.first().status)
 
-        val clueAfter = repo.storyDao.getClues(cid).first { it.rosterId == "C1" }
+        val clueAfter = repo.getClues(cid).first { it.rosterId == "C1" }
         assertTrue("Bulkhead clue must be unlocked on ally success", clueAfter.found)
         val questsAfter = repo.getJournalQuests(cid)
         assertEquals("Briefing nextStep must advance to plan step 2", "Board Shuttle Pod 4 and launch", questsAfter.first().nextStep)

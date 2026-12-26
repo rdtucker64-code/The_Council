@@ -85,11 +85,11 @@ object AllyBriefingEngine {
         campaignId: String,
         briefing: OneShotBriefing
     ) {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         NestedFlagsCodec.setOneShotBriefing(flagsObj, briefing)
-        dao.saveState(state.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
 
         repo.saveBriefingKbNote(campaignId, briefing)
 
@@ -116,7 +116,7 @@ object AllyBriefingEngine {
         repo: StoryRepository,
         campaignId: String
     ): OneShotBriefing? {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return null
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val briefing = NestedFlagsCodec.getOneShotBriefing(flagsObj) ?: return null
@@ -159,7 +159,7 @@ object AllyBriefingEngine {
         val updatedBriefing = briefing.copy(planSteps = updatedSteps)
         if (changed) {
             NestedFlagsCodec.setOneShotBriefing(flagsObj, updatedBriefing)
-            dao.saveState(state.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
         }
 
         // Keep any mirrored briefing plan quest_steps in sync if present
@@ -221,7 +221,7 @@ object AllyBriefingEngine {
         sheet: CharacterSheet? = null,
         random: Random = Random.Default
     ): AllyOrderOutcome {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId)
             ?: return AllyOrderOutcome(false, false, "Unable to issue that order right now.")
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
@@ -328,7 +328,7 @@ object AllyBriefingEngine {
                 progressNotes = summary
             )
             NestedFlagsCodec.setAllyTasks(flagsObj, existingTasks + doneTask)
-            dao.saveState(state.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             dao.saveLocationEvent(
                 LocationEventEntity(
                     id = UUID.randomUUID().toString(),
@@ -361,7 +361,7 @@ object AllyBriefingEngine {
             status = AllyTaskStatus.ORDERED
         )
         NestedFlagsCodec.setAllyTasks(flagsObj, existingTasks + newTask)
-        dao.saveState(state.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
 
         val jobLabel = job.description.ifBlank { job.jobId.replace('_', ' ').lowercase() }
         if (job.immediate) {
@@ -415,7 +415,7 @@ object AllyBriefingEngine {
         currentLocationId: String,
         currentBell: Int
     ): AllyOrderOutcome {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId)
             ?: return AllyOrderOutcome(false, true, "You try to lend a hand, but can't coordinate right now.")
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
@@ -454,7 +454,7 @@ object AllyBriefingEngine {
         val allyJobs = NestedFlagsCodec.getAllyJobs(flagsObj)
         val job = resolveJobForAlly(allyJobs, ally.id, jobHint)
         if (job == null) {
-            dao.saveState(state.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             val msg = if (attitudeNote.isNotBlank()) {
                 "You lend ${ally.name} a hand.$attitudeNote"
             } else {
@@ -473,7 +473,7 @@ object AllyBriefingEngine {
         val existingHelps = NestedFlagsCodec.getPendingAllyHelps(flagsObj)
             .filter { it.expiresBell >= currentBell }
         if (existingHelps.any { it.helpedAllyId == ally.id && it.jobId == job.jobId }) {
-            dao.saveState(state.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             return AllyOrderOutcome(
                 accepted = false,
                 costsTurn = true,
@@ -487,7 +487,7 @@ object AllyBriefingEngine {
             expiresBell = expiresBell
         )
         NestedFlagsCodec.setPendingAllyHelps(flagsObj, existingHelps + help)
-        dao.saveState(state.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
 
         val jobLabel = job.description.ifBlank { job.jobId.replace('_', ' ').lowercase() }
         return AllyOrderOutcome(
@@ -510,7 +510,7 @@ object AllyBriefingEngine {
         alreadyHasAdvantage: Boolean = false
     ): PlayerAllyHelpResult {
         if (skill.isBlank()) return PlayerAllyHelpResult()
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return PlayerAllyHelpResult()
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val allyJobs = NestedFlagsCodec.getAllyJobs(flagsObj)
@@ -568,7 +568,7 @@ object AllyBriefingEngine {
         sheet: CharacterSheet? = null,
         random: Random = Random.Default
     ): List<AllyTurnOutcome> {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return emptyList()
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val allyJobs = NestedFlagsCodec.getAllyJobs(flagsObj)
@@ -637,7 +637,7 @@ object AllyBriefingEngine {
         }
         if (dueIndices.isEmpty()) {
             NestedFlagsCodec.setPendingAllyHelps(flagsObj, helps)
-            dao.saveState(state.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             return emptyList()
         }
 
@@ -824,7 +824,7 @@ object AllyBriefingEngine {
         NestedFlagsCodec.setAllyTasks(freshFlags, tasks)
         NestedFlagsCodec.setPendingAllyHelps(freshFlags, helps)
         NestedFlagsCodec.setLastBellAllyActions(freshFlags, narratorLines)
-        dao.saveState(freshState.copy(flags = freshFlags.toString()))
+        repo.saveStateLocked(campaignId, freshState.copy(flags = freshFlags.toString()))
 
         syncBriefingProgress(repo, campaignId)
         return outcomes

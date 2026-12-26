@@ -109,7 +109,7 @@ object NestedArcGenerator {
         skin: CampaignSkin,
         llmCall: suspend (systemPrompt: String, userPrompt: String) -> String
     ): List<ArcHookSpec> {
-        val dao = repo.storyDao
+        val dao = repo
         val factions = dao.getFactions(campaignId)
         val locs = dao.getLocations(campaignId)
         val state = dao.getState(campaignId) ?: StoryStateEntity(campaignId)
@@ -193,7 +193,7 @@ object NestedArcGenerator {
             hookSummary = hookSummary,
             factionName = factionOrFaithName
         )
-        val dao = repo.storyDao
+        val dao = repo
         val locName = dao.getLocations(campaignId).firstOrNull { it.id == season?.leadLocationId }?.name.orEmpty()
         val npcName = dao.getNpcs(campaignId).firstOrNull { it.id == season?.leadNpcId }?.name.orEmpty()
         return ShortArcSpec(
@@ -220,7 +220,7 @@ object NestedArcGenerator {
         existingQuestId: String? = null,
         llmCall: suspend (systemPrompt: String, userPrompt: String) -> String
     ): ShortArcSpec {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: StoryStateEntity(campaignId)
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val existingLocs = dao.getLocations(campaignId)
@@ -360,7 +360,7 @@ object NestedArcGenerator {
         )
         // Assign round-robin voice archetype for any new NPC if created later
         NestedArcValidator.assignNextVoiceArchetype(flagsObj)
-        dao.saveState(state.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
 
         return validated
     }
@@ -373,7 +373,7 @@ object NestedArcGenerator {
         skin: CampaignSkin,
         llmCall: suspend (systemPrompt: String, userPrompt: String) -> String
     ): DungeonCrawlSpec {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: StoryStateEntity(campaignId)
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val arcMeta = NestedFlagsCodec.getArcMeta(flagsObj, quest.id) ?: ArcMetaSpec(quest.id)
@@ -427,7 +427,7 @@ object NestedArcGenerator {
         llmCall: suspend (systemPrompt: String, userPrompt: String) -> String
     ) {
         LlmEngineQueue.launchBetweenTurnPrefetch(scope) {
-            val dao = repo.storyDao
+            val dao = repo
             val state = dao.getState(campaignId) ?: return@launchBetweenTurnPrefetch
             val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
             val quests = dao.getQuests(campaignId).filter { it.status == "ACTIVE" }

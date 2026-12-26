@@ -194,7 +194,7 @@ object NpcRoutineEngine {
      * using species sleep/trance/sleepless rules. Hard-skips Debug #1–#4 one-shots.
      */
     suspend fun ensureNpcDailyRoutine(
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         campaignId: String,
         npc: NpcEntity,
         species: String = "Human",
@@ -208,7 +208,7 @@ object NpcRoutineEngine {
         hasFixedJob: Boolean = true,
         currentMapId: String = ""
     ): NpcRoutineProfile? {
-        val state = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
+        val state = storyRepository.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val activeEp = NestedFlagsCodec.getActiveEpisode(flagsObj)
         if (EpisodeRunner.isClosedCircleActive(flagsObj) && activeEp?.isSlotBoundNpc(npc.id) == true) {
@@ -261,7 +261,7 @@ object NpcRoutineEngine {
             }
         }
         TieredMapEngine.putNpcSchedule(flagsObj, npc.id, slots)
-        storyDao.saveState(state.copy(flags = flagsObj.toString()))
+        storyRepository.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
         return profile
     }
 
@@ -270,14 +270,14 @@ object NpcRoutineEngine {
      * in an open-world campaign that does not yet have a routine profile.
      */
     suspend fun ensureAllOpenWorldNpcRoutines(
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         campaignId: String
     ) {
-        val state = storyDao.getState(campaignId) ?: return
+        val state = storyRepository.getState(campaignId) ?: return
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val closedEp = if (EpisodeRunner.isClosedCircleActive(flagsObj)) NestedFlagsCodec.getActiveEpisode(flagsObj) else null
-        val locations = storyDao.getLocations(campaignId)
-        val npcs = storyDao.getNpcs(campaignId).filter { it.status == "ALIVE" }
+        val locations = storyRepository.getLocations(campaignId)
+        val npcs = storyRepository.getNpcs(campaignId).filter { it.status == "ALIVE" }
         if (npcs.isEmpty()) return
 
         for (npc in npcs) {
@@ -294,7 +294,7 @@ object NpcRoutineEngine {
                 peerLocs[(seed + 1) % peerLocs.size].id
             } else homeLoc
             ensureNpcDailyRoutine(
-                storyDao = storyDao,
+                storyRepository = storyRepository,
                 campaignId = campaignId,
                 npc = npc,
                 workLocationId = workLoc,
@@ -445,8 +445,7 @@ object NpcRoutineEngine {
         targetY: Int = -1,
         taskLabel: String = "Following player's order"
     ): NpcGoalOverride? {
-        val dao = repo.storyDao
-        val state = dao.getState(campaignId) ?: return null
+        val state = repo.getState(campaignId) ?: return null
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val goal = NpcGoalOverride(
             npcId = npcId,
@@ -458,10 +457,10 @@ object NpcRoutineEngine {
             arrived = false
         )
         putGoalOverride(flagsObj, goal)
-        dao.saveState(state.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
 
         if (targetLocationId.isNotBlank()) {
-            val npc = dao.getNpcs(campaignId).firstOrNull { it.id == npcId }
+            val npc = repo.getNpcs(campaignId).firstOrNull { it.id == npcId }
             val curLoc = npc?.lastSeenLocationId?.ifBlank { npc.homeLocationId }.orEmpty()
             if (curLoc != targetLocationId) {
                 TieredMapEngine.requestNpcTravel(repo, campaignId, npcId, targetLocationId, elapsedMinutes = 0)
@@ -545,16 +544,16 @@ object NpcRoutineEngine {
         campaignId: String,
         roomMap: ActiveRoomMapState,
         targetMapId: String,
-        roomMapDao: RoomMapDao?
+        storyRepository: StoryRepository?
     ): MapExit? {
         if (targetMapId.isBlank() || targetMapId == roomMap.mapId) return null
         val walkableExits = roomMap.exits.filter {
             it.destMapId.isNotBlank() && it.kind != MapExitKind.WINDOW
         }
         walkableExits.firstOrNull { it.destMapId == targetMapId }?.let { return it }
-        if (roomMapDao == null) return null
+        if (storyRepository == null || !storyRepository.hasRoomMapStorage) return null
 
-        val allMaps = roomMapDao.getAllForCampaign(campaignId)
+        val allMaps = storyRepository.getRoomMapsForCampaign(campaignId)
             .mapNotNull { ActiveRoomMapState.fromEntity(it) }
             .associateBy { it.mapId }
 
@@ -584,15 +583,15 @@ object NpcRoutineEngine {
      */
     suspend fun fastForwardNpcMapLocationsOnTimeSkip(
         campaignId: String,
-        storyDao: StoryDao,
-        roomMapDao: RoomMapDao
+        storyRepository: StoryRepository
     ) {
-        val state = storyDao.getState(campaignId) ?: return
+        if (!storyRepository.hasRoomMapStorage) return
+        val state = storyRepository.getState(campaignId) ?: return
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
-        val allNpcs = storyDao.getNpcs(campaignId).filter { it.status == "ALIVE" }
+        val allNpcs = storyRepository.getNpcs(campaignId).filter { it.status == "ALIVE" }
         if (allNpcs.isEmpty()) return
 
-        val allMaps = roomMapDao.getAllForCampaign(campaignId)
+        val allMaps = storyRepository.getRoomMapsForCampaign(campaignId)
             .mapNotNull { ActiveRoomMapState.fromEntity(it) }
             .associateBy { it.mapId }
             .toMutableMap()
@@ -642,11 +641,11 @@ object NpcRoutineEngine {
             } else kept
 
             if (finalTokens != mapState.npcs) {
-                roomMapDao.save(mapState.copy(npcs = finalTokens).toEntity())
+                storyRepository.saveRoomMap(mapState.copy(npcs = finalTokens).toEntity())
             }
         }
         if (flagsChanged) {
-            storyDao.saveState(state.copy(flags = flagsObj.toString()))
+            storyRepository.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
         }
     }
 
@@ -673,17 +672,16 @@ object NpcRoutineEngine {
     suspend fun stepActiveMapNpcs(
         campaignId: String,
         roomMap: ActiveRoomMapState,
-        storyDao: StoryDao,
-        stepsPerNpc: Int = 3,
-        roomMapDao: RoomMapDao? = null
+        storyRepository: StoryRepository,
+        stepsPerNpc: Int = 3
     ): Pair<ActiveRoomMapState, List<ActorMoveAnimation>> {
         if (roomMap.npcs.isEmpty() || stepsPerNpc <= 0) return roomMap to emptyList()
 
-        val state = storyDao.getState(campaignId) ?: return roomMap to emptyList()
+        val state = storyRepository.getState(campaignId) ?: return roomMap to emptyList()
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val activeConvNpcId = NestedFlagsCodec.getConversationState(flagsObj).activeNpcId
         val closedEp = if (EpisodeRunner.isClosedCircleActive(flagsObj)) NestedFlagsCodec.getActiveEpisode(flagsObj) else null
-        val npcEntitiesById = storyDao.getNpcs(campaignId).associateBy { it.id }
+        val npcEntitiesById = storyRepository.getNpcs(campaignId).associateBy { it.id }
 
         val subSecs = flagsObj.optInt(FLAG_SUB_MINUTE_SECONDS, 0)
         val tickBucket = (state.minuteOfDay * 60 + subSecs) / 12
@@ -726,7 +724,7 @@ object NpcRoutineEngine {
                     bed?.let { GridPos(it.gridX, it.gridY) to true }
                 }
                 wantsMapTransfer -> {
-                    val ex = findNextHopExitTowardMap(campaignId, roomMap, snap.targetMapId, roomMapDao)
+                    val ex = findNextHopExitTowardMap(campaignId, roomMap, snap.targetMapId, storyRepository)
                     if (ex != null) {
                         exitForTransfer = ex
                         transferDestMapId = ex.destMapId
@@ -774,12 +772,12 @@ object NpcRoutineEngine {
             ) {
                 occupied.remove(finalPos)
                 if (transferDestLocationId.isNotBlank() && entity != null) {
-                    storyDao.saveNpc(entity.copy(lastSeenLocationId = transferDestLocationId))
+                    storyRepository.saveNpc(entity.copy(lastSeenLocationId = transferDestLocationId))
                 }
-                if (roomMapDao != null && transferDestMapId.isNotBlank()) {
+                if (storyRepository.hasRoomMapStorage && transferDestMapId.isNotBlank()) {
                     setNpcCurrentMapId(flagsObj, token.npcId, transferDestMapId)
                     flagsModified = true
-                    val destEntity = roomMapDao.getById(transferDestMapId)
+                    val destEntity = storyRepository.getRoomMap(transferDestMapId)
                     val destState = destEntity?.let { ActiveRoomMapState.fromEntity(it) }
                     if (destState != null && destState.npcs.none { it.npcId == token.npcId } && entity != null) {
                         val destOccupied = HashSet<GridPos>().apply {
@@ -798,7 +796,7 @@ object NpcRoutineEngine {
                         }
                         val sleepInDest = snap.isSleeping && transferDestMapId == snap.targetMapId
                         val movedToken = token.copy(x = spawn.x, y = spawn.y, isSleeping = sleepInDest)
-                        roomMapDao.save(destState.copy(npcs = destState.npcs + movedToken).toEntity())
+                        storyRepository.saveRoomMap(destState.copy(npcs = destState.npcs + movedToken).toEntity())
                     }
                 }
                 continue // NPC exited this room!
@@ -817,7 +815,7 @@ object NpcRoutineEngine {
         }
 
         if (flagsModified) {
-            storyDao.saveState(state.copy(flags = flagsObj.toString()))
+            storyRepository.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
         }
         return roomMap.copy(npcs = updatedTokens) to animations
     }
@@ -831,10 +829,8 @@ object NpcRoutineEngine {
         repo: StoryRepository,
         campaignId: String,
         deltaHalfSeconds: Int,
-        roomMapDao: RoomMapDao? = null,
         activeMapId: String? = null
     ): WorldTickResult {
-        val dao = repo.storyDao
         if (deltaHalfSeconds <= 0) return WorldTickResult(0, 0, emptyList(), null)
 
         var wholeSecondsAdded = 0
@@ -868,29 +864,28 @@ object NpcRoutineEngine {
                 minutesOverride = wholeMinutes,
                 allowInterruptions = true
             )
-            if (wholeMinutes >= 15 && roomMapDao != null) {
-                fastForwardNpcMapLocationsOnTimeSkip(campaignId, dao, roomMapDao)
+            if (wholeMinutes >= 15 && repo.hasRoomMapStorage) {
+                fastForwardNpcMapLocationsOnTimeSkip(campaignId, repo)
             }
         }
 
         var updatedMap: ActiveRoomMapState? = null
         var anims: List<ActorMoveAnimation> = emptyList()
-        if (roomMapDao != null && !activeMapId.isNullOrBlank()) {
-            val mapEntity = roomMapDao.getById(activeMapId)
+        if (repo.hasRoomMapStorage && !activeMapId.isNullOrBlank()) {
+            val mapEntity = repo.getRoomMap(activeMapId)
             val loaded = mapEntity?.let { ActiveRoomMapState.fromEntity(it) }
             if (loaded != null) {
                 val stepsBudget = (deltaHalfSeconds / 12).coerceIn(1, 6)
                 val (stepped, moveAnims) = stepActiveMapNpcs(
                     campaignId = campaignId,
                     roomMap = loaded,
-                    storyDao = dao,
-                    stepsPerNpc = stepsBudget,
-                    roomMapDao = roomMapDao
+                    storyRepository = repo,
+                    stepsPerNpc = stepsBudget
                 )
                 updatedMap = stepped
                 anims = moveAnims
                 if (stepped != loaded) {
-                    roomMapDao.save(stepped.toEntity())
+                    repo.saveRoomMap(stepped.toEntity())
                 }
             }
         }
@@ -913,7 +908,6 @@ object NpcRoutineEngine {
         repo: StoryRepository,
         campaignId: String,
         deltaSeconds: Int,
-        roomMapDao: RoomMapDao? = null,
         activeMapId: String? = null
     ): WorldTickResult {
         if (deltaSeconds <= 0) return WorldTickResult(0, 0, emptyList(), null)
@@ -921,7 +915,6 @@ object NpcRoutineEngine {
             repo = repo,
             campaignId = campaignId,
             deltaHalfSeconds = deltaSeconds * 2,
-            roomMapDao = roomMapDao,
             activeMapId = activeMapId
         )
     }

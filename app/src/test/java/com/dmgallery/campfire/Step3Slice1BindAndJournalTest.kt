@@ -233,7 +233,7 @@ class Step3Slice1BindAndJournalTest {
         assertTrue("Must not create duplicate episode_exterior_town", allLocs.none { EpisodeTownMap.isExteriorLocation(it) })
         assertNull(
             "Direct EpisodeTownMap call on bound location must also return null",
-            EpisodeTownMap.ensureForClosedCircleEpisode(dao, cid, "loc_harbor_manor")
+            EpisodeTownMap.ensureForClosedCircleEpisode(env.repo, cid, "loc_harbor_manor")
         )
         val manor = allLocs.first { it.id == "loc_harbor_manor" }
         assertEquals("Harbor Manor", manor.name)

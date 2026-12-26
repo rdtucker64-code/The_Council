@@ -87,7 +87,7 @@ suspend fun ChatViewModel.runBuild(id: String) {
         val builder = CampaignBuilder(
             dao = kbEntryDao,
             campaignDao = campaignDao,
-            characterDao = characterDao,
+            storyRepository = storyRepository,
             relationDao = relationDao,
             call = { system, input, s -> builderCall(e, system, input, s) },
             onStep = { stepId, st ->
@@ -683,7 +683,7 @@ fun ChatViewModel.startBuiltCampaign(campaignId: String) {
             syncCampaignCompanions(campaignId)
             runCatching {
                 storyRepository.ensureImported(campaignId)
-                val st = storyDao.getState(campaignId)
+                val st = storyRepository.getState(campaignId)
                 val fl = runCatching { org.json.JSONObject(st?.flags.orEmpty()) }.getOrDefault(org.json.JSONObject())
                 if (!EpisodeRunner.isClosedCircleActive(fl)) {
                     SeasonEngine.ensureInitialSeasons(storyRepository, campaignId)

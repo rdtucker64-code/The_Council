@@ -148,9 +148,9 @@ object NpcGossipEngine {
 
         var recorded: WorldSecret? = null
         repo.withStateLock(campaignId) {
-            val state = repo.storyDao.getState(campaignId) ?: return@withStateLock
+            val state = repo.getState(campaignId) ?: return@withStateLock
             val flagsObj = runCatching { JSONObject(state.flags) }.getOrNull() ?: JSONObject()
-            val allNpcs = repo.storyDao.getNpcs(campaignId)
+            val allNpcs = repo.getNpcs(campaignId)
             recorded = recordRoomEventLocked(
                 state = state,
                 flagsObj = flagsObj,
@@ -164,7 +164,7 @@ object NpcGossipEngine {
                 extraInitialKnowers = extraInitialKnowers
             )
             if (recorded != null) {
-                repo.storyDao.saveState(state.copy(flags = flagsObj.toString()))
+                repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             }
         }
         return recorded
@@ -245,12 +245,12 @@ object NpcGossipEngine {
         if (deltaMinutes <= 0) return 0
         var totalShares = 0
         repo.withStateLock(campaignId) {
-            val state = repo.storyDao.getState(campaignId) ?: return@withStateLock
+            val state = repo.getState(campaignId) ?: return@withStateLock
             val flagsObj = runCatching { JSONObject(state.flags) }.getOrNull() ?: JSONObject()
             val secrets = getWorldSecrets(flagsObj)
             if (secrets.isEmpty()) return@withStateLock
 
-            val allNpcs = repo.storyDao.getNpcs(campaignId)
+            val allNpcs = repo.getNpcs(campaignId)
             val awakeByRoom = allNpcs
                 .filter { isAwakeAndListening(flagsObj, it, state.minuteOfDay) }
                 .groupBy { it.lastSeenLocationId.ifBlank { it.homeLocationId } }
@@ -289,7 +289,7 @@ object NpcGossipEngine {
 
             if (changed) {
                 setWorldSecrets(flagsObj, secrets)
-                repo.storyDao.saveState(state.copy(flags = flagsObj.toString()))
+                repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             }
         }
         return totalShares

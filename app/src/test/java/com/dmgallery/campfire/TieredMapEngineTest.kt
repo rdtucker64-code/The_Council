@@ -50,7 +50,7 @@ class TieredMapEngineTest {
             capturedPrompt = turnPrompt
             "A woman behind the bar looks up from the counter."
         }
-        assertEquals("${cid}_L2", repo.storyDao.getState(cid)!!.currentLocationId)
+        assertEquals("${cid}_L2", repo.getState(cid)!!.currentLocationId)
         assertTrue(capturedPrompt.contains("a woman behind the bar"))
         assertTrue(capturedPrompt.contains("a nervous hooded man in the corner"))
         assertFalse("Unmet NPC names must not leak before introduction", capturedPrompt.contains("Brother Malakor"))
@@ -65,7 +65,7 @@ class TieredMapEngineTest {
         charDao.save(CharacterEntity(cid, CharacterSheet().toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val locs = repo.storyDao.getLocations(cid)
+        val locs = repo.getLocations(cid)
         val square = locs.first { it.name == "Red Rock Square" }
         val inn = locs.first { it.name == "Red Rock Inn" }
         val crossroads = locs.first { it.name == "Crossroads Camp" }
@@ -91,7 +91,7 @@ class TieredMapEngineTest {
         charDao.save(CharacterEntity(cid, CharacterSheet().toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         val q1Id = "${cid}_Q1"
         val steps = dao.getStepsForQuest(q1Id).sortedBy { it.idx }
         dao.saveQuestStep(steps[0].copy(status = "DONE"))
@@ -119,7 +119,7 @@ class TieredMapEngineTest {
         charDao.save(CharacterEntity(cid, CharacterSheet().toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         val vanceId = "${cid}_N1" // Starts at Red Rock Square (L1)
         val tessaId = "${cid}_N3" // Starts at Red Rock Inn (L2)
 
@@ -168,7 +168,7 @@ class TieredMapEngineTest {
         charDao.save(CharacterEntity(cid, CharacterSheet().toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         // Move player to Red Rock Inn (L2); Mayor Vance is locked in Red Rock Square (L1)
         val moveRes = TieredMapEngine.travelToLocation(repo, cid, "${cid}_L2", CampaignSkin.defaultFantasy(), Random(1))
         assertTrue(moveRes.moved)
@@ -206,7 +206,7 @@ class TieredMapEngineTest {
         charDao.save(CharacterEntity(cid, sheet.toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         val clueDirector = ClueDirector(pityThreshold = 4)
 
         // 1. Clue bound to "Red Rock Inn" / L2 must NOT leak into "Red Rock Square" (L1) or parent "Red Rock" (L0)
@@ -381,7 +381,7 @@ class TieredMapEngineTest {
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
         TieredMapEngine.travelToLocation(repo, cid, "${cid}_L2", CampaignSkin.defaultFantasy(), Random(1))
 
-        val dao = repo.storyDao
+        val dao = repo
         val engine = TurnEngine(repo)
         val skin = CampaignSkin.defaultFantasy()
 
@@ -417,7 +417,7 @@ class TieredMapEngineTest {
         val st = dao.getState(cid)!!
         val fl = org.json.JSONObject(st.flags)
         NestedFlagsCodec.setNpcInitiatesRule(fl, "${cid}_N2", "on_player_action:linger")
-        dao.saveState(st.copy(flags = fl.toString()))
+        dao.saveStateLocked(cid, st.copy(flags = fl.toString()))
 
         var lingerCalls = 0
         val appInit = engine.executeTurn(cid, "I linger quietly at the bar", skin = skin, sheet = sheet) { _, _ ->
@@ -473,7 +473,7 @@ class TieredMapEngineTest {
         val moveTypo = engine.executeTurn(cid, "head to the red rock rinn", skin = skin, sheet = sheet) { _, _ ->
             "You step into Red Rock Inn."
         }
-        assertEquals("${cid}_L2", repo.storyDao.getState(cid)!!.currentLocationId)
+        assertEquals("${cid}_L2", repo.getState(cid)!!.currentLocationId)
         assertEquals(ChatInteractionMode.NARRATION, moveTypo.interactionMode)
 
         // 3. Move back to Square (L1), then "go inside" MUST move player into Red Rock Inn (L2)
@@ -481,7 +481,7 @@ class TieredMapEngineTest {
         engine.executeTurn(cid, "go inside", skin = skin, sheet = sheet) { _, _ ->
             "You push open the door of Red Rock Inn."
         }
-        assertEquals("${cid}_L2", repo.storyDao.getState(cid)!!.currentLocationId)
+        assertEquals("${cid}_L2", repo.getState(cid)!!.currentLocationId)
     }
 
     @Test
@@ -529,7 +529,7 @@ class TieredMapEngineTest {
         charDao.save(CharacterEntity(cid, sheet.toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         val innId = "${cid}_L2"
         val squareId = "${cid}_L1"
         val activeQId = "${cid}_Q1"
@@ -657,7 +657,7 @@ class TieredMapEngineTest {
         charDao.save(CharacterEntity(cid, sheet.toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         val innId = "${cid}_L2"
         TieredMapEngine.travelToLocation(repo, cid, innId, CampaignSkin.defaultFantasy(), Random(1))
 
@@ -711,7 +711,7 @@ class TieredMapEngineTest {
         charDao.save(CharacterEntity(cid, CharacterSheet().toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         val malakorId = "${cid}_N2"
         val innId = "${cid}_L2"
         val squareId = "${cid}_L1"
@@ -756,7 +756,7 @@ class TieredMapEngineTest {
         charDao.save(CharacterEntity(cid, sheet.toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         val innId = "${cid}_L2"
         val squareId = "${cid}_L1"
         val c1Before = dao.getClues(cid).first { it.id == "${cid}_C1" }
@@ -811,7 +811,7 @@ class TieredMapEngineTest {
         charDao.save(CharacterEntity(cid, sheet.toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         val innId = "${cid}_L2"
         val tessa = dao.getNpcs(cid).first { it.rosterId == "N3" } // Barkeep Tessa at L2
         val hiddenClue = dao.getClues(cid).first { it.id == "${cid}_C1" } // Ashen Wax Seal (HIDDEN at L2)
@@ -842,7 +842,7 @@ class TieredMapEngineTest {
                 )
             )
         )
-        dao.saveState(st.copy(flags = flagsObj.toString()))
+        dao.saveStateLocked(cid, st.copy(flags = flagsObj.toString()))
 
         // 2a. Attitude too low (0) & clue unfound & wrong topic -> locked
         val cardLocked1 = NpcConversationEngine.buildNpcCard(
@@ -879,7 +879,7 @@ class TieredMapEngineTest {
         charDao.save(CharacterEntity(cid, sheet.toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         val engine = TurnEngine(repo)
         val skin = CampaignSkin.defaultFantasy()
         val innId = "${cid}_L2"

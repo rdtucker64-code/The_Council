@@ -63,7 +63,7 @@ object NestedArcEngine {
         foundClueId: String? = null,
         sheetIn: CharacterSheet? = null
     ): BeatProgressionOutcome {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return BeatProgressionOutcome()
         if (state.legacyMode) return BeatProgressionOutcome()
 
@@ -101,7 +101,7 @@ object NestedArcEngine {
                 if (combatResult.victory && locId == activeCrawl.targetRoomId) {
                     val completedCrawl = activeCrawl.copy(objectiveCleared = true)
                     NestedFlagsCodec.setActiveCrawl(flagsObj, completedCrawl)
-                    dao.saveState(state.copy(flags = flagsObj.toString()))
+                    repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
 
                     if (activeCrawl.rewardItem.isNotBlank() && currentSheet != null &&
                         currentSheet.inventory.none { it.name.equals(activeCrawl.rewardItem, ignoreCase = true) }
@@ -234,7 +234,7 @@ object NestedArcEngine {
                                 complicationState = if (approach == AcquireApproach.FAILED) "HIGH_ALERT" else arcMeta.complicationState
                             )
                         )
-                        dao.saveState(freshState.copy(flags = freshFlags.toString()))
+                        repo.saveStateLocked(campaignId, freshState.copy(flags = freshFlags.toString()))
 
                         advanceToNextBeat(repo, campaignId, q, activeStep, messages)
                         anyBeatDone = true
@@ -288,7 +288,7 @@ object NestedArcEngine {
                         val freshState = dao.getState(campaignId) ?: state
                         val freshFlags = runCatching { JSONObject(freshState.flags) }.getOrDefault(JSONObject())
                         NestedFlagsCodec.putArcMeta(freshFlags, arcMeta.copy(discoveryState = ArcDiscoveryState.RESOLVED))
-                        dao.saveState(freshState.copy(flags = freshFlags.toString()))
+                        repo.saveStateLocked(campaignId, freshState.copy(flags = freshFlags.toString()))
                         repo.checkpoint(campaignId, "ARC_DONE", q.id)
                     }
                 }
@@ -316,7 +316,7 @@ object NestedArcEngine {
         entryState: CrawlEntryState,
         returnLocationId: String
     ): ActiveCrawlState {
-        val dao = repo.storyDao
+        val dao = repo
         val existingLocs = dao.getLocations(campaignId).toMutableList()
         val roomSpecs = spec.rooms.ifEmpty {
             listOf(
@@ -425,7 +425,7 @@ object NestedArcEngine {
         isYieldingAtZeroHp: Boolean = false,
         actionSkill: String? = null
     ): BeatProgressionOutcome {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return BeatProgressionOutcome()
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val activeCrawl = NestedFlagsCodec.getActiveCrawl(flagsObj)
@@ -465,15 +465,15 @@ object NestedArcEngine {
         campaignId: String,
         deadSheet: CharacterSheet,
         activeCrawl: ActiveCrawlState?
-    ): BeatProgressionOutcome {
-        val dao = repo.storyDao
+    ): BeatProgressionOutcome = repo.runAtomicTransaction(campaignId) {
+        val dao = repo
         val state = dao.getState(campaignId) ?: StoryStateEntity(campaignId)
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
 
         // Idempotent guard: once DeathTombstoneState is recorded, never re-apply failure deltas
         val existingTombstone = NestedFlagsCodec.getDeathTombstone(flagsObj)
         if (existingTombstone != null) {
-            return BeatProgressionOutcome(
+            return@runAtomicTransaction BeatProgressionOutcome(
                 arcResolved = true,
                 arcOutcome = "FAILED",
                 statusMessages = listOf("${deadSheet.name} has already fallen."),
@@ -562,7 +562,7 @@ object NestedArcEngine {
             dao.saveQuest(activeQuest.copy(status = "FAILED"))
             val arcMeta = NestedFlagsCodec.getArcMeta(flagsObj, activeQuest.id) ?: ArcMetaSpec(activeQuest.id)
             NestedFlagsCodec.putArcMeta(flagsObj, arcMeta.copy(discoveryState = ArcDiscoveryState.RESOLVED))
-            dao.saveState(state.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             val mutFact = applyWorldMutation(repo, campaignId, activeQuest.id, arcMeta.onFailure)
             val deathFact = "[Day ${state.day}] ${deadSheet.name} fell at the climax of '${activeQuest.title}'."
             addedFacts.add(if (mutFact.isNotBlank()) mutFact else deathFact)
@@ -577,7 +577,7 @@ object NestedArcEngine {
             }
             facts.add(deathFact)
             NestedFlagsCodec.setWorldFacts(flagsObj, facts.takeLast(NestedFlagsCodec.MAX_WORLD_FACTS))
-            dao.saveState(state.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             addedFacts.add(deathFact)
             repo.checkpoint(campaignId, "CHARACTER_DEATH", activeQuest?.id.orEmpty())
         }
@@ -588,7 +588,7 @@ object NestedArcEngine {
             if (fact.isNotBlank()) addedFacts.add(fact)
         }
 
-        return BeatProgressionOutcome(
+        return@runAtomicTransaction BeatProgressionOutcome(
             arcResolved = arcResolved,
             arcOutcome = arcOutcome,
             worldFactsAdded = addedFacts,
@@ -603,7 +603,7 @@ object NestedArcEngine {
         downedSheet: CharacterSheet,
         activeCrawl: ActiveCrawlState?
     ): BeatProgressionOutcome {
-        val dao = repo.storyDao
+        val dao = repo
         val recoveredHp = (downedSheet.hpMax / 2).coerceAtLeast(1)
         val goldLoss = (downedSheet.gold * 0.2).toInt()
         val recoveredSheet = downedSheet.copy(
@@ -643,7 +643,7 @@ object NestedArcEngine {
                         complicationState = "HIGH_ALERT"
                     )
                 )
-                dao.saveState(state.copy(flags = flagsObj.toString()))
+                repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
                 val msgs = mutableListOf("Knocked out and robbed ($goldLoss gold lost). Enemies are now on High Alert.")
                 advanceToNextBeat(repo, campaignId, activeQuest, activeStep, msgs)
                 repo.checkpoint(campaignId, "BEAT_DONE", activeStep.id)
@@ -668,8 +668,8 @@ object NestedArcEngine {
         campaignId: String,
         questId: String,
         mutation: WorldMutationSpec
-    ): String {
-        val dao = repo.storyDao
+    ): String = repo.runAtomicTransaction(campaignId) {
+        val dao = repo
         val state = dao.getState(campaignId) ?: StoryStateEntity(campaignId)
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
 
@@ -760,9 +760,9 @@ object NestedArcEngine {
             }
         }
 
-        dao.saveState(state.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
         repo.rebuildKbMirrorFromTables(campaignId)
-        return factText
+        factText
     }
 
     suspend fun tickBackgroundArcClocks(
@@ -770,7 +770,7 @@ object NestedArcEngine {
         campaignId: String,
         newDay: Int
     ): List<String> {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return emptyList()
         if (state.legacyMode) return emptyList()
 
@@ -825,7 +825,7 @@ object NestedArcEngine {
                 } else {
                     dao.saveQuest(quest.copy(status = "FAILED"))
                     NestedFlagsCodec.putArcMeta(flagsObj, meta.copy(discoveryState = ArcDiscoveryState.RESOLVED))
-                    dao.saveState(state.copy(flags = flagsObj.toString()))
+                    repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
                     val fact = applyWorldMutation(repo, campaignId, questId, meta.onUnchecked)
                     if (fact.isNotBlank()) notifications.add(fact)
                     // Sync worldFacts and arcsMeta written by applyWorldMutation into local flagsObj so the final save never clobbers them
@@ -844,7 +844,7 @@ object NestedArcEngine {
         }
 
         val freshState = dao.getState(campaignId) ?: state
-        dao.saveState(freshState.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, freshState.copy(flags = flagsObj.toString()))
         return notifications
     }
 
@@ -854,13 +854,13 @@ object NestedArcEngine {
         factsAdded: MutableList<String>,
         messages: MutableList<String>
     ) {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val pending = NestedFlagsCodec.getPendingWorldEvents(flagsObj)
         if (pending.isEmpty()) return
         NestedFlagsCodec.setPendingWorldEvents(flagsObj, emptyList())
-        dao.saveState(state.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
         for (evt in pending) {
             val fact = applyWorldMutation(repo, campaignId, evt.questId, evt.mutation)
             if (fact.isNotBlank()) {
@@ -878,7 +878,7 @@ object NestedArcEngine {
         doneStep: QuestStepEntity,
         messages: MutableList<String>
     ) {
-        val dao = repo.storyDao
+        val dao = repo
         dao.saveQuestStep(doneStep.copy(status = "DONE"))
         val qSteps = dao.getQuestSteps(campaignId).filter { it.questId == quest.id }.sortedBy { it.idx }
         val next = qSteps.firstOrNull { it.status == "PENDING" }
@@ -893,7 +893,7 @@ object NestedArcEngine {
         campaignId: String,
         crawl: ActiveCrawlState
     ) {
-        val currentLoc = repo.storyDao.getState(campaignId)?.currentLocationId.orEmpty()
+        val currentLoc = repo.getState(campaignId)?.currentLocationId.orEmpty()
         val returnLoc = crawl.returnLocationId.ifBlank { currentLoc }
         repo.movePlayerTo(campaignId, returnLoc) { st, fl ->
             NestedFlagsCodec.setActiveCrawl(fl, null)
@@ -910,7 +910,7 @@ object NestedArcEngine {
         sheet: CharacterSheet?,
         reason: String
     ): BeatProgressionOutcome {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: StoryStateEntity(campaignId)
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val arcMeta = NestedFlagsCodec.getArcMeta(flagsObj, quest.id) ?: ArcMetaSpec(quest.id)
@@ -918,7 +918,7 @@ object NestedArcEngine {
         if (crawl.isClimax) {
             dao.saveQuest(quest.copy(status = "FAILED"))
             NestedFlagsCodec.putArcMeta(flagsObj, arcMeta.copy(discoveryState = ArcDiscoveryState.RESOLVED))
-            dao.saveState(state.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             val fact = applyWorldMutation(repo, campaignId, quest.id, arcMeta.onFailure)
             repo.checkpoint(campaignId, "ARC_FAILED", quest.id)
             return BeatProgressionOutcome(
@@ -930,7 +930,7 @@ object NestedArcEngine {
             )
         } else {
             NestedFlagsCodec.putArcMeta(flagsObj, arcMeta.copy(complicationState = "CRAWL_FAILED", entryState = CrawlEntryState.HIGH_ALERT))
-            dao.saveState(state.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             val msgs = mutableListOf("$reason. Moving forward under complication.")
             advanceToNextBeat(repo, campaignId, quest, step, msgs)
             repo.checkpoint(campaignId, "BEAT_DONE", step.id)

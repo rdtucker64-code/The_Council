@@ -168,6 +168,7 @@ class Phase5TroopLayerTest {
         val storyDao = InMemoryStoryDao()
         val roomMapDao = Phase5InMemoryRoomMapDao()
         val troopDao = Phase5InMemoryTroopDao()
+        val repo = StoryRepository(storyDao = storyDao, kbDao = InMemoryKbEntryDao(), roomMapDao = roomMapDao, troopDao = troopDao)
         val cid = "camp_p5_waves"
         val loc = LocationEntity(id = "loc_town", campaignId = cid, rosterId = "L1", name = "Brindle Town", visited = true)
         storyDao.saveLocation(loc)
@@ -205,9 +206,7 @@ class Phase5TroopLayerTest {
             enemyTroop = enemy,
             sheet = sheet,
             existingCompanions = listOf(personalCompanion),
-            storyDao = storyDao,
-            roomMapDao = roomMapDao,
-            troopDao = troopDao,
+            storyRepository = repo,
             random = Random(1234L)
         )!!
 
@@ -227,9 +226,7 @@ class Phase5TroopLayerTest {
             combat = wave1.combatState.copy(enemies = w1EnemiesDown),
             turn = wave1.turnState.copy(allies = w1AlliesDown),
             sheet = wave1.combatState.let { sheet },
-            storyDao = storyDao,
-            roomMapDao = roomMapDao,
-            troopDao = troopDao,
+            storyRepository = repo,
             random = Random(5678L)
         )
         assertTrue(wave2.replenishedNextWave)
@@ -248,9 +245,7 @@ class Phase5TroopLayerTest {
             combat = wave2.combatState.copy(enemies = w2EnemiesDown),
             turn = wave2.turnState.copy(allies = w2Allies),
             sheet = wave2.sheet,
-            storyDao = storyDao,
-            roomMapDao = roomMapDao,
-            troopDao = troopDao,
+            storyRepository = repo,
             random = Random(91011L)
         )
         assertTrue(wave3.replenishedNextWave)
@@ -266,9 +261,7 @@ class Phase5TroopLayerTest {
             combat = wave3.combatState.copy(enemies = wave3.combatState.enemies.map { it.copy(hp = 0) }),
             turn = wave3.turnState,
             sheet = wave3.sheet,
-            storyDao = storyDao,
-            roomMapDao = roomMapDao,
-            troopDao = troopDao
+            storyRepository = repo
         )
         assertFalse(finalRes.replenishedNextWave)
         assertNull(finalRes.engagement)
@@ -299,9 +292,7 @@ class Phase5TroopLayerTest {
             alliedTroop = allyB,
             enemyTroop = foeB,
             sheet = sheet,
-            storyDao = storyDao,
-            roomMapDao = roomMapDao,
-            troopDao = troopDao,
+            storyRepository = repo,
             random = Random(33L)
         )!!
         // Reserve now: allyB=4, foeB=3. Kill 1 wave ally (3 living) and 3 wave foes (4 living), then flee!
@@ -316,9 +307,7 @@ class Phase5TroopLayerTest {
             engagement = fleeStart.engagement,
             combat = midCombat,
             turn = midTurn,
-            storyDao = storyDao,
-            roomMapDao = roomMapDao,
-            troopDao = troopDao
+            storyRepository = repo
         )
         assertEquals(7, fleeRes.updatedAlliedTroop!!.poolCount) // 4 reserve + 3 living
         assertEquals(7, fleeRes.updatedEnemyTroop!!.poolCount)  // 3 reserve + 4 living
@@ -397,6 +386,7 @@ class Phase5TroopLayerTest {
         val storyDao = InMemoryStoryDao()
         val roomMapDao = Phase5InMemoryRoomMapDao()
         val troopDao = Phase5InMemoryTroopDao()
+        val repo = StoryRepository(storyDao = storyDao, kbDao = InMemoryKbEntryDao(), roomMapDao = roomMapDao, troopDao = troopDao)
         val cid = "camp_p5_bg_step"
         val loc = LocationEntity(id = "loc_town", campaignId = cid, rosterId = "L1", name = "Oakhill", visited = true)
         storyDao.saveLocation(loc)
@@ -422,7 +412,7 @@ class Phase5TroopLayerTest {
 
         // Round 1 (6s): Mounted patrol steps 6 town squares (60 ft / 10 ft), Foot bandits step 3 town squares (30 ft / 10 ft)
         val r1 = TroopEngine.stepBackgroundTownTroops(
-            campaignId = cid, townMap = townMap, troopDao = troopDao, storyDao = storyDao, rounds = 1, stepSeed = 11L
+            campaignId = cid, townMap = townMap, storyRepository = repo, rounds = 1, stepSeed = 11L
         )
         val p1 = troopDao.getById(patrol.id)!!
         val b1 = troopDao.getById(bandits.id)!!
@@ -433,7 +423,7 @@ class Phase5TroopLayerTest {
 
         // Round 2 (6s): Both groups converge along y=12 and collide -> deterministic off-screen auto-resolve!
         val r2 = TroopEngine.stepBackgroundTownTroops(
-            campaignId = cid, townMap = townMap, troopDao = troopDao, storyDao = storyDao, rounds = 1, stepSeed = 22L
+            campaignId = cid, townMap = townMap, storyRepository = repo, rounds = 1, stepSeed = 22L
         )
         assertTrue("Opposing unengaged troops colliding must auto-resolve", r2.autoResolveLogs.isNotEmpty())
         val p2 = troopDao.getById(patrol.id)!!

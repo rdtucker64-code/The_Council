@@ -619,7 +619,8 @@ val ROUNDS = listOf(
 class CampaignBuilder(
     private val dao: KbEntryDao,
     private val campaignDao: CampaignDao,
-    private val characterDao: CharacterDao,
+    private val storyRepository: StoryRepository? = null,
+    private val legacySaveCharacter: (suspend (CharacterEntity) -> Unit)? = null,
     private val relationDao: RelationDao? = null,
     private val call: suspend (system: String, input: String, settings: GenSettings) -> String,
     private val onStep: (String, Int) -> Unit
@@ -1640,7 +1641,8 @@ class CampaignBuilder(
                 fieldsMap["Background"] = "A seasoned $rawBg ($rawRace $rawClass)."
             }
             saveNoteData(kbId, "Player", "LORE", input.charName, fieldsMap, pinned = false)
-            characterDao.save(CharacterEntity(campaignId, builtSheet.toJson().toString(), System.currentTimeMillis()))
+            val charRow = CharacterEntity(campaignId, builtSheet.toJson().toString(), System.currentTimeMillis())
+        if (storyRepository != null) storyRepository.saveCharacterEntity(charRow) else legacySaveCharacter?.invoke(charRow)
             return
         }
 
@@ -1719,7 +1721,8 @@ class CampaignBuilder(
         m["Background"] = if (bgNote.isNotBlank()) bgNote else "$chosenBg background."
 
         saveNoteData(kbId, "Player", "LORE", name, m, pinned = false)
-        characterDao.save(CharacterEntity(campaignId, builtSheet.toJson().toString(), System.currentTimeMillis()))
+        val charRow = CharacterEntity(campaignId, builtSheet.toJson().toString(), System.currentTimeMillis())
+        if (storyRepository != null) storyRepository.saveCharacterEntity(charRow) else legacySaveCharacter?.invoke(charRow)
     }
 
     private suspend fun roundStory(kbId: String, state: JSONObject, plan: BuildPlan, input: BuildInput) {

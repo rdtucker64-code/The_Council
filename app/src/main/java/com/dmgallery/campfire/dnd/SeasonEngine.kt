@@ -98,7 +98,7 @@ object WorldSlotBinder {
         season: FactionSeasonState,
         skeleton: EpisodeSkeleton
     ): PreboundSlots {
-        val dao = repo.storyDao
+        val dao = repo
         val allLocs = dao.getLocations(campaignId)
         val allFactions = dao.getFactions(campaignId)
         val allNpcs = dao.getNpcs(campaignId)
@@ -199,7 +199,7 @@ object BetrayalEngine {
         )
         var savedDeal: FactionDealState? = null
         repo.withStateLock(campaignId) {
-            val state = repo.storyDao.getState(campaignId) ?: return@withStateLock
+            val state = repo.getState(campaignId) ?: return@withStateLock
             val flagsObj = runCatching { JSONObject(state.flags) }.getOrNull() ?: JSONObject()
             val seasons = NestedFlagsCodec.getFactionSeasons(flagsObj)
             val idx = seasons.indexOfFirst { it.seasonId == seasonId }
@@ -208,12 +208,12 @@ object BetrayalEngine {
             val stamped = deal.copy(stepIndex = cur.currentStepIndex)
             seasons[idx] = cur.copy(deals = cur.deals + stamped)
             NestedFlagsCodec.setFactionSeasons(flagsObj, seasons)
-            repo.storyDao.saveState(state.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             savedDeal = stamped
         }
         if (savedDeal == null) return null
 
-        val facName = repo.storyDao.getFactions(campaignId).firstOrNull { it.id == factionId }?.name ?: "a local faction"
+        val facName = repo.getFactions(campaignId).firstOrNull { it.id == factionId }?.name ?: "a local faction"
         if (locationId.isNotBlank() && isPublic) {
             NpcGossipEngine.recordRoomEvent(
                 repo = repo,
@@ -283,7 +283,7 @@ object SeasonEngine {
         targetEpisodes: Int = DEFAULT_SEASON_EPISODES,
         currentDayOverride: Int? = null
     ): List<FactionSeasonState> {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return emptyList()
         val effectiveDay = currentDayOverride ?: state.day
         val effectiveState = if (state.day == effectiveDay) state else state.copy(day = effectiveDay)
@@ -348,7 +348,7 @@ object SeasonEngine {
                 }
                 if (accepted.isNotEmpty()) {
                     NestedFlagsCodec.setFactionSeasons(latestFlags, cur)
-                    dao.saveState(latest.copy(flags = latestFlags.toString()))
+                    repo.saveStateLocked(campaignId, latest.copy(flags = latestFlags.toString()))
                 }
             }
             for (qId in skippedQuestIds) {
@@ -372,7 +372,7 @@ object SeasonEngine {
         locationId: String = "",
         targetEpisodes: Int = DEFAULT_SEASON_EPISODES
     ): FactionSeasonState? {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId, schemaVersion = 2)
         val factions = dao.getFactions(campaignId)
         val matchedFaction = factions.firstOrNull { it.name.equals(factionName.trim(), ignoreCase = true) }
@@ -412,7 +412,7 @@ object SeasonEngine {
             val cur = NestedFlagsCodec.getFactionSeasons(flagsObj)
             cur.add(season)
             NestedFlagsCodec.setFactionSeasons(flagsObj, cur)
-            dao.saveState(latest.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, latest.copy(flags = flagsObj.toString()))
         }
         return season
     }
@@ -430,7 +430,7 @@ object SeasonEngine {
         customLeadTitle: String,
         customLeadLocationId: String
     ): FactionSeasonState {
-        val dao = repo.storyDao
+        val dao = repo
         val derived = FactionGoalDeriver.derive(faction, allFactions, settlements, targetEpisodes)
         val rivalFaction = allFactions.firstOrNull { it.id == derived.rivalFactionId }
 
@@ -539,7 +539,7 @@ object SeasonEngine {
         seasonId: String,
         llmGenerate: (suspend (String, String) -> String)? = null
     ): EpisodeRunner.EpisodeStartRequestOutcome? {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return null
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrNull() ?: JSONObject()
         val activeEp = NestedFlagsCodec.getActiveEpisode(flagsObj)
@@ -589,14 +589,14 @@ object SeasonEngine {
     ) {
         if (seasonId.isBlank() || episodeId.isBlank()) return
         repo.withStateLock(campaignId) {
-            val st = repo.storyDao.getState(campaignId) ?: return@withStateLock
+            val st = repo.getState(campaignId) ?: return@withStateLock
             val fl = runCatching { JSONObject(st.flags) }.getOrNull() ?: JSONObject()
             val list = NestedFlagsCodec.getFactionSeasons(fl)
             val idx = list.indexOfFirst { it.seasonId == seasonId }
             if (idx >= 0) {
                 list[idx] = list[idx].copy(activeEpisodeId = episodeId)
                 NestedFlagsCodec.setFactionSeasons(fl, list)
-                repo.storyDao.saveState(st.copy(flags = fl.toString()))
+                repo.saveStateLocked(campaignId, st.copy(flags = fl.toString()))
             }
         }
     }
@@ -611,7 +611,7 @@ object SeasonEngine {
         actionText: String
     ): FactionSeasonState? {
         if (locationId.isBlank() || actionText.isBlank()) return null
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return null
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrNull() ?: JSONObject()
         val activeEp = NestedFlagsCodec.getActiveEpisode(flagsObj)
@@ -656,9 +656,9 @@ object SeasonEngine {
         repo: StoryRepository,
         campaignId: String,
         completedRuntime: EpisodeRuntimeState
-    ) {
-        val dao = repo.storyDao
-        val state = dao.getState(campaignId) ?: return
+    ) = repo.runAtomicTransaction(campaignId) {
+        val dao = repo
+        val state = dao.getState(campaignId) ?: return@runAtomicTransaction
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrNull() ?: JSONObject()
         val seasons = NestedFlagsCodec.getFactionSeasons(flagsObj)
         val idx = seasons.indexOfFirst {
@@ -667,7 +667,7 @@ object SeasonEngine {
                     (it.leadQuestId.isNotBlank() && it.leadQuestId == completedRuntime.questId)
                 )
         }
-        if (idx < 0) return
+        if (idx < 0) return@runAtomicTransaction
 
         val season = seasons[idx]
         val allNpcs = dao.getNpcs(campaignId)
@@ -784,7 +784,7 @@ object SeasonEngine {
                         deals = updatedDeals
                     )
                     NestedFlagsCodec.setFactionSeasons(fl, cur)
-                    dao.saveState(latest.copy(flags = fl.toString()))
+                    repo.saveStateLocked(campaignId, latest.copy(flags = fl.toString()))
                 }
             }
         } else {
@@ -815,7 +815,7 @@ object SeasonEngine {
                 val prevEntry = ledger[season.factionId] ?: FactionEcologyLedgerEntry(season.factionId)
                 ledger[season.factionId] = prevEntry.copy(cooldownUntilDay = latest.day + FACTION_SEASON_COOLDOWN_DAYS)
                 NestedFlagsCodec.setFactionEcologyLedger(fl, ledger)
-                dao.saveState(latest.copy(flags = fl.toString()))
+                repo.saveStateLocked(campaignId, latest.copy(flags = fl.toString()))
             }
 
             // Apply finale world mutation (post-lock!)
@@ -833,7 +833,7 @@ object SeasonEngine {
         campaignId: String,
         factionId: String
     ) {
-        val dao = repo.storyDao
+        val dao = repo
         val fac = dao.getFactions(campaignId).firstOrNull { it.id == factionId } ?: return
         val isWeak = FactionInfluenceTier.parse(fac.influence) == FactionInfluenceTier.WEAK
         val settlements = repo.getSettlements(campaignId)
@@ -846,7 +846,7 @@ object SeasonEngine {
                 val prev = ledger[factionId] ?: FactionEcologyLedgerEntry(factionId)
                 ledger[factionId] = prev.copy(dormant = true)
                 NestedFlagsCodec.setFactionEcologyLedger(fl, ledger)
-                dao.saveState(latest.copy(flags = fl.toString()))
+                repo.saveStateLocked(campaignId, latest.copy(flags = fl.toString()))
             }
         }
     }

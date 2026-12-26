@@ -141,13 +141,12 @@ object DndTownMapGenerator {
         campaignId: String,
         settlementLocation: LocationEntity?,
         townTypeOverride: TownLayoutType? = null,
-        roomMapDao: RoomMapDao,
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         campaignDao: CampaignDao? = null,
         skin: CampaignSkin? = null,
         seedOverride: Long? = null
     ): ActiveRoomMapState? {
-        val locations = storyDao.getLocations(campaignId)
+        val locations = storyRepository.getLocations(campaignId)
         val loc = settlementLocation ?: locations.firstOrNull { it.visited } ?: locations.firstOrNull()
         val locId = loc?.id ?: "${campaignId}_town"
         val townName = loc?.name?.ifBlank { "Town" } ?: "Town"
@@ -156,16 +155,16 @@ object DndTownMapGenerator {
         val townType = townTypeOverride ?: TownLayoutType.infer(townName, desc, loc?.layoutType.orEmpty())
         val townMapId = "town_${campaignId}_$locId"
 
-        val presentNpcs = storyDao.getNpcs(campaignId).filter {
+        val presentNpcs = storyRepository.getNpcs(campaignId).filter {
             it.status == "ALIVE" &&
                 (it.lastSeenLocationId == locId || (it.lastSeenLocationId.isBlank() && it.homeLocationId == locId))
         }
 
-        val existing = roomMapDao.getById(townMapId) ?: roomMapDao.getForLocationFloor(campaignId, locId, 0)
+        val existing = storyRepository.getRoomMap(townMapId) ?: storyRepository.getRoomMapForLocationFloor(campaignId, locId, 0)
         if (existing != null && isTownMapType(existing.roomType)) {
             val loaded = ActiveRoomMapState.fromEntity(existing, townName)
             if (loaded != null) {
-                val stNow = storyDao.getState(campaignId)
+                val stNow = storyRepository.getState(campaignId)
                 val flNow = runCatching { JSONObject(stNow?.flags.orEmpty()) }.getOrDefault(JSONObject())
                 val npcsOnStreet = presentNpcs.filter { npc ->
                     val curMap = NpcRoutineEngine.getRoutineProfile(flNow, npc.id)?.currentMapId.orEmpty()
@@ -174,7 +173,7 @@ object DndTownMapGenerator {
                 val syncedNpcs = syncNpcsOntoRoomGrid(loaded.grid, loaded.playerX, loaded.playerY, npcsOnStreet, loaded.npcs)
                 val updated = loaded.copy(locationName = townName, npcs = syncedNpcs)
                 if (syncedNpcs != loaded.npcs) {
-                    roomMapDao.save(updated.toEntity())
+                    storyRepository.saveRoomMap(updated.toEntity())
                 }
                 return updated
             }
@@ -193,9 +192,9 @@ object DndTownMapGenerator {
             townDescription = townDescription
         )
 
-        roomMapDao.save(bundle.townMap.toEntity())
+        storyRepository.saveRoomMap(bundle.townMap.toEntity())
         for (floorMap in bundle.buildingFloors) {
-            roomMapDao.save(floorMap.toEntity())
+            storyRepository.saveRoomMap(floorMap.toEntity())
         }
 
         // Fill out the town with unique quick-pull proprietors & townsfolk (6-8 total residents, zero duplicates)
@@ -206,7 +205,7 @@ object DndTownMapGenerator {
             bundle = bundle,
             existingTownNpcs = presentNpcs,
             seed = seed,
-            storyDao = storyDao,
+            storyRepository = storyRepository,
             campaignDao = campaignDao
         )
 
@@ -216,18 +215,17 @@ object DndTownMapGenerator {
             townLocationId = locId,
             bundle = bundle,
             presentNpcs = populatedTownNpcs,
-            storyDao = storyDao,
-            roomMapDao = roomMapDao
+            storyRepository = storyRepository
         )
 
         if (loc != null && loc.layoutNotes.isBlank()) {
             val bNames = bundle.buildings.joinToString(", ") { "${it.name} (${it.floorCount}F)" }
-            storyDao.saveLocation(
+            storyRepository.saveLocation(
                 loc.copy(layoutNotes = "${townType.label}: $bNames.")
             )
         }
 
-        val refreshedTown = roomMapDao.getById(townMapId)?.let { ActiveRoomMapState.fromEntity(it, townName) }
+        val refreshedTown = storyRepository.getRoomMap(townMapId)?.let { ActiveRoomMapState.fromEntity(it, townName) }
         return refreshedTown ?: bundle.townMap
     }
 
@@ -251,10 +249,10 @@ object DndTownMapGenerator {
         bundle: GeneratedTownBundle,
         existingTownNpcs: List<NpcEntity>,
         seed: Long,
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         campaignDao: CampaignDao?
     ): List<NpcEntity> {
-        val allCampaignNpcs = storyDao.getNpcs(campaignId)
+        val allCampaignNpcs = storyRepository.getNpcs(campaignId)
         val usedFullNames = allCampaignNpcs.map { it.name.trim().lowercase() }.toMutableSet()
         val usedSurnames = allCampaignNpcs.mapNotNull { it.name.trim().split(" ").lastOrNull()?.lowercase() }.toMutableSet()
         val existingRolesLower = existingTownNpcs.map { it.role.lowercase() }
@@ -370,7 +368,7 @@ object DndTownMapGenerator {
         if (roleQueue.isEmpty()) return existingTownNpcs
 
         val created = ArrayList<NpcEntity>(roleQueue.size)
-        val state = storyDao.getState(campaignId)
+        val state = storyRepository.getState(campaignId)
         val flagsObj = runCatching { JSONObject(state?.flags.orEmpty()) }.getOrDefault(JSONObject())
         var nextRosterNum = (allCampaignNpcs.mapNotNull {
             it.rosterId.removePrefix("N").removePrefix("n").toIntOrNull()
@@ -397,7 +395,7 @@ object DndTownMapGenerator {
                 personality = spec.personality,
                 motivation = spec.want
             )
-            storyDao.saveNpc(npc)
+            storyRepository.saveNpc(npc)
             NestedFlagsCodec.setNpcProfile(
                 flagsObj,
                 npcId,
@@ -432,7 +430,7 @@ object DndTownMapGenerator {
             }
         }
         if (state != null) {
-            storyDao.saveState(state.copy(flags = flagsObj.toString()))
+            storyRepository.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
         }
         return combinedTownNpcs
     }
@@ -447,11 +445,10 @@ object DndTownMapGenerator {
         townLocationId: String,
         bundle: GeneratedTownBundle,
         presentNpcs: List<NpcEntity>,
-        storyDao: StoryDao,
-        roomMapDao: RoomMapDao
+        storyRepository: StoryRepository
     ) {
         if (presentNpcs.isEmpty() || bundle.buildings.isEmpty()) return
-        val state = storyDao.getState(campaignId) ?: return
+        val state = storyRepository.getState(campaignId) ?: return
         val floor0ByBuilding = bundle.buildings.associate { b ->
             b.buildingId to "${b.buildingId}_f0"
         }
@@ -519,7 +516,7 @@ object DndTownMapGenerator {
             val initialMapId = snap.targetMapId.ifBlank { bundle.townMap.mapId }
 
             NpcRoutineEngine.ensureNpcDailyRoutine(
-                storyDao = storyDao,
+                storyRepository = storyRepository,
                 campaignId = campaignId,
                 npc = npc.copy(homeLocationId = npc.homeLocationId.ifBlank { townLocationId }),
                 workLocationId = townLocationId,
@@ -539,7 +536,7 @@ object DndTownMapGenerator {
             val scheduledHere = npcsByTargetMap[m.mapId].orEmpty()
             val synced = syncNpcsOntoRoomGrid(m.grid, m.playerX, m.playerY, scheduledHere, emptyList())
             if (synced != m.npcs) {
-                roomMapDao.save(m.copy(npcs = synced).toEntity())
+                storyRepository.saveRoomMap(m.copy(npcs = synced).toEntity())
             }
         }
     }

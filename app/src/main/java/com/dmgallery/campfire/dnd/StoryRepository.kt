@@ -1,10 +1,18 @@
 package com.dmgallery.campfire
 
+import androidx.room3.immediateTransaction
+import androidx.room3.useWriterConnection
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 data class StoryImportSummary(
     val campaignId: String,
@@ -69,13 +77,25 @@ data class ScribeValidationOutcome(
     val updatedSheet: CharacterSheet? = null
 )
 
+private class HeldCampaignStateLocks(
+    val heldIds: Set<String>
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<HeldCampaignStateLocks>
+}
+
 class StoryRepository(
-    val storyDao: StoryDao,
+    private val storyDao: StoryDao,
     private val kbDao: KbEntryDao,
     private val campaignDao: CampaignDao? = null,
     private val characterDao: CharacterDao? = null,
     private val relationDao: RelationDao? = null,
-    private val settlementDao: SettlementDao? = null
+    private val settlementDao: SettlementDao? = null,
+    private val shopDao: ShopDao? = null,
+    private val jobDao: JobDao? = null,
+    private val playerStateDao: PlayerStateDao? = null,
+    private val roomMapDao: RoomMapDao? = null,
+    private val troopDao: TroopDao? = null,
+    private val database: ChatDatabase? = null
 ) {
 
     suspend fun loadActiveCanon(campaignId: String): CampaignCanon =
@@ -107,23 +127,49 @@ class StoryRepository(
 
     /**
      * Runs a suspending [block] under the per-campaign state mutex.
-     * Callers must never re-enter [updateStateFlags] or [withStateLock] from inside [block].
+     * Reentrant within the same coroutine context so nested repository calls cannot deadlock.
      */
-    internal suspend fun <T> withStateLock(campaignId: String, block: suspend () -> T): T =
-        stateMutexFor(campaignId).withLock { block() }
+    suspend fun <T> withStateLock(campaignId: String, block: suspend () -> T): T {
+        val held = currentCoroutineContext()[HeldCampaignStateLocks]?.heldIds.orEmpty()
+        if (campaignId in held) {
+            return block()
+        }
+        return stateMutexFor(campaignId).withLock {
+            withContext(HeldCampaignStateLocks(held + campaignId)) {
+                block()
+            }
+        }
+    }
+
+    /**
+     * Runs a multi-row mutation atomically under the per-campaign state lock and (when backed by
+     * a real Room [ChatDatabase]) inside an immediate SQLite write transaction.
+     */
+    suspend fun <T> runAtomicTransaction(campaignId: String, block: suspend () -> T): T =
+        withStateLock(campaignId) {
+            val db = database
+            if (db != null) {
+                db.useWriterConnection { transactor ->
+                    transactor.immediateTransaction {
+                        block()
+                    }
+                }
+            } else {
+                block()
+            }
+        }
 
     /**
      * Atomically reads [StoryStateEntity] and its `flags` JSON, applies [transform], and persists the result
-     * under a per-campaign mutex so concurrent coroutines (scribe, combat, rolls, prefetch) cannot clobber
-     * each other's flag keys. Never call nested [updateStateFlags] inside [transform].
+     * under the reentrant per-campaign mutex so concurrent coroutines cannot clobber each other's flag keys.
      */
     suspend fun updateStateFlags(
         campaignId: String,
         createIfMissing: Boolean = false,
         transform: (StoryStateEntity, JSONObject) -> StoryStateEntity
-    ): StoryStateEntity? = stateMutexFor(campaignId).withLock {
+    ): StoryStateEntity? = withStateLock(campaignId) {
         val current = storyDao.getState(campaignId)
-            ?: if (createIfMissing) StoryStateEntity(campaignId = campaignId) else return@withLock null
+            ?: if (createIfMissing) StoryStateEntity(campaignId = campaignId) else return@withStateLock null
         val flagsObj = runCatching { JSONObject(current.flags) }.getOrNull() ?: JSONObject()
         val updated = transform(current, flagsObj)
         val finalState = if (updated.flags == current.flags) {
@@ -133,6 +179,263 @@ class StoryRepository(
         }
         storyDao.saveState(finalState)
         finalState
+    }
+
+    // =========================================================================
+    // SINGLE-DOOR ACCESSORS (Phase 1: all D&D reads/writes route through here)
+    // =========================================================================
+
+    suspend fun getState(campaignId: String): StoryStateEntity? = storyDao.getState(campaignId)
+
+    suspend fun saveStateLocked(campaignId: String, state: StoryStateEntity) {
+        withStateLock(campaignId) {
+            storyDao.saveState(state)
+        }
+    }
+
+    suspend fun getLocations(campaignId: String): List<LocationEntity> = storyDao.getLocations(campaignId)
+
+    suspend fun saveLocation(location: LocationEntity) {
+        withStateLock(location.campaignId) { storyDao.saveLocation(location) }
+    }
+
+    suspend fun saveLocations(campaignId: String, locations: List<LocationEntity>) {
+        if (locations.isEmpty()) return
+        withStateLock(campaignId) { storyDao.saveLocations(locations) }
+    }
+
+    suspend fun getEdges(campaignId: String): List<LocationEdgeEntity> = storyDao.getEdges(campaignId)
+
+    suspend fun saveEdge(edge: LocationEdgeEntity) {
+        withStateLock(edge.campaignId) { storyDao.saveEdge(edge) }
+    }
+
+    suspend fun saveEdges(campaignId: String, edges: List<LocationEdgeEntity>) {
+        if (edges.isEmpty()) return
+        withStateLock(campaignId) { storyDao.saveEdges(edges) }
+    }
+
+    suspend fun getNpcs(campaignId: String): List<NpcEntity> = storyDao.getNpcs(campaignId)
+
+    suspend fun saveNpc(npc: NpcEntity) {
+        withStateLock(npc.campaignId) { storyDao.saveNpc(npc) }
+    }
+
+    suspend fun saveNpcs(campaignId: String, npcs: List<NpcEntity>) {
+        if (npcs.isEmpty()) return
+        withStateLock(campaignId) { storyDao.saveNpcs(npcs) }
+    }
+
+    suspend fun getFactions(campaignId: String): List<FactionEntity> = storyDao.getFactions(campaignId)
+
+    suspend fun saveFaction(faction: FactionEntity) {
+        withStateLock(faction.campaignId) { storyDao.saveFaction(faction) }
+    }
+
+    suspend fun saveFactions(campaignId: String, factions: List<FactionEntity>) {
+        if (factions.isEmpty()) return
+        withStateLock(campaignId) { storyDao.saveFactions(factions) }
+    }
+
+    suspend fun getQuests(campaignId: String): List<QuestEntity> = storyDao.getQuests(campaignId)
+
+    suspend fun saveQuest(quest: QuestEntity) {
+        withStateLock(quest.campaignId) { storyDao.saveQuest(quest) }
+    }
+
+    suspend fun saveQuests(campaignId: String, quests: List<QuestEntity>) {
+        if (quests.isEmpty()) return
+        withStateLock(campaignId) { storyDao.saveQuests(quests) }
+    }
+
+    suspend fun getQuestSteps(campaignId: String): List<QuestStepEntity> = storyDao.getQuestSteps(campaignId)
+
+    suspend fun getStepsForQuest(questId: String): List<QuestStepEntity> = storyDao.getStepsForQuest(questId)
+
+    suspend fun saveQuestStep(step: QuestStepEntity) {
+        withStateLock(step.campaignId) { storyDao.saveQuestStep(step) }
+    }
+
+    suspend fun saveQuestSteps(campaignId: String, steps: List<QuestStepEntity>) {
+        if (steps.isEmpty()) return
+        withStateLock(campaignId) { storyDao.saveQuestSteps(steps) }
+    }
+
+    suspend fun getClues(campaignId: String): List<ClueEntity> = storyDao.getClues(campaignId)
+
+    suspend fun saveClue(clue: ClueEntity) {
+        withStateLock(clue.campaignId) { storyDao.saveClue(clue) }
+    }
+
+    suspend fun saveClues(campaignId: String, clues: List<ClueEntity>) {
+        if (clues.isEmpty()) return
+        withStateLock(campaignId) { storyDao.saveClues(clues) }
+    }
+
+    suspend fun getEvents(campaignId: String): List<StoryEventEntity> = storyDao.getEvents(campaignId)
+
+    suspend fun saveEvent(event: StoryEventEntity) {
+        withStateLock(event.campaignId) { storyDao.saveEvent(event) }
+    }
+
+    suspend fun getLocationEvents(campaignId: String, locationId: String): List<LocationEventEntity> =
+        storyDao.getLocationEvents(campaignId, locationId)
+
+    suspend fun getAllLocationEvents(campaignId: String): List<LocationEventEntity> =
+        storyDao.getAllLocationEvents(campaignId)
+
+    suspend fun saveLocationEvent(event: LocationEventEntity) {
+        withStateLock(event.campaignId) { storyDao.saveLocationEvent(event) }
+    }
+
+    suspend fun getProposals(campaignId: String): List<ProposalEntity> = storyDao.getProposals(campaignId)
+
+    fun observePendingProposals(campaignId: String): Flow<List<ProposalEntity>> =
+        storyDao.observePendingProposals(campaignId)
+
+    suspend fun saveProposal(proposal: ProposalEntity) {
+        withStateLock(proposal.campaignId) { storyDao.saveProposal(proposal) }
+    }
+
+    // --- Character & legacy PlayerState ---
+    suspend fun getCharacterEntity(campaignId: String): CharacterEntity? =
+        characterDao?.getForCampaign(campaignId)
+
+    fun observeCharacterEntity(campaignId: String): Flow<CharacterEntity?> =
+        characterDao?.observeForCampaign(campaignId) ?: emptyFlow()
+
+    suspend fun saveCharacterEntity(entity: CharacterEntity) {
+        withStateLock(entity.campaignId) { characterDao?.save(entity) }
+    }
+
+    suspend fun deleteCharacterForCampaign(campaignId: String) {
+        withStateLock(campaignId) { characterDao?.deleteForCampaign(campaignId) }
+    }
+
+    val hasRoomMapStorage: Boolean
+        get() = roomMapDao != null
+
+    suspend fun getPlayerState(campaignId: String): PlayerStateEntity? =
+        playerStateDao?.getForCampaign(campaignId)
+
+    suspend fun savePlayerState(player: PlayerStateEntity) {
+        withStateLock(player.campaignId) { playerStateDao?.save(player) }
+    }
+
+    suspend fun deletePlayerStateForCampaign(campaignId: String) {
+        withStateLock(campaignId) { playerStateDao?.deleteForCampaign(campaignId) }
+    }
+
+    // --- Settlements, Shops, Jobs ---
+    suspend fun getSettlementById(id: String): SettlementEntity? = settlementDao?.getById(id)
+
+    suspend fun saveSettlement(settlement: SettlementEntity) {
+        withStateLock(settlement.campaignId) { settlementDao?.save(settlement) }
+    }
+
+    suspend fun deleteSettlementCascade(campaignId: String, settlementId: String) {
+        runAtomicTransaction(campaignId) {
+            settlementDao?.delete(settlementId)
+            shopDao?.getForSettlement(settlementId)?.forEach { shopDao.delete(it.id) }
+            jobDao?.getForSettlement(settlementId)?.forEach { jobDao.delete(it.id) }
+        }
+    }
+
+    suspend fun getShopsForCampaign(campaignId: String): List<ShopEntity> =
+        shopDao?.getAllForCampaign(campaignId).orEmpty()
+
+    suspend fun getShopsForSettlement(settlementId: String): List<ShopEntity> =
+        shopDao?.getForSettlement(settlementId).orEmpty()
+
+    suspend fun getShopById(id: String): ShopEntity? = shopDao?.getById(id)
+
+    suspend fun saveShop(shop: ShopEntity) {
+        withStateLock(shop.campaignId) { shopDao?.save(shop) }
+    }
+
+    suspend fun getJobsForCampaign(campaignId: String): List<JobEntity> =
+        jobDao?.getAllForCampaign(campaignId).orEmpty()
+
+    suspend fun getJobsForSettlement(settlementId: String): List<JobEntity> =
+        jobDao?.getForSettlement(settlementId).orEmpty()
+
+    suspend fun getJobById(id: String): JobEntity? = jobDao?.getById(id)
+
+    suspend fun saveJob(job: JobEntity) {
+        withStateLock(job.campaignId) { jobDao?.save(job) }
+    }
+
+    suspend fun updateJobStatus(campaignId: String, jobId: String, status: String) {
+        withStateLock(campaignId) { jobDao?.updateStatus(jobId, status) }
+    }
+
+    // --- Frozen RoomMaps & Troops (routed through single door) ---
+    suspend fun getRoomMap(mapId: String): RoomMapEntity? = roomMapDao?.getById(mapId)
+
+    suspend fun getRoomMapForLocationFloor(campaignId: String, locationId: String, floorIndex: Int = 0): RoomMapEntity? =
+        roomMapDao?.getForLocationFloor(campaignId, locationId, floorIndex)
+
+    suspend fun getRoomMapsForCampaign(campaignId: String): List<RoomMapEntity> =
+        roomMapDao?.getAllForCampaign(campaignId).orEmpty()
+
+    suspend fun saveRoomMap(entity: RoomMapEntity) {
+        withStateLock(entity.campaignId) { roomMapDao?.save(entity) }
+    }
+
+    suspend fun deleteRoomMapsForCampaign(campaignId: String) {
+        withStateLock(campaignId) { roomMapDao?.deleteForCampaign(campaignId) }
+    }
+
+    suspend fun getTroop(id: String): TroopEntity? = troopDao?.getById(id)
+
+    suspend fun getTroopsForTownMap(campaignId: String, townMapId: String): List<TroopEntity> =
+        troopDao?.getForTownMap(campaignId, townMapId).orEmpty()
+
+    suspend fun getTroopsForCampaign(campaignId: String): List<TroopEntity> =
+        troopDao?.getAllForCampaign(campaignId).orEmpty()
+
+    suspend fun saveTroop(troop: TroopEntity) {
+        withStateLock(troop.campaignId) { troopDao?.save(troop) }
+    }
+
+    suspend fun saveTroops(campaignId: String, troops: List<TroopEntity>) {
+        if (troops.isEmpty()) return
+        withStateLock(campaignId) { troopDao?.saveAll(troops) }
+    }
+
+    suspend fun deleteTroop(campaignId: String, troopId: String) {
+        withStateLock(campaignId) { troopDao?.delete(troopId) }
+    }
+
+    suspend fun deleteTroopsForCampaign(campaignId: String) {
+        withStateLock(campaignId) { troopDao?.deleteForCampaign(campaignId) }
+    }
+
+    /**
+     * Atomically seeds a complete campaign world (state, character sheet, locations, edges,
+     * factions, NPCs, settlements) inside one locked transaction.
+     */
+    suspend fun createCampaignWorld(
+        campaignId: String,
+        initialState: StoryStateEntity,
+        sheet: CharacterSheet? = null,
+        locations: List<LocationEntity> = emptyList(),
+        edges: List<LocationEdgeEntity> = emptyList(),
+        factions: List<FactionEntity> = emptyList(),
+        npcs: List<NpcEntity> = emptyList(),
+        settlements: List<SettlementEntity> = emptyList()
+    ) {
+        runAtomicTransaction(campaignId) {
+            if (sheet != null) {
+                saveCharacterSheet(campaignId, sheet)
+            }
+            storyDao.saveState(initialState)
+            if (locations.isNotEmpty()) storyDao.saveLocations(locations)
+            if (edges.isNotEmpty()) storyDao.saveEdges(edges)
+            if (factions.isNotEmpty()) storyDao.saveFactions(factions)
+            if (npcs.isNotEmpty()) storyDao.saveNpcs(npcs)
+            for (s in settlements) settlementDao?.save(s)
+        }
     }
 
     /**
@@ -843,7 +1146,7 @@ class StoryRepository(
             storyDao.saveQuests(quests)
             storyDao.saveQuestSteps(questSteps)
             storyDao.saveState(stateEntity)
-            com.dmgallery.campfire.dnd.NpcRoutineEngine.ensureAllOpenWorldNpcRoutines(storyDao, campaignId)
+            com.dmgallery.campfire.dnd.NpcRoutineEngine.ensureAllOpenWorldNpcRoutines(this, campaignId)
 
             val summary = StoryImportSummary(
                 campaignId = campaignId,
@@ -3772,6 +4075,21 @@ class StoryRepository(
     }
 
     companion object {
+        fun fromDatabase(database: ChatDatabase): StoryRepository = StoryRepository(
+            storyDao = database.storyDao(),
+            kbDao = database.kbEntryDao(),
+            campaignDao = database.campaignDao(),
+            characterDao = database.characterDao(),
+            relationDao = database.relationDao(),
+            settlementDao = database.settlementDao(),
+            shopDao = database.shopDao(),
+            jobDao = database.jobDao(),
+            playerStateDao = database.playerStateDao(),
+            roomMapDao = database.roomMapDao(),
+            troopDao = database.troopDao(),
+            database = database
+        )
+
         internal fun withInitialLocation(state: StoryStateEntity, locationId: String): StoryStateEntity =
             state.copy(currentLocationId = locationId)
 
@@ -3940,7 +4258,7 @@ class StoryRepository(
     }
 
     suspend fun getTieredMapSnapshot(campaignId: String): TieredMapSnapshot =
-        TieredMapEngine.buildSnapshot(campaignId, storyDao)
+        TieredMapEngine.buildSnapshot(campaignId, this)
 
     suspend fun setPinnedQuest(campaignId: String, questId: String) {
         updateStateFlags(campaignId, createIfMissing = false) { latest, flagsObj ->

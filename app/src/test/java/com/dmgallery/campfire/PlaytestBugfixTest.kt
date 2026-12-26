@@ -145,11 +145,11 @@ class PlaytestBugfixTest {
         val hubLoc = storyDao.getLocations(cid).first { it.id == hubId }
         val townLoc = storyDao.getLocations(cid).first { EpisodeTownMap.isExteriorLocation(it) }
         val roomMapDao = InMemoryEpisodeRoomMapDao()
+        val mapRepo = StoryRepository(storyDao = storyDao, kbDao = InMemoryKbEntryDao(), roomMapDao = roomMapDao)
         val map = com.dmgallery.campfire.dnd.DndRoomService.resolveOrCreateSiteSpace(
             campaignId = cid,
             location = hubLoc,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
+            storyRepository = mapRepo,
             skin = CampaignSkin.defaultFantasy()
         )
         assertNotNull(map)
@@ -181,6 +181,7 @@ class PlaytestBugfixTest {
         val cid = "bf_single_rooms"
         val rt = EpisodeRunner.startEpisode(repo, cid, BuiltInEpisodeSkeletons.MURDER_MYSTERY_SKELETON, filledTexts = distinctCast)
         val roomMapDao = InMemoryEpisodeRoomMapDao()
+        val mapRepo = StoryRepository(storyDao = storyDao, kbDao = InMemoryKbEntryDao(), roomMapDao = roomMapDao)
         val expectedTypes = mapOf(
             "hub_lounge" to "TAVERN_COMMON",
             "victim_room" to "BEDROOM",
@@ -193,8 +194,7 @@ class PlaytestBugfixTest {
             val map = com.dmgallery.campfire.dnd.DndRoomService.resolveOrCreateSiteSpace(
                 campaignId = cid,
                 location = loc,
-                roomMapDao = roomMapDao,
-                storyDao = storyDao,
+                storyRepository = mapRepo,
                 skin = CampaignSkin.defaultFantasy()
             )
             assertNotNull(map)
@@ -220,11 +220,11 @@ class PlaytestBugfixTest {
         assertTrue(storyDao.getEdges(cid).any { it.fromId == hubId && it.toId == townLoc.id && !it.locked })
 
         val roomMapDao = InMemoryEpisodeRoomMapDao()
+        val mapRepo = StoryRepository(storyDao = storyDao, kbDao = InMemoryKbEntryDao(), roomMapDao = roomMapDao)
         val map = EpisodeTownMap.resolveOrCreateExteriorTownMap(
             campaignId = cid,
             location = townLoc,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
+            storyRepository = mapRepo,
             skin = CampaignSkin.defaultFantasy()
         )
         assertNotNull(map)

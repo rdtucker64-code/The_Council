@@ -170,7 +170,7 @@ object EpisodeRunner {
         sheet: CharacterSheet? = null
     ): MatchedKeywordAction? {
         if (rawText.isBlank()) return null
-        val state = repo.storyDao.getState(campaignId) ?: return null
+        val state = repo.getState(campaignId) ?: return null
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrNull() ?: JSONObject()
         val runtime = NestedFlagsCodec.getActiveEpisode(flagsObj) ?: return null
         if (runtime.completed) return null
@@ -250,13 +250,13 @@ object EpisodeRunner {
         campaignId: String,
         targetLocationEntityId: String
     ): LocationLockCheck? {
-        val state = repo.storyDao.getState(campaignId) ?: return null
+        val state = repo.getState(campaignId) ?: return null
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val runtime = NestedFlagsCodec.getActiveEpisode(flagsObj) ?: return null
         if (runtime.completed) return null
         val targetSlot = runtime.locationBindings.entries.firstOrNull { it.value == targetLocationEntityId }?.key
             ?: return null
-        val locName = repo.storyDao.getLocations(campaignId)
+        val locName = repo.getLocations(campaignId)
             .firstOrNull { it.id == targetLocationEntityId }?.name?.takeIf { it.isNotBlank() }
             ?: prettifySlotName(targetSlot)
         for (rule in runtime.compiledRules) {
@@ -295,16 +295,16 @@ object EpisodeRunner {
         sheet: CharacterSheet? = null
     ): LocationLockCheck? {
         if (rawText.isBlank()) return null
-        val state = repo.storyDao.getState(campaignId) ?: return null
+        val state = repo.getState(campaignId) ?: return null
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val runtime = NestedFlagsCodec.getActiveEpisode(flagsObj) ?: return null
         if (runtime.completed) return null
-        val edges = repo.storyDao.getEdges(campaignId)
+        val edges = repo.getEdges(campaignId)
         val lockedNeighborEdges = edges.filter {
             !it.hidden && it.locked && (it.fromId == currentLocationId || it.toId == currentLocationId)
         }
         if (lockedNeighborEdges.isEmpty()) return null
-        val locations = repo.storyDao.getLocations(campaignId)
+        val locations = repo.getLocations(campaignId)
         for (rule in runtime.compiledRules) {
             if (rule.trigger != EpisodeTriggerKind.ON_ROLL_RESOLVED) continue
             if (rule.actionKeywords.isEmpty()) continue
@@ -414,7 +414,7 @@ object EpisodeRunner {
         promptOverride: String = ""
     ): EpisodeStartRequestOutcome {
         if (skeleton.isolationMode == EpisodeIsolationMode.CLOSED_CIRCLE) {
-            val dao = repo.storyDao
+            val dao = repo
             val firstSlot = skeleton.locationSlots.firstOrNull()?.slotId.orEmpty()
             val boundLocId = locationId.ifBlank { prebound.locations[firstSlot].orEmpty() }
             val placeName = if (boundLocId.isNotBlank()) {
@@ -480,7 +480,8 @@ object EpisodeRunner {
             "KnowledgeFact '${itemGated!!.factId}' uses ITEM gate, which is not yet supported by FactRevealCondition."
         }
 
-        val dao = repo.storyDao
+        val dao = repo
+        return repo.runAtomicTransaction(campaignId) {
         val existingState = dao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId, schemaVersion = 2)
         val clockModule = skeleton.modules.filterIsInstance<MechanicModuleSpec.ClockPhase>().firstOrNull()
         val effectiveStartMinute = clockModule?.startMinuteOfDay ?: existingState.minuteOfDay
@@ -891,7 +892,8 @@ object EpisodeRunner {
             )
         }
 
-        return runtime
+        return@runAtomicTransaction runtime
+        }
     }
 
     /**
@@ -908,7 +910,7 @@ object EpisodeRunner {
         sheet: CharacterSheet? = null
     ): EpisodeDispatchResult {
         // Fast-path unlocked check: true no-op with zero saves when no active episode exists
-        val peekState = repo.storyDao.getState(campaignId) ?: return EpisodeDispatchResult()
+        val peekState = repo.getState(campaignId) ?: return EpisodeDispatchResult()
         val peekFlags = runCatching { JSONObject(peekState.flags) }.getOrNull() ?: JSONObject()
         val peekEpisode = NestedFlagsCodec.getActiveEpisode(peekFlags)
             ?: return EpisodeDispatchResult()
@@ -927,7 +929,7 @@ object EpisodeRunner {
         var completedDay = peekState.day
 
         repo.withStateLock(campaignId) {
-            val latest = repo.storyDao.getState(campaignId) ?: return@withStateLock
+            val latest = repo.getState(campaignId) ?: return@withStateLock
             val flagsObj = runCatching { JSONObject(latest.flags) }.getOrNull() ?: JSONObject()
             val active = NestedFlagsCodec.getActiveEpisode(flagsObj) ?: return@withStateLock
             if (active.completed) {
@@ -954,7 +956,7 @@ object EpisodeRunner {
                 justCompletedRuntime = postEp
                 completedDay = updatedState.day
             }
-            repo.storyDao.saveState(updatedState.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, updatedState.copy(flags = flagsObj.toString()))
         }
 
         if (dispatchCtx.needsMirrorSync) {
@@ -1031,7 +1033,7 @@ object EpisodeRunner {
         var completedDay = 1
 
         repo.withStateLock(campaignId) {
-            val latest = repo.storyDao.getState(campaignId) ?: return@withStateLock
+            val latest = repo.getState(campaignId) ?: return@withStateLock
             val flagsObj = runCatching { JSONObject(latest.flags) }.getOrNull() ?: JSONObject()
             var rt = NestedFlagsCodec.getActiveEpisode(flagsObj) ?: return@withStateLock
             if (rt.completed) return@withStateLock
@@ -1063,7 +1065,7 @@ object EpisodeRunner {
                 completedDay = latest.day
             }
             NestedFlagsCodec.setActiveEpisode(flagsObj, rt)
-            repo.storyDao.saveState(latest.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, latest.copy(flags = flagsObj.toString()))
         }
 
         if (dispatchCtx.needsMirrorSync) {
@@ -1101,12 +1103,12 @@ object EpisodeRunner {
     ): PendingEpisodeEncounter? {
         var drained: PendingEpisodeEncounter? = null
         repo.withStateLock(campaignId) {
-            val st = repo.storyDao.getState(campaignId) ?: return@withStateLock
+            val st = repo.getState(campaignId) ?: return@withStateLock
             val fl = runCatching { JSONObject(st.flags) }.getOrNull() ?: return@withStateLock
             val pending = NestedFlagsCodec.getPendingEpisodeEncounter(fl) ?: return@withStateLock
             drained = pending
             NestedFlagsCodec.setPendingEpisodeEncounter(fl, null)
-            repo.storyDao.saveState(st.copy(flags = fl.toString()))
+            repo.saveStateLocked(campaignId, st.copy(flags = fl.toString()))
         }
         return drained
     }
@@ -1117,7 +1119,7 @@ object EpisodeRunner {
         onDrain: (suspend (List<String>) -> Boolean)? = null
     ): List<String> {
         return repo.withStateLock(campaignId) {
-            val latest = repo.storyDao.getState(campaignId) ?: return@withStateLock emptyList()
+            val latest = repo.getState(campaignId) ?: return@withStateLock emptyList()
             val flagsObj = runCatching { JSONObject(latest.flags) }.getOrNull() ?: JSONObject()
             val rt = NestedFlagsCodec.getActiveEpisode(flagsObj) ?: return@withStateLock emptyList()
             if (rt.pendingMessages.isEmpty()) return@withStateLock emptyList()
@@ -1129,7 +1131,7 @@ object EpisodeRunner {
             }
             val cleared = rt.copy(pendingMessages = emptyList())
             NestedFlagsCodec.setActiveEpisode(flagsObj, cleared)
-            repo.storyDao.saveState(latest.copy(flags = flagsObj.toString()))
+            repo.saveStateLocked(campaignId, latest.copy(flags = flagsObj.toString()))
             messages
         }
     }
@@ -1157,7 +1159,7 @@ object EpisodeRunner {
         }
 
         // Idempotent clues_found sync: always recompute from actual FOUND episode clues
-        syncCluesFoundCounterLocked(repo.storyDao, campaignId, flagsObj, runtime)
+        syncCluesFoundCounterLocked(repo, campaignId, flagsObj, runtime)
 
         // If RollResolved passed, record in passedRolls
         if (event is EpisodeEvent.RollResolved && event.passed && event.rollKey.isNotBlank()) {
@@ -1172,7 +1174,7 @@ object EpisodeRunner {
 
         // Resolve event.targetSlot ONCE at dispatch entry to a canonical slot ID (unresolved -> "")
         val canonicalTargetSlot = if (event is EpisodeEvent.PlayerAction && event.targetSlot.isNotBlank()) {
-            resolveCanonicalTargetSlot(repo.storyDao, campaignId, runtime, event.targetSlot)
+            resolveCanonicalTargetSlot(repo, campaignId, runtime, event.targetSlot)
         } else ""
 
         // Compiled condition read-sets per rule for dirty-tracked cascade passes
@@ -1256,7 +1258,7 @@ object EpisodeRunner {
                 }
 
                 // Recompute clues_found in case effects mutated state
-                if (syncCluesFoundCounterLocked(repo.storyDao, campaignId, flagsObj, runtime)) {
+                if (syncCluesFoundCounterLocked(repo, campaignId, flagsObj, runtime)) {
                     passChangedKeys.add("counter:clues_found")
                     appliedAnyEffect = true
                 }
@@ -1295,7 +1297,7 @@ object EpisodeRunner {
         runtime: EpisodeRuntimeState,
         sheet: CharacterSheet? = null
     ): DefaultWorldConditionContext {
-        val dao = repo.storyDao
+        val dao = repo
 
         // Clues: scope rosterId/title lookups to active episode clues (plus unattached clues) so prior completed episodes never bleed over
         val activeEpClueSet = runtime.clueIds.toSet()
@@ -1399,7 +1401,7 @@ object EpisodeRunner {
         sheet: CharacterSheet?,
         queuedMutations: MutableList<QueuedWorldMutation>
     ): EffectApplyOutcome {
-        val dao = repo.storyDao
+        val dao = repo
         var rt = runtime
         var curSheet = sheet
 
@@ -1733,7 +1735,7 @@ object EpisodeRunner {
     }
 
     private suspend fun syncCluesFoundCounterLocked(
-        dao: StoryDao,
+        dao: StoryRepository,
         campaignId: String,
         flagsObj: JSONObject,
         runtime: EpisodeRuntimeState
@@ -1760,7 +1762,7 @@ object EpisodeRunner {
      * Returns `""` if unresolved so no targeted rule can accidentally match.
      */
     private suspend fun resolveCanonicalTargetSlot(
-        dao: StoryDao,
+        dao: StoryRepository,
         campaignId: String,
         runtime: EpisodeRuntimeState,
         rawTarget: String
@@ -2002,7 +2004,7 @@ object EpisodeRunner {
         repo: StoryRepository,
         campaignId: String
     ): EpisodeDebugSnapshot {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId)
             ?: return EpisodeDebugSnapshot(hasActiveEpisode = false)
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrNull() ?: JSONObject()

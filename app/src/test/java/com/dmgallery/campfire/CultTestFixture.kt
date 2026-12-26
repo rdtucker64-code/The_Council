@@ -13,7 +13,7 @@ object CultTestFixture {
         campaignId: String,
         kbDao: KbEntryDao
     ) {
-        val dao = repo.storyDao
+        val dao = repo
         repo.clearStoryData(campaignId)
 
         val locSettlementId = "${campaignId}_L0"
@@ -196,7 +196,8 @@ object CultTestFixture {
         )
         NestedFlagsCodec.putPrefetchedCrawl(flagsObj, farmhouseCrawl)
 
-        dao.saveState(
+        dao.saveStateLocked(
+            campaignId,
             StoryStateEntity(
                 campaignId = campaignId,
                 schemaVersion = 2,

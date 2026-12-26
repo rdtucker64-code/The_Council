@@ -29,7 +29,7 @@ class NestedArcEngineFixtureTest {
         charDao.save(CharacterEntity(cid, sheet.toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         val q1Id = "${cid}_Q1"
         val locInnId = "${cid}_L2"
         val locHideoutId = "${cid}_L3"
@@ -135,7 +135,7 @@ class NestedArcEngineFixtureTest {
         charDao.save(CharacterEntity(cid, sheet.toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         val q1Id = "${cid}_Q1"
         val locInnId = "${cid}_L2"
         val npcMalakorId = "${cid}_N2"
@@ -230,7 +230,7 @@ class NestedArcEngineFixtureTest {
         assertTrue(lethalTurn.round.defeat)
 
         // 5. Death during climax resolves arc FAILED + writes WORLD_FACT
-        val dao = repo.storyDao
+        val dao = repo
         val q1Id = "${cid}_Q1"
         dao.getStepsForQuest(q1Id).forEach { dao.saveQuestStep(it.copy(status = if (it.idx < 4) "DONE" else "ACTIVE")) }
         val deathOutcome = NestedArcEngine.resolveCombatEnd(repo, cid, lethalTurn.round, listOf(wolf))
@@ -247,7 +247,7 @@ class NestedArcEngineFixtureTest {
         charDao.save(CharacterEntity(cid, CharacterSheet().toJson().toString(), 1L))
         CultTestFixture.buildCultFixtureCampaign(repo, cid, kbDao)
 
-        val dao = repo.storyDao
+        val dao = repo
         val q3Id = "${cid}_Q3"
 
         // Advance time past Q3's initial deadlineDay (5) while Q3 is UNDISCOVERED:
@@ -277,7 +277,7 @@ class NestedArcEngineFixtureTest {
                 entryState = CrawlEntryState.NORMAL
             )
         )
-        dao.saveState(state.copy(flags = flagsObj.toString()))
+        dao.saveStateLocked(cid, state.copy(flags = flagsObj.toString()))
 
         NestedArcEngine.tickBackgroundArcClocks(repo, cid, newDay = 10)
         val pending = NestedFlagsCodec.getPendingWorldEvents(JSONObject(dao.getState(cid)!!.flags))
@@ -294,8 +294,8 @@ class NestedArcEngineFixtureTest {
     fun testSchemaV1ToV2LazyMigration() = runBlocking {
         val (repo, _, _) = setupRepo()
         val cid = "camp_migrate_v1"
-        val dao = repo.storyDao
-        dao.saveState(StoryStateEntity(campaignId = cid, schemaVersion = 1, legacyMode = false))
+        val dao = repo
+        dao.saveStateLocked(cid, StoryStateEntity(campaignId = cid, schemaVersion = 1, legacyMode = false))
         dao.saveQuest(QuestEntity("q_old", cid, "Q1", "Old Quest", status = "ACTIVE"))
         dao.saveQuestStep(QuestStepEntity("s1", cid, "q_old", "Q1.1", 0, "Find clue", status = "ACTIVE", triggerType = "CLUE_FOUND"))
         dao.saveQuestStep(QuestStepEntity("s2", cid, "q_old", "Q1.2", 1, "Get key", status = "PENDING", triggerType = "HAVE_ITEM"))

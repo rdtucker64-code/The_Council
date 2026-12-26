@@ -358,7 +358,7 @@ class CampaignBuilderTest {
         val builder = CampaignBuilder(
             dao = kbDao,
             campaignDao = campDao,
-            characterDao = charDao,
+            legacySaveCharacter = { charDao.save(it) },
             call = { sys, _, _ ->
                 when {
                     sys.contains("Classify the campaign request") -> "Archetype: adventure\nReason: test"
@@ -556,7 +556,7 @@ class CampaignBuilderTest {
         val builder = CampaignBuilder(
             dao = InMemoryKbEntryDao(),
             campaignDao = InMemoryCampaignDao(),
-            characterDao = InMemoryCharacterDao(),
+            legacySaveCharacter = { InMemoryCharacterDao().save(it) },
             call = { _, _, _ -> "" },
             onStep = { _, _ -> }
         )
@@ -663,7 +663,7 @@ class CampaignBuilderTest {
         val builder = CampaignBuilder(
             dao = kbDao,
             campaignDao = campDao,
-            characterDao = charDao,
+            legacySaveCharacter = { charDao.save(it) },
             call = { sys, _, _ ->
                 when {
                     sys.contains("Classify the campaign request") -> "Archetype: adventure\nReason: test"
@@ -866,7 +866,7 @@ class CampaignBuilderTest {
         val builder = CampaignBuilder(
             dao = kbDao,
             campaignDao = campDao,
-            characterDao = charDao,
+            legacySaveCharacter = { charDao.save(it) },
             call = { sys, _, _ ->
                 when {
                     sys.contains("Classify the campaign request") -> "Archetype: adventure\nReason: heist"

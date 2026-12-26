@@ -18,8 +18,7 @@ object WorldEcologyEngine {
         campaignId: String,
         newDay: Int
     ): List<String> {
-        val dao = repo.storyDao
-        val initialState = dao.getState(campaignId) ?: return emptyList()
+        val initialState = repo.getState(campaignId) ?: return emptyList()
         val initialFlags = runCatching { JSONObject(initialState.flags) }.getOrNull() ?: JSONObject()
 
         // Pause world ecology during CLOSED_CIRCLE without advancing lastEcologyTickDay
@@ -40,7 +39,7 @@ object WorldEcologyEngine {
             notes.addAll(legacyNotes)
 
             // 2. Check active FactionSeasonState interlude deadlines (ignored leads advance unopposed)
-            val dayState = dao.getState(campaignId) ?: continue
+            val dayState = repo.getState(campaignId) ?: continue
             val dayFlags = runCatching { JSONObject(dayState.flags) }.getOrNull() ?: JSONObject()
             val seasons = NestedFlagsCodec.getFactionSeasons(dayFlags)
             val expiredSeasons = seasons.filter {
@@ -50,17 +49,17 @@ object WorldEcologyEngine {
             }
 
             for (season in expiredSeasons) {
-                // Unchecked lead: fail the ignored lead quest and advance faction unopposed
-                if (season.leadQuestId.isNotBlank()) {
-                    dao.getQuests(campaignId)
-                        .firstOrNull { it.id == season.leadQuestId && it.status != "DONE" }
-                        ?.let { dao.saveQuest(it.copy(status = "FAILED")) }
-                    dao.getQuestSteps(campaignId)
-                        .filter { it.questId == season.leadQuestId && it.status != "DONE" }
-                        .forEach { dao.saveQuestStep(it.copy(status = "SKIPPED")) }
-                }
-                repo.withStateLock(campaignId) {
-                    val latest = dao.getState(campaignId) ?: return@withStateLock
+                // Unchecked lead: fail the ignored lead quest and advance faction unopposed atomically
+                repo.runAtomicTransaction(campaignId) {
+                    if (season.leadQuestId.isNotBlank()) {
+                        repo.getQuests(campaignId)
+                            .firstOrNull { it.id == season.leadQuestId && it.status != "DONE" }
+                            ?.let { repo.saveQuest(it.copy(status = "FAILED")) }
+                        repo.getQuestSteps(campaignId)
+                            .filter { it.questId == season.leadQuestId && it.status != "DONE" }
+                            .forEach { repo.saveQuestStep(it.copy(status = "SKIPPED")) }
+                    }
+                    val latest = repo.getState(campaignId) ?: return@runAtomicTransaction
                     val fl = runCatching { JSONObject(latest.flags) }.getOrNull() ?: JSONObject()
                     val list = NestedFlagsCodec.getFactionSeasons(fl)
                     val idx = list.indexOfFirst { it.seasonId == season.seasonId }
@@ -76,7 +75,7 @@ object WorldEcologyEngine {
                     val prev = ledger[season.factionId] ?: FactionEcologyLedgerEntry(season.factionId)
                     ledger[season.factionId] = prev.copy(cooldownUntilDay = day + SeasonEngine.FACTION_SEASON_COOLDOWN_DAYS)
                     NestedFlagsCodec.setFactionEcologyLedger(fl, ledger)
-                    dao.saveState(latest.copy(flags = fl.toString()))
+                    repo.saveStateLocked(campaignId, latest.copy(flags = fl.toString()))
                 }
                 val fact = NestedArcEngine.applyWorldMutation(repo, campaignId, season.leadQuestId, season.onFailure)
                 if (fact.isNotBlank()) notes.add(fact)
@@ -91,11 +90,11 @@ object WorldEcologyEngine {
 
         // Persist lastEcologyTickDay only after a real (non-skipped) tick
         repo.withStateLock(campaignId) {
-            val latest = dao.getState(campaignId) ?: return@withStateLock
+            val latest = repo.getState(campaignId) ?: return@withStateLock
             val fl = runCatching { JSONObject(latest.flags) }.getOrNull() ?: JSONObject()
             if (!EpisodeRunner.isClosedCircleActive(fl)) {
                 NestedFlagsCodec.setLastEcologyTickDay(fl, newDay)
-                dao.saveState(latest.copy(flags = fl.toString()))
+                repo.saveStateLocked(campaignId, latest.copy(flags = fl.toString()))
             }
         }
         return notes

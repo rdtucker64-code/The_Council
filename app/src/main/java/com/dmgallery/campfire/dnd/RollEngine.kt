@@ -1033,7 +1033,7 @@ object RollEngine {
         val result = roll(resolved, difficulty, mode, random, dcOverride)
         val cleanKey = rollKey.trim()
         if (repo != null && campaignId.isNotBlank() && cleanKey.isNotBlank()) {
-            val state = repo.storyDao.getState(campaignId)
+            val state = repo.getState(campaignId)
             val flags = runCatching { org.json.JSONObject(state?.flags.orEmpty()) }.getOrNull() ?: org.json.JSONObject()
             val activeEp = NestedFlagsCodec.getActiveEpisode(flags)
             if (activeEp != null && !activeEp.completed) {

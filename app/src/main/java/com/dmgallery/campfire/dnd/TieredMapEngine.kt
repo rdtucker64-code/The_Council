@@ -221,7 +221,7 @@ object TieredMapEngine {
         destinationLocationId: String,
         elapsedMinutes: Int = 0
     ): NpcTravelOutcome {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return NpcTravelOutcome(message = "Campaign state missing.")
         val flagsGuard = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         if (EpisodeRunner.isClosedCircleActive(flagsGuard)) {
@@ -294,7 +294,7 @@ object TieredMapEngine {
             dao.saveNpc(npc.copy(lastSeenLocationId = currentLoc, lastSeenDay = state.day))
         }
         writeTransitMap(flagsObj, transitMap)
-        dao.saveState(state.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
 
         val remainingTotal = if (arrived) 0 else {
             val firstRem = (path.edgeMinutes[hopIndex] - budget).coerceAtLeast(1)
@@ -327,7 +327,7 @@ object TieredMapEngine {
         deltaMinutes: Int
     ): List<NpcTravelOutcome> {
         if (deltaMinutes <= 0) return emptyList()
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return emptyList()
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         if (EpisodeRunner.isClosedCircleActive(flagsObj)) return emptyList()
@@ -417,7 +417,7 @@ object TieredMapEngine {
 
         writeTransitMap(flagsObj, updatedMap)
         val freshState = dao.getState(campaignId) ?: state
-        dao.saveState(freshState.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, freshState.copy(flags = flagsObj.toString()))
         return outcomes
     }
 
@@ -463,23 +463,23 @@ object TieredMapEngine {
      * until [unpinNpc] is called.
      */
     suspend fun pinNpcToCurrentLocation(repo: StoryRepository, campaignId: String, npcId: String, reason: String = "") {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val pins = flagsObj.optJSONObject(FLAG_NPC_PINS) ?: JSONObject()
         pins.put(npcId, reason.ifBlank { "pinned" })
         flagsObj.put(FLAG_NPC_PINS, pins)
-        dao.saveState(state.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
     }
 
     suspend fun unpinNpc(repo: StoryRepository, campaignId: String, npcId: String) {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val pins = flagsObj.optJSONObject(FLAG_NPC_PINS) ?: return
         pins.remove(npcId)
         flagsObj.put(FLAG_NPC_PINS, pins)
-        dao.saveState(state.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
     }
 
     /**
@@ -492,7 +492,7 @@ object TieredMapEngine {
         campaignId: String,
         elapsedMinutesForNewTrips: Int = 0
     ): List<NpcTravelOutcome> {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return emptyList()
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         if (EpisodeRunner.isClosedCircleActive(flagsObj)) return emptyList()
@@ -528,7 +528,7 @@ object TieredMapEngine {
         return outcomes
     }
 
-    suspend fun buildSnapshot(campaignId: String, dao: StoryDao): TieredMapSnapshot {
+    suspend fun buildSnapshot(campaignId: String, dao: StoryRepository): TieredMapSnapshot {
         val state = dao.getState(campaignId) ?: return TieredMapSnapshot()
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val activeCrawl = NestedFlagsCodec.getActiveCrawl(flagsObj)
@@ -733,7 +733,7 @@ object TieredMapEngine {
         skin: CampaignSkin,
         random: Random = Random.Default
     ): TravelOutcome {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return TravelOutcome(false, message = "Campaign state missing.")
         val locations = dao.getLocations(campaignId)
         val edges = dao.getEdges(campaignId)
@@ -997,7 +997,7 @@ object TieredMapEngine {
         campaignId: String,
         destId: String
     ) {
-        val dao = storyRepo.storyDao
+        val dao = storyRepo
         val destLoc = dao.getLocations(campaignId).firstOrNull { it.id == destId }
         if (destLoc != null && !destLoc.visited) {
             dao.saveLocation(destLoc.copy(visited = true))
@@ -1025,7 +1025,7 @@ object TieredMapEngine {
         }
 
         storyRepo.advanceTime(campaignId, "travel", minutesOverride = leg.minutes)
-        val updatedState = storyRepo.storyDao.getState(campaignId)
+        val updatedState = storyRepo.getState(campaignId)
         val updatedFlags = runCatching { JSONObject(updatedState?.flags.orEmpty()) }.getOrDefault(JSONObject())
         val newElapsed = progress.elapsedMinutes + leg.minutes
 
@@ -1102,7 +1102,7 @@ object TieredMapEngine {
         val nextIdx = progress.currentLegIndex + 1
         if (nextIdx >= progress.plan.legs.size) {
             completeTravel(storyRepo, campaignId, progress.plan.destId)
-            val destName = storyRepo.storyDao.getLocations(campaignId)
+            val destName = storyRepo.getLocations(campaignId)
                 .firstOrNull { it.id == progress.plan.destId }?.name ?: "destination"
             val done = progress.copy(
                 currentLegIndex = nextIdx,

@@ -347,7 +347,7 @@ class Part1SkinAndKnobsTest {
             val builder = CampaignBuilder(
                 dao = kbDao,
                 campaignDao = campDao,
-                characterDao = charDao,
+                legacySaveCharacter = { charDao.save(it) },
                 relationDao = relDao,
                 call = { sys, usr, _ ->
                     prompts.add(sys)

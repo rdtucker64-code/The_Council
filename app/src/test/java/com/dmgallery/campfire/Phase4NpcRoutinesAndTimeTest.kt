@@ -98,9 +98,9 @@ class Phase4NpcRoutinesAndTimeTest {
             )
         )
 
-        val bramProf = NpcRoutineEngine.ensureNpcDailyRoutine(storyDao, cid, bram, species = "Human", workLocationId = locWork.id, leisureLocationId = locTavern.id)!!
-        val sylphProf = NpcRoutineEngine.ensureNpcDailyRoutine(storyDao, cid, sylph, species = "Wood Elf", workLocationId = locWork.id, leisureLocationId = locTavern.id)!!
-        val sentinelProf = NpcRoutineEngine.ensureNpcDailyRoutine(storyDao, cid, sentinel, species = "Warforged", explicitNeedsSleep = false, workLocationId = locWork.id, leisureLocationId = locTavern.id)!!
+        val bramProf = NpcRoutineEngine.ensureNpcDailyRoutine(repo, cid, bram, species = "Human", workLocationId = locWork.id, leisureLocationId = locTavern.id)!!
+        val sylphProf = NpcRoutineEngine.ensureNpcDailyRoutine(repo, cid, sylph, species = "Wood Elf", workLocationId = locWork.id, leisureLocationId = locTavern.id)!!
+        val sentinelProf = NpcRoutineEngine.ensureNpcDailyRoutine(repo, cid, sentinel, species = "Warforged", explicitNeedsSleep = false, workLocationId = locWork.id, leisureLocationId = locTavern.id)!!
 
         assertEquals(SleepMode.SLEEP, bramProf.sleepMode)
         assertEquals(SleepMode.TRANCE, sylphProf.sleepMode)
@@ -220,8 +220,8 @@ class Phase4NpcRoutinesAndTimeTest {
         }
         storyDao.saveState(StoryStateEntity(campaignId = cid, currentLocationId = loc.id, day = 1, minuteOfDay = 600, flags = initFlags.toString()))
 
-        NpcRoutineEngine.ensureNpcDailyRoutine(storyDao, cid, marta, species = "Human")
-        NpcRoutineEngine.ensureNpcDailyRoutine(storyDao, cid, garrett, species = "Human")
+        NpcRoutineEngine.ensureNpcDailyRoutine(repo, cid, marta, species = "Human")
+        NpcRoutineEngine.ensureNpcDailyRoutine(repo, cid, garrett, species = "Human")
         // Give Garrett a goal on the far corner of the room so he steps only when ticks occur
         val room = DndRoomService.generateRoomLayout(
             mapId = "rm_hall",
@@ -260,7 +260,7 @@ class Phase4NpcRoutinesAndTimeTest {
         assertFalse(r2.endedConversation)
         assertEquals(1, r2.worldTickedMinutes)
         assertEquals(601, storyDao.getState(cid)!!.minuteOfDay)
-        val (steppedRoom, anims) = NpcRoutineEngine.stepActiveMapNpcs(cid, currentRoom, storyDao, stepsPerNpc = 3)
+        val (steppedRoom, anims) = NpcRoutineEngine.stepActiveMapNpcs(cid, currentRoom, repo, stepsPerNpc = 3)
         currentRoom = steppedRoom
         assertTrue("Garrett should step toward (11, 9) behind conversation", anims.any { it.actorId == garrett.id })
         assertTrue("Active conversation NPC Marta MUST never move", anims.none { it.actorId == marta.id })
@@ -294,7 +294,8 @@ class Phase4NpcRoutinesAndTimeTest {
             kbDao = InMemoryKbEntryDao(),
             campaignDao = InMemoryCampaignDao(),
             characterDao = InMemoryCharacterDao(),
-            relationDao = InMemoryRelationDao()
+            relationDao = InMemoryRelationDao(),
+            roomMapDao = roomMapDao
         )
         val cid = "camp_p4_speed"
         val loc = LocationEntity(id = "loc_yard", campaignId = cid, rosterId = "L1", name = "Warehouse Floor", visited = true)
@@ -329,7 +330,7 @@ class Phase4NpcRoutinesAndTimeTest {
         assertNotNull(goal)
 
         // First walk: 35s -> 0 whole minutes yet, clerk steps partway along BFS path (never teleports!)
-        val t1 = NpcRoutineEngine.advanceWorldTimeBySeconds(repo, cid, 35, roomMapDao, savedRoom.mapId)
+        val t1 = NpcRoutineEngine.advanceWorldTimeBySeconds(repo, cid, 35, savedRoom.mapId)
         assertEquals(0, t1.minutesAdvanced)
         assertEquals(500, storyDao.getState(cid)!!.minuteOfDay)
         val posAfter1 = t1.updatedRoomMap!!.npcs.single().let { GridPos(it.x, it.y) }
@@ -337,12 +338,12 @@ class Phase4NpcRoutinesAndTimeTest {
         assertNotEquals("NPC must step along path rather than teleporting straight to (10,9)", GridPos(10, 9), posAfter1)
 
         // Second walk: +30s (35+30 = 65s -> +1 whole minute, 5s remainder!) and additional ticks finish arrival
-        val t2 = NpcRoutineEngine.advanceWorldTimeBySeconds(repo, cid, 30, roomMapDao, savedRoom.mapId)
+        val t2 = NpcRoutineEngine.advanceWorldTimeBySeconds(repo, cid, 30, savedRoom.mapId)
         assertEquals(1, t2.minutesAdvanced)
         assertEquals(501, storyDao.getState(cid)!!.minuteOfDay)
         assertEquals(5, JSONObject(storyDao.getState(cid)!!.flags).optInt(NpcRoutineEngine.FLAG_SUB_MINUTE_SECONDS, -1))
 
-        NpcRoutineEngine.advanceWorldTimeBySeconds(repo, cid, 30, roomMapDao, savedRoom.mapId)
+        NpcRoutineEngine.advanceWorldTimeBySeconds(repo, cid, 30, savedRoom.mapId)
         val finalMap = ActiveRoomMapState.fromEntity(roomMapDao.getById(savedRoom.mapId)!!)!!
         val finalPos = finalMap.npcs.single().let { GridPos(it.x, it.y) }
         assertEquals(GridPos(10, 9), finalPos)

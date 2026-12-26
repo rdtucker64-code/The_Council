@@ -40,7 +40,7 @@ fun ChatViewModel.performOutOfCombatRecover() {
     val cid = currentCampaignId
     if (cid != null) {
         scope.launch {
-            characterDao.save(CharacterEntity(cid, recovered.toJson().toString(), System.currentTimeMillis()))
+            storyRepository.saveCharacterSheet(cid, recovered)
         }
     }
     send("I catch my breath and slowly pull myself back to my feet.", "❤️ Recovered to 1 HP")
@@ -69,7 +69,7 @@ fun ChatViewModel.doTurnAction(action: (CharacterSheet) -> TurnOutcome) {
         busy = true
         scope.launch {
             try {
-                characterDao.save(CharacterEntity(cid, outcome.sheet.toJson().toString(), System.currentTimeMillis()))
+                storyRepository.saveCharacterSheet(cid, outcome.sheet)
                 syncPlayerStateFromSheet(cid, outcome.sheet)
                 val continued = handleWaveClearedOrFinishVictory(
                     campaignId = cid,
@@ -112,7 +112,7 @@ fun ChatViewModel.doTurnAction(action: (CharacterSheet) -> TurnOutcome) {
 
     if (cid != null) {
         scope.launch {
-            characterDao.save(CharacterEntity(cid, outcome.sheet.toJson().toString(), System.currentTimeMillis()))
+            storyRepository.saveCharacterSheet(cid, outcome.sheet)
             syncPlayerStateFromSheet(cid, outcome.sheet)
         }
         saveCombatAndTurnState(cid)
@@ -191,10 +191,10 @@ fun ChatViewModel.extractSceneAndNpcStats(allNotes: List<KbEntryEntity>, playerL
 
 suspend fun ChatViewModel.canCurrentFightSparePlayer(enemies: List<Enemy>): Boolean {
     val cid = currentCampaignId ?: return false
-    val st = storyDao.getState(cid) ?: return false
+    val st = storyRepository.getState(cid) ?: return false
     val flagsObj = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
     val activeCrawl = NestedFlagsCodec.getActiveCrawl(flagsObj)
-    val factions = storyDao.getFactions(cid)
+    val factions = storyRepository.getFactions(cid)
     return EnemyLethalityClassifier.canSparePlayer(
         enemies = enemies,
         isClimax = activeCrawl?.isClimax == true,
@@ -259,7 +259,7 @@ fun ChatViewModel.endPlayerTurn() {
             sheet = roundRes.updatedSheet
 
             if (cid != null) {
-                characterDao.save(CharacterEntity(cid, roundRes.updatedSheet.toJson().toString(), System.currentTimeMillis()))
+                storyRepository.saveCharacterSheet(cid, roundRes.updatedSheet)
                 saveCombatAndTurnState(cid)
                 if (roundRes.defeat && activeEng != null) {
                     abortWaveEngagementIfAny(cid, prevCombat, endRes.outcome.turn)
@@ -321,7 +321,7 @@ fun ChatViewModel.performDeathSave() {
             sheet = roundRes.updatedSheet
 
             if (cid != null) {
-                characterDao.save(CharacterEntity(cid, roundRes.updatedSheet.toJson().toString(), System.currentTimeMillis()))
+                storyRepository.saveCharacterSheet(cid, roundRes.updatedSheet)
                 saveCombatAndTurnState(cid)
                 if (roundRes.defeat && activeEng != null) {
                     abortWaveEngagementIfAny(cid, prevCombat, endRes.outcome.turn)
@@ -410,7 +410,7 @@ fun ChatViewModel.performFlee() {
 
             val cid = currentCampaignId
             if (cid != null) {
-                characterDao.save(CharacterEntity(cid, roundRes.updatedSheet.toJson().toString(), System.currentTimeMillis()))
+                storyRepository.saveCharacterSheet(cid, roundRes.updatedSheet)
                 saveCombatAndTurnState(cid)
                 val activeEng = activeTroopEngagement
                 if (roundRes.fled && activeEng != null) {
@@ -441,7 +441,7 @@ fun ChatViewModel.levelUp() {
     val cid = currentCampaignId
     if (cid != null) {
         scope.launch {
-            characterDao.save(CharacterEntity(cid, newSheet.toJson().toString(), System.currentTimeMillis()))
+            storyRepository.saveCharacterSheet(cid, newSheet)
             syncPlayerStateFromSheet(cid, newSheet)
         }
     }
@@ -456,7 +456,7 @@ fun ChatViewModel.applyLevelUpWithChoices(choices: DndData.LevelUpChoices) {
     val cid = currentCampaignId
     if (cid != null) {
         scope.launch {
-            characterDao.save(CharacterEntity(cid, newSheet.toJson().toString(), System.currentTimeMillis()))
+            storyRepository.saveCharacterSheet(cid, newSheet)
             syncPlayerStateFromSheet(cid, newSheet)
             storyRepository.syncMirror(cid)
             refreshHudStatus(cid)
@@ -479,7 +479,7 @@ fun ChatViewModel.claimPendingLoot() {
     val cid = currentCampaignId
     if (cid != null) {
         scope.launch {
-            characterDao.save(CharacterEntity(cid, updated.toJson().toString(), System.currentTimeMillis()))
+            storyRepository.saveCharacterSheet(cid, updated)
         }
     }
     val itemPart = loot.item?.let { ", ${it.name}" }.orEmpty()
@@ -509,7 +509,7 @@ fun ChatViewModel.reviveFallenCharacter() {
     val cid = currentCampaignId
     if (cid != null) {
         scope.launch {
-            characterDao.save(CharacterEntity(cid, revived.toJson().toString(), System.currentTimeMillis()))
+            storyRepository.saveCharacterSheet(cid, revived)
             if (activeTroopEngagement != null) {
                 abortWaveEngagementIfAny(cid, prevCombat, prevTurn)
             }
@@ -524,7 +524,7 @@ fun ChatViewModel.takeShortRest(hitDiceToSpend: Int) {
     val currentSheet = sheet ?: return
     val vm = this
     scope.launch {
-        val st = storyDao.getState(cid) ?: StoryStateEntity(cid)
+        val st = storyRepository.getState(cid) ?: StoryStateEntity(cid)
         val fl = runCatching { org.json.JSONObject(st.flags) }.getOrDefault(org.json.JSONObject())
         val elig = WorldClockEngine.checkRestEligibility(
             flagsObj = fl,
@@ -536,7 +536,7 @@ fun ChatViewModel.takeShortRest(hitDiceToSpend: Int) {
             status = elig.blockReason
             return@launch
         }
-        val curLoc = storyDao.getLocations(cid).firstOrNull { it.id == st.currentLocationId }
+        val curLoc = storyRepository.getLocations(cid).firstOrNull { it.id == st.currentLocationId }
         val adv = storyRepository.advanceTime(
             campaignId = cid,
             reason = "short_rest",
@@ -561,13 +561,13 @@ fun ChatViewModel.takeShortRest(hitDiceToSpend: Int) {
             return@launch
         }
 
-        if (adv.deltaMinutes >= 15) {
-            com.dmgallery.campfire.dnd.NpcRoutineEngine.fastForwardNpcMapLocationsOnTimeSkip(cid, storyDao, roomMapDao)
+        if (walkableExplorationEnabled && adv.deltaMinutes >= 15) {
+            com.dmgallery.campfire.dnd.NpcRoutineEngine.fastForwardNpcMapLocationsOnTimeSkip(cid, storyRepository)
         }
         val summary = currentSheet.shortRestDetailed(hitDiceToSpend)
         val restedSheet = summary.updatedSheet
         sheet = restedSheet
-        characterDao.save(CharacterEntity(cid, restedSheet.toJson().toString(), System.currentTimeMillis()))
+        storyRepository.saveCharacterSheet(cid, restedSheet)
         syncPlayerStateFromSheet(cid, restedSheet)
         storyRepository.syncMirror(cid)
         refreshHudStatus(cid)
@@ -580,7 +580,7 @@ fun ChatViewModel.takeLongRest() {
     val currentSheet = sheet ?: return
     val vm = this
     scope.launch {
-        val st = storyDao.getState(cid) ?: StoryStateEntity(cid)
+        val st = storyRepository.getState(cid) ?: StoryStateEntity(cid)
         val fl = runCatching { org.json.JSONObject(st.flags) }.getOrDefault(org.json.JSONObject())
         val elig = WorldClockEngine.checkRestEligibility(
             flagsObj = fl,
@@ -592,7 +592,7 @@ fun ChatViewModel.takeLongRest() {
             status = elig.blockReason
             return@launch
         }
-        val curLoc = storyDao.getLocations(cid).firstOrNull { it.id == st.currentLocationId }
+        val curLoc = storyRepository.getLocations(cid).firstOrNull { it.id == st.currentLocationId }
         val adv = storyRepository.advanceTime(
             campaignId = cid,
             reason = "long_rest",
@@ -617,13 +617,13 @@ fun ChatViewModel.takeLongRest() {
             return@launch
         }
 
-        if (adv.deltaMinutes >= 15) {
-            com.dmgallery.campfire.dnd.NpcRoutineEngine.fastForwardNpcMapLocationsOnTimeSkip(cid, storyDao, roomMapDao)
+        if (walkableExplorationEnabled && adv.deltaMinutes >= 15) {
+            com.dmgallery.campfire.dnd.NpcRoutineEngine.fastForwardNpcMapLocationsOnTimeSkip(cid, storyRepository)
         }
         val summary = currentSheet.longRestDetailed()
         val restedSheet = summary.updatedSheet
         sheet = restedSheet
-        characterDao.save(CharacterEntity(cid, restedSheet.toJson().toString(), System.currentTimeMillis()))
+        storyRepository.saveCharacterSheet(cid, restedSheet)
         syncPlayerStateFromSheet(cid, restedSheet)
         storyRepository.recordLongRestCompleted(cid)
         storyRepository.syncMirror(cid)
@@ -637,10 +637,10 @@ fun ChatViewModel.waitForMinutes(minutes: Int) {
     val clamped = minutes.coerceIn(1, WorldClockEngine.MAX_WAIT_MINUTES)
     val vm = this
     scope.launch {
-        val st = storyDao.getState(cid) ?: StoryStateEntity(cid)
+        val st = storyRepository.getState(cid) ?: StoryStateEntity(cid)
         val fl = runCatching { org.json.JSONObject(st.flags) }.getOrDefault(org.json.JSONObject())
         val policy = WorldClockEngine.getRestPolicy(fl)
-        val curLoc = storyDao.getLocations(cid).firstOrNull { it.id == st.currentLocationId }
+        val curLoc = storyRepository.getLocations(cid).firstOrNull { it.id == st.currentLocationId }
         val adv = storyRepository.advanceTime(
             campaignId = cid,
             reason = "wait",
@@ -659,8 +659,8 @@ fun ChatViewModel.waitForMinutes(minutes: Int) {
             )
             dndOverlay = DndOverlay.Combat
         }
-        if (adv.deltaMinutes >= 15) {
-            com.dmgallery.campfire.dnd.NpcRoutineEngine.fastForwardNpcMapLocationsOnTimeSkip(cid, storyDao, roomMapDao)
+        if (walkableExplorationEnabled && adv.deltaMinutes >= 15) {
+            com.dmgallery.campfire.dnd.NpcRoutineEngine.fastForwardNpcMapLocationsOnTimeSkip(cid, storyRepository)
         }
         storyRepository.syncMirror(cid)
         refreshHudStatus(cid)
@@ -725,17 +725,18 @@ fun ChatViewModel.saveCombatAndTurnState(campaignId: String) {
         if (completeTravelDestId != null) {
             TieredMapEngine.completeTravel(storyRepository, campaignId, completeTravelDestId!!)
             activeTravelProgress = null
-            val arrivedMap = resolveOrCreatePersistentRoomMap(
-                campaignId = campaignId,
-                storyRepository = storyRepository,
-                roomMapDao = roomMapDao,
-                campaignDao = campaignDao,
-                floorIndex = 0
-            )
-            if (arrivedMap != null) {
-                clearMapMoveAnimations()
-                activeRoomMap = arrivedMap
-                refreshActiveTownTroops(campaignId, arrivedMap)
+            if (walkableExplorationEnabled) {
+                val arrivedMap = resolveOrCreatePersistentRoomMap(
+                    campaignId = campaignId,
+                    storyRepository = storyRepository,
+                    campaignDao = campaignDao,
+                    floorIndex = 0
+                )
+                if (arrivedMap != null) {
+                    clearMapMoveAnimations()
+                    activeRoomMap = arrivedMap
+                    refreshActiveTownTroops(campaignId, arrivedMap)
+                }
             }
             dndOverlay = DndOverlay.Result("Arrived", "With the road cleared, you reach your destination.")
         } else if (resumeTravelNext != null) {
@@ -777,7 +778,7 @@ fun ChatViewModel.retryCombatSnapshot() {
         val cid = currentCampaignId
         if (cid != null) {
             scope.launch {
-                characterDao.save(CharacterEntity(cid, restoredSheet.toJson().toString(), System.currentTimeMillis()))
+                storyRepository.saveCharacterSheet(cid, restoredSheet)
                 if (activeTroopEngagement != null) {
                     abortWaveEngagementIfAny(cid, prevCombat, prevTurn)
                 }
@@ -893,7 +894,7 @@ fun ChatViewModel.performCombatTurn(
             sheet = updatedSheet
 
             if (cid != null) {
-                characterDao.save(CharacterEntity(cid, updatedSheet.toJson().toString(), System.currentTimeMillis()))
+                storyRepository.saveCharacterSheet(cid, updatedSheet)
                 saveCombatAndTurnState(cid)
                 if (endedRoundRes != null && !endedRoundRes.combatEnded) {
                     stepTownTroopsOnCombatRound(cid)
@@ -1093,7 +1094,7 @@ suspend fun ChatViewModel.sendCombatTurn(
                 val nextLvl = DndRules.levelForXp(workingSheet.xp).takeIf { it > workingSheet.level }
                 if (nextLvl != null) pendingLevelUp = nextLvl
 
-                val combatLocId = storyRepository.storyDao.getState(cid)?.currentLocationId.orEmpty()
+                val combatLocId = storyRepository.getState(cid)?.currentLocationId.orEmpty()
                 if (combatLocId.isNotBlank()) {
                     val combatOutcomeLabel = when {
                         roundRes.victory -> "won a fight"
@@ -1121,7 +1122,7 @@ suspend fun ChatViewModel.sendCombatTurn(
 
 internal suspend fun ChatViewModel.stepActivePursuersOnCombatRound(campaignId: String) {
     if (!combatState.active) return
-    val st = storyDao.getState(campaignId) ?: return
+    val st = storyRepository.getState(campaignId) ?: return
     val fl = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
     val curPursuit = ActivePursuit.fromJson(NestedFlagsCodec.getActivePursuitJson(fl))
     if (curPursuit.pursuers.isEmpty()) {
@@ -1199,10 +1200,10 @@ internal suspend fun ChatViewModel.stepActivePursuersOnCombatRound(campaignId: S
 }
 
 suspend fun ChatViewModel.ensureSheet(campaignId: String): CharacterSheet? {
-    characterDao.getForCampaign(campaignId)?.let { return CharacterSheet.fromJson(JSONObject(it.json)) }
+    storyRepository.getCharacterEntity(campaignId)?.let { return CharacterSheet.fromJson(JSONObject(it.json)) }
     val hero = kbEntryDao.getAllForKb(campaignKbId(campaignId)).firstOrNull { it.topic == "Player" } ?: return null
     val made = CharacterSheet.fromNote(hero.title, hero.content)
-    characterDao.save(CharacterEntity(campaignId, made.toJson().toString(), System.currentTimeMillis()))
+    storyRepository.saveCharacterSheet(campaignId, made)
     return made
 }
 
@@ -1214,7 +1215,7 @@ fun ChatViewModel.watchSheet(campaignId: String?) {
     if (campaignId == null) return
     sheetJob = scope.launch {
         ensureSheet(campaignId)
-        characterDao.observeForCampaign(campaignId).collect { row ->
+        storyRepository.observeCharacterEntity(campaignId).collect { row ->
             sheet = row?.let { try { CharacterSheet.fromJson(JSONObject(it.json)) } catch (t: Throwable) { null } }
         }
     }
@@ -1223,18 +1224,18 @@ fun ChatViewModel.watchSheet(campaignId: String?) {
 fun ChatViewModel.updateSheet(change: (CharacterSheet) -> CharacterSheet) {
     val cid = currentCampaignId ?: return
     scope.launch {
-        val row = characterDao.getForCampaign(cid) ?: return@launch
+        val row = storyRepository.getCharacterEntity(cid) ?: return@launch
         val updated = change(CharacterSheet.fromJson(JSONObject(row.json)))
-        characterDao.save(CharacterEntity(cid, updated.toJson().toString(), System.currentTimeMillis()))
+        storyRepository.saveCharacterSheet(cid, updated)
     }
 }
 
 fun ChatViewModel.createBlankSheet() {
     val cid = currentCampaignId ?: return
     scope.launch {
-        if (characterDao.getForCampaign(cid) == null) {
+        if (storyRepository.getCharacterEntity(cid) == null) {
             val sheet = DndData.buildCharacterSheet(name = "Adventurer", baseClass = "Fighter", baseRace = "Human", level = 1)
-            characterDao.save(CharacterEntity(cid, sheet.toJson().toString(), System.currentTimeMillis()))
+            storyRepository.saveCharacterSheet(cid, sheet)
         }
     }
 }
@@ -1245,7 +1246,7 @@ internal suspend fun ChatViewModel.stepTownTroopsOnCombatRound(campaignId: Strin
     val townId = activeTroopEngagement?.townMapId
         ?: activeRoomMap?.takeIf { com.dmgallery.campfire.dnd.DndTownMapGenerator.isTownMapType(it.roomType) }?.mapId
         ?: return
-    val townEntity = roomMapDao.getById(townId) ?: return
+    val townEntity = storyRepository.getRoomMap(townId) ?: return
     val townMap = ActiveRoomMapState.fromEntity(townEntity) ?: return
     val engaged = activeTroopEngagement?.let { eng ->
         setOfNotNull(eng.alliedTroopId.takeIf { it.isNotBlank() }, eng.enemyTroopId)
@@ -1253,8 +1254,7 @@ internal suspend fun ChatViewModel.stepTownTroopsOnCombatRound(campaignId: Strin
     val res = TroopEngine.stepBackgroundTownTroops(
         campaignId = campaignId,
         townMap = townMap,
-        troopDao = troopDao,
-        storyDao = storyDao,
+        storyRepository = storyRepository,
         campaignDao = campaignDao,
         rounds = 1,
         engagedTroopIds = engaged,
@@ -1284,13 +1284,11 @@ internal suspend fun ChatViewModel.handleWaveClearedOrFinishVictory(
         combat = combat,
         turn = turn,
         sheet = updatedSheet,
-        storyDao = storyDao,
-        roomMapDao = roomMapDao,
-        troopDao = troopDao
+        storyRepository = storyRepository
     )
     activeTroopEngagement = res.engagement
     sheet = res.sheet
-    characterDao.save(CharacterEntity(campaignId, res.sheet.toJson().toString(), System.currentTimeMillis()))
+    storyRepository.saveCharacterSheet(campaignId, res.sheet)
 
     if (res.replenishedNextWave) {
         combatState = res.combatState
@@ -1298,7 +1296,7 @@ internal suspend fun ChatViewModel.handleWaveClearedOrFinishVictory(
         saveCombatAndTurnState(campaignId)
         turnMessage = res.statusMessage
         stepTownTroopsOnCombatRound(campaignId)
-        activeTownTroops = troopDao.getForTownMap(campaignId, engagement.townMapId)
+        activeTownTroops = storyRepository.getTroopsForTownMap(campaignId, engagement.townMapId)
         return true
     }
 
@@ -1308,7 +1306,7 @@ internal suspend fun ChatViewModel.handleWaveClearedOrFinishVictory(
     if (res.restoredTownMap != null) {
         activeRoomMap = res.restoredTownMap
     }
-    activeTownTroops = troopDao.getForTownMap(campaignId, engagement.townMapId)
+    activeTownTroops = storyRepository.getTroopsForTownMap(campaignId, engagement.townMapId)
     walkMapMessage = res.statusMessage
     saveCombatAndTurnState(campaignId)
     return false
@@ -1325,15 +1323,13 @@ internal suspend fun ChatViewModel.handleWaveFleeReturnToTown(
         engagement = engagement,
         combat = combat,
         turn = turn,
-        storyDao = storyDao,
-        roomMapDao = roomMapDao,
-        troopDao = troopDao
+        storyRepository = storyRepository
     )
     activeTroopEngagement = null
     canYieldCurrentFight = false
     turnState = TurnState(allies = res.restoredCompanions)
     res.restoredTownMap?.let { activeRoomMap = it }
-    activeTownTroops = troopDao.getForTownMap(campaignId, engagement.townMapId)
+    activeTownTroops = storyRepository.getTroopsForTownMap(campaignId, engagement.townMapId)
     walkMapMessage = res.statusMessage
 }
 

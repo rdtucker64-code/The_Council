@@ -720,7 +720,7 @@ object NpcConversationEngine {
         justMoved: Boolean,
         turnsInLoc: Int
     ): NpcEntity? {
-        val state = repo.storyDao.getState(campaignId) ?: return null
+        val state = repo.getState(campaignId) ?: return null
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val triggeredKey = "npcInitiated_${state.currentLocationId}"
         val alreadyTriggered = flagsObj.optJSONArray(triggeredKey)?.let { arr ->
@@ -743,7 +743,7 @@ object NpcConversationEngine {
             if (matches) {
                 val updated = alreadyTriggered.toMutableList().apply { add(npc.id) }
                 flagsObj.put(triggeredKey, org.json.JSONArray(updated))
-                repo.storyDao.saveState(state.copy(flags = flagsObj.toString()))
+                repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
                 return npc
             }
         }
@@ -786,7 +786,7 @@ object NpcConversationEngine {
         claimCheckLine: String = "",
         recentTranscript: List<String> = emptyList()
     ): NpcConversationCard {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId)
         val flagsObj = runCatching { JSONObject(state?.flags.orEmpty()) }.getOrDefault(JSONObject())
         val allSteps = dao.getQuestSteps(campaignId)
@@ -1025,7 +1025,7 @@ object NpcConversationEngine {
     ): ClueEntity? {
         val code = clueCodeOrId.trim()
         if (code.isBlank()) return null
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return null
         val allClues = dao.getClues(campaignId)
         val matching = allClues.filter { c ->
@@ -1334,7 +1334,7 @@ PLAYER: $playerMessage"""
         wokenFromSleep: Boolean = false,
         llmGenerate: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
     ): ConversationEnterResult {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return ConversationEnterResult(false)
         val npc = dao.getNpcs(campaignId).firstOrNull {
             it.id == npcId &&
@@ -1446,7 +1446,7 @@ PLAYER: $playerMessage"""
         llmGenerate: suspend (systemPrompt: String, userPrompt: String) -> String,
         llmSummarize: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
     ): ConversationTurnResult {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return ConversationTurnResult(null, "No active campaign.")
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val convState = NestedFlagsCodec.getConversationState(flagsObj)
@@ -1598,7 +1598,7 @@ PLAYER: $playerMessage"""
                 if (isApology) {
                     activeTurnReaction = "The traveler apologized—reluctantly hear them out, still guarded."
                 }
-                dao.saveState(state.copy(flags = flagsObj.toString()))
+                repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             }
         }
 
@@ -1658,7 +1658,7 @@ PLAYER: $playerMessage"""
                     activeTurnReaction = matchedReaction.reactionDirective
                 }
                 isMajorNewsReaction = isMajorNewsReactionRule(matchedReaction, playerInput)
-                dao.saveState(state.copy(flags = flagsObj.toString()))
+                repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
             }
 
             // 1b. Generic Repeated-Topic Press Escalation (works for ANY NPC & ANY topic in ANY theme)
@@ -2438,7 +2438,7 @@ PLAYER: $playerMessage"""
         currentNpcId: String,
         flagsObj: JSONObject
     ): String {
-        val dao = repo.storyDao
+        val dao = repo
         val locations = dao.getLocations(campaignId).associateBy { it.id }
         val edges = dao.getEdges(campaignId).filter {
             (it.fromId == currentLocationId || it.toId == currentLocationId) && !it.locked && !it.hidden
@@ -2498,7 +2498,7 @@ PLAYER: $playerMessage"""
         campaignId: String,
         llmSummarize: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
     ): String {
-        val dao = repo.storyDao
+        val dao = repo
         val state = dao.getState(campaignId) ?: return ""
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val convState = NestedFlagsCodec.getConversationState(flagsObj)

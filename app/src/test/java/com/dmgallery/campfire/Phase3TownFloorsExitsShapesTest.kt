@@ -44,8 +44,8 @@ class Phase3TownFloorsExitsShapesTest {
         val campDao = InMemoryCampaignDao()
         val charDao = InMemoryCharacterDao()
         val relDao = InMemoryRelationDao()
-        val repo = StoryRepository(storyDao, kbDao, campDao, charDao, relDao)
         val roomMapDao = Phase3InMemoryRoomMapDao()
+        val repo = StoryRepository(storyDao, kbDao, campDao, charDao, relDao, roomMapDao = roomMapDao)
 
         val campId = "camp_phase3_exits"
         val townLoc = LocationEntity(
@@ -65,8 +65,7 @@ class Phase3TownFloorsExitsShapesTest {
             campaignId = campId,
             settlementLocation = townLoc,
             townTypeOverride = TownLayoutType.FARMING_TOWN,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
+            storyRepository = repo,
             seedOverride = 42L
         )
         assertNotNull("Town map must be generated and persisted", townMap)
@@ -93,9 +92,8 @@ class Phase3TownFloorsExitsShapesTest {
         val enterRes = DndRoomService.traverseMapExit(
             currentMap = townMap,
             exit = townDoor,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
-            sheet = baseSheet
+            sheet = baseSheet,
+            storyRepository = repo
         )
         assertTrue(enterRes.moved)
         val floor0 = enterRes.destinationMap!!
@@ -111,9 +109,8 @@ class Phase3TownFloorsExitsShapesTest {
         val upRes = DndRoomService.traverseMapExit(
             currentMap = floor0,
             exit = stairsUp,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
-            sheet = baseSheet
+            sheet = baseSheet,
+            storyRepository = repo
         )
         assertTrue(upRes.moved)
         val floor1 = upRes.destinationMap!!
@@ -128,8 +125,7 @@ class Phase3TownFloorsExitsShapesTest {
         assertEquals(floor1.mapId, NestedFlagsCodec.getActiveRoomMapId(flagsOnFloor1))
         val restoredAfterRestart = resolveOrCreatePersistentRoomMap(
             campaignId = campId,
-            storyRepository = repo,
-            roomMapDao = roomMapDao
+            storyRepository = repo
         )
         assertNotNull(restoredAfterRestart)
         assertEquals(floor1.mapId, restoredAfterRestart!!.mapId)
@@ -141,9 +137,8 @@ class Phase3TownFloorsExitsShapesTest {
         val downRes = DndRoomService.traverseMapExit(
             currentMap = floor1,
             exit = stairsDown,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
-            sheet = baseSheet
+            sheet = baseSheet,
+            storyRepository = repo
         )
         assertTrue(downRes.moved)
         assertEquals(floor0.mapId, downRes.destinationMap!!.mapId)
@@ -165,10 +160,9 @@ class Phase3TownFloorsExitsShapesTest {
         val winFailRes = DndRoomService.traverseMapExit(
             currentMap = floor1,
             exit = floor1Win,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
             sheet = baseSheet,
-            random = failWindowRng
+            random = failWindowRng,
+            storyRepository = repo
         )
         assertTrue(winFailRes.moved)
         assertEquals(townMap.mapId, winFailRes.destinationMap!!.mapId)
@@ -196,10 +190,9 @@ class Phase3TownFloorsExitsShapesTest {
         val winPassRes = DndRoomService.traverseMapExit(
             currentMap = floor1,
             exit = floor1Win,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
             sheet = baseSheet,
-            random = passWindowRng
+            random = passWindowRng,
+            storyRepository = repo
         )
         assertTrue(winPassRes.fallResult!!.acrobaticsPassed)
         assertEquals(2, winPassRes.fallResult!!.finalDamage)
@@ -211,9 +204,8 @@ class Phase3TownFloorsExitsShapesTest {
         val groundWinRes = DndRoomService.traverseMapExit(
             currentMap = floor0,
             exit = floor0Win,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
-            sheet = baseSheet
+            sheet = baseSheet,
+            storyRepository = repo
         )
         assertEquals(0, groundWinRes.fallResult!!.finalDamage)
         assertEquals(20, groundWinRes.updatedSheet!!.hp)

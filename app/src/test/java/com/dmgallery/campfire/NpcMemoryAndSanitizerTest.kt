@@ -53,7 +53,7 @@ class NpcMemoryAndSanitizerTest {
             mapOf("level" to "4", "race" to "Human", "class" to "Rogue", "background" to "Retired Federal Inspector", "ac" to "15", "gold" to "45")
         )
         charDao.save(CharacterEntity(cid, sheet.toJson().toString(), 1L))
-        val dao = repo.storyDao
+        val dao = repo
         val l1 = "${cid}_L1"
         val l3 = "${cid}_L3"
         dao.saveLocation(LocationEntity(l1, cid, "L1", "Pilot House", baseDescription = "Lantern-lit helm.", visited = true))
@@ -96,7 +96,7 @@ class NpcMemoryAndSanitizerTest {
                 )
             )
         )
-        dao.saveState(StoryStateEntity(campaignId = cid, schemaVersion = 2, day = 1, minuteOfDay = 0, currentLocationId = l1, flags = flags.toString()))
+        dao.saveStateLocked(cid, StoryStateEntity(campaignId = cid, schemaVersion = 2, day = 1, minuteOfDay = 0, currentLocationId = l1, flags = flags.toString()))
         return sheet
     }
 
@@ -304,7 +304,7 @@ class NpcMemoryAndSanitizerTest {
         val cid = "open_world_mem_test"
         val storyDao = InMemoryStoryDao()
         val roomMapDao = InMemoryRoomMapDao()
-        val repo = StoryRepository(storyDao, InMemoryKbEntryDao(), InMemoryCampaignDao(), InMemoryCharacterDao(), InMemoryRelationDao())
+        val repo = StoryRepository(storyDao, InMemoryKbEntryDao(), InMemoryCampaignDao(), InMemoryCharacterDao(), InMemoryRelationDao(), roomMapDao = roomMapDao)
         val townLoc = LocationEntity("${cid}_L1", cid, "L1", "Millbrook", region = "A quiet mill village.", visited = true)
         storyDao.saveLocation(townLoc)
         storyDao.saveState(StoryStateEntity(cid, schemaVersion = 2, day = 1, minuteOfDay = 600, currentLocationId = townLoc.id))
@@ -313,8 +313,7 @@ class NpcMemoryAndSanitizerTest {
             campaignId = cid,
             settlementLocation = townLoc,
             townTypeOverride = TownLayoutType.FARMING_TOWN,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao
+            storyRepository = repo
         )
 
         val npcs = storyDao.getNpcs(cid)

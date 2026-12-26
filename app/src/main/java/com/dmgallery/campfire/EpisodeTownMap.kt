@@ -21,7 +21,7 @@ object EpisodeTownMap {
             (location.layoutType == LAYOUT_TYPE || location.rosterId == LOCATION_ROSTER_ID)
 
     suspend fun ensureForClosedCircleEpisode(
-        dao: StoryDao,
+        dao: StoryRepository,
         campaignId: String,
         hubLocationId: String,
         episodeLocationIds: Set<String> = emptySet()
@@ -108,19 +108,18 @@ object EpisodeTownMap {
     suspend fun resolveOrCreateExteriorTownMap(
         campaignId: String,
         location: LocationEntity,
-        roomMapDao: RoomMapDao,
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         skin: CampaignSkin
     ): ActiveRoomMapState? {
         val townMapId = "town_${campaignId}_${location.id}"
-        val existing = roomMapDao.getById(townMapId)
-            ?: roomMapDao.getForLocationFloor(campaignId, location.id, 0)
+        val existing = storyRepository.getRoomMap(townMapId)
+            ?: storyRepository.getRoomMapForLocationFloor(campaignId, location.id, 0)
         if (existing != null) {
             ActiveRoomMapState.fromEntity(existing, location.name)?.let { return it }
         }
 
-        val allLocs = storyDao.getLocations(campaignId)
-        val edges = storyDao.getEdges(campaignId)
+        val allLocs = storyRepository.getLocations(campaignId)
+        val edges = storyRepository.getEdges(campaignId)
         val hubId = edges.firstOrNull { it.fromId == location.id && it.toId != location.id }?.toId
             ?: edges.firstOrNull { it.toId == location.id && it.fromId != location.id }?.fromId
             ?: allLocs.firstOrNull { !isExteriorLocation(it) }?.id
@@ -165,7 +164,7 @@ object EpisodeTownMap {
             playerY = spawnY,
             exits = listOfNotNull(entryExit)
         )
-        roomMapDao.save(townMap.toEntity())
+        storyRepository.saveRoomMap(townMap.toEntity())
         return townMap
     }
 }

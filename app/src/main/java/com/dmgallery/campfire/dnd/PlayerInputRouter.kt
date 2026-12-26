@@ -186,7 +186,7 @@ object PlayerInputRouter {
         locName: String,
         sheet: CharacterSheet?
     ): TurnResult? {
-        val state = repo.storyDao.getState(campaignId) ?: return null
+        val state = repo.getState(campaignId) ?: return null
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrNull() ?: JSONObject()
         val pendingNpcId = NestedFlagsCodec.getPendingFormalAccusation(flagsObj)
         if (pendingNpcId.isBlank()) return null
@@ -237,7 +237,7 @@ object PlayerInputRouter {
                 event = EpisodeEvent.PlayerAction(actionTag = "ACCUSE", targetSlot = canonicalSlot),
                 sheet = sheet
             )
-            val accusedName = repo.storyDao.getNpcs(campaignId).firstOrNull { it.id == pendingNpcId }?.name.orEmpty()
+            val accusedName = repo.getNpcs(campaignId).firstOrNull { it.id == pendingNpcId }?.name.orEmpty()
             if (accusedName.isNotBlank() && state.currentLocationId.isNotBlank()) {
                 NpcGossipEngine.recordRoomEvent(
                     repo = repo,
@@ -287,7 +287,7 @@ object PlayerInputRouter {
         locId: String,
         locName: String
     ): TurnResult? {
-        val state = repo.storyDao.getState(campaignId) ?: return null
+        val state = repo.getState(campaignId) ?: return null
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrNull() ?: JSONObject()
         val pending = NestedFlagsCodec.getPendingEpisodeStart(flagsObj) ?: return null
 
@@ -538,9 +538,8 @@ object PlayerInputRouter {
         targetRosterIds: List<String>,
         eventText: String
     ): ClueEntity? {
-        val dao = repo.storyDao
-        val state = dao.getState(campaignId) ?: return null
-        val allClues = dao.getClues(campaignId)
+        val state = repo.getState(campaignId) ?: return null
+        val allClues = repo.getClues(campaignId)
         val candidate = targetRosterIds.firstNotNullOfOrNull { rosterId ->
             allClues.firstOrNull { c ->
                 c.rosterId.equals(rosterId, ignoreCase = true) &&
@@ -550,9 +549,9 @@ object PlayerInputRouter {
         } ?: return null
 
         val tampered = candidate.copy(status = "TAMPERED")
-        dao.saveClue(tampered)
+        repo.saveClue(tampered)
         if (eventText.isNotBlank()) {
-            dao.saveLocationEvent(
+            repo.saveLocationEvent(
                 LocationEventEntity(
                     id = java.util.UUID.randomUUID().toString(),
                     campaignId = campaignId,
@@ -606,8 +605,7 @@ object PlayerInputRouter {
         sheet: CharacterSheet?,
         llmSummarize: (suspend (systemPrompt: String, userPrompt: String) -> String)?
     ): RouterInterceptResult {
-        val dao = repo.storyDao
-        val state = dao.getState(campaignId) ?: return RouterInterceptResult(InputBucket.WORLD_TRIGGER)
+        val state = repo.getState(campaignId) ?: return RouterInterceptResult(InputBucket.WORLD_TRIGGER)
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val trimmed = actionText.trim()
         val lower = trimmed.lowercase()

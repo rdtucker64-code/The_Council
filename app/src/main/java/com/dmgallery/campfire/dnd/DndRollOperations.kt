@@ -169,7 +169,7 @@ suspend fun ChatViewModel.applyRollMechanics(
 
     if (sheetModified && currentSheet != null) {
         sheet = currentSheet
-        characterDao.save(CharacterEntity(campaignId, currentSheet.toJson().toString(), System.currentTimeMillis()))
+        storyRepository.saveCharacterSheet(campaignId, currentSheet)
     }
 
     if (consequence.attitudeDelta != 0) {
@@ -244,10 +244,10 @@ suspend fun ChatViewModel.resolveCampaignRollMessage(
     val archetype = detectCampaignArchetype(campaignId, allNotes)
     val (currentLocation, presentNpcs, connectedLocations) = extractSceneContext(allNotes)
 
-    val dbClues = storyDao.getClues(campaignId)
+    val dbClues = storyRepository.getClues(campaignId)
     val clues = if (dbClues.isNotEmpty()) {
-        val locNameById = storyDao.getLocations(campaignId).associate { it.id to it.name }
-        val npcNameById = storyDao.getNpcs(campaignId).associate { it.id to it.name }
+        val locNameById = storyRepository.getLocations(campaignId).associate { it.id to it.name }
+        val npcNameById = storyRepository.getNpcs(campaignId).associate { it.id to it.name }
         dbClues.map { c ->
             TrackedClue(
                 title = c.title,
@@ -325,8 +325,8 @@ suspend fun ChatViewModel.resolveCampaignRollMessage(
     val altRoute = if (tier == RollOutcomeTier.FAIL || tier == RollOutcomeTier.NAT_1) {
         if (isInvestigative) {
             scope.launch(Dispatchers.IO) {
-                val st = storyDao.getState(campaignId)
-                storyDao.saveEvent(
+                val st = storyRepository.getState(campaignId)
+                storyRepository.saveEvent(
                     StoryEventEntity(
                         id = UUID.randomUUID().toString(),
                         campaignId = campaignId,

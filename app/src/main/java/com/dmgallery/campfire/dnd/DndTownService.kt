@@ -25,11 +25,10 @@ object DndTownService {
     suspend fun resolveOrCreateSettlement(
         campaignId: String,
         locationName: String,
-        storyDao: StoryDao,
-        settlementDao: SettlementDao,
+        storyRepository: StoryRepository,
         skin: CampaignSkin
     ): SettlementEntity {
-        val existing = settlementDao.getAllForCampaign(campaignId)
+        val existing = storyRepository.getSettlements(campaignId)
         val matched = existing.firstOrNull {
             it.name.equals(locationName, ignoreCase = true) ||
             locationName.contains(it.name, ignoreCase = true) ||
@@ -37,7 +36,7 @@ object DndTownService {
         }
         if (matched != null) return matched
 
-        val locs = storyDao.getLocations(campaignId)
+        val locs = storyRepository.getLocations(campaignId)
         val curLoc = locs.firstOrNull {
             it.name.equals(locationName, ignoreCase = true) ||
             locationName.contains(it.name, ignoreCase = true) ||
@@ -54,7 +53,7 @@ object DndTownService {
             controllingFaction = "Local Inhabitants",
             description = curLoc?.region?.ifBlank { "A settlement in the region." } ?: "A settlement in the region."
         )
-        settlementDao.save(newSettlement)
+        storyRepository.saveSettlement(newSettlement)
         return newSettlement
     }
 
@@ -97,13 +96,12 @@ object DndTownService {
     suspend fun ensureShopsForSettlement(
         campaignId: String,
         settlement: SettlementEntity,
-        shopDao: ShopDao,
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         kbDao: KbEntryDao,
         skin: CampaignSkin,
         llmCall: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
     ): List<ShopEntity> {
-        val existing = shopDao.getForSettlement(settlement.id)
+        val existing = storyRepository.getShopsForSettlement(settlement.id)
         if (existing.isNotEmpty()) return existing
 
         val isWastelandOrScifi = skin.currencySingular.contains("scrap", ignoreCase = true) ||
@@ -159,7 +157,7 @@ object DndTownService {
 
         val result = mutableListOf<ShopEntity>()
         val kbId = campaignKbId(campaignId)
-        val npcs = storyDao.getNpcs(campaignId).toMutableList()
+        val npcs = storyRepository.getNpcs(campaignId).toMutableList()
 
         for (spec in shops) {
             val shopName = spec.name
@@ -180,7 +178,7 @@ object DndTownService {
                 shopkeeperName = ownerName,
                 inventoryJson = ShopItem.toJson(catalog)
             )
-            shopDao.save(shop)
+            storyRepository.saveShop(shop)
             result.add(shop)
 
             // Register shopkeeper NPC
@@ -200,7 +198,7 @@ object DndTownService {
                 personality = spec.personality,
                 motivation = spec.motivation
             )
-            storyDao.saveNpc(npcEntity)
+            storyRepository.saveNpc(npcEntity)
             npcs.add(npcEntity)
 
             // Save KB Note
@@ -219,10 +217,10 @@ object DndTownService {
     suspend fun ensureJobsForSettlement(
         campaignId: String,
         settlement: SettlementEntity,
-        jobDao: JobDao,
+        storyRepository: StoryRepository,
         skin: CampaignSkin
     ): List<JobEntity> {
-        val existing = jobDao.getForSettlement(settlement.id)
+        val existing = storyRepository.getJobsForSettlement(settlement.id)
         if (existing.isNotEmpty()) return existing
 
         val isWasteland = skin.currencySingular.contains("scrap", ignoreCase = true) ||
@@ -259,7 +257,7 @@ object DndTownService {
                 postedDay = 1,
                 expiresDay = 5
             )
-            jobDao.save(job)
+            storyRepository.saveJob(job)
             result.add(job)
         }
         return result

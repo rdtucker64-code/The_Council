@@ -385,16 +385,21 @@ class EpisodeSkeletonStage3b1Test {
         repo.advanceTime(cid, "wait", minutesOverride = 170, allowInterruptions = false)
 
         // Try routines, schedules, troops, and background arc tick during active CLOSED_CIRCLE
-        NpcRoutineEngine.ensureAllOpenWorldNpcRoutines(storyDao, cid)
+        NpcRoutineEngine.ensureAllOpenWorldNpcRoutines(repo, cid)
         val schedOut = TieredMapEngine.evaluateNpcSchedules(repo, cid, elapsedMinutesForNewTrips = 60)
         assertTrue(schedOut.isEmpty())
 
         val troopDao = InMemoryTroopDao()
+        val repoWithTroops = StoryRepository(
+            storyDao = storyDao,
+            kbDao = InMemoryKbEntryDao(),
+            troopDao = troopDao
+        )
         val dummyTownMap = ActiveRoomMapState(
             mapId = "TOWN_TEST", campaignId = cid, locationId = rt.locationBindings.values.first(),
             locationName = "Test", grid = BattleGrid(width = 12, height = 12), playerX = 2, playerY = 2
         )
-        val spawnedTroops = TroopEngine.spawnDefaultTownSkirmishTroops(cid, dummyTownMap, troopDao, storyDao)
+        val spawnedTroops = TroopEngine.spawnDefaultTownSkirmishTroops(cid, dummyTownMap, repoWithTroops)
         assertTrue("0 troops must spawn under CLOSED_CIRCLE", spawnedTroops.isEmpty())
 
         val arcNoticesDuring = NestedArcEngine.tickBackgroundArcClocks(repo, cid, newDay = 2)
@@ -410,7 +415,7 @@ class EpisodeSkeletonStage3b1Test {
 
         // Complete episode -> routines & arc clocks resume!
         EpisodeRunner.dispatch(repo, cid, EpisodeEvent.PlayerAction("ACCUSE", targetSlot = "sharp_guest"))
-        NpcRoutineEngine.ensureAllOpenWorldNpcRoutines(storyDao, cid)
+        NpcRoutineEngine.ensureAllOpenWorldNpcRoutines(repo, cid)
         val flagsAfterComplete = JSONObject(storyDao.getState(cid)!!.flags)
         assertNotNull(
             "Routines must resume after episode completion",

@@ -562,8 +562,7 @@ object DndRoomService {
         campaignId: String,
         location: LocationEntity?,
         floorIndex: Int = 0,
-        roomMapDao: RoomMapDao,
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         campaignDao: CampaignDao? = null,
         skin: CampaignSkin? = null,
         seedOverride: Long? = null,
@@ -571,10 +570,10 @@ object DndRoomService {
         heightOverride: Int? = null,
         llmProposalCall: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
     ): ActiveRoomMapState? {
-        val locations = storyDao.getLocations(campaignId)
+        val locations = storyRepository.getLocations(campaignId)
         val curLoc = location
             ?: run {
-                val st = storyDao.getState(campaignId)
+                val st = storyRepository.getState(campaignId)
                 locations.firstOrNull { it.id == st?.currentLocationId }
                     ?: locations.firstOrNull { it.visited }
                     ?: locations.firstOrNull()
@@ -582,14 +581,14 @@ object DndRoomService {
 
         val locId = curLoc?.id ?: "${campaignId}_default_room"
         val locName = curLoc?.name?.ifBlank { "Room" } ?: "Room"
-        val presentNpcs = storyDao.getNpcs(campaignId).filter {
+        val presentNpcs = storyRepository.getNpcs(campaignId).filter {
             it.status == "ALIVE" &&
                 (it.lastSeenLocationId == locId || (it.lastSeenLocationId.isBlank() && it.homeLocationId == locId))
         }
-        val edges = storyDao.getEdges(campaignId)
+        val edges = storyRepository.getEdges(campaignId)
         val locationsById = locations.associateBy { it.id }
 
-        val existing = roomMapDao.getForLocationFloor(campaignId, locId, floorIndex)
+        val existing = storyRepository.getRoomMapForLocationFloor(campaignId, locId, floorIndex)
         if (existing != null) {
             val loaded = ActiveRoomMapState.fromEntity(existing, locName)
             if (loaded != null) {
@@ -607,7 +606,7 @@ object DndRoomService {
                 }
                 val updated = loaded.copy(locationName = locName, npcs = syncedNpcs, exits = syncedExits)
                 if (syncedNpcs != loaded.npcs || syncedExits != loaded.exits) {
-                    roomMapDao.save(updated.toEntity())
+                    storyRepository.saveRoomMap(updated.toEntity())
                 }
                 if (curLoc != null && curLoc.layoutNotes.isBlank()) {
                     val summary = buildLayoutNotesSummary(
@@ -616,7 +615,7 @@ object DndRoomService {
                         grid = updated.grid,
                         exits = updated.exits
                     )
-                    storyDao.saveLocation(curLoc.copy(layoutNotes = summary))
+                    storyRepository.saveLocation(curLoc.copy(layoutNotes = summary))
                 }
                 return updated
             }
@@ -628,8 +627,7 @@ object DndRoomService {
             locId = locId,
             locName = locName,
             floorIndex = floorIndex,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
+            storyRepository = storyRepository,
             locationsById = locationsById,
             edges = edges,
             presentNpcs = presentNpcs,
@@ -651,8 +649,7 @@ object DndRoomService {
         locId: String = location?.id ?: "${campaignId}_default_room",
         locName: String = location?.name?.ifBlank { "Room" } ?: "Room",
         floorIndex: Int = 0,
-        roomMapDao: RoomMapDao,
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         locationsById: Map<String, LocationEntity> = emptyMap(),
         edges: List<LocationEdgeEntity> = emptyList(),
         presentNpcs: List<NpcEntity> = emptyList(),
@@ -701,13 +698,13 @@ object DndRoomService {
         )
 
         // Persist room layout with IDs BEFORE any narration can reference it
-        roomMapDao.save(generated.toEntity())
+        storyRepository.saveRoomMap(generated.toEntity())
 
         // Write saved-state furniture summary into LocationEntity.layoutNotes for PromptAssembler
         if (location != null) {
             val summary = buildLayoutNotesSummary(roomType, generated.grid, generated.exits)
             if (summary.isNotBlank()) {
-                storyDao.saveLocation(location.copy(layoutNotes = summary))
+                storyRepository.saveLocation(location.copy(layoutNotes = summary))
             }
         }
 
@@ -1169,9 +1166,9 @@ object DndRoomService {
 
     private suspend fun persistSiteSpace(
         state: ActiveRoomMapState,
-        roomMapDao: RoomMapDao
+        storyRepository: StoryRepository
     ) {
-        roomMapDao.save(state.toEntity())
+        storyRepository.saveRoomMap(state.toEntity())
     }
 
     /**
@@ -1181,8 +1178,7 @@ object DndRoomService {
     private suspend fun resolveOrCreateEpisodeRoom(
         campaignId: String,
         location: LocationEntity,
-        roomMapDao: RoomMapDao,
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         skin: CampaignSkin
     ): ActiveRoomMapState {
         val locId = location.id
@@ -1191,19 +1187,19 @@ object DndRoomService {
         val roomType = RoomTemplateType.infer(locName, desc, location.layoutType)
         val seed = computeRoomSeed(campaignId, locId, 0, roomType)
         val mapId = "rm_${campaignId}_${locId}_f0"
-        val existing = roomMapDao.getById(mapId)
+        val existing = storyRepository.getRoomMap(mapId)
         if (existing != null) {
             val loaded = ActiveRoomMapState.fromEntity(existing, locName)
             if (loaded != null) {
-                val synced = syncEpisodeLocationExits(campaignId, loaded, storyDao)
-                if (synced != loaded) roomMapDao.save(synced.toEntity())
+                val synced = syncEpisodeLocationExits(campaignId, loaded, storyRepository)
+                if (synced != loaded) storyRepository.saveRoomMap(synced.toEntity())
                 return synced
             }
         }
 
-        val allLocs = storyDao.getLocations(campaignId)
+        val allLocs = storyRepository.getLocations(campaignId)
         val locById = allLocs.associateBy { it.id }
-        val edges = storyDao.getEdges(campaignId)
+        val edges = storyRepository.getEdges(campaignId)
         val townLoc = allLocs.firstOrNull { EpisodeTownMap.isExteriorLocation(it) }
         val neighborEdges = edges.filter { !it.hidden && (it.fromId == locId || it.toId == locId) }
         val internalByDest = LinkedHashMap<String, LocationEdgeEntity>()
@@ -1263,7 +1259,7 @@ object DndRoomService {
             addDoor(internalSlots[slotIdx++], destLoc, MapExitKind.DOOR, edge.locked)
         }
 
-        val presentNpcs = storyDao.getNpcs(campaignId).filter {
+        val presentNpcs = storyRepository.getNpcs(campaignId).filter {
             it.status == "ALIVE" &&
                 (it.lastSeenLocationId == locId || (it.lastSeenLocationId.isBlank() && it.homeLocationId == locId))
         }
@@ -1282,10 +1278,10 @@ object DndRoomService {
             presentNpcs = presentNpcs,
             doorOverridePositions = doorOverrides.ifEmpty { null }
         )
-        roomMapDao.save(generated.toEntity())
+        storyRepository.saveRoomMap(generated.toEntity())
         if (location.layoutNotes.isBlank()) {
             val summary = buildLayoutNotesSummary(roomType, generated.grid, generated.exits)
-            if (summary.isNotBlank()) storyDao.saveLocation(location.copy(layoutNotes = summary))
+            if (summary.isNotBlank()) storyRepository.saveLocation(location.copy(layoutNotes = summary))
         }
         return generated
     }
@@ -1298,8 +1294,7 @@ object DndRoomService {
         campaignId: String,
         location: LocationEntity?,
         floorIndex: Int = 0,
-        roomMapDao: RoomMapDao,
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         campaignDao: CampaignDao? = null,
         skin: CampaignSkin = CampaignSkin.defaultFantasy(),
         purpose: String = "",
@@ -1312,14 +1307,13 @@ object DndRoomService {
                 campaignId = campaignId,
                 location = location,
                 floorIndex = floorIndex,
-                roomMapDao = roomMapDao,
-                storyDao = storyDao,
+                storyRepository = storyRepository,
                 campaignDao = campaignDao,
                 skin = skin,
                 llmProposalCall = llmProposalCall
             )
         }
-        val stateForEpisode = storyDao.getState(campaignId)
+        val stateForEpisode = storyRepository.getState(campaignId)
         val flagsForEpisode = runCatching {
             org.json.JSONObject(stateForEpisode?.flags.orEmpty())
         }.getOrDefault(org.json.JSONObject())
@@ -1327,28 +1321,27 @@ object DndRoomService {
             return resolveOrCreateEpisodeRoom(
                 campaignId = campaignId,
                 location = location,
-                roomMapDao = roomMapDao,
-                storyDao = storyDao,
+                storyRepository = storyRepository,
                 skin = skin
             )
         }
         val locName = location?.name ?: "Area"
-        val existingList = roomMapDao.getAllForCampaign(campaignId).filter { it.locationId == locId }
+        val existingList = storyRepository.getRoomMapsForCampaign(campaignId).filter { it.locationId == locId }
         val existingEntry = existingList.firstOrNull { it.floorIndex == 0 && it.siteId.isNotBlank() }
         if (existingEntry != null) {
             val parsed = ActiveRoomMapState.fromEntity(existingEntry, locName)
             if (parsed != null) {
-                val synced = syncEpisodeLocationExits(campaignId, parsed, storyDao)
-                if (synced != parsed) roomMapDao.save(synced.toEntity())
+                val synced = syncEpisodeLocationExits(campaignId, parsed, storyRepository)
+                if (synced != parsed) storyRepository.saveRoomMap(synced.toEntity())
                 return synced
             }
         }
-        val existingLegacy = roomMapDao.getById("${campaignId}_${locId}_fl0")
+        val existingLegacy = storyRepository.getRoomMap("${campaignId}_${locId}_fl0")
         if (existingLegacy != null) {
             val parsed = ActiveRoomMapState.fromEntity(existingLegacy, locName)
             if (parsed != null) {
-                val synced = syncEpisodeLocationExits(campaignId, parsed, storyDao)
-                if (synced != parsed) roomMapDao.save(synced.toEntity())
+                val synced = syncEpisodeLocationExits(campaignId, parsed, storyRepository)
+                if (synced != parsed) storyRepository.saveRoomMap(synced.toEntity())
                 return synced
             }
         }
@@ -1363,17 +1356,17 @@ object DndRoomService {
             enemyCount = enemyCount
         )
         val entrySpace = site.spaces.firstOrNull { it.spaceId == site.entrySpaceId } ?: site.spaces.first()
-        val existingSpaceEntity = roomMapDao.getById(entrySpace.spaceId)
+        val existingSpaceEntity = storyRepository.getRoomMap(entrySpace.spaceId)
         if (existingSpaceEntity != null) {
             val parsed = ActiveRoomMapState.fromEntity(existingSpaceEntity, entrySpace.name)
             if (parsed != null) {
-                val synced = syncEpisodeLocationExits(campaignId, parsed, storyDao)
-                if (synced != parsed) roomMapDao.save(synced.toEntity())
+                val synced = syncEpisodeLocationExits(campaignId, parsed, storyRepository)
+                if (synced != parsed) storyRepository.saveRoomMap(synced.toEntity())
                 return synced
             }
         }
 
-        val allNpcs = storyDao.getNpcs(campaignId)
+        val allNpcs = storyRepository.getNpcs(campaignId)
         val presentNpcs = allNpcs.filter {
             it.lastSeenLocationId == locId || (it.lastSeenLocationId.isBlank() && it.homeLocationId == locId)
         }
@@ -1393,8 +1386,8 @@ object DndRoomService {
             presentNpcs = presentNpcs,
             proposedItems = proposed
         )
-        val synced = syncEpisodeLocationExits(campaignId, state, storyDao)
-        persistSiteSpace(synced, roomMapDao)
+        val synced = syncEpisodeLocationExits(campaignId, state, storyRepository)
+        persistSiteSpace(synced, storyRepository)
         return synced
     }
 
@@ -1405,14 +1398,13 @@ object DndRoomService {
         campaignId: String,
         targetSpaceId: String,
         location: LocationEntity?,
-        roomMapDao: RoomMapDao,
-        storyDao: StoryDao,
+        storyRepository: StoryRepository,
         skin: CampaignSkin = CampaignSkin.defaultFantasy(),
         llmProposalCall: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
     ): ActiveRoomMapState? {
         if (targetSpaceId.isBlank()) return null
         val locName = location?.name ?: "Room"
-        val existing = roomMapDao.getById(targetSpaceId)
+        val existing = storyRepository.getRoomMap(targetSpaceId)
         if (existing != null) {
             val parsed = ActiveRoomMapState.fromEntity(existing, locName)
             if (parsed != null) return parsed
@@ -1446,7 +1438,7 @@ object DndRoomService {
         }
 
         val spaceSeed = computeFnvSeed("space|$campaignId|$targetSpaceId")
-        val allNpcs = storyDao.getNpcs(campaignId)
+        val allNpcs = storyRepository.getNpcs(campaignId)
         val presentNpcs = if (space.spaceId == site.entrySpaceId) {
             allNpcs.filter {
                 it.lastSeenLocationId == locId || (it.lastSeenLocationId.isBlank() && it.homeLocationId == locId)
@@ -1464,7 +1456,7 @@ object DndRoomService {
         )
         val effectiveSite = if (matched != null) site else site.copy(spaces = listOf(space))
         val returnExits = if (targetSpaceId.endsWith("_outskirts")) {
-            val townEntity = roomMapDao.getAllForCampaign(campaignId)
+            val townEntity = storyRepository.getRoomMapsForCampaign(campaignId)
                 .firstOrNull { it.locationId == locId && it.floorIndex == 0 && !it.id.endsWith("_outskirts") }
             val townState = townEntity?.let { ActiveRoomMapState.fromEntity(it, locName) }
             if (townState != null) {
@@ -1495,7 +1487,7 @@ object DndRoomService {
             proposedItems = proposed,
             externalExits = returnExits
         )
-        persistSiteSpace(state, roomMapDao)
+        persistSiteSpace(state, storyRepository)
         return state
     }
 
@@ -1697,11 +1689,9 @@ object DndRoomService {
     suspend fun traverseMapExit(
         currentMap: ActiveRoomMapState,
         exit: MapExit,
-        roomMapDao: RoomMapDao,
-        storyDao: StoryDao,
         sheet: CharacterSheet?,
         random: Random = Random.Default,
-        storyRepository: StoryRepository? = null
+        storyRepository: StoryRepository
     ): ExitTraversalResult {
         if (exit.destMapId.isBlank()) {
             return ExitTraversalResult(
@@ -1711,7 +1701,7 @@ object DndRoomService {
                 message = ""
             )
         }
-        val destEntity = roomMapDao.getById(exit.destMapId)
+        val destEntity = storyRepository.getRoomMap(exit.destMapId)
             ?: return ExitTraversalResult(
                 moved = false,
                 destinationMap = null,
@@ -1745,16 +1735,16 @@ object DndRoomService {
             playerY = landPos.y,
             playerElevatedObjectId = ""
         )
-        roomMapDao.save(updatedDest.toEntity())
+        storyRepository.saveRoomMap(updatedDest.toEntity())
 
-        val st = storyDao.getState(currentMap.campaignId)
+        val st = storyRepository.getState(currentMap.campaignId)
         if (st != null) {
-            val allLocs = storyDao.getLocations(currentMap.campaignId)
+            val allLocs = storyRepository.getLocations(currentMap.campaignId)
             val destLoc = exit.destLocationId.takeIf { it.isNotBlank() }?.let { dl ->
                 allLocs.firstOrNull { it.id == dl }
             }
             if (destLoc != null && !destLoc.visited) {
-                storyDao.saveLocation(destLoc.copy(visited = true))
+                storyRepository.saveLocation(destLoc.copy(visited = true))
             }
             val flagUpdater: (StoryStateEntity, org.json.JSONObject) -> StoryStateEntity = { stateNow, fl ->
                 NestedFlagsCodec.setActiveRoomMapId(fl, updatedDest.mapId)
@@ -1768,11 +1758,7 @@ object DndRoomService {
                 }
                 stateNow
             }
-            if (storyRepository != null) {
-                storyRepository.movePlayerTo(currentMap.campaignId, destLoc?.id.orEmpty(), flagUpdater)
-            } else {
-                StoryRepository.updateLocationDirect(storyDao, currentMap.campaignId, destLoc?.id.orEmpty(), flagUpdater)
-            }
+            storyRepository.movePlayerTo(currentMap.campaignId, destLoc?.id.orEmpty(), flagUpdater)
         }
 
         val msg = when {

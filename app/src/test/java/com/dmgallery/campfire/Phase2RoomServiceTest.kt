@@ -259,8 +259,8 @@ class Phase2RoomServiceTest {
         val campDao = InMemoryCampaignDao()
         val charDao = InMemoryCharacterDao()
         val relDao = InMemoryRelationDao()
-        val repo = StoryRepository(storyDao, kbDao, campDao, charDao, relDao)
         val roomMapDao = Phase2InMemoryRoomMapDao()
+        val repo = StoryRepository(storyDao, kbDao, campDao, charDao, relDao, roomMapDao = roomMapDao)
 
         val campId = "camp_phase2_persist"
         val loc = LocationEntity(
@@ -277,7 +277,7 @@ class Phase2RoomServiceTest {
 
         // 1. First generation via TurnEngine hook (populates RoomMapDao & LocationEntity.layoutNotes BEFORE LLM narration runs!)
         var promptSeenByLlm = ""
-        val turnEngine = TurnEngine(repo, roomMapDao = roomMapDao)
+        val turnEngine = TurnEngine(repo, walkableExplorationEnabled = true)
         turnEngine.executeTurn(
             campaignId = campId,
             playerInput = "I look around the tavern.",
@@ -310,8 +310,7 @@ class Phase2RoomServiceTest {
             campaignId = campId,
             location = updatedLoc,
             floorIndex = 0,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao,
+            storyRepository = repo,
             seedOverride = 999999L
         )
         assertNotNull(reloadedMap)
@@ -338,8 +337,7 @@ class Phase2RoomServiceTest {
             campaignId = campId2,
             location = loc2,
             floorIndex = 0,
-            roomMapDao = roomMapDao,
-            storyDao = storyDao
+            storyRepository = repo
         )
         assertNotNull("Campaign must generate a RoomMap", roomMap2)
         assertTrue("RoomMapEntity rows must be saved", roomMapDao.getAllForCampaign(campId2).isNotEmpty())
