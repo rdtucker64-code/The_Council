@@ -181,7 +181,6 @@ class TurnEngine(
         llmGenerate: suspend (systemPrompt: String, userPrompt: String) -> String
     ): TurnResult {
 
-        storyRepository.ensureImported(campaignId)
         val dao = storyRepository
         val state = dao.getState(campaignId) ?: StoryStateEntity(campaignId)
         val locations = dao.getLocations(campaignId)

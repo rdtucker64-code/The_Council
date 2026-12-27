@@ -97,7 +97,6 @@ object DndTownService {
         campaignId: String,
         settlement: SettlementEntity,
         storyRepository: StoryRepository,
-        kbDao: KbEntryDao,
         skin: CampaignSkin,
         llmCall: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
     ): List<ShopEntity> {
@@ -108,7 +107,7 @@ object DndTownService {
                 skin.currencySingular.contains("credit", ignoreCase = true) ||
                 skin.currencyPlural.contains("credit", ignoreCase = true)
 
-        val canonDigest = CampaignCanon.loadActive(campaignId, kbDao).toCompactDigest(320)
+        val canonDigest = storyRepository.loadActiveCanon(campaignId).toCompactDigest(320)
         val generatedSpecs = if (llmCall != null) {
             val sysPrompt = "Design 3 grounded local shops for a tabletop RPG settlement matching the World Canon and setting. " +
                 "Output exactly 3 lines in this format and nothing else:\n" +
@@ -156,7 +155,6 @@ object DndTownService {
         }
 
         val result = mutableListOf<ShopEntity>()
-        val kbId = campaignKbId(campaignId)
         val npcs = storyRepository.getNpcs(campaignId).toMutableList()
 
         for (spec in shops) {
@@ -200,15 +198,6 @@ object DndTownService {
             )
             storyRepository.saveNpc(npcEntity)
             npcs.add(npcEntity)
-
-            // Save KB Note
-            val fields = LinkedHashMap<String, Any>().apply {
-                put("Role", npcEntity.role)
-                put("Attitude", "neutral (0)")
-                put("Personality", npcEntity.personality)
-                put("Location", settlement.name)
-            }
-            KbNotes.saveFromData(kbDao, kbId, null, NoteData("NPC", ownerName, fields), pinned = false, topic = "NPCs")
         }
 
         return result

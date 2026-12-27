@@ -252,7 +252,6 @@ suspend fun resolveOrCreatePersistentRoomMap(
     llmProposalCall: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
 ): ActiveRoomMapState? {
     if (!storyRepository.hasRoomMapStorage) return null
-    storyRepository.ensureImported(campaignId)
 
     val state = storyRepository.getState(campaignId)
     val locations = storyRepository.getLocations(campaignId)
@@ -884,7 +883,6 @@ fun ChatViewModel.openShopOverlayForNpc(npcToken: MapNpcToken) {
             campaignId = cid,
             settlement = settlement,
             storyRepository = storyRepository,
-            kbDao = kbEntryDao,
             skin = skin
         )
         activeShops = shops
@@ -1326,7 +1324,6 @@ fun ChatViewModel.stepThroughMapExit(exit: MapExit) {
                     NestedFlagsCodec.setActiveRoomMapId(fl, null)
                     st
                 }
-                storyRepository.syncMirror(cid)
                 val nextMap = resolveOrCreatePersistentRoomMap(
                     campaignId = cid,
                     storyRepository = storyRepository,

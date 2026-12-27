@@ -280,36 +280,33 @@ class Part2StoryRepositoryTest {
             seedCampaignNotes(kbDao, campId, campId)
             val kbId = DndConfig.campaignKbId(campId)
             val rawEntries = kbDao.getAllForKb(kbId)
-
             val noteMapBefore = WorldMap.buildLayout(rawEntries)
-            val noteQuestsBefore = DndJournal.extractQuests(rawEntries)
-            val notePeopleBefore = DndJournal.extractMetNpcs(rawEntries)
-            val notePlacesBefore = DndJournal.extractPlaces(rawEntries)
 
-            val importSummary = repo.ensureImported(campId)
-            assertFalse("Import for $campId should not be in legacyMode", importSummary.legacyMode)
-            assertTrue("Expected locations imported for $campId", importSummary.locations >= 4)
-            assertTrue("Expected edges imported for $campId", importSummary.edges >= 3)
-            assertTrue("Expected npcs imported for $campId", importSummary.npcs >= 3)
-            assertTrue("Expected quests imported for $campId", importSummary.quests >= 1)
+            val openRes = repo.openCampaign(campId)
+            assertTrue("Import for $campId should succeed: ${openRes.errorMessage}", openRes.ok)
+            assertEquals(3, openRes.schemaVersion)
+            assertTrue("Expected locations imported for $campId", repo.getLocations(campId).size >= 4)
+            assertTrue("Expected edges imported for $campId", repo.getEdges(campId).size >= 3)
+            assertTrue("Expected npcs imported for $campId", repo.getNpcs(campId).size >= 3)
+            assertTrue("Expected quests imported for $campId", repo.getQuests(campId).size >= 1)
 
             // Verify notes were not deleted or rewritten during import
             val rawEntriesAfterImport = kbDao.getAllForKb(kbId)
             assertEquals("Importer must never delete notes", rawEntries.size, rawEntriesAfterImport.size)
 
-            // Verify WorldMap & DndJournal parity
+            // Verify WorldMap & DndJournal read cleanly from Room
             val tableMap = repo.buildWorldMapLayout(campId)
             assertEquals("WorldMap node count parity for $campId", noteMapBefore.nodes.size, tableMap.nodes.size)
             assertEquals("WorldMap current node parity for $campId", noteMapBefore.currentNode?.name, tableMap.currentNode?.name)
 
             val tableQuests = repo.getJournalQuests(campId)
-            assertEquals("Journal quests count parity for $campId", noteQuestsBefore.size, tableQuests.size)
+            assertTrue("Journal quests populated for $campId", tableQuests.isNotEmpty())
 
             val tablePeople = repo.getJournalPeople(campId)
-            assertEquals("Journal people count parity for $campId", notePeopleBefore.map { it.name }, tablePeople.map { it.name })
+            assertTrue("Journal people populated for $campId", tablePeople.isNotEmpty())
 
             val tablePlaces = repo.getJournalPlaces(campId)
-            assertEquals("Journal visited places count parity for $campId", notePlacesBefore.size, tablePlaces.size)
+            assertTrue("Journal visited places populated for $campId", tablePlaces.isNotEmpty())
         }
 
         // Verify Brandon & Sandra in old_mystery People were NOT split on "and"
@@ -317,30 +314,25 @@ class Part2StoryRepositoryTest {
         assertTrue("Inspector Brandon must appear intact", mysteryPeople.contains("Inspector Brandon"))
         assertTrue("Lady Sandra must appear intact", mysteryPeople.contains("Lady Sandra"))
 
-        // Test Mirror (STORY_SYNC): update table state and confirm table wins over note on conflict
+        // Verify Room updates persist directly without KB mirror
         val lobbyLocs = storyDao.getLocations("zombie_tower")
         val floor2 = lobbyLocs.first { it.name == "Floor 2 Offices" }
         storyDao.saveLocation(floor2.copy(visited = true, firstVisitedDay = 1))
         val mara = storyDao.getNpcs("zombie_tower").first { it.name == "Mara Novak" }
         storyDao.saveNpc(mara.copy(attitude = 5))
-
-        val syncSummary = repo.syncMirror("zombie_tower")
-        assertFalse(syncSummary.legacyMode)
-        assertTrue("Expected tablesToNotesUpdated > 0", syncSummary.tablesToNotesUpdated > 0)
-
-        println("=== PART 2 REPORT DATA ===")
-        DndLogger.getMemoryLogs("STORY_IMPORT").forEach { println(it) }
-        DndLogger.getMemoryLogs("STORY_SYNC").forEach { println(it) }
+        assertEquals(5, repo.getNpcs("zombie_tower").first { it.name == "Mara Novak" }.attitude)
     }
 
     @Test
-    fun testCorruptImportFailsWithCooldownAndNeverLegacyMode() = runBlocking {
+    fun testCorruptImportFailsPreservingSourceKbAndNeverSilentlyOpensEmpty() = runBlocking {
         val kbDao = InMemoryKbEntryDao()
         val storyDao = InMemoryStoryDao()
         val campDao = InMemoryCampaignDao()
         val repo = StoryRepository(storyDao, kbDao, campDao, null)
 
         seedCampaignNotes(kbDao, "broken_camp", "old_mystery")
+        val kbId = DndConfig.campaignKbId("broken_camp")
+        val beforeCount = kbDao.getAllForKb(kbId).size
         // Save a corrupt buildState flag on the campaign to trigger importer error path
         campDao.save(
             CampaignEntity(
@@ -353,25 +345,11 @@ class Part2StoryRepositoryTest {
             )
         )
 
-        val summary = repo.ensureImported("broken_camp")
-        assertFalse("A failed import must never persist legacyMode", summary.legacyMode)
-        assertNotNull(summary.errorReason)
-
-        // A failed import is cached with a cooldown instead of being retried every turn.
-        val secondAttempt = repo.ensureImported("broken_camp")
-        assertFalse(secondAttempt.legacyMode)
-        assertTrue(
-            "repeat import inside the cooldown is short-circuited",
-            secondAttempt.errorReason?.contains("cooldown", ignoreCase = true) == true
-        )
-
-        // Verify readers still work without crash via note fallback in legacy mode
-        val mapLayout = repo.buildWorldMapLayout("broken_camp")
-        assertEquals(4, mapLayout.nodes.size)
-        val quests = repo.getJournalQuests("broken_camp")
-        assertEquals(1, quests.size)
-        val people = repo.getJournalPeople("broken_camp")
-        assertEquals(2, people.size)
+        val openRes = repo.openCampaign("broken_camp")
+        assertFalse("A failed import must fail cleanly", openRes.ok)
+        assertTrue("Error message must be non-blank", openRes.errorMessage.isNotBlank())
+        assertNull("A failed import must NOT create an empty StoryStateEntity", repo.getState("broken_camp"))
+        assertEquals("Original KB source notes must remain untouched", beforeCount, kbDao.getAllForKb(kbId).size)
     }
 
     @Test

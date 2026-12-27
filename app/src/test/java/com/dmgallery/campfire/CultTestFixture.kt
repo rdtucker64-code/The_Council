@@ -212,7 +212,5 @@ object CultTestFixture {
                 legacyMode = false
             )
         )
-
-        repo.rebuildKbMirrorFromTables(campaignId, kbDao)
     }
 }

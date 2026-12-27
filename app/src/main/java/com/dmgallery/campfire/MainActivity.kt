@@ -521,7 +521,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val cid = currentCampaignId ?: return
         scope.launch {
             runCatching {
-                storyRepository.ensureImported(cid)
                 val locations = storyRepository.getLocations(cid)
                 val topLevel = locations.filter { it.parentId.isBlank() }
                 if (topLevel.size < 2) {
@@ -1750,6 +1749,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
      * and never blocks sending the next message.
      */
     internal fun enqueueSessionFactsScribe(chatId: String, userMessageId: String, userText: String) {
+        if (currentCampaignId != null) return
         if (!SessionFactsScribe.shouldRun(userText)) return
         pendingScribeQueue[chatId] = ScribeQueueItem(chatId, userMessageId, userText)
         scheduleIdleSessionFactsScribe()
@@ -2673,7 +2673,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             ?: profileDao.getById("general")
         val campaign = currentCampaignId?.let { campaignDao.getById(it) }
         if (campaign != null) {
-            CampaignAliasResolver.loadFromBuildState(campaign.id, campaign.buildState)
+            CampaignAliasResolver.loadFromCampaign(campaign)
         }
         val toolKbId = campaign?.let { campaignKbId(it.id) } ?: GENERAL_KB_ID
         val dnd = if (campaign != null) {
@@ -3159,7 +3159,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 }
             }
             val shops = com.dmgallery.campfire.dnd.DndTownService.ensureShopsForSettlement(
-                campaignIdNow, settlement, storyRepository, kbEntryDao, skin, llmCall = shopLlmCall
+                campaignIdNow, settlement, storyRepository, skin, llmCall = shopLlmCall
             )
             if (shops.isNotEmpty()) {
                 townContext += "\nLOCAL SHOPS & MERCHANTS: " + shops.joinToString("; ") { "${it.name} (${it.type}, Proprietor: ${it.shopkeeperName})" }
@@ -3875,12 +3875,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     dmReply = assistantReply
                 )
                 android.util.Log.d("CampaignScribe", "Campaign scribe applied: ${outcome.appliedCount} changes")
-            } else {
-                storyRepository.syncMirror(campaignId)
             }
         } catch (t: Throwable) {
             android.util.Log.d("CampaignScribe", "Campaign scribe error: ${t.message}")
-            try { storyRepository.syncMirror(campaignId) } catch (_: Throwable) {}
         }
     }
 
@@ -4045,7 +4042,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     try {
                         val activeCampaign = campaignDao.getById(campaignIdNow)
                         if (activeCampaign != null) {
-                            CampaignAliasResolver.loadFromBuildState(activeCampaign.id, activeCampaign.buildState)
+                            CampaignAliasResolver.loadFromCampaign(activeCampaign)
                         }
                         val activeSkin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
                         val currentSheet = ensureSheet(campaignIdNow)
@@ -4252,7 +4249,6 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                 sceneDescription = sceneInfo.second
                             )
                         }
-                        storyRepository.syncMirror(campaignIdNow)
                         if (!combatState.active) {
                             if (walkableExplorationEnabled) {
                                 val updatedRoomMap = resolveOrCreatePersistentRoomMap(

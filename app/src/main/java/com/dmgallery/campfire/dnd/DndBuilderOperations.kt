@@ -15,17 +15,32 @@ import org.json.JSONObject
 
 suspend fun ChatViewModel.loadBuildReviewState(campaignId: String) {
     val c = campaignDao.getById(campaignId) ?: return
-    CampaignAliasResolver.loadFromBuildState(c.id, c.buildState)
+    CampaignAliasResolver.loadFromCampaign(c)
     buildReviewKnobs = CampaignAliasResolver.getActiveKnobs()
     val skin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
     buildActiveSkin = skin
     buildReviewSkinText = skin.toLabeledLines()
     val stateObj = runCatching { JSONObject(c.buildState.ifBlank { "{}" }) }.getOrDefault(JSONObject())
     buildActivePlan = BuildPlan.fromJson(stateObj.optJSONObject("plan"))
-    buildActiveCanon = CampaignCanon.fromJson(stateObj.optJSONObject("canon"))
-    val notes = kbEntryDao.getAllForKb(campaignKbId(campaignId))
-    buildActiveFactions = notes.filter { it.topic.equals("Factions", ignoreCase = true) }.map { it.title }.filter { it.isNotBlank() }.distinct()
-    buildActiveReligions = notes.filter { it.topic.equals("Religions", ignoreCase = true) }.map { it.title }.filter { it.isNotBlank() }.distinct()
+    val canonFromCol = c.canonJson.takeIf { it.isNotBlank() }?.let { runCatching { CampaignCanon.fromJson(JSONObject(it)) }.getOrNull() }
+    buildActiveCanon = canonFromCol?.takeIf { it.hasContent() } ?: CampaignCanon.fromJson(stateObj.optJSONObject("canon"))
+    val stagedArr = stateObj.optJSONArray("stagedNotes")
+    val stagedFactions = mutableListOf<String>()
+    val stagedReligions = mutableListOf<String>()
+    if (stagedArr != null) {
+        for (i in 0 until stagedArr.length()) {
+            val o = stagedArr.optJSONObject(i) ?: continue
+            val topic = o.optString("topic")
+            val title = o.optString("title").trim()
+            if (title.isNotBlank()) {
+                if (topic.equals("Factions", ignoreCase = true)) stagedFactions.add(title)
+                if (topic.equals("Religions", ignoreCase = true)) stagedReligions.add(title)
+            }
+        }
+    }
+    val roomFactions = storyRepository.getFactions(campaignId).map { it.name }.filter { it.isNotBlank() }
+    buildActiveFactions = (roomFactions + stagedFactions).distinct()
+    buildActiveReligions = stagedReligions.distinct()
     buildAwaitingCharacter = c.awaitingCharacterCreation()
 }
 
@@ -85,10 +100,8 @@ suspend fun ChatViewModel.runBuild(id: String) {
             ensureEngine(vision = LlmEngineManager.VisionRequirement.TEXT_ONLY)
         }
         val builder = CampaignBuilder(
-            dao = kbEntryDao,
             campaignDao = campaignDao,
             storyRepository = storyRepository,
-            relationDao = relationDao,
             call = { system, input, s -> builderCall(e, system, input, s) },
             onStep = { stepId, st ->
                 buildSteps = buildSteps.map { if (it.id == stepId) it.copy(state = st) else it }
@@ -551,22 +564,53 @@ fun splitOpeningScene(raw: String): Pair<String, String> {
     return "" to clean
 }
 
+private suspend fun ChatViewModel.applyOpeningSceneToStoryRepository(
+    campaignId: String,
+    scenePart: String
+) {
+    val sceneFields = NoteFormat.parseContent(scenePart)
+    val locName = sceneFields["Location"]?.trim().orEmpty()
+    if (locName.isNotBlank()) {
+        val locs = storyRepository.getLocations(campaignId)
+        val matched = locs.firstOrNull {
+            it.name.equals(locName, ignoreCase = true) ||
+                locName.contains(it.name, ignoreCase = true) ||
+                it.name.contains(locName, ignoreCase = true)
+        }
+        if (matched != null) {
+            if (!matched.visited) {
+                storyRepository.saveLocation(matched.copy(visited = true, firstVisitedDay = matched.firstVisitedDay.coerceAtLeast(1)))
+            }
+            storyRepository.movePlayerTo(campaignId, matched.id)
+        }
+    }
+    val presentStr = sceneFields["Present"].orEmpty()
+    if (presentStr.isNotBlank()) {
+        val npcNames = presentStr.split(",", ";", "and", "&")
+            .map { it.trim().split("(", " - ").first().trim() }
+            .filter { it.isNotBlank() && !it.equals("Player", ignoreCase = true) }
+        val allNpcs = storyRepository.getNpcs(campaignId)
+        for (n in npcNames) {
+            val match = allNpcs.firstOrNull {
+                it.name.equals(n, ignoreCase = true) || it.name.startsWith(n, ignoreCase = true)
+            }
+            if (match != null && match.metState != "MET") {
+                storyRepository.saveNpc(match.copy(metState = "MET"))
+            }
+        }
+    }
+}
+
 suspend fun ChatViewModel.repairStuckCampaign(campaignId: String, chatId: String) {
     val msgs = messageDao.observeForChat(chatId).first()
     val firstDmMsg = msgs.firstOrNull { !it.fromUser }
     if (firstDmMsg != null && (firstDmMsg.text.trim() == "The story begins." || firstDmMsg.text.trim() == "The story begins")) {
-        val kbId = campaignKbId(campaignId)
-        val allNotes = kbEntryDao.getAllForKb(kbId)
-        val openingNote = allNotes.firstOrNull { it.topic == "DM Only: Story" && it.title.equals("Opening Scene", ignoreCase = true) }
-        var rawOpening = openingNote?.content.orEmpty()
-        if (rawOpening.isBlank()) {
-            val camp = campaignDao.getById(campaignId)
-            if (camp != null) {
-                rawOpening = try {
-                    JSONObject(camp.buildState.ifBlank { "{}" }).optString("opening")
-                } catch (_: Throwable) { "" }
-            }
-        }
+        val camp = campaignDao.getById(campaignId)
+        val rawOpening = if (camp != null) {
+            try {
+                JSONObject(camp.buildState.ifBlank { "{}" }).optString("opening")
+            } catch (_: Throwable) { "" }
+        } else ""
         if (rawOpening.isNotBlank()) {
             val (scenePart, narrationPart) = splitOpeningScene(rawOpening)
             val realNarration = narrationPart.ifBlank { rawOpening }
@@ -574,39 +618,11 @@ suspend fun ChatViewModel.repairStuckCampaign(campaignId: String, chatId: String
                 messageDao.save(firstDmMsg.copy(text = realNarration))
             }
             if (scenePart.isNotBlank()) {
-                val now = System.currentTimeMillis()
-                val existingScene = allNotes.firstOrNull { it.topic.equals("Scene", ignoreCase = true) || it.title.equals("Current Scene", ignoreCase = true) }
-                val sceneNote = (existingScene ?: KbEntryEntity(
-                    id = java.util.UUID.randomUUID().toString(),
-                    kbId = kbId,
-                    topic = "Scene",
-                    title = "Current Scene",
-                    content = scenePart,
-                    pinned = true,
-                    createdAt = now,
-                    updatedAt = now
-                )).copy(content = scenePart, topic = "Scene", pinned = true, updatedAt = now)
-                kbEntryDao.save(sceneNote)
                 try {
-                    val sceneFields = NoteFormat.parseContent(scenePart)
-                    WorldMap.recordVisit(kbEntryDao, kbId, sceneFields["Location"], null, sceneFields["Situation"])
-                    val presentStr = sceneFields["Present"].orEmpty()
-                    if (presentStr.isNotBlank()) {
-                        val npcNames = presentStr.split(",", ";", "and", "&").map { it.trim().split("(", " - ").first().trim() }.filter { it.isNotBlank() && !it.equals("Player", ignoreCase = true) }
-                        for (n in npcNames) {
-                            val match = allNotes.firstOrNull { (it.topic.equals("NPC", ignoreCase = true) || it.topic.equals("NPCs", ignoreCase = true)) && (it.title.equals(n, ignoreCase = true) || it.title.startsWith(n, ignoreCase = true)) }
-                            if (match != null) {
-                                val d = KbNotes.getOrUpgradeData(match)
-                                if (d.fields["Met"] != "yes") {
-                                    d.fields["Met"] = "yes"
-                                    KbNotes.saveFromData(kbEntryDao, kbId, match.id, d, pinned = match.pinned, topic = match.topic)
-                                }
-                            }
-                        }
-                    }
+                    applyOpeningSceneToStoryRepository(campaignId, scenePart)
                 } catch (e: Exception) {
                     if (e is kotlinx.coroutines.CancellationException) throw e
-                    android.util.Log.e("WorldMap", "Could not record the opening location", e)
+                    android.util.Log.e("DndBuilderOps", "Could not apply opening location to Room", e)
                 }
             }
         }
@@ -618,15 +634,9 @@ fun ChatViewModel.startBuiltCampaign(campaignId: String) {
     scope.launch {
         try {
             val camp = campaignDao.getById(campaignId) ?: return@launch
-            val kbId = campaignKbId(campaignId)
-            val allNotes = kbEntryDao.getAllForKb(kbId)
-            val openingNote = allNotes.firstOrNull { it.topic == "DM Only: Story" && it.title.equals("Opening Scene", ignoreCase = true) }
-            var rawOpening = openingNote?.content.orEmpty()
-            if (rawOpening.isBlank()) {
-                rawOpening = try {
-                    JSONObject(camp.buildState.ifBlank { "{}" }).optString("opening")
-                } catch (_: Throwable) { "" }
-            }
+            val rawOpening = try {
+                JSONObject(camp.buildState.ifBlank { "{}" }).optString("opening")
+            } catch (_: Throwable) { "" }
 
             val (scenePart, narrationPart) = splitOpeningScene(rawOpening)
             val firstNarration = narrationPart.ifBlank { rawOpening }
@@ -635,38 +645,11 @@ fun ChatViewModel.startBuiltCampaign(campaignId: String) {
             val chatId = java.util.UUID.randomUUID().toString()
 
             if (scenePart.isNotBlank()) {
-                val existingScene = allNotes.firstOrNull { it.topic.equals("Scene", ignoreCase = true) || it.title.equals("Current Scene", ignoreCase = true) }
-                val sceneNote = (existingScene ?: KbEntryEntity(
-                    id = java.util.UUID.randomUUID().toString(),
-                    kbId = kbId,
-                    topic = "Scene",
-                    title = "Current Scene",
-                    content = scenePart,
-                    pinned = true,
-                    createdAt = now,
-                    updatedAt = now
-                )).copy(content = scenePart, topic = "Scene", pinned = true, updatedAt = now)
-                kbEntryDao.save(sceneNote)
                 try {
-                    val sceneFields = NoteFormat.parseContent(scenePart)
-                    WorldMap.recordVisit(kbEntryDao, kbId, sceneFields["Location"], null, sceneFields["Situation"])
-                    val presentStr = sceneFields["Present"].orEmpty()
-                    if (presentStr.isNotBlank()) {
-                        val npcNames = presentStr.split(",", ";", "and", "&").map { it.trim().split("(", " - ").first().trim() }.filter { it.isNotBlank() && !it.equals("Player", ignoreCase = true) }
-                        for (n in npcNames) {
-                            val match = allNotes.firstOrNull { (it.topic.equals("NPC", ignoreCase = true) || it.topic.equals("NPCs", ignoreCase = true)) && (it.title.equals(n, ignoreCase = true) || it.title.startsWith(n, ignoreCase = true)) }
-                            if (match != null) {
-                                val d = KbNotes.getOrUpgradeData(match)
-                                if (d.fields["Met"] != "yes") {
-                                    d.fields["Met"] = "yes"
-                                    KbNotes.saveFromData(kbEntryDao, kbId, match.id, d, pinned = match.pinned, topic = match.topic)
-                                }
-                            }
-                        }
-                    }
+                    applyOpeningSceneToStoryRepository(campaignId, scenePart)
                 } catch (e: Exception) {
                     if (e is kotlinx.coroutines.CancellationException) throw e
-                    android.util.Log.e("WorldMap", "Could not record the opening location", e)
+                    android.util.Log.e("DndBuilderOps", "Could not apply opening location to Room", e)
                 }
             }
 
@@ -682,7 +665,7 @@ fun ChatViewModel.startBuiltCampaign(campaignId: String) {
             )
             syncCampaignCompanions(campaignId)
             runCatching {
-                storyRepository.ensureImported(campaignId)
+                storyRepository.openCampaign(campaignId)
                 val st = storyRepository.getState(campaignId)
                 val fl = runCatching { org.json.JSONObject(st?.flags.orEmpty()) }.getOrDefault(org.json.JSONObject())
                 if (!EpisodeRunner.isClosedCircleActive(fl)) {

@@ -75,23 +75,10 @@ fun DndJournalScreen(
         onTabSelected(tabKeys[clampedTab].first)
     }
 
-    val quests = storyQuests ?: remember(entries) { DndJournal.extractQuests(entries) }
-    val metNpcs = storyPeople ?: remember(entries) { DndJournal.extractMetNpcs(entries) }
+    val quests = storyQuests.orEmpty()
+    val metNpcs = storyPeople.orEmpty()
     val worldMap = remember(entries) { WorldMap.buildLayout(entries) }
-    val resolvedVisitedPlaces = if (visitedPlaces.isNotEmpty()) {
-        visitedPlaces
-    } else {
-        remember(entries) {
-            DndJournal.extractPlaces(entries).map { p ->
-                VisitedPlaceJournalItem(
-                    id = p.id,
-                    name = p.name,
-                    description = p.description,
-                    peopleLastSeen = p.peopleLastSeen
-                )
-            }
-        }
-    }
+    val resolvedVisitedPlaces = visitedPlaces
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,

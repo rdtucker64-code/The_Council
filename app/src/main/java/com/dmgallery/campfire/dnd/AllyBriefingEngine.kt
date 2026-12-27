@@ -91,8 +91,6 @@ object AllyBriefingEngine {
         NestedFlagsCodec.setOneShotBriefing(flagsObj, briefing)
         repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
 
-        repo.saveBriefingKbNote(campaignId, briefing)
-
         val briefingStep = QuestStepEntity(
             id = "${briefing.questId}_$BRIEFING_STEP_ROSTER_ID",
             campaignId = campaignId,

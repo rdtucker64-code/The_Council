@@ -215,9 +215,14 @@ fun ChatViewModel.selectCampaign(id: String?) {
     }
     if (id != null) {
         scope.launch {
+            val openRes = storyRepository.openCampaign(id)
+            if (!openRes.ok) {
+                status = openRes.errorMessage.ifBlank { "Could not open campaign." }
+                return@launch
+            }
             val c = campaignDao.getById(id)
             if (c != null) {
-                CampaignAliasResolver.loadFromBuildState(c.id, c.buildState)
+                CampaignAliasResolver.loadFromCampaign(c)
             }
         }
         campaignChatsJob = scope.launch {
@@ -238,6 +243,8 @@ fun ChatViewModel.saveCampaign(existingId: String?, name: String, premise: Strin
                     name = name.trim(),
                     premise = premise.trim(),
                     buildState = existing?.buildState.orEmpty(),
+                    canonJson = existing?.canonJson.orEmpty(),
+                    skinJson = existing?.skinJson.orEmpty(),
                     createdAt = existing?.createdAt ?: now,
                     updatedAt = now
                 )

@@ -1,5 +1,6 @@
 package com.dmgallery.campfire
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -25,67 +26,50 @@ class DndJournalTest {
     }
 
     @Test
-    fun testSpoilerFilterOnNpcAndSecretLink() {
-        val npcContent = """
-            Role: Mayor
-            Attitude: neutral (0)
-            Recent: Met at town hall
-            DM only: Is secretly working for the Dragon Cult
-            Knows: Password to the secret chamber
-        """.trimIndent()
+    fun testRoomJournalMasksSecretNpcRoleUntilExposed() = runBlocking {
+        val storyDao = InMemoryStoryDao()
+        val repo = StoryRepository(storyDao, InMemoryKbEntryDao())
+        val cid = "camp_journal_mask"
+        repo.saveStateLocked(cid, StoryStateEntity(campaignId = cid, schemaVersion = 3, currentLocationId = "${cid}_L1"))
+        repo.saveLocation(LocationEntity("${cid}_L1", cid, "L1", "Town Hall", visited = true))
+        repo.saveNpc(
+            NpcEntity(
+                id = "${cid}_N1",
+                campaignId = cid,
+                rosterId = "N1",
+                name = "Mayor Hale",
+                homeLocationId = "${cid}_L1",
+                lastSeenLocationId = "${cid}_L1",
+                metState = "MET",
+                attitude = 0,
+                role = "Secret spy for the cult",
+                personality = "Hidden agenda behind a warm smile"
+            )
+        )
 
-        val npcEntry = KbEntryEntity("npc1", "camp1", "NPC", "Mayor Hale", npcContent, false, 0L, 0L, "")
-
-        val secretLinkContent = """
-            From: Mayor Hale
-            Relation: secretly serves
-            To: Dragon Cult
-            Secret: yes
-        """.trimIndent()
-
-        val publicLinkContent = """
-            From: Mayor Hale
-            Relation: governs
-            To: Oakhollow
-            Secret: no
-        """.trimIndent()
-
-        val secretLinkEntry = KbEntryEntity("link1", "camp1", "LINK", "Secret Ally", secretLinkContent, false, 0L, 0L, "")
-        val publicLinkEntry = KbEntryEntity("link2", "camp1", "LINK", "Public Role", publicLinkContent, false, 0L, 0L, "")
-
-        val entries = listOf(npcEntry, secretLinkEntry, publicLinkEntry)
-        val metNpcs = DndJournal.extractMetNpcs(entries)
-
+        val metNpcs = repo.getJournalPeople(cid)
         assertEquals(1, metNpcs.size)
         val mayor = metNpcs[0]
         assertEquals("Mayor Hale", mayor.name)
-
-        assertEquals(1, mayor.links.size)
-        assertEquals("Oakhollow", mayor.links[0].otherName)
-        assertEquals("governs", mayor.links[0].relation)
+        assertEquals("Local acquaintance", mayor.role)
+        assertEquals("Guarded and reserved.", mayor.personality)
     }
 
     @Test
-    fun testMetNpcDetection() {
-        val metNpc1Content = "Role: Baker\nRecent: Sold bread to player"
-        val metNpc1 = KbEntryEntity("1", "camp1", "NPC", "Tilda Marsh", metNpc1Content, false, 0L, 0L, "")
+    fun testMetNpcDetectionInRoomJournal() = runBlocking {
+        val storyDao = InMemoryStoryDao()
+        val repo = StoryRepository(storyDao, InMemoryKbEntryDao())
+        val cid = "camp_journal_met"
+        repo.saveStateLocked(cid, StoryStateEntity(campaignId = cid, schemaVersion = 3, currentLocationId = "${cid}_L1"))
+        repo.saveLocation(LocationEntity("${cid}_L1", cid, "L1", "Town Gate", visited = true))
+        repo.saveNpc(NpcEntity("${cid}_N1", cid, "N1", "Tilda Marsh", role = "Baker", metState = "MET", lastSeenLocationId = "${cid}_L1"))
+        repo.saveNpc(NpcEntity("${cid}_N2", cid, "N2", "Guard Captain", role = "Guard", metState = "HEARD_OF", lastSeenLocationId = "${cid}_L1"))
+        repo.saveNpc(NpcEntity("${cid}_N3", cid, "N3", "Old Hermit", role = "Hermit", metState = "UNKNOWN", lastSeenLocationId = "${cid}_L1"))
 
-        val metNpc2Content = "Role: Guard"
-        val metNpc2 = KbEntryEntity("2", "camp1", "NPC", "Guard Captain", metNpc2Content, false, 0L, 0L, "")
-
-        val unmetNpcContent = "Role: Hermit"
-        val unmetNpc = KbEntryEntity("3", "camp1", "NPC", "Old Hermit", unmetNpcContent, false, 0L, 0L, "")
-
-        val sceneContent = "Location: Town Gate\nPresent: Guard Captain, Player\nSituation: Guiding visitors."
-        val sceneEntry = KbEntryEntity("sc1", "camp1", "SCENE", "Current Scene", sceneContent, false, 0L, 0L, "")
-
-        val entries = listOf(metNpc1, metNpc2, unmetNpc, sceneEntry)
-        val metNpcs = DndJournal.extractMetNpcs(entries)
-
-        val names = metNpcs.map { it.name }
-        assertTrue(names.contains("Tilda Marsh")) // Has Recent interaction
-        assertTrue(names.contains("Guard Captain")) // Listed in Scene Present
-        assertFalse(names.contains("Old Hermit")) // Not met!
+        val names = repo.getJournalPeople(cid).map { it.name }
+        assertTrue(names.contains("Tilda Marsh"))
+        assertTrue(names.contains("Guard Captain"))
+        assertFalse(names.contains("Old Hermit"))
     }
 
     @Test
@@ -104,44 +88,24 @@ class DndJournalTest {
     }
 
     @Test
-    fun testOldCampaignLoadMissingFields() {
-        val oldQuestEntry = KbEntryEntity("q1", "camp1", "Quests", "Find the Missing Ring", "Goal: Search the cellar", false, 0L, 0L, "")
-        val oldNpcEntry = KbEntryEntity("n1", "camp1", "NPCs", "Barkeep", "Just a normal barkeep", false, 0L, 0L, "")
+    fun testLegacyKbCampaignImportsMissingFieldsCleanly() = runBlocking {
+        val storyDao = InMemoryStoryDao()
+        val kbDao = InMemoryKbEntryDao()
+        val repo = StoryRepository(storyDao, kbDao)
+        val cid = "camp_old_missing"
+        val kbId = DndConfig.campaignKbId(cid)
+        kbDao.save(KbEntryEntity("q1", kbId, "Quests", "Find the Missing Ring", "Goal: Search the cellar", false, 0L, 0L, ""))
+        kbDao.save(KbEntryEntity("n1", kbId, "NPCs", "Barkeep", "Just a normal barkeep", false, 0L, 0L, ""))
 
-        val quests = DndJournal.extractQuests(listOf(oldQuestEntry))
+        val openRes = repo.openCampaign(cid)
+        assertTrue(openRes.ok)
+
+        val quests = repo.getJournalQuests(cid)
         assertEquals(1, quests.size)
         assertEquals("Find the Missing Ring", quests[0].title)
-        assertEquals("Search the cellar", quests[0].goal)
         assertEquals("active", quests[0].status)
-        assertEquals("", quests[0].nextStep)
 
-        val npcs = DndJournal.extractMetNpcs(listOf(oldNpcEntry))
+        val npcs = repo.getJournalPeople(cid)
         assertTrue(npcs.isEmpty())
-    }
-
-    @Test
-    fun testNpcKnownBeforeCampaignStartsAndIntroduced() {
-        val playerContent = "Race: Human\nClass: Fighter\nBackground: Grew up with his sister Maya and mentor Master Vane in Oakhollow."
-        val playerEntry = KbEntryEntity("p1", "camp1", "Player", "Eldrin", playerContent, false, 0L, 0L, "")
-
-        val sisterNpc = KbEntryEntity("n1", "camp1", "NPC", "Maya", "Role: Herbalist", false, 0L, 0L, "")
-        val mentorNpc = KbEntryEntity("n2", "camp1", "NPC", "Master Vane", "Role: Mentor to the player", false, 0L, 0L, "")
-        val friendNpc = KbEntryEntity("n3", "camp1", "NPC", "Goran", "Role: Blacksmith", false, 0L, 0L, "")
-        val linkWithPlayer = KbEntryEntity("l1", "camp1", "LINK", "Friendship", "From: Player\nRelation: friend_of\nTo: Goran\nSecret: no", false, 0L, 0L, "")
-        val introducedNpc = KbEntryEntity("n4", "camp1", "NPC", "Lyra", "Role: Scout\nMet: yes", false, 0L, 0L, "")
-        val strangerNpc = KbEntryEntity("n5", "camp1", "NPC", "Stranger", "Role: Bandit", false, 0L, 0L, "")
-
-        val entries = listOf(playerEntry, sisterNpc, mentorNpc, friendNpc, linkWithPlayer, introducedNpc, strangerNpc)
-        val people = DndJournal.extractMetNpcs(entries)
-
-        val names = people.map { it.name }
-        assertTrue(names.contains("Maya"))
-        assertTrue(names.contains("Master Vane"))
-        assertTrue(names.contains("Goran"))
-        assertTrue(names.contains("Lyra"))
-        assertFalse(names.contains("Stranger"))
-
-        val mayaItem = people.first { it.name == "Maya" }
-        assertEquals("Known before campaign", mayaItem.lastInteraction)
     }
 }

@@ -111,12 +111,6 @@ class Part7StateIntegrityTest {
         assertEquals(490, state.minuteOfDay)
         assertEquals(2, state.clockValue)
         assertFalse("stage must not advance before turnsPerStage", state.worldStage.contains("Lower gates"))
-
-        val escapeNote = kbDao.getById("${camp}_escape", kbId)!!
-        assertTrue(
-            "Escape State note mirrors the single clock authority",
-            escapeNote.content.contains("Turn counter: 2")
-        )
     }
 
     @Test
@@ -135,8 +129,7 @@ class Part7StateIntegrityTest {
             )
         )
 
-        // Prime the in-memory import cache.
-        repo.ensureImported(camp)
+        repo.openCampaign(camp)
         assertTrue(storyDao.getLocations(camp).isNotEmpty())
 
         repo.clearStoryData(camp)
@@ -148,23 +141,18 @@ class Part7StateIntegrityTest {
     }
 
     @Test
-    fun rollAttitudePenaltySurvivesSyncMirror() = runBlocking {
+    fun rollAttitudePenaltyPersistsInRoomWithoutKbMirror() = runBlocking {
         val camp = "camp_fix4_attitude"
-        val kbId = seedNpcCampaign(camp, "Mira", "neutral (0)")
+        seedNpcCampaign(camp, "Mira", "neutral (0)")
 
         val change = repo.updateNpcAttitude(camp, "Mira", -3)
         assertEquals(0 to -3, change)
         assertEquals(-3, storyDao.getNpcs(camp).first().attitude)
 
-        // Mirror twice: the note must never push a stale attitude back over the table.
-        repo.syncMirror(camp)
-        repo.syncMirror(camp)
-
+        // Reopen campaign: Room remains authoritative and stale KB note does not overwrite attitude.
+        val openRes = repo.openCampaign(camp)
+        assertTrue(openRes.ok)
         assertEquals(-3, storyDao.getNpcs(camp).first().attitude)
-        assertTrue(
-            "note reflects the table attitude",
-            kbDao.getById("${camp}_npc", kbId)!!.content.contains("-3")
-        )
     }
 
     @Test

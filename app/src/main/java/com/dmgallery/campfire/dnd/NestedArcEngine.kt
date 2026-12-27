@@ -761,7 +761,6 @@ object NestedArcEngine {
         }
 
         repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
-        repo.rebuildKbMirrorFromTables(campaignId)
         factText
     }
 

@@ -121,10 +121,6 @@ class NestedArcEngineFixtureTest {
         assertEquals("Weak", cultFaction.influence)
         val worldFacts = NestedFlagsCodec.getWorldFacts(JSONObject(dao.getState(cid)!!.flags))
         assertTrue(worldFacts.any { it.contains("Cultist Ledger") })
-
-        val worldKb = kbDao.getAllForKb(DndConfig.campaignKbId(cid)).firstOrNull { it.title == "World State" }
-        assertNotNull(worldKb)
-        assertTrue(worldKb!!.content.contains("Cultist Ledger"))
     }
 
     @Test
@@ -301,9 +297,10 @@ class NestedArcEngineFixtureTest {
         dao.saveQuestStep(QuestStepEntity("s2", cid, "q_old", "Q1.2", 1, "Get key", status = "PENDING", triggerType = "HAVE_ITEM"))
         dao.saveQuestStep(QuestStepEntity("s3", cid, "q_old", "Q1.3", 2, "Report back", status = "PENDING", triggerType = "MEET_NPC"))
 
-        repo.ensureImported(cid)
+        val openRes = repo.openCampaign(cid)
+        assertTrue(openRes.ok)
         val migrated = dao.getState(cid)!!
-        assertEquals(2, migrated.schemaVersion)
+        assertEquals(3, migrated.schemaVersion)
         val steps = dao.getStepsForQuest("q_old").sortedBy { it.idx }
         assertEquals(ArcBeatType.INVESTIGATE, BeatMetaSpec.fromRoutesColumn(steps[0].routes).beatType)
         assertEquals(ArcBeatType.ACQUIRE, BeatMetaSpec.fromRoutesColumn(steps[1].routes).beatType)

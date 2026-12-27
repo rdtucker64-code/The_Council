@@ -98,8 +98,47 @@ class StoryRepository(
     private val database: ChatDatabase? = null
 ) {
 
-    suspend fun loadActiveCanon(campaignId: String): CampaignCanon =
-        CampaignCanon.loadActive(campaignId, kbDao, campaignDao)
+    suspend fun loadActiveCanon(campaignId: String): CampaignCanon {
+        val camp = campaignDao?.getById(campaignId) ?: return CampaignCanon()
+        if (camp.canonJson.isNotBlank()) {
+            val parsed = runCatching { CampaignCanon.fromJson(JSONObject(camp.canonJson)) }.getOrNull()
+            if (parsed != null && parsed.hasContent()) return parsed
+        }
+        if (camp.buildState.isNotBlank()) {
+            val fromBuild = runCatching {
+                CampaignCanon.fromJson(JSONObject(camp.buildState).optJSONObject("canon"))
+            }.getOrNull()
+            if (fromBuild != null && fromBuild.hasContent()) return fromBuild
+        }
+        return CampaignCanon()
+    }
+
+    suspend fun saveCampaignCanon(campaignId: String, canon: CampaignCanon) {
+        val camp = campaignDao?.getById(campaignId) ?: return
+        val json = if (canon.hasContent()) canon.toJson().toString() else ""
+        campaignDao.save(camp.copy(canonJson = json, updatedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun loadCampaignSkin(campaignId: String): CampaignSkin? {
+        val camp = campaignDao?.getById(campaignId) ?: return null
+        if (camp.skinJson.isNotBlank()) {
+            val parsed = runCatching { CampaignSkin.fromJson(JSONObject(camp.skinJson)) }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        if (camp.buildState.isNotBlank()) {
+            return runCatching {
+                val root = JSONObject(camp.buildState)
+                val skinObj = root.optJSONObject("skin") ?: root.optJSONObject("plan")?.optJSONObject("skin")
+                if (skinObj != null) CampaignSkin.fromJson(skinObj) else null
+            }.getOrNull()
+        }
+        return null
+    }
+
+    suspend fun saveCampaignSkin(campaignId: String, skin: CampaignSkin) {
+        val camp = campaignDao?.getById(campaignId) ?: return
+        campaignDao.save(camp.copy(skinJson = skin.toJson().toString(), updatedAt = System.currentTimeMillis()))
+    }
 
     suspend fun getKbEntries(campaignId: String): List<KbEntryEntity> =
         resolveKbIdAndEntries(campaignId).second
@@ -444,7 +483,6 @@ class StoryRepository(
      * Returns `null` if the clue is missing or already `FOUND`/`SPENT` (preserving original `foundDay`).
      */
     suspend fun markClueFound(campaignId: String, clueTitleOrId: String): ClueEntity? {
-        ensureImported(campaignId)
         val inDispatch = EpisodeRunner.isInDispatchFor(campaignId)
 
         suspend fun flipUnlocked(): ClueEntity? {
@@ -478,9 +516,8 @@ class StoryRepository(
 
         val clueEvent = EpisodeEvent.ClueFound(updated.rosterId.ifBlank { updated.id })
         if (inDispatch) {
-            EpisodeRunner.enqueueEventIfInDispatch(campaignId, clueEvent, markMirrorDirty = true)
+            EpisodeRunner.enqueueEventIfInDispatch(campaignId, clueEvent, markMirrorDirty = false)
         } else {
-            syncMirror(campaignId)
             EpisodeRunner.dispatch(this, campaignId, clueEvent)
         }
         return updated
@@ -542,52 +579,147 @@ class StoryRepository(
     }
 
     // =========================================================================
-    // PART 2: ONE-TIME LAZY IMPORTER
+    // PART 2: ONE-TIME CAMPAIGN OPEN & LEGACY KB IMPORTER (schemaVersion = 3)
     // =========================================================================
 
-    suspend fun ensureImported(
+    data class CampaignOpenResult(
+        val ok: Boolean,
+        val migratedFromKb: Boolean = false,
+        val schemaVersion: Int = 3,
+        val errorMessage: String = ""
+    )
+
+    /**
+     * Single entry point when opening a campaign.
+     * - If `storyState != null && storyState.schemaVersion >= 3`: fast-path Room read (zero KB reads).
+     * - If `storyState != null && storyState.schemaVersion in 1..2`: upgrades to schemaVersion = 3
+     *   and backfills `campaigns.canonJson`/`skinJson` if needed.
+     * - If `storyState == null`: runs one-time legacy KB import into Room atomically and stamps
+     *   `schemaVersion = 3`. On any error, leaves original KB notes untouched and returns
+     *   `CampaignOpenResult(ok = false, errorMessage = ...)` — never opens an empty campaign silently.
+     */
+    suspend fun openCampaign(
         campaignId: String,
         corruptInputHook: (() -> Unit)? = null
-    ): StoryImportSummary {
-        if (corruptInputHook == null) {
-            val cached = importedCampaignIds[campaignId]
-            if (cached != null && storyDao.getState(campaignId) != null) {
-                return cached
-            }
-            val lastFail = importFailureCooldowns[campaignId]
-            if (lastFail != null && System.currentTimeMillis() - lastFail < IMPORT_COOLDOWN_MS) {
-                return StoryImportSummary(
-                    campaignId = campaignId,
-                    legacyMode = false,
-                    errorReason = "Import cooldown active"
+    ): CampaignOpenResult {
+        val existing = storyDao.getState(campaignId)
+        if (existing != null && existing.schemaVersion >= 3 && corruptInputHook == null) {
+            return CampaignOpenResult(ok = true, migratedFromKb = false, schemaVersion = existing.schemaVersion)
+        }
+        if (existing != null && existing.schemaVersion in 1..2 && corruptInputHook == null) {
+            return try {
+                runAtomicTransaction(campaignId) {
+                    if (existing.schemaVersion == 1 && !existing.legacyMode) {
+                        upgradeSchemaV1ToV2(campaignId)
+                    }
+                    backfillCampaignCanonAndSkinFromLegacy(campaignId, kbEntries = null)
+                    val refreshed = storyDao.getState(campaignId) ?: existing
+                    storyDao.saveState(refreshed.copy(schemaVersion = 3))
+                }
+                CampaignOpenResult(ok = true, migratedFromKb = false, schemaVersion = 3)
+            } catch (t: Throwable) {
+                CampaignOpenResult(
+                    ok = false,
+                    migratedFromKb = false,
+                    schemaVersion = existing.schemaVersion,
+                    errorMessage = "Could not upgrade campaign state: ${t.message ?: "unknown error"}. Original data was preserved."
                 )
             }
         }
 
-        val existing = storyDao.getState(campaignId)
-        if (existing != null && existing.schemaVersion >= 1) {
-            if (existing.schemaVersion == 1 && !existing.legacyMode) {
-                upgradeSchemaV1ToV2(campaignId)
-            }
-            val summary = StoryImportSummary(
+        val (_, allEntries) = resolveKbIdAndEntries(campaignId)
+        return try {
+            val summary = importNotesIntoRoom(
                 campaignId = campaignId,
-                legacyMode = existing.legacyMode,
-                locations = storyDao.getLocations(campaignId).size,
-                edges = storyDao.getEdges(campaignId).size,
-                npcs = storyDao.getNpcs(campaignId).size,
-                factions = storyDao.getFactions(campaignId).size,
-                quests = storyDao.getQuests(campaignId).size,
-                questSteps = storyDao.getQuestSteps(campaignId).size,
-                clues = storyDao.getClues(campaignId).size
+                allEntries = allEntries,
+                corruptInputHook = corruptInputHook,
+                backfillFromKb = true
             )
-            importedCampaignIds[campaignId] = summary
-            return summary
+            if (summary.errorReason != null) {
+                CampaignOpenResult(
+                    ok = false,
+                    migratedFromKb = false,
+                    schemaVersion = existing?.schemaVersion ?: 0,
+                    errorMessage = summary.errorReason
+                )
+            } else {
+                CampaignOpenResult(
+                    ok = true,
+                    migratedFromKb = allEntries.isNotEmpty(),
+                    schemaVersion = 3
+                )
+            }
+        } catch (t: Throwable) {
+            CampaignOpenResult(
+                ok = false,
+                migratedFromKb = false,
+                schemaVersion = existing?.schemaVersion ?: 0,
+                errorMessage = "Could not import legacy campaign: ${t.message ?: "unknown error"}. Original KB notes were preserved untouched."
+            )
         }
+    }
 
+    /**
+     * Direct Room materializer called by [CampaignBuilder] at the end of campaign generation.
+     * Writes zero rows to `kb_entries` and stamps `schemaVersion = 3`.
+     */
+    suspend fun materializeCampaignFromNotes(
+        campaignId: String,
+        stagedNotes: List<KbEntryEntity>
+    ): StoryImportSummary = importNotesIntoRoom(
+        campaignId = campaignId,
+        allEntries = stagedNotes,
+        corruptInputHook = null,
+        backfillFromKb = false
+    )
+
+    private suspend fun backfillCampaignCanonAndSkinFromLegacy(
+        campaignId: String,
+        kbEntries: List<KbEntryEntity>?
+    ) {
+        val camp = campaignDao?.getById(campaignId) ?: return
+        var newCanonJson = camp.canonJson
+        var newSkinJson = camp.skinJson
+        if (newCanonJson.isBlank()) {
+            val fromBuild = camp.buildState.takeIf { it.isNotBlank() }?.let {
+                runCatching { CampaignCanon.fromJson(JSONObject(it).optJSONObject("canon")) }.getOrNull()
+            }
+            val fromKb = if (fromBuild == null || !fromBuild.hasContent()) {
+                val entries = kbEntries ?: resolveKbIdAndEntries(campaignId).second
+                val canonNote = entries.firstOrNull {
+                    it.title.equals("World Canon", ignoreCase = true) ||
+                        it.topic.equals("Canon", ignoreCase = true)
+                }
+                canonNote?.let { CampaignCanon.fromKbNoteFields(CampaignCanon.parseLabeledLines(it.content)) }
+            } else null
+            val resolved = fromBuild?.takeIf { it.hasContent() } ?: fromKb?.takeIf { it.hasContent() }
+            if (resolved != null) {
+                newCanonJson = resolved.toJson().toString()
+            }
+        }
+        if (newSkinJson.isBlank() && camp.buildState.isNotBlank()) {
+            val skinObj = runCatching {
+                val root = JSONObject(camp.buildState)
+                root.optJSONObject("skin") ?: root.optJSONObject("plan")?.optJSONObject("skin")
+            }.getOrNull()
+            if (skinObj != null) {
+                newSkinJson = skinObj.toString()
+            }
+        }
+        if (newCanonJson != camp.canonJson || newSkinJson != camp.skinJson) {
+            campaignDao.save(camp.copy(canonJson = newCanonJson, skinJson = newSkinJson, updatedAt = System.currentTimeMillis()))
+        }
+    }
+
+    private suspend fun importNotesIntoRoom(
+        campaignId: String,
+        allEntries: List<KbEntryEntity>,
+        corruptInputHook: (() -> Unit)? = null,
+        backfillFromKb: Boolean = true
+    ): StoryImportSummary {
         return try {
             corruptInputHook?.invoke()
 
-            val (_, allEntries) = resolveKbIdAndEntries(campaignId)
             val camp = campaignDao?.getById(campaignId)
             if (camp != null && camp.buildState.isNotBlank()) {
                 val root = JSONObject(camp.buildState)
@@ -793,8 +925,23 @@ class StoryRepository(
             }
 
             // 4. Parse NPCs (N1, N2, ...)
-            val metJournalItems = DndJournal.extractMetNpcs(allEntries)
-            val metNamesLower = metJournalItems.map { it.name.trim().lowercase() }.toSet()
+            val metNamesLower = HashSet<String>().apply {
+                allEntries.filter {
+                    it.topic.equals("NPCs", ignoreCase = true) || it.topic.equals("NPC", ignoreCase = true)
+                }.forEach { e ->
+                    val metVal = KbNotes.getOrUpgradeData(e).fields["Met"]?.toString()?.trim()?.lowercase()
+                    if (metVal == "yes" || metVal == "true") add(e.title.trim().lowercase())
+                }
+                for (sc in sceneEntries) {
+                    val presStr = sc.fields["Present"]?.toString()?.trim().orEmpty()
+                    if (presStr.isNotBlank()) {
+                        for (rawName in DndJournal.splitPresentNpcs(presStr)) {
+                            val clean = rawName.split("(", " - ", " – ", ":").first().trim().lowercase()
+                            if (clean.isNotBlank()) add(clean)
+                        }
+                    }
+                }
+            }
             val lastSeenByNpcLower = LinkedHashMap<String, String>()
             for (sc in sceneEntries) {
                 val locStr = sc.fields["Location"]?.toString()?.trim().orEmpty()
@@ -1126,7 +1273,7 @@ class StoryRepository(
 
             val stateEntity = StoryStateEntity(
                 campaignId = campaignId,
-                schemaVersion = 1,
+                schemaVersion = 3,
                 day = 1,
                 minuteOfDay = initialMinute,
                 currentLocationId = currentLocationId,
@@ -1138,14 +1285,19 @@ class StoryRepository(
                 legacyMode = false
             )
 
-            storyDao.saveLocations(locations)
-            storyDao.saveEdges(edges)
-            storyDao.saveFactions(factions)
-            storyDao.saveNpcs(npcs)
-            storyDao.saveClues(clues)
-            storyDao.saveQuests(quests)
-            storyDao.saveQuestSteps(questSteps)
-            storyDao.saveState(stateEntity)
+            runAtomicTransaction(campaignId) {
+                storyDao.saveLocations(locations)
+                storyDao.saveEdges(edges)
+                storyDao.saveFactions(factions)
+                storyDao.saveNpcs(npcs)
+                storyDao.saveClues(clues)
+                storyDao.saveQuests(quests)
+                storyDao.saveQuestSteps(questSteps)
+                storyDao.saveState(stateEntity)
+                if (backfillFromKb) {
+                    backfillCampaignCanonAndSkinFromLegacy(campaignId, kbEntries = allEntries)
+                }
+            }
             com.dmgallery.campfire.dnd.NpcRoutineEngine.ensureAllOpenWorldNpcRoutines(this, campaignId)
 
             val summary = StoryImportSummary(
@@ -1183,288 +1335,32 @@ class StoryRepository(
     // =========================================================================
     // PART 2: TWO-WAY MIRROR (Tables <-> Notes, with Tables winning on conflict)
     // =========================================================================
-
-    suspend fun syncMirror(campaignId: String): StorySyncSummary {
-        val state = storyDao.getState(campaignId) ?: run {
-            ensureImported(campaignId)
-            storyDao.getState(campaignId)
-        }
-        if (state == null || state.legacyMode) {
-            DndLogger.logTag("STORY_SYNC", "campaign='$campaignId' skipped (legacyMode=true)")
-            return StorySyncSummary(campaignId, legacyMode = true)
-        }
-
-        val (kbId, allEntries) = resolveKbIdAndEntries(campaignId)
-        val entryById = allEntries.associateBy { it.id }.toMutableMap()
-
-        var tablesToNotesUpdated = 0
-        var notesToTablesAdded = 0
-
-        val locations = storyDao.getLocations(campaignId).toMutableList()
-        val npcs = storyDao.getNpcs(campaignId).toMutableList()
-        val quests = storyDao.getQuests(campaignId).toMutableList()
-        val steps = storyDao.getQuestSteps(campaignId)
-        val clues = storyDao.getClues(campaignId).toMutableList()
-
-        // 1. Tables -> Notes (Tables win on conflict)
-        for (loc in locations) {
-            val note = entryById[loc.kbEntryId]
-                ?: allEntries.firstOrNull {
-                    it.topic.equals("Locations", ignoreCase = true) &&
-                        WorldMap.normalize(it.title) == WorldMap.normalize(loc.name)
-                }
-            if (note != null) {
-                val d = KbNotes.getOrUpgradeData(note)
-                val wantVisited = if (loc.visited) "yes" else "no"
-                val curVisited = d.fields[WorldMap.VISITED]?.toString()?.trim()?.lowercase().orEmpty()
-                var changed = false
-                if ((loc.visited && curVisited != "yes") || (!loc.visited && curVisited == "yes")) {
-                    d.fields[WorldMap.VISITED] = wantVisited
-                    changed = true
-                }
-                val poiList = jsonArrayToStrings(loc.pointsOfInterest)
-                if (poiList.isNotEmpty() && d.fields["Points of interest"] == null) {
-                    d.fields["Points of interest"] = poiList.joinToString("; ")
-                    changed = true
-                }
-                if (changed) {
-                    KbNotes.saveFromData(kbDao, kbId, note.id, d, pinned = note.pinned, topic = note.topic)
-                    tablesToNotesUpdated++
-                }
-            }
-        }
-
-        val locNameById = locations.associate { it.id to it.name }
-        for (npc in npcs) {
-            val note = entryById[npc.kbEntryId]
-                ?: allEntries.firstOrNull {
-                    (it.topic.equals("NPCs", ignoreCase = true) || it.topic.equals("NPC", ignoreCase = true)) &&
-                        it.title.equals(npc.name, ignoreCase = true)
-                }
-            if (note != null) {
-                val d = KbNotes.getOrUpgradeData(note)
-                var changed = false
-                val wantAtt = "${NoteFormat.attitudeLabel(npc.attitude)} (${if (npc.attitude >= 0) "+${npc.attitude}" else "${npc.attitude}"})"
-                val curAttScore = NoteFormat.attitudeScore(d.fields["Attitude"]?.toString().orEmpty())
-                if (curAttScore != npc.attitude) {
-                    d.fields["Attitude"] = wantAtt
-                    changed = true
-                }
-                if (npc.metState == "MET" && d.fields["Met"]?.toString()?.lowercase() != "yes") {
-                    d.fields["Met"] = "yes"
-                    changed = true
-                }
-                val wantStatus = npc.status.lowercase()
-                val curStatus = d.fields["Status"]?.toString()?.trim()?.lowercase().orEmpty()
-                if (curStatus != wantStatus && (npc.status != "ALIVE" || curStatus.isNotBlank())) {
-                    d.fields["Status"] = wantStatus
-                    changed = true
-                }
-                val lastSeenName = locNameById[npc.lastSeenLocationId]
-                if (!lastSeenName.isNullOrBlank() && d.fields["Found at"] == null) {
-                    d.fields["Found at"] = lastSeenName
-                    changed = true
-                }
-                if (changed) {
-                    KbNotes.saveFromData(kbDao, kbId, note.id, d, pinned = note.pinned, topic = note.topic)
-                    tablesToNotesUpdated++
-                }
-            }
-        }
-
-        val stepsByQuest = steps.groupBy { it.questId }
-        for (q in quests) {
-            val note = entryById[q.kbEntryId]
-                ?: allEntries.firstOrNull {
-                    (it.topic.equals("Quests", ignoreCase = true) || it.topic.equals("QUEST", ignoreCase = true)) &&
-                        it.title.equals(q.title, ignoreCase = true)
-                }
-            if (note != null) {
-                val d = KbNotes.getOrUpgradeData(note)
-                var changed = false
-                val wantStatus = when (q.status) {
-                    "DONE" -> "completed"
-                    "FAILED" -> "failed"
-                    "OFFERED" -> "offered"
-                    "HIDDEN" -> "hidden"
-                    else -> "active"
-                }
-                if (d.fields["Status"]?.toString()?.lowercase() != wantStatus) {
-                    d.fields["Status"] = wantStatus
-                    changed = true
-                }
-                val qSteps = stepsByQuest[q.id].orEmpty().sortedBy { it.idx }
-                val activeStep = qSteps.firstOrNull { it.status == "ACTIVE" || it.status == "PENDING" }
-                if (activeStep != null && d.fields["Next"]?.toString() != activeStep.text) {
-                    d.fields["Next"] = activeStep.text
-                    changed = true
-                }
-                if (changed) {
-                    KbNotes.saveFromData(kbDao, kbId, note.id, d, pinned = q.status == "ACTIVE", topic = note.topic)
-                    tablesToNotesUpdated++
-                }
-            }
-        }
-
-        // Sync Clue Progress note from Clue table
-        if (clues.isNotEmpty()) {
-            val trackedList = clues.map { c ->
-                val foundAtName = locNameById[c.locationId]
-                    ?: npcs.firstOrNull { it.id == c.npcId }?.name
-                    ?: ""
-                TrackedClue(
-                    title = c.title,
-                    text = c.text,
-                    location = foundAtName,
-                    route = c.route,
-                    pointsTo = c.pointsTo,
-                    found = c.found
-                )
-            }
-            val progressNote = allEntries.firstOrNull { it.title.equals("Clue Progress", ignoreCase = true) }
-            val renderedProgress = ClueTracker.renderClueProgress(trackedList)
-            if (progressNote == null || !progressNote.content.contains(renderedProgress)) {
-                val progressData = NoteData("LORE", "Clue Progress", LinkedHashMap<String, Any>().apply {
-                    put("DM only", renderedProgress)
-                })
-                KbNotes.saveFromData(kbDao, kbId, progressNote?.id, progressData, pinned = true, topic = "DM Only: Story")
-                tablesToNotesUpdated++
-            }
-            val trailNote = allEntries.firstOrNull { it.title.equals("Clue Trail", ignoreCase = true) }
-            if (trailNote != null) {
-                val renderedTrail = ClueTracker.renderClueTrail(trackedList)
-                if (!trailNote.content.contains(renderedTrail)) {
-                    val trailData = NoteData("LORE", "Clue Trail", LinkedHashMap<String, Any>().apply {
-                        put("DM only", renderedTrail)
-                    })
-                    KbNotes.saveFromData(kbDao, kbId, trailNote.id, trailData, pinned = trailNote.pinned, topic = "DM Only: Story")
-                    tablesToNotesUpdated++
-                }
-            }
-        }
-
-        // Sync Current Scene note with current location, time, present NPCs, and situation from StoryState
-        val curLocName = locNameById[state.currentLocationId]
-        val sceneNote = allEntries.filter {
-            it.topic.equals("Scene", ignoreCase = true) || it.title.equals("Current Scene", ignoreCase = true)
-        }.maxByOrNull { it.updatedAt }
-        if (sceneNote != null && !curLocName.isNullOrBlank()) {
-            val d = KbNotes.getOrUpgradeData(sceneNote)
-            var changed = false
-            if (d.fields["Location"]?.toString() != curLocName) {
-                d.fields["Location"] = curLocName
-                changed = true
-            }
-            val formattedTime = formatDayAndTime(state.day, state.minuteOfDay)
-            if (d.fields["Time"]?.toString() != formattedTime) {
-                d.fields["Time"] = formattedTime
-                changed = true
-            }
-
-            val presentNpcsAtLoc = npcs.filter {
-                it.isPresentAndTalkable() &&
-                        (it.lastSeenLocationId == state.currentLocationId || (it.lastSeenLocationId.isBlank() && it.homeLocationId == state.currentLocationId)) &&
-                        it.metState == "MET"
-            }.map { it.name }
-
-            val wantPresent = if (presentNpcsAtLoc.isNotEmpty()) presentNpcsAtLoc.joinToString(", ") else "None"
-            if (d.fields["Present"]?.toString() != wantPresent) {
-                d.fields["Present"] = wantPresent
-                changed = true
-            }
-
-            val currentSit = d.fields["Situation"]?.toString().orEmpty()
-            if (currentSit.isBlank()) {
-                d.fields["Situation"] = "The party is at $curLocName."
-                changed = true
-            }
-
-            if (changed) {
-                KbNotes.saveFromData(kbDao, kbId, sceneNote.id, d, pinned = true, topic = "Scene")
-                tablesToNotesUpdated++
-            }
-        }
-
-        // 2. Notes -> Tables (Only for new notes not yet in tables)
-        val refreshedEntries = kbDao.getAllForKb(kbId)
-        val knownLocEntries = locations.map { it.kbEntryId }.toSet()
-        val knownLocNames = locations.map { WorldMap.normalize(it.name) }.toSet()
-        for (e in refreshedEntries) {
-            if (!e.topic.startsWith("DM Only", ignoreCase = true) &&
-                (e.topic.equals("Locations", ignoreCase = true) || e.topic.equals("LOCATION", ignoreCase = true)) &&
-                e.id !in knownLocEntries && WorldMap.normalize(e.title) !in knownLocNames && e.title.isNotBlank()
-            ) {
-                val d = KbNotes.getOrUpgradeData(e)
-                val rosterId = nextRosterId("L", locations.map { it.rosterId })
-                val desc = (d.fields["Description"]?.toString() ?: d.fields["Notes"]?.toString()).orEmpty().trim()
-                val vis = d.fields[WorldMap.VISITED]?.toString()?.lowercase()?.startsWith("yes") == true
-                val newLoc = LocationEntity(
-                    id = "${campaignId}_$rosterId",
-                    campaignId = campaignId,
-                    rosterId = rosterId,
-                    name = e.title.trim(),
-                    aliases = JSONArray().put(WorldMap.normalize(e.title)).toString(),
-                    region = desc,
-                    visited = vis,
-                    firstVisitedDay = if (vis) state.day else 0,
-                    layoutType = BattleMap.inferLayoutType(e.title, desc),
-                    kbEntryId = e.id
-                )
-                storyDao.saveLocation(newLoc)
-                locations.add(newLoc)
-                notesToTablesAdded++
-            }
-        }
-
-        DndLogger.logTag(
-            "STORY_SYNC",
-            "campaign='$campaignId' tablesToNotesUpdated=$tablesToNotesUpdated notesToTablesAdded=$notesToTablesAdded"
-        )
-        return StorySyncSummary(
-            campaignId = campaignId,
-            legacyMode = false,
-            tablesToNotesUpdated = tablesToNotesUpdated,
-            notesToTablesAdded = notesToTablesAdded
-        )
-    }
-
-    // =========================================================================
-    // PART 2: TABLE-BACKED READERS (with Notes fallback in legacyMode)
+    // PART 3: ROOM-ONLY READERS (KB mirror deleted in Phase 2)
     // =========================================================================
 
     suspend fun buildWorldMapLayout(campaignId: String): WorldMapLayout {
-        ensureImported(campaignId)
-        val state = storyDao.getState(campaignId)
-        val (_, entries) = resolveKbIdAndEntries(campaignId)
-        if (state == null || state.legacyMode) {
-            return WorldMap.buildLayout(entries)
-        }
+        val state = storyDao.getState(campaignId) ?: return WorldMapLayout(emptyList(), emptyList(), 0, 0f)
         val locations = storyDao.getLocations(campaignId)
         val edges = storyDao.getEdges(campaignId)
         return WorldMap.buildLayoutFromTables(
             locations = locations,
             edges = edges,
             currentLocationId = state.currentLocationId,
-            entries = entries,
+            entries = emptyList(),
             legacyMode = false
         )
     }
 
     suspend fun getJournalQuests(campaignId: String): List<QuestJournalItem> {
-        ensureImported(campaignId)
-        val state = storyDao.getState(campaignId)
-        val (_, entries) = resolveKbIdAndEntries(campaignId)
-        if (state == null || state.legacyMode) {
-            return DndJournal.extractQuests(entries)
-        }
+        val state = storyDao.getState(campaignId) ?: return emptyList()
         val quests = storyDao.getQuests(campaignId).filter { it.status != "HIDDEN" }
-        if (quests.isEmpty()) return DndJournal.extractQuests(entries)
+        if (quests.isEmpty()) return emptyList()
 
         val stepsByQuest = storyDao.getQuestSteps(campaignId).groupBy { it.questId }
         val npcsById = storyDao.getNpcs(campaignId).associateBy { it.id }
         val locsById = storyDao.getLocations(campaignId).associateBy { it.id }
         val foundClues = storyDao.getClues(campaignId).filter { it.found }
-        val entriesById = entries.associateBy { it.id }
+        val entriesById = emptyMap<String, KbEntryEntity>()
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val pinnedQuestId = NestedFlagsCodec.getPinnedQuestId(flagsObj)
         val activeCrawl = NestedFlagsCodec.getActiveCrawl(flagsObj)
@@ -1586,18 +1482,11 @@ class StoryRepository(
     }
 
     suspend fun getJournalPeople(campaignId: String): List<NpcJournalItem> {
-        ensureImported(campaignId)
-        val state = storyDao.getState(campaignId)
-        val (_, entries) = resolveKbIdAndEntries(campaignId)
-        if (state == null || state.legacyMode) {
-            return DndJournal.extractMetNpcs(entries)
-        }
+        val state = storyDao.getState(campaignId) ?: return emptyList()
         val npcs = storyDao.getNpcs(campaignId).filter { it.metState == "MET" || it.metState == "HEARD_OF" }
-        if (npcs.isEmpty()) return DndJournal.extractMetNpcs(entries)
+        if (npcs.isEmpty()) return emptyList()
 
         val locsById = storyDao.getLocations(campaignId).associateBy { it.id }
-        val entriesById = entries.associateBy { it.id }
-        val noteBased = DndJournal.extractMetNpcs(entries).associateBy { it.name.lowercase() }
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val foundClueTexts = storyDao.getClues(campaignId).filter { it.found }.map { "${it.title} ${it.text}" }
         val secretMarkers = listOf("hidden", "secret", "cover", "spy", "traitor", "disguise", "cultist")
@@ -1610,18 +1499,8 @@ class StoryRepository(
         }
 
         return npcs.map { npc ->
-            val fallback = noteBased[npc.name.lowercase()]
-            val note = entriesById[npc.kbEntryId]
-            val d = note?.let { KbNotes.getOrUpgradeData(it) }
             val rawRole = npc.role.trim()
-                .ifBlank { d?.fields?.get("Role")?.toString()?.trim().orEmpty() }
-                .ifBlank { fallback?.role.orEmpty() }
             val rawPersonality = npc.personality.trim()
-                .ifBlank { d?.fields?.get("Personality")?.toString()?.trim().orEmpty() }
-                .ifBlank { fallback?.personality.orEmpty() }
-            val rawMotivation = npc.motivation.trim()
-                .ifBlank { d?.fields?.get("Motivation")?.toString()?.trim().orEmpty() }
-                .ifBlank { fallback?.motivation.orEmpty() }
 
             val role = maskIfSecret(rawRole, npc.name, "Local acquaintance")
             val personality = maskIfSecret(rawPersonality, npc.name, "Guarded and reserved.")
@@ -1629,7 +1508,6 @@ class StoryRepository(
             val motivation = ""
             val lastSeen = locsById[npc.lastSeenLocationId]?.name
                 ?: locsById[npc.homeLocationId]?.name
-                ?: fallback?.lastSeenLocation
                 ?: "Unknown"
             val attWord = NoteFormat.attitudeLabel(npc.attitude)
             val revealedIds = NestedFlagsCodec.getNpcRevealedFacts(flagsObj, npc.id)
@@ -1640,18 +1518,17 @@ class StoryRepository(
             } else null
             val learnedNotes = NestedFlagsCodec.getNpcJournalNotes(flagsObj, npc.id)
             val lastInteraction = revealedFactText
-                ?: fallback?.lastInteraction
                 ?: if (npc.metState == "MET") "Known" else "Heard of"
 
             NpcJournalItem(
-                id = npc.kbEntryId.ifBlank { npc.id },
+                id = npc.id,
                 name = npc.name,
                 role = role,
                 attitudeWord = attWord,
                 attitudeScore = npc.attitude,
                 lastInteraction = lastInteraction,
                 lastSeenLocation = lastSeen,
-                links = fallback?.links.orEmpty(),
+                links = emptyList(),
                 personality = personality,
                 motivation = motivation,
                 learnedNotes = learnedNotes
@@ -1660,14 +1537,9 @@ class StoryRepository(
     }
 
     suspend fun getJournalPlaces(campaignId: String): List<PlaceJournalItem> {
-        ensureImported(campaignId)
-        val state = storyDao.getState(campaignId)
-        val (_, entries) = resolveKbIdAndEntries(campaignId)
-        if (state == null || state.legacyMode) {
-            return DndJournal.extractPlaces(entries)
-        }
+        val state = storyDao.getState(campaignId) ?: return emptyList()
         val visitedLocs = storyDao.getLocations(campaignId).filter { it.visited || it.id == state.currentLocationId }
-        if (visitedLocs.isEmpty()) return DndJournal.extractPlaces(entries)
+        if (visitedLocs.isEmpty()) return emptyList()
         val npcs = storyDao.getNpcs(campaignId).filter { it.metState == "MET" }
         val allEdges = storyDao.getEdges(campaignId)
 
@@ -1678,9 +1550,9 @@ class StoryRepository(
                 "Access is currently locked."
             } else ""
             PlaceJournalItem(
-                id = loc.kbEntryId.ifBlank { loc.id },
+                id = loc.id,
                 name = loc.name,
-                description = loc.region,
+                description = loc.baseDescription.ifBlank { loc.region },
                 peopleLastSeen = peopleHere,
                 lockedReason = lockMsg
             )
@@ -1688,22 +1560,7 @@ class StoryRepository(
     }
 
     suspend fun buildClueStatusLine(campaignId: String): String {
-        ensureImported(campaignId)
-        val state = storyDao.getState(campaignId)
-        val (_, entries) = resolveKbIdAndEntries(campaignId)
-        if (state == null || state.legacyMode) {
-            val trailNote = entries.firstOrNull { it.title.equals("Clue Trail", ignoreCase = true) }
-            val progressNote = entries.firstOrNull { it.title.equals("Clue Progress", ignoreCase = true) }
-            val clues = ClueTracker.parseClues(trailNote?.content.orEmpty(), progressNote?.content)
-            val curLoc = WorldMap.currentLocation(entries).orEmpty()
-            val locNote = entries.firstOrNull { it.title.equals(curLoc, ignoreCase = true) }
-            val pois = locNote?.let {
-                val d = KbNotes.getOrUpgradeData(it)
-                (d.fields["Points of interest"] ?: d.fields["Points Of Interest"])?.toString()
-                    ?.split(";")?.map { s -> s.trim() }?.filter { s -> s.isNotBlank() }
-            }.orEmpty()
-            return ClueTracker.buildDmClueStatusLine(clues, curLoc, emptyList(), pois)
-        }
+        val state = storyDao.getState(campaignId) ?: return ""
 
         val locations = storyDao.getLocations(campaignId)
         val npcs = storyDao.getNpcs(campaignId)
@@ -1743,7 +1600,6 @@ class StoryRepository(
         locationName: String = "",
         sceneDescription: String = ""
     ): BattleGrid {
-        ensureImported(campaignId)
         val state = storyDao.getState(campaignId)
         val locations = storyDao.getLocations(campaignId)
         val curLoc = if (state != null && !state.legacyMode) {
@@ -2032,7 +1888,6 @@ class StoryRepository(
         checkDangerEncounter: Boolean = false,
         random: kotlin.random.Random = kotlin.random.Random.Default
     ): TimeAdvanceResult {
-        ensureImported(campaignId)
         val state = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
         val normReason = reason.trim().lowercase()
 
@@ -2258,31 +2113,6 @@ class StoryRepository(
         return result
     }
 
-    suspend fun saveBriefingKbNote(campaignId: String, briefing: OneShotBriefing) {
-        val (kbId, existing) = resolveKbIdAndEntries(campaignId)
-        val noteTitle = "Mission Briefing"
-        val existingNote = existing.firstOrNull { it.title.equals(noteTitle, ignoreCase = true) }
-        val fields = LinkedHashMap<String, Any>().apply {
-            if (briefing.target.isNotBlank()) put("Target", briefing.target)
-            if (briefing.exitOrRendezvous.isNotBlank()) put("Exit/Rendezvous", briefing.exitOrRendezvous)
-            if (briefing.successCondition.isNotBlank()) put("Success", briefing.successCondition)
-            if (briefing.crew.isNotEmpty()) {
-                put("Crew", briefing.crew.joinToString("; ") { "${it.name}: ${it.jobSummary}" })
-            }
-            if (briefing.planSteps.isNotEmpty()) {
-                put("Plan", briefing.planSteps.joinToString(" | ") { "${it.stepIndex}. ${it.text}" })
-            }
-        }
-        KbNotes.saveFromData(
-            kbDao,
-            kbId,
-            existingNote?.id,
-            NoteData("BRIEFING", noteTitle, fields),
-            pinned = true,
-            topic = "Quests"
-        )
-    }
-
     suspend fun isLegacyEngine(campaignId: String): Boolean {
         if (campaignDao == null) return false
         val campaign = campaignDao.getById(campaignId) ?: return false
@@ -2312,7 +2142,6 @@ class StoryRepository(
         campaignId: String,
         triggeredStageDetail: String? = null
     ): String {
-        ensureImported(campaignId)
         val state = storyDao.getState(campaignId) ?: return ""
         val locations = storyDao.getLocations(campaignId)
         val edges = storyDao.getEdges(campaignId)
@@ -2476,7 +2305,6 @@ class StoryRepository(
 
         if (!isWhereAmI && !isObjective && !isWhoIsHere && !isHpAndGear) return null
 
-        ensureImported(campaignId)
         val state = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
         val locations = storyDao.getLocations(campaignId)
         val edges = storyDao.getEdges(campaignId)
@@ -2544,7 +2372,6 @@ class StoryRepository(
         flagKey: String? = null,
         manualStepRosterId: String? = null
     ): QuestTriggerOutcome {
-        ensureImported(campaignId)
         val state = storyDao.getState(campaignId) ?: return QuestTriggerOutcome()
         if (state.legacyMode) return QuestTriggerOutcome()
 
@@ -2712,7 +2539,6 @@ class StoryRepository(
         }
 
         val expired = checkQuestDeadlines(campaignId)
-        syncMirror(campaignId)
 
         return QuestTriggerOutcome(
             completedSteps = completedSteps,
@@ -2816,7 +2642,6 @@ class StoryRepository(
     // =========================================================================
 
     suspend fun buildScribeRosterBlock(campaignId: String): String {
-        ensureImported(campaignId)
         val quests = storyDao.getQuests(campaignId)
         val steps = storyDao.getQuestSteps(campaignId)
         val npcs = storyDao.getNpcs(campaignId)
@@ -2860,7 +2685,6 @@ class StoryRepository(
         dmReply: String,
         turnNumber: Int = 1
     ): ScribeValidationOutcome {
-        ensureImported(campaignId)
         var state = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
         if (state.legacyMode) return ScribeValidationOutcome()
 
@@ -3469,9 +3293,6 @@ class StoryRepository(
             metNpcId = newlyMetNpcs.firstOrNull()?.id
         )
 
-        // Notes as derived prose: update matching notes from the tables
-        syncMirror(campaignId)
-
         return ScribeValidationOutcome(
             appliedCount = appliedCount,
             rejectedReasons = rejectedReasons,
@@ -3484,13 +3305,11 @@ class StoryRepository(
     }
 
     suspend fun acceptProposal(campaignId: String, proposalId: String): Boolean {
-        ensureImported(campaignId)
         val proposals = storyDao.getProposals(campaignId)
         val prop = proposals.firstOrNull { it.id == proposalId } ?: return false
         if (prop.status != "PENDING") return false
 
         val state = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
-        val (kbId, _) = resolveKbIdAndEntries(campaignId)
         val payload = JSONObject(prop.payload)
         val name = payload.optString("name").trim()
         val summary = payload.optString("summary").trim()
@@ -3499,13 +3318,6 @@ class StoryRepository(
             "NPC" -> {
                 val npcs = storyDao.getNpcs(campaignId)
                 val rosterId = nextRosterId("N", npcs.map { it.rosterId })
-                val fields = LinkedHashMap<String, Any>().apply {
-                    put("Role", summary.ifBlank { "Met during adventure" })
-                    put("Attitude", "neutral (0)")
-                    put("Met", "yes")
-                }
-                KbNotes.saveFromData(kbDao, kbId, null, NoteData("NPC", name, fields), pinned = false, topic = "NPCs")
-                val createdNote = kbDao.getAllForKb(kbId).firstOrNull { it.title.equals(name, ignoreCase = true) }
                 val newNpc = NpcEntity(
                     id = "${campaignId}_$rosterId",
                     campaignId = campaignId,
@@ -3515,13 +3327,13 @@ class StoryRepository(
                         val first = name.split(" ").firstOrNull().orEmpty()
                         if (first.length >= 3 && !first.equals(name, ignoreCase = true)) put(first)
                     }.toString(),
-                    kbEntryId = createdNote?.id.orEmpty(),
                     homeLocationId = state.currentLocationId,
                     lastSeenLocationId = state.currentLocationId,
                     lastSeenDay = state.day,
                     metState = "MET",
                     attitude = 0,
-                    status = "ALIVE"
+                    status = "ALIVE",
+                    role = summary.ifBlank { "Met during adventure" }
                 )
                 storyDao.saveNpc(newNpc)
                 DndLogger.logTag("MET_NPC", "campaign='$campaignId' id='$rosterId' name='$name' reason='proposal accepted'")
@@ -3531,16 +3343,6 @@ class StoryRepository(
                 val rosterId = nextRosterId("L", locations.map { it.rosterId })
                 val newLocId = "${campaignId}_$rosterId"
                 val fromLocId = payload.optString("fromLocationId").ifBlank { state.currentLocationId }
-                val fromLocName = locations.firstOrNull { it.id == fromLocId }?.name
-                val fields = LinkedHashMap<String, Any>().apply {
-                    put("Description", summary.ifBlank { "Discovered during adventure" })
-                    put(WorldMap.VISITED, "yes")
-                    if (!fromLocName.isNullOrBlank()) {
-                        put(WorldMap.CONNECTED, fromLocName)
-                    }
-                }
-                KbNotes.saveFromData(kbDao, kbId, null, NoteData("LOCATION", name, fields), pinned = false, topic = "Locations")
-                val createdNote = kbDao.getAllForKb(kbId).firstOrNull { it.title.equals(name, ignoreCase = true) }
                 val newLoc = LocationEntity(
                     id = newLocId,
                     campaignId = campaignId,
@@ -3548,10 +3350,10 @@ class StoryRepository(
                     name = name,
                     aliases = JSONArray().put(WorldMap.normalize(name)).toString(),
                     region = summary,
+                    baseDescription = summary.ifBlank { "Discovered during adventure" },
                     visited = true,
                     firstVisitedDay = state.day,
                     layoutType = BattleMap.inferLayoutType(name, summary),
-                    kbEntryId = createdNote?.id.orEmpty(),
                     autoCreated = true
                 )
                 storyDao.saveLocation(newLoc)
@@ -3575,13 +3377,6 @@ class StoryRepository(
                 val quests = storyDao.getQuests(campaignId)
                 val rosterId = nextRosterId("Q", quests.map { it.rosterId })
                 val qId = "${campaignId}_$rosterId"
-                val fields = LinkedHashMap<String, Any>().apply {
-                    put("Status", "active")
-                    put("Goal", summary)
-                    put("Next", summary)
-                }
-                KbNotes.saveFromData(kbDao, kbId, null, NoteData("QUEST", name, fields), pinned = true, topic = "Quests")
-                val createdNote = kbDao.getAllForKb(kbId).firstOrNull { it.title.equals(name, ignoreCase = true) }
                 val newQuest = QuestEntity(
                     id = qId,
                     campaignId = campaignId,
@@ -3590,8 +3385,7 @@ class StoryRepository(
                     status = "ACTIVE",
                     rewardXp = 50,
                     rewardGold = 10,
-                    sortIndex = quests.size,
-                    kbEntryId = createdNote?.id.orEmpty()
+                    sortIndex = quests.size
                 )
                 val newStep = QuestStepEntity(
                     id = "${campaignId}_$rosterId.1",
@@ -3610,12 +3404,10 @@ class StoryRepository(
 
         storyDao.saveProposal(prop.copy(status = "ACCEPTED"))
         DndLogger.logTag("PROPOSAL_APPLIED", "campaign='$campaignId' id='$proposalId' kind='${prop.kind}' name='$name'")
-        syncMirror(campaignId)
         return true
     }
 
     suspend fun rejectProposal(campaignId: String, proposalId: String): Boolean {
-        ensureImported(campaignId)
         val prop = storyDao.getProposals(campaignId).firstOrNull { it.id == proposalId } ?: return false
         if (prop.status != "PENDING") return false
 
@@ -3684,13 +3476,11 @@ class StoryRepository(
     }
 
     suspend fun updateNpcAttitude(campaignId: String, npcName: String, attitudeDelta: Int): Pair<Int, Int>? {
-        ensureImported(campaignId)
         val npcs = storyDao.getNpcs(campaignId)
         val npc = npcs.firstOrNull { it.name.equals(npcName, ignoreCase = true) } ?: return null
         val oldAtt = npc.attitude
         val newAtt = (oldAtt + attitudeDelta).coerceIn(-10, 10)
         storyDao.saveNpc(npc.copy(attitude = newAtt))
-        syncMirror(campaignId)
         return oldAtt to newAtt
     }
 
@@ -3757,7 +3547,6 @@ class StoryRepository(
             }
         }
 
-        syncMirror(campaignId)
     }
 
     suspend fun addClue(campaignId: String, title: String, text: String, locationId: String, pointsTo: String): ClueEntity? {
@@ -3794,7 +3583,6 @@ class StoryRepository(
         campaignId: String,
         ticks: Int = 1
     ): Triple<Boolean, String?, String?> {
-        ensureImported(campaignId)
         var stageAdvanced = false
         var oldVal = 0
         var newVal = 0
@@ -3869,22 +3657,6 @@ class StoryRepository(
             )
         }
 
-        // Mirror back to Escape State / World State notes so existing code and notes stay in sync
-        val (kbId, entries) = resolveKbIdAndEntries(campaignId)
-        val escapeNote = entries.firstOrNull { it.title.equals("Escape State", ignoreCase = true) }
-        if (escapeNote != null) {
-            val d = KbNotes.getOrUpgradeData(escapeNote)
-            d.fields["Turn counter"] = newVal.toString()
-            d.fields["Current stage"] = rawCurrentStage
-            KbNotes.saveFromData(kbDao, kbId, escapeNote.id, d, pinned = true, topic = escapeNote.topic)
-        }
-        val worldNote = entries.firstOrNull { it.title.equals("World State", ignoreCase = true) }
-        if (worldNote != null) {
-            val d = KbNotes.getOrUpgradeData(worldNote)
-            d.fields["Current stage"] = rawCurrentStage
-            KbNotes.saveFromData(kbDao, kbId, worldNote.id, d, pinned = true, topic = worldNote.topic)
-        }
-
         return Triple(stageAdvanced, triggeredDetail, waveEnemies)
     }
 
@@ -3893,7 +3665,6 @@ class StoryRepository(
      * Never exposes DM-only stage details of future stages.
      */
     suspend fun getPlayerSafeClockIndicator(campaignId: String): String? {
-        ensureImported(campaignId)
         val state = storyDao.getState(campaignId) ?: return null
         val knobs = CampaignAliasResolver.getActiveKnobs()
         if (knobs.drive != "threat clock" && state.clockUnit != "turns") return null
@@ -4269,7 +4040,6 @@ class StoryRepository(
     }
 
     suspend fun getJournalUnattachedFoundClues(campaignId: String): List<UnattachedClueJournalItem> {
-        ensureImported(campaignId)
         val visibleQuestIds = storyDao.getQuests(campaignId)
             .filter { it.status != "HIDDEN" }
             .map { it.id }
@@ -4288,30 +4058,9 @@ class StoryRepository(
     }
 
     suspend fun getJournalVisitedPlaces(campaignId: String): List<VisitedPlaceJournalItem> {
-        ensureImported(campaignId)
-        val state = storyDao.getState(campaignId)
-        val (_, entries) = resolveKbIdAndEntries(campaignId)
-        if (state == null || state.legacyMode) {
-            return DndJournal.extractPlaces(entries).map { p ->
-                VisitedPlaceJournalItem(
-                    id = p.id,
-                    name = DndJournal.scrubPlayerMetaTerms(p.name),
-                    description = DndJournal.scrubPlayerMetaTerms(p.description),
-                    peopleLastSeen = p.peopleLastSeen
-                )
-            }
-        }
+        val state = storyDao.getState(campaignId) ?: return emptyList()
         val locations = storyDao.getLocations(campaignId)
-        if (locations.isEmpty()) {
-            return DndJournal.extractPlaces(entries).map { p ->
-                VisitedPlaceJournalItem(
-                    id = p.id,
-                    name = DndJournal.scrubPlayerMetaTerms(p.name),
-                    description = DndJournal.scrubPlayerMetaTerms(p.description),
-                    peopleLastSeen = p.peopleLastSeen
-                )
-            }
-        }
+        if (locations.isEmpty()) return emptyList()
         val visitedLocs = locations.filter { loc ->
             (loc.visited || loc.id == state.currentLocationId) && !EpisodeTownMap.isExteriorLocation(loc)
         }
@@ -4458,24 +4207,6 @@ class StoryRepository(
                 updatedAt = now
             )
         )
-    }
-
-    suspend fun rebuildKbMirrorFromTables(campaignId: String, externalKbDao: KbEntryDao? = null) {
-        val targetKbDao = externalKbDao ?: kbDao
-        val kbId = DndConfig.campaignKbId(campaignId)
-        val state = storyDao.getState(campaignId) ?: return
-        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
-        val worldFacts = NestedFlagsCodec.getWorldFacts(flagsObj)
-        val existingEntries = targetKbDao.getAllForKb(kbId)
-
-        val worldNote = existingEntries.firstOrNull { it.title.equals("World State", ignoreCase = true) }
-        val worldData = worldNote?.let { KbNotes.getOrUpgradeData(it) } ?: NoteData("WORLD", "World State")
-        worldData.fields["Current stage"] = state.worldStage
-        if (worldFacts.isNotEmpty()) {
-            worldData.fields["World facts"] = worldFacts.joinToString(" | ")
-        }
-        KbNotes.saveFromData(targetKbDao, kbId, worldNote?.id, worldData, pinned = true, topic = "DM Only: Story")
-        syncMirror(campaignId)
     }
 
     private suspend fun upgradeSchemaV1ToV2(campaignId: String) {

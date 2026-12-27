@@ -833,19 +833,27 @@ object CampaignAliasResolver {
     }
 
     @Synchronized
-    fun loadFromBuildState(campaignId: String, buildStateJson: String): Boolean {
-        if (buildStateJson.isBlank()) {
+    fun loadFromCampaign(campaign: CampaignEntity): Boolean =
+        loadFromBuildState(campaign.id, campaign.buildState, campaign.skinJson)
+
+    @Synchronized
+    fun loadFromBuildState(campaignId: String, buildStateJson: String, skinJson: String = ""): Boolean {
+        if (skinJson.isBlank() && buildStateJson.isBlank()) {
             clear()
             activeCampaignId = campaignId
             return true
         }
         return try {
-            val root = JSONObject(buildStateJson)
+            val root = if (buildStateJson.isNotBlank()) JSONObject(buildStateJson) else JSONObject()
             val planObj = root.optJSONObject("plan")
             val knobsObj = root.optJSONObject("knobs") ?: planObj?.optJSONObject("knobs")
             val knobs = if (knobsObj != null) CampaignKnobs.fromJson(knobsObj) else CampaignKnobs()
-            val skinObj = root.optJSONObject("skin") ?: planObj?.optJSONObject("skin")
-            val skin = if (skinObj != null) CampaignSkin.fromJson(skinObj) else null
+            val skin = if (skinJson.isNotBlank()) {
+                CampaignSkin.fromJson(JSONObject(skinJson))
+            } else {
+                val skinObj = root.optJSONObject("skin") ?: planObj?.optJSONObject("skin")
+                if (skinObj != null) CampaignSkin.fromJson(skinObj) else null
+            }
             setActiveSkin(campaignId, skin, knobs)
             true
         } catch (t: Throwable) {

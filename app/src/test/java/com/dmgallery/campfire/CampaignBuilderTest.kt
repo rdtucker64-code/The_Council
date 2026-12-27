@@ -340,6 +340,8 @@ class CampaignBuilderTest {
         val kbDao = InMemoryKbEntryDao()
         val campDao = InMemoryCampaignDao()
         val charDao = InMemoryCharacterDao()
+        val storyDao = InMemoryStoryDao()
+        val repo = StoryRepository(storyDao = storyDao, kbDao = kbDao, campaignDao = campDao, characterDao = charDao)
 
         val campId = "camp_custom_char"
         val initInput = BuildInput(
@@ -358,6 +360,7 @@ class CampaignBuilderTest {
         val builder = CampaignBuilder(
             dao = kbDao,
             campaignDao = campDao,
+            storyRepository = repo,
             legacySaveCharacter = { charDao.save(it) },
             call = { sys, _, _ ->
                 when {
@@ -646,6 +649,8 @@ class CampaignBuilderTest {
         val kbDao = InMemoryKbEntryDao()
         val campDao = InMemoryCampaignDao()
         val charDao = InMemoryCharacterDao()
+        val storyDao = InMemoryStoryDao()
+        val repo = StoryRepository(storyDao = storyDao, kbDao = kbDao, campaignDao = campDao, characterDao = charDao)
         val campId = "camp_affil_optional"
         val initInput = BuildInput(
             name = "Crown of Ashes",
@@ -663,6 +668,7 @@ class CampaignBuilderTest {
         val builder = CampaignBuilder(
             dao = kbDao,
             campaignDao = campDao,
+            storyRepository = repo,
             legacySaveCharacter = { charDao.save(it) },
             call = { sys, _, _ ->
                 when {
@@ -849,6 +855,8 @@ class CampaignBuilderTest {
         val kbDao = InMemoryKbEntryDao()
         val campDao = InMemoryCampaignDao()
         val charDao = InMemoryCharacterDao()
+        val storyDao = InMemoryStoryDao()
+        val repo = StoryRepository(storyDao = storyDao, kbDao = kbDao, campaignDao = campDao, characterDao = charDao)
         val campId = "camp_oneshot_companion"
         val initInput = BuildInput(
             name = "Clockwork Heist",
@@ -866,6 +874,7 @@ class CampaignBuilderTest {
         val builder = CampaignBuilder(
             dao = kbDao,
             campaignDao = campDao,
+            storyRepository = repo,
             legacySaveCharacter = { charDao.save(it) },
             call = { sys, _, _ ->
                 when {
@@ -995,11 +1004,9 @@ class CampaignBuilderTest {
         val finished = campDao.getById(campId)!!
         assertFalse(finished.buildIncomplete())
 
-        val npcEntries = kbDao.getAllForKb(campaignKbId(campId)).filter { it.topic == "NPCs" }
-        assertTrue(
-            "One-shot build must guarantee at least one Companion: yes NPC even if LLM omits Companion line",
-            npcEntries.any { NoteFormat.parseContent(it.content)["Companion"]?.equals("yes", ignoreCase = true) == true }
-        )
+        assertTrue("CampaignBuilder must write zero kb_entries rows", kbDao.getAllForKb(campaignKbId(campId)).isEmpty())
+        val roomNpcs = repo.getNpcs(campId)
+        assertTrue("One-shot build must materialize NPCs into Room", roomNpcs.any { it.name.contains("Tessa Gearhart", ignoreCase = true) })
 
         // CombatTurns.addCompanion scales higher-level companions and deduplicates by name
         val turn0 = TurnState()

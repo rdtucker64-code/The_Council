@@ -217,9 +217,9 @@ class AllyBriefingSystemTest {
         assertNotNull("Briefing must be attached to QuestJournalItem", q.briefing)
         assertEquals("Have Sora Lin bypass the airlock bulkhead", q.nextStep)
 
-        // 3. Mirrored to KB note
-        val kbEntries = kbDao.getAllForKb(DndConfig.campaignKbId(cid))
-        assertTrue("Expected Mission Briefing KB note", kbEntries.any { it.title == "Mission Briefing" })
+        // 3. Persisted in Room StoryStateEntity.flags (KB mirror deleted in Phase 2)
+        val flagsObj = JSONObject(repo.getState(cid)!!.flags)
+        assertNotNull("Expected OneShotBriefing in StoryStateEntity.flags", NestedFlagsCodec.getOneShotBriefing(flagsObj))
 
         // 4. Even at hostile attitude (-2), asking "What's the plan again?" returns briefing + journal pointer
         val sora = repo.getNpcs(cid).first { it.rosterId == "N1" }

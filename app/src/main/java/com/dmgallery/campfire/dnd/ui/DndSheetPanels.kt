@@ -491,20 +491,9 @@ fun CharacterSheetPanel(
                             visitedPlaces = vm.storyRepository.getJournalVisitedPlaces(cid)
                             mapSnapshot = vm.storyRepository.getTieredMapSnapshot(cid)
                         }
-                        val quests = storyQuests ?: remember(entries) { DndJournal.extractQuests(entries) }
-                        val metNpcs = storyPeople ?: remember(entries) { DndJournal.extractMetNpcs(entries) }
-                        val resolvedVisitedPlaces = visitedPlaces.ifEmpty {
-                            remember(entries) {
-                                DndJournal.extractPlaces(entries).map { p ->
-                                    VisitedPlaceJournalItem(
-                                        id = p.id,
-                                        name = p.name,
-                                        description = p.description,
-                                        peopleLastSeen = p.peopleLastSeen
-                                    )
-                                }
-                            }
-                        }
+                        val quests = storyQuests.orEmpty()
+                        val metNpcs = storyPeople.orEmpty()
+                        val resolvedVisitedPlaces = visitedPlaces
 
                         Column(modifier = Modifier.fillMaxSize()) {
                             TabRow(selectedTabIndex = clampedSubTab) {

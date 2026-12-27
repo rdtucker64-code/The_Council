@@ -173,27 +173,24 @@ suspend fun ChatViewModel.applyRollMechanics(
     }
 
     if (consequence.attitudeDelta != 0) {
-        val npcNotes = allNotes.filter { it.topic.equals("NPC", ignoreCase = true) || it.topic.equals("NPCs", ignoreCase = true) }
-        val targetNpc = npcNotes.firstOrNull { npc ->
-            presentNpcs.any { p -> npc.title.contains(p, ignoreCase = true) || p.contains(npc.title, ignoreCase = true) }
-        } ?: npcNotes.firstOrNull { npc ->
-            currentLocation.isNotBlank() && npc.content.contains(currentLocation, ignoreCase = true)
+        val allNpcs = storyRepository.getNpcs(campaignId)
+        val curLocId = storyRepository.getState(campaignId)?.currentLocationId.orEmpty()
+        val targetNpc = allNpcs.firstOrNull { npc ->
+            presentNpcs.any { p -> npc.name.contains(p, ignoreCase = true) || p.contains(npc.name, ignoreCase = true) }
+        } ?: allNpcs.firstOrNull { npc ->
+            curLocId.isNotBlank() && (npc.lastSeenLocationId == curLocId || (npc.lastSeenLocationId.isBlank() && npc.homeLocationId == curLocId))
         }
 
         if (targetNpc != null) {
-            val noteData = KbNotes.getOrUpgradeData(targetNpc)
-            val oldScore = (noteData.fields["Attitude"] as? Int)
-                ?: NoteFormat.attitudeScore(noteData.fields["Attitude"]?.toString())
+            val oldScore = targetNpc.attitude
             val newScore = (oldScore + consequence.attitudeDelta).coerceIn(-10, 10)
-            noteData.fields["Attitude"] = newScore
-            KbNotes.saveFromData(kbEntryDao, kbId, targetNpc.id, noteData, pinned = targetNpc.pinned, topic = targetNpc.topic)
-            summary.add("${targetNpc.title} Attitude ${NoteFormat.attitudeText(oldScore)} -> ${NoteFormat.attitudeText(newScore)}")
+            storyRepository.saveNpc(targetNpc.copy(attitude = newScore))
+            summary.add("${targetNpc.name} Attitude ${NoteFormat.attitudeText(oldScore)} -> ${NoteFormat.attitudeText(newScore)}")
         }
     }
 
     if (!consequence.timeAdvance.isNullOrBlank()) {
         storyRepository.advanceTime(campaignId, "search", minutesOverride = 15)
-        storyRepository.syncMirror(campaignId)
         summary.add("Time advanced (${consequence.timeAdvance})")
     }
 
@@ -287,23 +284,7 @@ suspend fun ChatViewModel.resolveCampaignRollMessage(
     if (nextClue != null && (tier == RollOutcomeTier.CRIT_SUCCESS || tier == RollOutcomeTier.SUCCESS || tier == RollOutcomeTier.NEAR_MISS)) {
         revealedClue = nextClue
         if (campaignId.isNotBlank()) {
-            val marked = storyRepository.markClueFound(campaignId, nextClue.title)
-            if (marked == null) {
-                // Fallback for legacy campaigns whose clues exist only in KB notes
-                val updatedClues = ClueTracker.markClueFound(clues, nextClue)
-                val clueTrailNote = allNotes.firstOrNull { it.title.equals("Clue Trail", ignoreCase = true) }
-                if (clueTrailNote != null) {
-                    val trailData = NoteData("LORE", "Clue Trail", LinkedHashMap<String, Any>().apply {
-                        put("DM only", ClueTracker.renderClueTrail(updatedClues))
-                    })
-                    KbNotes.saveFromData(kbEntryDao, kbId, clueTrailNote.id, trailData, pinned = clueTrailNote.pinned, topic = "DM Only: Story")
-                }
-                val progressNote = allNotes.firstOrNull { it.title.equals("Clue Progress", ignoreCase = true) }
-                val progressData = NoteData("LORE", "Clue Progress", LinkedHashMap<String, Any>().apply {
-                    put("DM only", ClueTracker.renderClueProgress(updatedClues))
-                })
-                KbNotes.saveFromData(kbEntryDao, kbId, progressNote?.id, progressData, pinned = true, topic = "DM Only: Story")
-            }
+            storyRepository.markClueFound(campaignId, nextClue.title)
         }
     }
 

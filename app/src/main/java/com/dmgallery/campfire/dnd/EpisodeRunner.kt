@@ -959,9 +959,6 @@ object EpisodeRunner {
             repo.saveStateLocked(campaignId, updatedState.copy(flags = flagsObj.toString()))
         }
 
-        if (dispatchCtx.needsMirrorSync) {
-            repo.syncMirror(campaignId)
-        }
         // Apply world mutations after releasing per-campaign Mutex so flags cannot race
         for (qm in queuedMutations) {
             NestedArcEngine.applyWorldMutation(repo, campaignId, qm.questId, qm.spec)
@@ -1068,9 +1065,6 @@ object EpisodeRunner {
             repo.saveStateLocked(campaignId, latest.copy(flags = flagsObj.toString()))
         }
 
-        if (dispatchCtx.needsMirrorSync) {
-            repo.syncMirror(campaignId)
-        }
         for (qm in queuedMutations) {
             NestedArcEngine.applyWorldMutation(repo, campaignId, qm.questId, qm.spec)
         }

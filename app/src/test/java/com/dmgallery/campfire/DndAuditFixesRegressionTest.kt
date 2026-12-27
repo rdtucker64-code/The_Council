@@ -140,20 +140,19 @@ class DndAuditFixesRegressionTest {
     }
 
     @Test
-    fun testSyncMirrorResetsBogusNpcStatusBackToAlive() = runBlocking {
+    fun testRoomNpcStatusIgnoresStaleKbNoteStatus() = runBlocking {
         val cid = "camp_status_fix"
         val kbId = DndConfig.campaignKbId(cid)
-        storyDao.saveState(StoryStateEntity(campaignId = cid, schemaVersion = 2, currentLocationId = "${cid}_L1", flags = "{}"))
+        storyDao.saveState(StoryStateEntity(campaignId = cid, schemaVersion = 3, currentLocationId = "${cid}_L1", flags = "{}"))
         storyDao.saveLocation(LocationEntity("${cid}_L1", cid, "L1", "Square", visited = true))
 
         val noteData = NoteData("NPC", "Tilda", linkedMapOf("Status" to "mysteriously brooding"))
         val savedNote = KbNotes.saveFromData(kbDao, kbId, null, noteData, pinned = false, topic = "NPCs")
         storyDao.saveNpc(NpcEntity("${cid}_N1", cid, "N1", "Tilda", status = "ALIVE", kbEntryId = savedNote.id))
 
-        repo.syncMirror(cid)
-        val refreshed = kbDao.getAllForKb(kbId).first { it.title == "Tilda" }
-        val fields = KbNotes.getOrUpgradeData(refreshed).fields
-        assertEquals("alive", fields["Status"]?.toString()?.lowercase())
+        val openRes = repo.openCampaign(cid)
+        assertTrue(openRes.ok)
+        assertEquals("ALIVE", repo.getNpcs(cid).first { it.name == "Tilda" }.status)
     }
 
     @Test

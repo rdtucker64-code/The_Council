@@ -617,7 +617,7 @@ val ROUNDS = listOf(
 )
 
 class CampaignBuilder(
-    private val dao: KbEntryDao,
+    private val dao: KbEntryDao? = null,
     private val campaignDao: CampaignDao,
     private val storyRepository: StoryRepository? = null,
     private val legacySaveCharacter: (suspend (CharacterEntity) -> Unit)? = null,
@@ -626,6 +626,7 @@ class CampaignBuilder(
     private val onStep: (String, Int) -> Unit
 ) {
     var job: kotlinx.coroutines.Job? = null
+    private val stagedNotes = ArrayList<KbEntryEntity>()
 
     companion object {
         private val header = Regex("^(OVERVIEW|ESCAPE STATE|WORLD STATE|LOCAL HOOKS|THREADS|LORE|FACTION|RELIGION|PLACE|NPC|ARC|ENCOUNTER|SECRET|CLUE|QUEST|JOB|CHARACTER|SCENE|NARRATION)\\*?\\s*:\\s*\\*?(.*)$", RegexOption.IGNORE_CASE)
@@ -1127,15 +1128,74 @@ class CampaignBuilder(
         }
     }
 
-    private suspend fun persist(campaignId: String, state: JSONObject) {
+    private fun serializeStagedNotes(): JSONArray = JSONArray().apply {
+        stagedNotes.forEach { n ->
+            put(
+                JSONObject().apply {
+                    put("id", n.id)
+                    put("kbId", n.kbId)
+                    put("topic", n.topic)
+                    put("title", n.title)
+                    put("content", n.content)
+                    put("pinned", n.pinned)
+                    put("data", n.data)
+                }
+            )
+        }
+    }
+
+    private fun restoreStagedNotes(state: JSONObject) {
+        stagedNotes.clear()
+        val arr = state.optJSONArray("stagedNotes") ?: return
+        val now = System.currentTimeMillis()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            stagedNotes.add(
+                KbEntryEntity(
+                    id = o.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                    kbId = o.optString("kbId"),
+                    topic = o.optString("topic"),
+                    title = o.optString("title"),
+                    content = o.optString("content"),
+                    pinned = o.optBoolean("pinned", false),
+                    createdAt = now,
+                    updatedAt = now,
+                    data = o.optString("data")
+                )
+            )
+        }
+    }
+
+    private suspend fun persist(campaignId: String, state: JSONObject, includeStaged: Boolean = true) {
         val c = campaignDao.getById(campaignId) ?: return
-        campaignDao.save(c.copy(buildState = state.toString(), updatedAt = System.currentTimeMillis()))
+        if (includeStaged && stagedNotes.isNotEmpty()) {
+            state.put("stagedNotes", serializeStagedNotes())
+        } else if (!includeStaged) {
+            state.remove("stagedNotes")
+        }
+        val canonObj = state.optJSONObject("canon")
+        val canonStr = if (canonObj != null && CampaignCanon.fromJson(canonObj).hasContent()) {
+            canonObj.toString()
+        } else {
+            c.canonJson
+        }
+        val skinObj = state.optJSONObject("skin") ?: state.optJSONObject("plan")?.optJSONObject("skin")
+        val skinStr = skinObj?.toString() ?: c.skinJson
+        campaignDao.save(
+            c.copy(
+                buildState = state.toString(),
+                canonJson = canonStr,
+                skinJson = skinStr,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
     }
 
     suspend fun run(campaignId: String) {
         val kbId = campaignKbId(campaignId)
         val camp = campaignDao.getById(campaignId) ?: throw IllegalStateException("Campaign not found.")
         val state = JSONObject(camp.buildState.ifBlank { "{}" })
+        restoreStagedNotes(state)
         val input = BuildInput.fromJson(state.optJSONObject("input") ?: JSONObject())
         val done = HashSet<String>()
         val skipped = HashSet<String>()
@@ -1200,9 +1260,11 @@ class CampaignBuilder(
                 throw t
             }
         }
+        // Materialize all generated world entities directly into Room through StoryRepository (zero kb_entries writes)
+        storyRepository?.materializeCampaignFromNotes(campaignId, stagedNotes.toList())
         state.remove("awaitingCharacterCreation")
         state.put("complete", true)
-        persist(campaignId, state)
+        persist(campaignId, state, includeStaged = false)
     }
 
     private suspend fun generate(system: String, user: String, settings: GenSettings, firstKind: String, minCount: Int = 1): List<RawBlock> {
@@ -1451,7 +1513,7 @@ class CampaignBuilder(
 
     private suspend fun roundFactions(kbId: String, state: JSONObject, plan: BuildPlan) {
         if (!plan.factions) return
-        val prompt = ctx(state, plan) + "\n\nNAMES SO FAR: ${namesSoFar(dao.getAllForKb(kbId), plan)}"
+        val prompt = ctx(state, plan) + "\n\nNAMES SO FAR: ${namesSoFar(stagedNotes, plan)}"
         val blocks = generate(BuilderPrompts.factions(plan), prompt, DndConfig.WORLD_BUILD, "FACTION", 2)
         clearTopics(kbId, "Factions")
         blocks.take(4).forEach { b ->
@@ -1464,7 +1526,7 @@ class CampaignBuilder(
 
     private suspend fun roundReligions(kbId: String, state: JSONObject, plan: BuildPlan) {
         if (!plan.religions || plan.isOneShot) return
-        val entries = dao.getAllForKb(kbId)
+        val entries = stagedNotes.toList()
         val skin = CampaignSkin.fromJson(state.optJSONObject("skin"))
         val skinHint = skin?.let { "\nSKIN VOCABULARY:\nCurrency: ${it.currencySingular}/${it.currencyPlural}\nClasses: ${it.classNames.values.distinct().joinToString(", ")}" }.orEmpty()
         val prompt = ctx(state, plan) + skinHint + "\n\nNAMES SO FAR: ${namesSoFar(entries, plan)}"
@@ -1485,7 +1547,7 @@ class CampaignBuilder(
     }
 
     private suspend fun roundPlaces(kbId: String, state: JSONObject, plan: BuildPlan) {
-        val entries = dao.getAllForKb(kbId)
+        val entries = stagedNotes.toList()
         val religionsDigest = if (plan.religions) digest(entries, "Religions", listOf("Scale", "Leader or Shrine")) else ""
         val prompt = ctx(state, plan) +
                 (if (religionsDigest.isNotBlank()) "\n\nRELIGIONS:\n$religionsDigest" else "") +
@@ -1500,7 +1562,7 @@ class CampaignBuilder(
     }
 
     private suspend fun roundNpcs(kbId: String, state: JSONObject, plan: BuildPlan) {
-        val entries = dao.getAllForKb(kbId)
+        val entries = stagedNotes.toList()
         val existingNames = entries.map { it.title }
         val religionsDigest = if (plan.religions) digest(entries, "Religions", listOf("Scale", "Deity or Focus", "Leader or Shrine")) else ""
         val prompt = ctx(state, plan) + "\n\nNAMES SO FAR: ${namesSoFar(entries, plan)}\n\n" +
@@ -1573,7 +1635,7 @@ class CampaignBuilder(
 
     private suspend fun roundHero(campaignId: String, kbId: String, state: JSONObject, plan: BuildPlan, input: BuildInput) {
         clearTopics(kbId, "Player")
-        val entries = dao.getAllForKb(kbId)
+        val entries = stagedNotes.toList()
         val factionNames = entries.filter { it.topic == "Factions" }.map { it.title }.filter { it.isNotBlank() }
         val religionNames = entries.filter { it.topic == "Religions" }.map { it.title }.filter { it.isNotBlank() }
         val skin = CampaignSkin.fromJson(state.optJSONObject("skin")) ?: CampaignSkin.defaultFantasy()
@@ -1726,7 +1788,7 @@ class CampaignBuilder(
     }
 
     private suspend fun roundStory(kbId: String, state: JSONObject, plan: BuildPlan, input: BuildInput) {
-        val entries = dao.getAllForKb(kbId)
+        val entries = stagedNotes.toList()
         val hero = entries.firstOrNull { it.topic == "Player" }
         val placeNames = entries.filter { it.topic == "Locations" }.map { it.title }
         val npcNames = entries.filter { it.topic == "NPCs" }.map { it.title }
@@ -1892,7 +1954,7 @@ class CampaignBuilder(
     }
 
     private suspend fun roundOpening(kbId: String, state: JSONObject, plan: BuildPlan) {
-        val entries = dao.getAllForKb(kbId)
+        val entries = stagedNotes.toList()
         val hero = entries.firstOrNull { it.topic == "Player" }
         val hook = entries.firstOrNull { it.title == "Escape State" || it.title == "Story Arc" || it.title == "World State" }
             ?.content?.lines()?.firstOrNull { it.contains(":") }
@@ -1909,19 +1971,21 @@ class CampaignBuilder(
             val sys = if (attempt == 0) BuilderPrompts.opening(plan) else BuilderPrompts.opening(plan) + "\n\nInclude both SCENE: and NARRATION: sections clearly, and do NOT include numbered options."
             raw = call(sys, prompt, DndConfig.BUILD_OPENING)
             if (raw.contains("SCENE:") && raw.contains("NARRATION:")) {
+                state.put("opening", raw)
                 saveNoteData(kbId, "DM Only: Story", "LORE", "Opening Scene", mapOf("Notes" to raw))
                 return
             }
         }
+        state.put("opening", raw)
         saveNoteData(kbId, "DM Only: Story", "LORE", "Opening Scene", mapOf("Notes" to raw))
     }
 
-    private suspend fun clearTopics(kbId: String, vararg topics: String) {
+    private fun clearTopics(kbId: String, vararg topics: String) {
         val set = topics.toSet()
-        dao.getAllForKb(kbId).filter { it.topic in set }.forEach { dao.delete(it.id, kbId) }
+        stagedNotes.removeAll { it.kbId == kbId && it.topic in set }
     }
 
-    private suspend fun saveNoteData(
+    private fun saveNoteData(
         kbId: String,
         topic: String,
         kind: String,
@@ -1932,6 +1996,19 @@ class CampaignBuilder(
         val fields = LinkedHashMap<String, Any>()
         fieldsMap.forEach { (k, v) -> fields[k] = v }
         val noteData = NoteData(kind, title, fields)
-        KbNotes.saveFromData(dao, kbId, null, noteData, pinned = pinned, topic = topic)
+        val rendered = noteData.render()
+        val now = System.currentTimeMillis()
+        val entry = KbEntryEntity(
+            id = java.util.UUID.randomUUID().toString(),
+            kbId = kbId,
+            topic = topic,
+            title = title,
+            content = rendered,
+            pinned = pinned,
+            createdAt = now,
+            updatedAt = now,
+            data = noteData.toJson()
+        )
+        stagedNotes.add(entry)
     }
 }

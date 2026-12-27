@@ -458,7 +458,6 @@ fun ChatViewModel.applyLevelUpWithChoices(choices: DndData.LevelUpChoices) {
         scope.launch {
             storyRepository.saveCharacterSheet(cid, newSheet)
             syncPlayerStateFromSheet(cid, newSheet)
-            storyRepository.syncMirror(cid)
             refreshHudStatus(cid)
         }
     }
@@ -555,7 +554,6 @@ fun ChatViewModel.takeShortRest(hitDiceToSpend: Int) {
                 )
                 dndOverlay = DndOverlay.Combat
             }
-            storyRepository.syncMirror(cid)
             refreshHudStatus(cid)
             status = "Short rest interrupted after ${adv.deltaMinutes}m! ${adv.interruptionMessage}"
             return@launch
@@ -569,7 +567,6 @@ fun ChatViewModel.takeShortRest(hitDiceToSpend: Int) {
         sheet = restedSheet
         storyRepository.saveCharacterSheet(cid, restedSheet)
         syncPlayerStateFromSheet(cid, restedSheet)
-        storyRepository.syncMirror(cid)
         refreshHudStatus(cid)
         status = summary.toDisplayString(isLongRest = false)
     }
@@ -611,7 +608,6 @@ fun ChatViewModel.takeLongRest() {
                 )
                 dndOverlay = DndOverlay.Combat
             }
-            storyRepository.syncMirror(cid)
             refreshHudStatus(cid)
             status = "Long rest interrupted after ${adv.deltaMinutes}m! ${adv.interruptionMessage}"
             return@launch
@@ -626,7 +622,6 @@ fun ChatViewModel.takeLongRest() {
         storyRepository.saveCharacterSheet(cid, restedSheet)
         syncPlayerStateFromSheet(cid, restedSheet)
         storyRepository.recordLongRestCompleted(cid)
-        storyRepository.syncMirror(cid)
         refreshHudStatus(cid)
         status = summary.toDisplayString(isLongRest = true)
     }
@@ -662,7 +657,6 @@ fun ChatViewModel.waitForMinutes(minutes: Int) {
         if (walkableExplorationEnabled && adv.deltaMinutes >= 15) {
             com.dmgallery.campfire.dnd.NpcRoutineEngine.fastForwardNpcMapLocationsOnTimeSkip(cid, storyRepository)
         }
-        storyRepository.syncMirror(cid)
         refreshHudStatus(cid)
         val durText = WorldClockEngine.formatDuration(adv.deltaMinutes)
         status = if (adv.interrupted) {
