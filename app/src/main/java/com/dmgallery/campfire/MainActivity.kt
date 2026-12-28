@@ -69,11 +69,18 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
+import com.dmgallery.campfire.assistant.AssistantErrorMapper
+import com.dmgallery.campfire.assistant.AssistantMicPermission
+import com.dmgallery.campfire.assistant.AssistantVoiceLoopController
+import com.dmgallery.campfire.assistant.AssistantVoicePreferences
+import com.dmgallery.campfire.assistant.AutoSpeakPolicy
+import com.dmgallery.campfire.assistant.VoiceLoopState
 import androidx.compose.ui.platform.LocalContext
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -1536,6 +1543,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     var activeChatVoiceOverride by mutableStateOf<String?>(null)
     var activeChatVoiceSpeedOverride by mutableStateOf<Float?>(null)
     var activeChatAutoSpeakOverride by mutableStateOf<Boolean?>(null)
+    var lastTurnWasVoice by mutableStateOf(false)
 
     fun speakMessage(text: String, voiceId: String? = null, speakerName: String? = null) {
         val cid = currentCampaignId
@@ -3944,7 +3952,12 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         }
     }
 
-    fun send(text: String, rollCardStats: String = "", imagePath: String = pendingAttachmentPath.orEmpty()) {
+    fun send(
+        text: String,
+        rollCardStats: String = "",
+        imagePath: String = pendingAttachmentPath.orEmpty(),
+        fromVoice: Boolean = false
+    ) {
         val wasFromClarifySheet = nextSendFromClarifySheet
         nextSendFromClarifySheet = false
         val currentAttachment = pendingAttachmentInfo
@@ -3968,6 +3981,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             text
         }
         if (busy || (promptText.isBlank() && attachedPath.isBlank())) return
+
+        if (currentCampaignId == null) {
+            stopSpeaking()
+            lastTurnWasVoice = fromVoice
+        }
 
         // Immediately cancel any running idle scribe so sending the next message is never blocked
         cancelScribeForSend()
@@ -5012,11 +5030,34 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
                 busy = false
 
-                val voiceId = activeChatVoiceOverride ?: getVoiceForProfile(currentProfileId)
-                val autoSpeak = activeChatAutoSpeakOverride ?: getAutoSpeakForProfile(currentProfileId)
-                if (autoSpeak && voiceId != "disabled" && finalCleanReply.isNotBlank()) {
-                    withContext(Dispatchers.Main) {
-                        speakMessage(finalCleanReply, voiceId)
+                if (campaignIdNow == null) {
+                    val shouldAutoSpeak = AutoSpeakPolicy.shouldAutoSpeak(
+                        isVoiceInitiated = fromVoice,
+                        userToggleOverride = activeChatAutoSpeakOverride,
+                        profileDefaultAutoSpeak = getAutoSpeakForProfile(currentProfileId)
+                    )
+                    if (shouldAutoSpeak && finalCleanReply.isNotBlank()) {
+                        val selection = AssistantVoicePreferences.resolveVoiceSelection(
+                            context = getApplication(),
+                            profileId = currentProfileId,
+                            overrideVoiceId = activeChatVoiceOverride,
+                            overrideSpeed = activeChatVoiceSpeedOverride,
+                            availableVoices = voiceEngine.getAvailableVoices(),
+                            allowFallbackWhenDisabled = fromVoice || activeChatAutoSpeakOverride == true
+                        )
+                        if (selection.voiceId != AssistantVoicePreferences.DISABLED_VOICE_ID) {
+                            withContext(Dispatchers.Main) {
+                                voiceEngine.speak(finalCleanReply, selection.voiceId, selection.speed)
+                            }
+                        }
+                    }
+                } else {
+                    val voiceId = activeChatVoiceOverride ?: getVoiceForProfile(currentProfileId)
+                    val autoSpeak = activeChatAutoSpeakOverride ?: getAutoSpeakForProfile(currentProfileId)
+                    if (autoSpeak && voiceId != "disabled" && finalCleanReply.isNotBlank()) {
+                        withContext(Dispatchers.Main) {
+                            speakMessage(finalCleanReply, voiceId)
+                        }
                     }
                 }
 
@@ -5130,6 +5171,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     activeChatVoiceOverride = null
                     activeChatVoiceSpeedOverride = null
                     activeChatAutoSpeakOverride = null
+                    lastTurnWasVoice = false
                     status = ""
                 }
 
@@ -5168,6 +5210,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 activeChatVoiceOverride = null
                 activeChatVoiceSpeedOverride = null
                 activeChatAutoSpeakOverride = null
+                lastTurnWasVoice = false
 
                 val context = getApplication<Application>()
                 context.getSharedPreferences("prefs", android.content.Context.MODE_PRIVATE)
@@ -6594,6 +6637,7 @@ class MainActivity : ComponentActivity() {
 
     private var pendingAgentScreen by mutableStateOf<AppScreen?>(null)
     private var pendingAgentBrief by mutableStateOf("")
+    private var pendingRecordAudioRequest by mutableStateOf(false)
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
@@ -6618,6 +6662,9 @@ class MainActivity : ComponentActivity() {
                 } else {
                     pendingAgentScreen = AppScreen.ESTIMATOR_HOME
                 }
+            }
+            AssistantMicPermission.ACTION_REQUEST_RECORD_AUDIO -> {
+                pendingRecordAudioRequest = true
             }
         }
     }
@@ -6676,6 +6723,23 @@ class MainActivity : ComponentActivity() {
             }
         }
         setContent {
+            val overlayRecordAudioLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission()
+            ) { granted ->
+                vm.status = if (granted) {
+                    "Microphone permission granted"
+                } else {
+                    "Microphone permission required for voice input"
+                }
+            }
+            LaunchedEffect(pendingRecordAudioRequest) {
+                if (pendingRecordAudioRequest) {
+                    pendingRecordAudioRequest = false
+                    if (!AssistantMicPermission.hasRecordAudioPermission(this@MainActivity)) {
+                        overlayRecordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+            }
             CampfireTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
@@ -10421,6 +10485,19 @@ fun ActiveChatScreen(
     val isMapFirstGame = isCampaignChat && vm.currentProfileId != HELPER_PROFILE_ID
     val liveSheet = vm.sheet
 
+    val assistantVoiceLoop = remember { AssistantVoiceLoopController.create(ctx) }
+    DisposableEffect(Unit) {
+        onDispose { assistantVoiceLoop.release() }
+    }
+    val assistantVoiceState by assistantVoiceLoop.state.collectAsState()
+    val assistantVoiceAmplitude by assistantVoiceLoop.amplitude.collectAsState()
+    var chatMicPermissionDenied by remember { mutableStateOf(false) }
+    val effectiveChatAutoSpeak = AutoSpeakPolicy.shouldAutoSpeak(
+        isVoiceInitiated = vm.lastTurnWasVoice,
+        userToggleOverride = vm.activeChatAutoSpeakOverride,
+        profileDefaultAutoSpeak = vm.getAutoSpeakForProfile(vm.currentProfileId)
+    )
+
     val isAtBottom by remember {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
@@ -10646,6 +10723,19 @@ fun ActiveChatScreen(
                             }
                         }
                     } else {
+                        IconButton(
+                            onClick = {
+                                val next = !effectiveChatAutoSpeak
+                                vm.activeChatAutoSpeakOverride = next
+                                if (!next) vm.stopSpeaking()
+                            }
+                        ) {
+                            Icon(
+                                imageVector = if (effectiveChatAutoSpeak) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                                contentDescription = if (effectiveChatAutoSpeak) "Auto-speak on (tap to mute)" else "Auto-speak off (tap to enable)",
+                                tint = if (effectiveChatAutoSpeak) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         IconButton(
                             onClick = { vm.newChat(inCampaign = vm.currentCampaignId != null) },
                             enabled = vm.ready && !vm.busy
@@ -11724,6 +11814,185 @@ fun ActiveChatScreen(
                         }
                     }
 
+                    if (!inExpandedConv && !isCampaignChat) {
+                        if (vm.voiceEngine.isSpeaking) {
+                            Surface(
+                                onClick = { vm.stopSpeaking() },
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Stop,
+                                        contentDescription = "Stop speaking",
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Speaking · Tap to stop",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                            }
+                        }
+
+                        when (val vs = assistantVoiceState) {
+                            is VoiceLoopState.Listening -> {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        val dotSize = (10f + assistantVoiceAmplitude * 10f).dp
+                                        Box(
+                                            modifier = Modifier
+                                                .size(dotSize)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.error)
+                                        )
+                                        Text(
+                                            text = "Listening... Tap stop to send",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(
+                                            onClick = { assistantVoiceLoop.cancel() },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                        ) {
+                                            Text("Cancel", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
+                            is VoiceLoopState.Transcribing -> {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                        Text(
+                                            text = "Transcribing with Whisper...",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
+                                }
+                            }
+                            is VoiceLoopState.Error -> {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = AssistantErrorMapper.sanitizeMessage(
+                                                vs.message,
+                                                "Couldn't capture voice input. Try again."
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(
+                                            onClick = { assistantVoiceLoop.clearError() },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                        ) {
+                                            Text("Dismiss", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
+                                }
+                            }
+                            is VoiceLoopState.Idle -> Unit
+                        }
+
+                        if (chatMicPermissionDenied) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Microphone permission is required for voice input.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            chatMicPermissionDenied = false
+                                            try {
+                                                ctx.startActivity(AssistantMicPermission.buildAppSettingsIntent(ctx))
+                                            } catch (_: Exception) {
+                                                vm.status = "Open Android Settings to grant microphone permission"
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Settings", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    TextButton(
+                                        onClick = { chatMicPermissionDenied = false },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Dismiss", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (!inExpandedConv) Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -11781,28 +12050,49 @@ fun ActiveChatScreen(
                         }
 
                         val haptic = LocalHapticFeedback.current
+                        val assistantIsListening = assistantVoiceState is VoiceLoopState.Listening
+                        val assistantIsTranscribing = assistantVoiceState is VoiceLoopState.Transcribing
+
+                        fun deliverVoiceTranscript(transcript: String) {
+                            if (transcript.isNotBlank()) {
+                                vm.pendingClarifyRequest = null
+                                input = ""
+                                vm.send(transcript, fromVoice = true)
+                            }
+                        }
+
                         val recordAudioLauncher = rememberLauncherForActivityResult(
                             contract = ActivityResultContracts.RequestPermission()
                         ) { isGranted ->
                             if (isGranted) {
-                                vm.voiceEngine.startListening(
-                                    onResult = { spokenText ->
-                                        input = if (input.isBlank()) spokenText else "$input $spokenText"
-                                    },
-                                    onError = { err ->
-                                        vm.status = err
-                                    }
-                                )
+                                chatMicPermissionDenied = false
+                                if (isCampaignChat) {
+                                    vm.voiceEngine.startListening(
+                                        onResult = { spokenText ->
+                                            input = if (input.isBlank()) spokenText else "$input $spokenText"
+                                        },
+                                        onError = { err ->
+                                            vm.status = err
+                                        }
+                                    )
+                                } else {
+                                    assistantVoiceLoop.clearError()
+                                    assistantVoiceLoop.startListening(
+                                        onStopSpeaking = { vm.stopSpeaking() },
+                                        onTranscript = { transcript -> deliverVoiceTranscript(transcript) }
+                                    )
+                                }
                             } else {
-                                vm.status = "Microphone permission required for voice dictation"
+                                if (isCampaignChat) {
+                                    vm.status = "Microphone permission required for voice dictation"
+                                } else {
+                                    chatMicPermissionDenied = true
+                                }
                             }
                         }
 
                         fun startSttListening() {
-                            val hasPermission = ContextCompat.checkSelfPermission(
-                                ctx,
-                                Manifest.permission.RECORD_AUDIO
-                            ) == PackageManager.PERMISSION_GRANTED
+                            val hasPermission = AssistantMicPermission.hasRecordAudioPermission(ctx)
                             if (hasPermission) {
                                 vm.voiceEngine.startListening(
                                     onResult = { spokenText ->
@@ -11817,10 +12107,30 @@ fun ActiveChatScreen(
                             }
                         }
 
-                        OutlinedTextField(
-                            value = input,
-                            onValueChange = { input = it },
-                            modifier = Modifier
+                        fun onAssistantMicTap() {
+                            if (!vm.ready || vm.busy || assistantIsTranscribing) return
+                            if (assistantIsListening) {
+                                assistantVoiceLoop.stopAndTranscribe { transcript ->
+                                    deliverVoiceTranscript(transcript)
+                                }
+                                return
+                            }
+                            // Immediately halt any active TTS when the user starts talking again.
+                            vm.stopSpeaking()
+                            if (AssistantMicPermission.hasRecordAudioPermission(ctx)) {
+                                chatMicPermissionDenied = false
+                                assistantVoiceLoop.clearError()
+                                assistantVoiceLoop.startListening(
+                                    onStopSpeaking = { vm.stopSpeaking() },
+                                    onTranscript = { transcript -> deliverVoiceTranscript(transcript) }
+                                )
+                            } else {
+                                recordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        }
+
+                        val fieldModifier = if (isCampaignChat) {
+                            Modifier
                                 .weight(1f)
                                 .focusRequester(focusRequester)
                                 .pointerInput(Unit) {
@@ -11839,15 +12149,33 @@ fun ActiveChatScreen(
                                             }
                                         }
                                     }
-                                },
-                            enabled = vm.ready && !vm.busy,
+                                }
+                        } else {
+                            Modifier
+                                .weight(1f)
+                                .focusRequester(focusRequester)
+                        }
+
+                        OutlinedTextField(
+                            value = input,
+                            onValueChange = { input = it },
+                            modifier = fieldModifier,
+                            enabled = vm.ready && !vm.busy && (isCampaignChat || !assistantIsTranscribing),
                             placeholder = {
                                 Text(
-                                    if (vm.voiceEngine.isListening) "🎙️ Listening... Release to finish"
-                                    else "Type a message... (Hold to speak)"
+                                    if (isCampaignChat) {
+                                        if (vm.voiceEngine.isListening) "🎙️ Listening... Release to finish"
+                                        else "Type a message... (Hold to speak)"
+                                    } else {
+                                        when {
+                                            assistantIsListening -> "Listening... Tap stop to send"
+                                            assistantIsTranscribing -> "Transcribing..."
+                                            else -> "Type a message or tap mic..."
+                                        }
+                                    }
                                 )
                             },
-                            leadingIcon = if (vm.voiceEngine.isListening) {
+                            leadingIcon = if (isCampaignChat && vm.voiceEngine.isListening) {
                                 {
                                     Icon(
                                         imageVector = Icons.Default.Mic,
@@ -11872,6 +12200,25 @@ fun ActiveChatScreen(
                             shape = RoundedCornerShape(24.dp)
                         )
 
+                        if (!isCampaignChat) {
+                            Spacer(Modifier.width(6.dp))
+                            FilledIconButton(
+                                onClick = { onAssistantMicTap() },
+                                enabled = vm.ready && !vm.busy && !assistantIsTranscribing,
+                                colors = IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = if (assistantIsListening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondaryContainer,
+                                    contentColor = if (assistantIsListening) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onSecondaryContainer
+                                ),
+                                modifier = Modifier.size(50.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (assistantIsListening) Icons.Default.Stop else Icons.Default.Mic,
+                                    contentDescription = if (assistantIsListening) "Stop recording and send" else "Tap to talk",
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+
                         Spacer(Modifier.width(8.dp))
 
                         if (vm.busy) {
@@ -11892,7 +12239,7 @@ fun ActiveChatScreen(
                                 onClick = {
                                     if (input.isNotBlank() || !vm.pendingAttachmentPath.isNullOrBlank()) {
                                         vm.pendingClarifyRequest = null
-                                        vm.send(input)
+                                        vm.send(input, fromVoice = false)
                                         input = ""
                                     }
                                 },
