@@ -79,6 +79,18 @@
             android:exported="true" />
 
         <service
+            android:name=".assistant.CampfireRecognitionService"
+            android:label="Campfire Assistant"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.speech.RecognitionService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.speech"
+                android:resource="@xml/recognition_service" />
+        </service>
+
+        <service
             android:name=".ModelDownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />

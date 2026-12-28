@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:sessionService="com.dmgallery.campfire.assistant.CampfireVoiceInteractionSessionService"
-    android:supportsAssist="true" />
+    android:recognitionService="com.dmgallery.campfire.assistant.CampfireRecognitionService"
+    android:supportsAssist="true"
+    android:supportsLaunchVoiceAssistFromKeyguard="false" />
