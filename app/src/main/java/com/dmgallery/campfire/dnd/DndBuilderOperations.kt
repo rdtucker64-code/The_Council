@@ -84,7 +84,7 @@ suspend fun ChatViewModel.builderCall(e: Engine, system: String, input: String, 
         ).use { c ->
             c.sendMessageStream(input).collect { chunk ->
                 out += chunk.toString()
-                buildLive = out.takeLast(500)
+                buildLive = BeatTextCleaner.sanitizeBuilderStreamPreview(out)
             }
         }
     }
@@ -329,7 +329,7 @@ private suspend fun ChatViewModel.session0LlmCall(
             ).use { c ->
                 c.sendMessageStream(userPrompt).collect { chunk ->
                     out += chunk.toString()
-                    onStream(out)
+                    onStream(BeatTextCleaner.stripMarkdown(out))
                 }
             }
         }
@@ -550,18 +550,18 @@ fun splitOpeningScene(raw: String): Pair<String, String> {
     val narrIdx = clean.indexOf("NARRATION:", ignoreCase = true)
     if (sceneIdx >= 0 && narrIdx >= 0) {
         return if (sceneIdx < narrIdx) {
-            clean.substring(sceneIdx + 6, narrIdx).trim() to clean.substring(narrIdx + 10).trim()
+            clean.substring(sceneIdx + 6, narrIdx).trim() to BeatTextCleaner.stripMarkdown(clean.substring(narrIdx + 10))
         } else {
-            clean.substring(sceneIdx + 6).trim() to clean.substring(narrIdx + 10, sceneIdx).trim()
+            clean.substring(sceneIdx + 6).trim() to BeatTextCleaner.stripMarkdown(clean.substring(narrIdx + 10, sceneIdx))
         }
     } else if (narrIdx >= 0) {
         val scenePart = clean.substring(0, narrIdx).replace("SCENE:", "", ignoreCase = true).trim()
-        return scenePart to clean.substring(narrIdx + 10).trim()
+        return scenePart to BeatTextCleaner.stripMarkdown(clean.substring(narrIdx + 10))
     } else if (sceneIdx >= 0) {
         return clean.substring(sceneIdx + 6).trim() to ""
     }
 
-    return "" to clean
+    return "" to BeatTextCleaner.stripMarkdown(clean)
 }
 
 private suspend fun ChatViewModel.applyOpeningSceneToStoryRepository(

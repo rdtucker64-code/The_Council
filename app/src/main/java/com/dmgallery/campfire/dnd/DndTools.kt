@@ -14,7 +14,7 @@ class DndTools(
 
     @Tool(description = "Dynamically invent and record a new settlement, village, town, or city in the world.")
     fun inventTown(
-        @ToolParam(description = "Name of the settlement, e.g. 'Oakhollow' or 'Redfall'") name: String,
+        @ToolParam(description = "Name of the settlement, matching the campaign's setting and naming style") name: String,
         @ToolParam(description = "Type: Village, Town, City, Outpost, Fortress, Ruins") type: String,
         @ToolParam(description = "Geographic region or territory") region: String,
         @ToolParam(description = "Atmospheric description of the town") description: String,

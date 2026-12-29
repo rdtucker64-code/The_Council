@@ -60,8 +60,9 @@ class Phase2TurnPipelineTest {
         assertTrue("Turn prompt must include real location description", capturedTurnPrompt.contains("sun-baked frontier town"))
         assertFalse("Turn prompt must not use hardcoded 'A local area.'", capturedTurnPrompt.contains("A local area."))
 
-        // Verify result
-        assertEquals("The Sheriff gives you a nod as you glance at the cards.", result.narrationText)
+        // Verify result preserves narration body and includes numbered choices
+        assertTrue(result.narrationText.startsWith("The Sheriff gives you a nod as you glance at the cards."))
+        assertTrue(result.narrationText.contains("1. "))
         assertFalse(result.combatTriggered)
         assertNull(result.encounterEnemyRole)
     }

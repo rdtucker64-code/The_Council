@@ -483,7 +483,10 @@ data class NpcConversationCard(
     val presentPeopleNames: List<String> = emptyList(),
     val unrevealedVolunteerTopics: List<String> = emptyList(),
     val npcMemory: NpcMemory = NpcMemory(),
-    val relevantTopicMemories: List<String> = emptyList()
+    val relevantTopicMemories: List<String> = emptyList(),
+    val settingContext: String = "",
+    val questContext: String = "",
+    val hasUnofferedLead: Boolean = false
 )
 
 data class ConversationEnterResult(
@@ -578,13 +581,25 @@ object NpcConversationEngine {
      * Strips [[END]], paired *asterisk* stage directions, unclosed trailing *stage-direction fragments,
      * and robotic "I don't know." openers when followed by real in-character speech.
      */
+    private val QUEST_ASK_KEYWORDS = listOf(
+        "job", "work", "contract", "bounty", "task", "mission", "quest",
+        "help", "trouble", "lead", "offer", "hire", "pay", "need", "errand", "favor"
+    )
+
+    private val QUEST_ASK_REGEX = Regex(
+        "\\b(job|work|contract|bounty|task|mission|quest|help|trouble|lead|offer|hire|pay|" +
+            "need\\s+help|anything\\s+for\\s+me|what\\s+do\\s+you\\s+need|errand|favor|" +
+            "got\\s+anything|looking\\s+for\\s+work)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
     fun sanitizeNpcDialogue(raw: String): String {
         var s = END_TAG_REGEX.replace(raw, "")
         // Strip paired *action* blocks
         s = Regex("\\*[^*\\n]{1,120}\\*").replace(s, " ")
         // Strip unclosed trailing *action fragment (e.g. "*I smooth the front of my dress.")
         s = Regex("\\*[A-Za-z][^*]{1,120}$").replace(s, " ")
-        s = BeatTextCleaner.clean(s.replace(Regex("\\s+"), " ").trim())
+        s = BeatTextCleaner.stripMarkdown(BeatTextCleaner.clean(s.replace(Regex("\\s+"), " ").trim()))
         // If model opened with flat "I don't know." followed by real dialogue, drop the robotic opener
         val withoutFlatIdk = Regex("^I\\s+don'?t\\s+know(?:\\s+anything\\s+about\\s+that|\\s+where\\s+he\\s+is)?[.!]\\s+", RegexOption.IGNORE_CASE)
             .replace(s, "")
@@ -959,6 +974,86 @@ object NpcConversationEngine {
             addFact(id = gossipFact.id, text = gossipFact.text, condition = null)
         }
 
+        // Offered quests and active faction season leads owned by this NPC
+        val activeSkin = runCatching { repo.loadCampaignSkin(campaignId) }.getOrNull()
+            ?: CampaignAliasResolver.getActiveSkin()
+            ?: CampaignSkin.defaultFantasy()
+        val activeCanon = runCatching { repo.loadActiveCanon(campaignId) }.getOrNull()
+        val settingContextLine = listOfNotNull(
+            activeCanon?.settingAndTone?.trim()?.takeIf { it.isNotBlank() }?.take(140),
+            activeSkin.toCompactSkinLine().takeIf { it.isNotBlank() }
+        ).joinToString(" | ")
+
+        val allQuests = dao.getQuests(campaignId)
+        val allLocations = dao.getLocations(campaignId)
+        val locsById = allLocations.associateBy { it.id }
+        val allFactions = dao.getFactions(campaignId)
+        val factionsById = allFactions.associateBy { it.id }
+        val currencyPlural = activeSkin.currencyPlural.ifBlank { "gold" }
+
+        val questContextParts = mutableListOf<String>()
+        val offeredByNpc = allQuests.filter { q ->
+            q.status.equals("OFFERED", ignoreCase = true) &&
+                (q.giverNpcId == npc.id || (q.giverNpcId.isNotBlank() && q.giverNpcId.equals(npc.rosterId, ignoreCase = true)))
+        }
+        val coveredQuestIds = mutableSetOf<String>()
+        for (q in offeredByNpc) {
+            coveredQuestIds.add(q.id)
+            val firstStep = allSteps.firstOrNull { it.questId == q.id }
+            val objective = (firstStep?.playerText?.takeIf { it.isNotBlank() } ?: firstStep?.text.orEmpty()).trim()
+            val targetLocName = locsById[q.targetLocationId]?.name?.trim().orEmpty()
+            val rewardPart = if (q.rewardGold > 0) " Pay is ${q.rewardGold} $currencyPlural." else ""
+            val placePart = if (targetLocName.isNotBlank() && !objective.contains(targetLocName, ignoreCase = true)) {
+                " Location: $targetLocName."
+            } else ""
+            val pitch = buildString {
+                append("I have a job for you: ${q.title}.")
+                if (objective.isNotBlank()) append(" ${objective.trimEnd('.')}.")
+                append(placePart)
+                append(rewardPart)
+            }.trim()
+            addFact(
+                id = "QUEST_LEAD_${q.id}",
+                text = pitch,
+                condition = FactRevealCondition(topicKeywords = QUEST_ASK_KEYWORDS)
+            )
+            questContextParts.add("UNOFFERED JOB TO PITCH: $pitch")
+        }
+
+        val seasonsForNpc = NestedFlagsCodec.getFactionSeasons(flagsObj).filter { s ->
+            s.status == SeasonStatus.ACTIVE &&
+                s.activeEpisodeId.isBlank() &&
+                s.leadNpcId == npc.id &&
+                (s.leadQuestId.isBlank() || s.leadQuestId !in coveredQuestIds)
+        }
+        for (s in seasonsForNpc) {
+            val facName = factionsById[s.factionId]?.name ?: "our outfit"
+            val targetName = s.targetSettlementName.ifBlank { locsById[s.leadLocationId]?.name ?: "nearby" }
+            val agendaPhrase = s.agendaKind.name.lowercase().replace('_', ' ')
+            val pitch = "I have work for you on behalf of $facName ($agendaPhrase at $targetName). Ask to take the job when you're ready."
+            addFact(
+                id = "QUEST_LEAD_SEASON_${s.seasonId}",
+                text = pitch,
+                condition = FactRevealCondition(topicKeywords = QUEST_ASK_KEYWORDS)
+            )
+            questContextParts.add("UNOFFERED FACTION LEAD TO PITCH: $pitch")
+        }
+
+        val activeByNpc = allQuests.filter { q ->
+            q.status.equals("ACTIVE", ignoreCase = true) &&
+                (q.giverNpcId == npc.id || (q.giverNpcId.isNotBlank() && q.giverNpcId.equals(npc.rosterId, ignoreCase = true)))
+        }
+        for (q in activeByNpc.take(2)) {
+            val curStep = allSteps.firstOrNull { it.questId == q.id && it.status.equals("ACTIVE", ignoreCase = true) }
+            val stepSummary = curStep?.playerText?.ifBlank { curStep.text }.orEmpty()
+            questContextParts.add(
+                if (stepSummary.isNotBlank()) "ACTIVE JOB YOU GAVE THEM: ${q.title} ($stepSummary)"
+                else "ACTIVE JOB YOU GAVE THEM: ${q.title}"
+            )
+        }
+
+        val hasUnofferedLead = facts.any { it.id.startsWith("QUEST_LEAD_") && it.id !in revealedFactIds }
+
         if (facts.isEmpty()) {
             addFact("F_DEFAULT_${npc.rosterId}", "Keeps to your own work and watches the room carefully.")
         }
@@ -975,8 +1070,8 @@ object NpcConversationEngine {
         }.toMap()
         val worldCatalog = NpcMemoryEngine.buildWorldCatalog(
             npcs = allNpcs,
-            locations = dao.getLocations(campaignId),
-            factions = dao.getFactions(campaignId),
+            locations = allLocations,
+            factions = allFactions,
             kbEntries = repo.getKbEntries(campaignId),
             npcProfiles = allProfilesMap,
             unfoundClues = allClues.filter { !it.found }
@@ -1007,7 +1102,10 @@ object NpcConversationEngine {
             presentPeopleNames = othersHere,
             unrevealedVolunteerTopics = volunteerTopics,
             npcMemory = npcMemory,
-            relevantTopicMemories = relevantTopicMemories
+            relevantTopicMemories = relevantTopicMemories,
+            settingContext = settingContextLine,
+            questContext = questContextParts.joinToString(" | "),
+            hasUnofferedLead = hasUnofferedLead
         )
     }
 
@@ -1095,19 +1193,20 @@ object NpcConversationEngine {
      * Dedicated Conversation System Prompt (replaces DM prompt while mode == CONVERSATION).
      * Compressed to ~6 lines; internal fact IDs are never exposed to the model.
      */
-    const val MAX_CONVERSATION_SYS_TOKENS = 420
+    const val MAX_CONVERSATION_SYS_TOKENS = 480
     const val MAX_CONVERSATION_TURN_TOKENS = 500
 
     /**
-     * Keeps the most important facts when trimming: newly unlocked gated/reaction facts first,
+     * Keeps the most important facts when trimming: quest leads and newly unlocked gated/reaction facts first,
      * then clue/briefing facts, and everyday texture facts last. Original order is preserved.
      */
     private fun selectPrioritizedKnows(knows: List<NpcFact>, limit: Int): List<NpcFact> {
         if (limit >= knows.size) return knows
         fun tier(f: NpcFact): Int = when {
-            f.id.startsWith("F_TEX_") -> 2
-            f.id.startsWith("CLUE_") || f.id == "BRIEFING" -> 1
-            else -> 0
+            f.id.startsWith("QUEST_LEAD_") -> 0
+            f.id.startsWith("F_TEX_") -> 3
+            f.id.startsWith("CLUE_") || f.id == "BRIEFING" -> 2
+            else -> 1
         }
         val keep = knows.indices
             .sortedWith(compareBy<Int> { tier(knows[it]) }.thenByDescending { it })
@@ -1162,13 +1261,19 @@ object NpcConversationEngine {
         } else {
             "You, $playerRef, and ${presentNames.joinToString(", ")}."
         }
+        val settingLine = if (card.settingContext.isNotBlank()) "Setting: ${card.settingContext}\n" else ""
+        val questLine = if (card.questContext.isNotBlank()) "Your job/quest context: ${card.questContext}\n" else ""
+        val questRule = if (card.hasUnofferedLead) {
+            " When asked about work, jobs, trouble, or how to help, pitch your unoffered job clearly with task and pay; never end the conversation or add [[END]] while you still have an unoffered job lead."
+        } else ""
         return """You are ${card.name}, ${card.oneLineDescription}.
-$speakingWithBlock
+$settingLine$speakingWithBlock
 Wants & fears: $wantsLine.
+$questLine
 DISTINCT VOICE (stay in it and sound like no one else): $voiceLine.$samplesLine
 Present in this room: $presentHere
 Knows: $knowsList$itemsLine
-Rules: Reply only with the words ${card.name} says aloud, in first person, 2-4 short spoken sentences. No stage directions, no narration, no labels, no lists. Never repeat or summarize their words, never mention titles or credentials, and never ask what kind of information they want. When MUST DELIVER is shown, state that fact or item handoff plainly. If Knows has nothing on the topic, react in-world with a short refusal, doubt, or concrete concern of your own. Only the people listed as present are in the room. Add [[END]] only when saying goodbye or reacting to severe hostility, after your first reply."""
+Rules: Reply only with the words ${card.name} says aloud, in first person, 2-4 short spoken sentences. Plain text only — no markdown, no stage directions, no narration, no labels, no lists. Never repeat or summarize their words, never mention titles or credentials, and never ask what kind of information they want. When MUST DELIVER is shown, state that fact, job offer, or item handoff plainly.$questRule If Knows has nothing on the topic, react in-world with a short refusal, doubt, or concrete concern of your own. Only the people listed as present are in the room. Add [[END]] only when saying goodbye or reacting to severe hostility, after your first reply."""
     }
 
     /**
@@ -1923,7 +2028,16 @@ PLAYER: $playerMessage"""
         // Identify gated facts legitimately eligible to be delivered this turn (NEVER on casual greetings or bare "did you see anything?")
         val isCasualInput = pureApproach || TopicSemanticMatcher.isCasualGreeting(playerInput) || TopicSemanticMatcher.isCasualOpenQuestion(playerInput)
         val isExplicitPress = Regex("\\b(press|insist|tell\\s+me\\s+the\\s+truth|stop\\s+hiding|out\\s+with\\s+it|i\\s+know\\s+you\\s+know|come\\s+clean)\\b", RegexOption.IGNORE_CASE).containsMatchIn(playerInput)
-        val eligibleNewFacts = if (isCasualInput && tradedFact == null) {
+        val isAskingForJob = !pureApproach && card.hasUnofferedLead && (
+            QUEST_ASK_REGEX.containsMatchIn(playerInput) ||
+                TopicSemanticMatcher.matchesTopic(playerInput, QUEST_ASK_KEYWORDS)
+            )
+        val unofferedQuestFacts = if (isAskingForJob) {
+            card.knows.filter { it.id.startsWith("QUEST_LEAD_") && it.id !in convState.revealedFacts }
+        } else {
+            emptyList()
+        }
+        val baseEligibleFacts = if (isCasualInput && tradedFact == null) {
             emptyList()
         } else {
             val fromCard = card.knows.filter { fact ->
@@ -1939,6 +2053,7 @@ PLAYER: $playerMessage"""
                 fromCard
             }
         }
+        val eligibleNewFacts = (baseEligibleFacts + unofferedQuestFacts).distinctBy { it.id }
         val briefingFact = card.knows.firstOrNull { it.id == "BRIEFING" }
         val isBriefingAsk = !pureApproach && briefingFact != null && Regex(
             "\\b(what'?s\\s+the\\s+plan|what\\s+is\\s+the\\s+plan|the\\s+plan\\s+again|remind\\s+me\\s+(?:of\\s+)?the\\s+plan|briefing|our\\s+plan|what\\s+are\\s+we\\s+doing|what'?s\\s+next|next\\s+step|mission\\s+brief)\\b",
@@ -2021,9 +2136,11 @@ PLAYER: $playerMessage"""
             )
         }
 
-        // Never allow [[END]] on first reply
+        // Never allow [[END]] on first reply, or while this NPC still has an unoffered job/quest lead
+        val hasPendingQuestLead = card.hasUnofferedLead ||
+            card.knows.any { it.id.startsWith("QUEST_LEAD_") && it.id !in convState.revealedFacts }
         val npcHasSpokenInThisConv = priorNpcReplies.isNotEmpty()
-        val npcRequestedEnd = !isFirstReply && npcHasSpokenInThisConv && END_TAG_REGEX.containsMatchIn(rawReply)
+        val npcRequestedEnd = !hasPendingQuestLead && !isFirstReply && npcHasSpokenInThisConv && END_TAG_REGEX.containsMatchIn(rawReply)
         var cleanedReply = sanitizeNpcDialogue(rawReply)
             .ifBlank { "Say what's on your mind plainly—we don't have all night." }
         if (secretIndex.findLeakedSnippets(cleanedReply, allowedConvTerms).isNotEmpty()) {
@@ -2054,7 +2171,7 @@ PLAYER: $playerMessage"""
             if (fact.id !in newlyRevealed) {
                 newlyRevealed.add(fact.id)
             }
-            val needsSpokenSync = (fact.allItemsToHandOver().isNotEmpty() || !fact.journalNote.isNullOrBlank() || !fact.questNextStep.isNullOrBlank()) &&
+            val needsSpokenSync = (fact.id.startsWith("QUEST_LEAD_") || fact.allItemsToHandOver().isNotEmpty() || !fact.journalNote.isNullOrBlank() || !fact.questNextStep.isNullOrBlank()) &&
                 !replyMentionsFactOrItem(cleanedReply, fact)
             if (needsSpokenSync) {
                 val deliverySentence = fact.text.trim().trimEnd('.') + "."
@@ -2217,7 +2334,8 @@ PLAYER: $playerMessage"""
         val displayReply = if (updateSuffix.isNotBlank()) "$cleanedReply\n\n$updateSuffix" else cleanedReply
 
         // Ending Way 3 ([[END]]), Way 4 (3 unproductive turns), or 3rd repeated press on a refused topic
-        val endedByStall = updatedStreak >= 3 || endedByPressEscalation
+        // Never auto-end while the NPC still has an unoffered job/quest lead
+        val endedByStall = !hasPendingQuestLead && (updatedStreak >= 3 || endedByPressEscalation)
         val shouldEnd = npcRequestedEnd || endedByStall
         if (shouldEnd) {
             val summary = exitConversation(repo, campaignId, llmSummarize)

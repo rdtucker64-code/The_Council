@@ -433,8 +433,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (engine == null) return ""
         return runCatching {
             val skin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+            val activeTone = CampaignAliasResolver.getActiveKnobs().tone.ifBlank { "serious" }
             val canonHint = storyRepository.loadActiveCanon(campaignId).toCompactDigest(180)
-            val sysPrompt = PromptAssembler.buildNarratorSystemPrompt("serious", skin, canonHint)
+            val sysPrompt = PromptAssembler.buildNarratorSystemPrompt(activeTone, skin, canonHint, includeChoices = false)
             val beat = BeatDirector.assembleBeat(
                 playerAction = actionText,
                 outcome = outcomeSummary,
@@ -2696,7 +2697,14 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             campaign != null -> {
                 val knobs = CampaignAliasResolver.getActiveKnobs()
                 val skin = CampaignAliasResolver.getActiveSkin()
-                DndConfig.dmPrompt(knobs, skin)
+                val worldCtx = storyRepository.buildDmWorldContext(campaign.id)
+                DndConfig.dmPrompt(
+                    knobs = knobs,
+                    skin = skin,
+                    canonDigest = worldCtx.canonDigest,
+                    factionSummary = worldCtx.factionSummary,
+                    recentWorldFacts = worldCtx.recentWorldFacts
+                )
             }
             else -> selectedProfile?.systemPrompt ?: SYSTEM_PROMPT
         }
@@ -4141,11 +4149,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             rawOut
                         }
 
-                        val narrativeBody = turnResult.narrationText
-                            .lines()
-                            .filterNot { it.trim().matches(Regex("^\\d+\\.\\s+.*")) }
-                            .joinToString("\n")
-                            .trim()
+                        val narrativeBody = BeatTextCleaner.stripMarkdown(turnResult.narrationText).trim()
 
                         val finalReplyBase = if (narrativeBody.length < 10 || streamError) {
                             val prefix = if (narrativeBody.isNotBlank()) "$narrativeBody\n\n" else ""
@@ -4155,15 +4159,15 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         }
                         val finalReply = listOfNotNull(
                             finalReplyBase,
-                            turnResult.conversationEndNotice?.takeIf { it.isNotBlank() }?.let { "*$it*" },
-                            turnResult.npcInitiatedApproach?.takeIf { it.isNotBlank() }?.let { "*$it*" },
-                            turnResult.episodeMessages.takeIf { it.isNotEmpty() }?.joinToString("\n\n")
+                            turnResult.conversationEndNotice?.takeIf { it.isNotBlank() }?.let { BeatTextCleaner.stripMarkdown(it) },
+                            turnResult.npcInitiatedApproach?.takeIf { it.isNotBlank() }?.let { BeatTextCleaner.stripMarkdown(it) },
+                            turnResult.episodeMessages.takeIf { it.isNotEmpty() }?.joinToString("\n\n") { BeatTextCleaner.stripMarkdown(it) }
                         ).joinToString("\n\n")
 
                         val finalStats = when {
                             narrativeBody.length < 10 || streamError -> "Tap to regenerate"
                             !turnResult.speakerName.isNullOrBlank() -> "Speaker:${turnResult.speakerName}"
-                            else -> turnResult.rollCardStats.ifBlank { "TurnEngine" }
+                            else -> turnResult.rollCardStats
                         }
                         activeConversationNpcName = turnResult.activeConversationNpcName
                         presentSceneNpcs = storyRepository.getPresentNpcsAtCurrentLocation(campaignIdNow)
@@ -4172,10 +4176,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         if (turnResult.interactionMode == ChatInteractionMode.CONVERSATION && !turnResult.speakerName.isNullOrBlank()) {
                             // Player-initiated conversation: keep main D&D narration chat clean, open separate expandable Conversation Card!
                             val npcName = turnResult.speakerName
-                            val briefNarration = "*You begin speaking with $npcName.*"
-                            messages[replyIdx] = messages[replyIdx].copy(text = briefNarration, stats = "TurnEngine", debugPrompt = turnResult.debugPrompt)
+                            val briefNarration = "You begin speaking with $npcName."
+                            messages[replyIdx] = messages[replyIdx].copy(text = briefNarration, stats = "", debugPrompt = turnResult.debugPrompt)
                             messageDao.save(MessageEntity(userMessageId, chatId, fromUser = true, text = promptText, stats = rollCardStats, imagePath = attachedPath, createdAt = now))
-                            messageDao.save(MessageEntity(assistantMessageId, chatId, fromUser = false, text = briefNarration, stats = "TurnEngine", createdAt = now + 1))
+                            messageDao.save(MessageEntity(assistantMessageId, chatId, fromUser = false, text = briefNarration, stats = "", createdAt = now + 1))
 
                             conversationBubbles.clear()
                             if (!NpcConversationEngine.isPureApproachAction(promptText)) {
@@ -4903,10 +4907,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             }
                         }
                     }
-                    finalCleanReply = cleanReply
+                    val renderedReply = if (campaignIdNow != null) BeatTextCleaner.stripMarkdown(cleanReply) else cleanReply
+                    finalCleanReply = renderedReply
                     finalThought = thought
                     finalStats = stats
-                    messages[replyIdx] = messages[replyIdx].copy(text = cleanReply, stats = stats)
+                    messages[replyIdx] = messages[replyIdx].copy(text = renderedReply, stats = stats)
 
                 } catch (t: Throwable) {
                     if (t !is CancellationException) {

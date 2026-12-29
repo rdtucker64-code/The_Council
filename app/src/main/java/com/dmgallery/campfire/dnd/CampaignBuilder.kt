@@ -201,11 +201,6 @@ fun CampaignEntity.buildIncomplete(): Boolean {
     return try { !JSONObject(buildState).optBoolean("complete", false) } catch (t: Throwable) { false }
 }
 
-val NAME_STYLES = listOf(
-    "Welsh", "Dutch", "Basque", "Slavic", "Norse", "Scots Gaelic", "Spanish", "Mexican", "Hungarian", "Georgian",
-    "Finnish", "Breton", "Japanese", "Italian", "Czech", "Irish", "Armenian"
-)
-
 object BuilderPrompts {
     private const val BASE = "You are the lead designer of a tabletop role-playing campaign. "
 
@@ -215,28 +210,25 @@ object BuilderPrompts {
             "- NPCs may ask for a trade or supply cost for extra help while keeping basic mechanics (such as how an elevator, door, radio, or generator works) and at least one route forward open.\n" +
             "- Cap SECRET blocks at 3, each supported by at least 2 CLUE blocks, as optional twists that enrich rather than block the main story.\n"
 
-    private const val REAL_WORLD_NAME_RULE =
-            "Name people and places using one naming tradition matching NAME STYLE, giving people ordinary, easy-to-read first names and surnames rather than cliché fantasy names (like Elara, Kael, Thorne, Lyra, Aldric, Seraphina, Silas, Blackthorn, or Whisperwind). "
-
     private const val UNIQUE_SURNAME_RULE =
-            "Give every unrelated character a unique surname (sharing a surname only for related family members). "
+            "Give every unrelated character a distinct surname or moniker (sharing a family name only for related family members). "
 
     private const val STYLE_TAIL =
-            "Use the MAIN LOCATION exactly as written whenever you mention it. Keep every field to one or two sentences, and output only the requested blocks."
+            "Use the MAIN LOCATION exactly as written whenever you mention it. Keep every field to one or two sentences, write plain text with no markdown formatting (**bold**, *italics*, or # headers), and output only the requested blocks."
 
-    private const val STYLE = " Be concrete, specific and original. " +
-            REAL_WORLD_NAME_RULE +
-            UNIQUE_SURNAME_RULE +
-            STYLE_TAIL
-
-    fun style(p: BuildPlan = BuildPlan()): String =
-        if (p.naming.equals("themed", ignoreCase = true)) {
-            " Be concrete, specific and original. Use themed names fitting the setting's characters. " +
-                UNIQUE_SURNAME_RULE +
-                STYLE_TAIL
-        } else {
-            STYLE
+    fun style(p: BuildPlan = BuildPlan(), skin: CampaignSkin? = null): String {
+        val skinStyle = skin?.nameStyleSummary().orEmpty().ifBlank { p.nameStyle.trim() }
+        val styleCue = if (skinStyle.isNotBlank()) " ($skinStyle)" else ""
+        val namingRule = when (p.naming.trim().lowercase()) {
+            "epithet" ->
+                "Name people and places following the SKIN NAME STYLE$styleCue: give memorable characters colorful nicknames, epithets, ranks, or monikers fitting the setting alongside grounded names. "
+            "themed" ->
+                "Name people and places following the SKIN NAME STYLE$styleCue: use evocative, setting-native themed names that unmistakably belong to this world. "
+            else ->
+                "Name people and places following the SKIN NAME STYLE$styleCue: give characters distinct, easy-to-read names rooted in the setting's culture and era. "
         }
+        return " Be concrete, specific and original. $namingRule$UNIQUE_SURNAME_RULE$STYLE_TAIL"
+    }
 
     private const val UNIQUE = " Pick fresh names outside NAMES SO FAR."
 
@@ -266,8 +258,8 @@ object BuilderPrompts {
             "Drive: <hidden answer, threat clock, job board, or faction war. Hidden answer is a mystery with a culprit or secret to uncover. Threat clock is a danger arriving on a schedule whether or not the player acts. Job board is a series of separate paid tasks. Faction war is groups fighting for control>\n" +
             "Clock unit: <turns, days, per-job deadlines, or none>\n" +
             "Tone: <serious, light, or absurd>\n" +
-            "Naming: <real-world, or themed. Use themed only when the characters are not ordinary people, such as toys, animals or machines>\n" +
-            "Factions: <yes or no. Say yes ONLY if distinct organized groups would naturally compete in this story. A murder mystery, a siege/escape, or a dungeon needs none>\n" +
+            "Naming: <real-world, themed, or epithet. Use epithet for pirates, outlaws, gangs, or crews who go by colorful nicknames and epithets; use themed for strong genre settings (high fantasy, sci-fi, cyberpunk, mythic, toys, animals, or machines); use real-world for grounded everyday settings>\n" +
+            "Factions: <yes or no. Open-world and regional campaigns ALWAYS say yes. Say no ONLY for a tight single-site murder mystery, siege/escape, or dungeon>\n" +
             "Lore: <none, brief, or full. One-shots, sieges, and small settings need none. Only long campaigns in large worlds need full>\n" +
             "Place count: <a number from 4 to 7: how many locations or floors this story needs>\n" +
             "Cast size: <a number from 4 to 8: how many named NPCs this story needs>\n" +
@@ -292,24 +284,30 @@ object BuilderPrompts {
         "Spell names: <for each base spell write base=Setting Name, separated by semicolons. If the setting has no magic, name them as gadgets, tools, tricks or abilities that fit. Base spells: ${baseSpells.joinToString("; ")}>\n" +
         "Armor names: Light=<name>; Medium=<name>; Heavy=<name>; Shield=<name>\n" +
         "Enemy names: <for each role write role=Name; Name; Name, 2 or 3 names that fit this story's enemies. Roles: ${enemyRoles.joinToString("; ")}>\n" +
+        "Name tradition: <cultural, historical, or genre naming tradition fitting the brief's setting and tone>\n" +
+        "Epithet policy: <how characters use nicknames, epithets, or titles in this world — e.g. pirates/outlaws using colorful epithets and sea nicknames, sci-fi using callsigns, or plain names>\n" +
+        "Shop types: <3 setting-fitting local shop or vendor types separated by semicolons>\n" +
         "Currency: <singular and plural, for example credit and credits>\n" +
-        "Rules: Every name is 1 to 3 words, plain and easy to say, with no numbers. Use each base item exactly once, written exactly as given on the left of =. Match the setting and tone. Do not reuse names of people or places from the brief. If the setting is ordinary fantasy, write each base name unchanged."
+        "Rules: Every species, class, weapon, spell, armor, enemy, and currency name is 1 to 3 words, plain and easy to say, with no dice or numbers. Use each base item exactly once, written exactly as given on the left of =. Match the setting and tone. Do not reuse names of people or places from the brief. If the setting is ordinary fantasy, write each base name unchanged."
 
-    fun world(p: BuildPlan): String {
+    fun world(p: BuildPlan, skin: CampaignSkin? = null): String {
         val building = p.locationType == "building" || p.isEscapeOrSiege
         val lore = when (p.lore) {
             "none" -> "Do not write any LORE blocks."
             "brief" -> "Then write exactly one block, LORE: <title> followed by 2 to 4 sentences about the history that matters most to this story."
             else -> "Then write exactly three blocks, each LORE: <title> followed by 2 to 4 sentences, covering the world's history, how power, magic or technology works, and daily life or culture."
         }
-        return BASE + "Using the brief, write the setting. Output OVERVIEW: followed by one paragraph of 80 to 120 words describing " +
+        return BASE + "Using the brief and SETTING SKIN, write the setting. Output OVERVIEW: followed by one paragraph of 80 to 120 words describing " +
                 (if (building) "the place and the situation as the player first experiences it" else "the world as a newcomer first experiences it") +
-                ". $lore Use plain text, no lists." + style(p)
+                ". $lore Use plain text, no lists or markdown." + style(p, skin)
     }
 
-    fun factions(p: BuildPlan = BuildPlan()): String = BASE + "Design 2 to 4 factions that want different things and conflict with each other. " +
+    fun factions(p: BuildPlan = BuildPlan(), skin: CampaignSkin? = null): String = BASE + "Design 2 to 4 factions that want different things and conflict with each other. " +
             "Output each one in exactly this form:\nFACTION: <name>\nGoal: <what they want>\nLeader: <a named person and a short description>\n" +
-            "Methods: <how they pursue it>\nResources: <what they have>\nDM only: <a secret the faction hides>" + style(p) + UNIQUE
+            "Methods: <how they pursue it>\nResources: <what they have>\n" +
+            "Progress: <0/4 — starting stage of their campaign toward their goal>\n" +
+            "Threshold event: <the major world-state change triggered when this faction completes its goal>\n" +
+            "DM only: <a secret the faction hides>" + style(p, skin) + UNIQUE
 
     fun isHighFantasySetting(briefText: String, p: BuildPlan = BuildPlan()): Boolean {
         val bt = briefText.lowercase()
@@ -383,7 +381,7 @@ object BuilderPrompts {
     const val HERO_SKIN_LINE =
         "SKIN: choose Race only from Species and Class only from Class names, written exactly as given. Choose weapons from Weapon names and spells from Spell names. The app sets all attack numbers, so write only each weapon's name and your best guess at its numbers. "
 
-    private const val HERO_FORM =
+    private fun heroForm(currencyPlural: String = "coins"): String =
         "CHARACTER:\nName: <name>\nRace: <race from SKIN Species>\n" +
         "Class: <class from SKIN Class names>\n" +
         "Level: 1\nHP: <number>\nAC: <number>\nSpeed: <number, usually 30>\nSaves: <2 proficient saving throws, for example STR, CON>\n" +
@@ -393,19 +391,22 @@ object BuilderPrompts {
         "Spells: <up to 4 from SKIN Spell names, each as name (level), or none>\n" +
         "Spell slots: <only if class uses spells/abilities: slot count e.g. 2. Otherwise none>\n" +
         "Inventory: <short setting-appropriate list with quantities>\n" +
-        "Gold: <number or currency>\nFaction: <faction name from FACTIONS, or none>\nFaith: <religion name from RELIGIONS, or none>\nBackground: <1 or 2 sentences>\nPersonality: <1 sentence>\nGoal: <one personal goal>"
+        "Currency: <starting amount of $currencyPlural>\nFaction: <faction name from FACTIONS, or none>\nFaith: <religion name from RELIGIONS, or none>\nBackground: <1 or 2 sentences>\nPersonality: <1 sentence>\nGoal: <one personal goal>"
 
-    const val HERO = BASE + "You are creating the player character: a level 1 hero who fits the setting and has a believable reason to be at the starting location when the story begins. " +
+    val HERO: String
+        get() = BASE + "You are creating the player character: a level 1 hero who fits the setting and has a believable reason to be at the starting location when the story begins. " +
             "The player has chosen the values listed under PLAYER CHOICES. Keep every chosen value exactly, and fill in everything else. " +
-            "If no name was chosen, use the NAME STYLE and never reuse a name from NAMES SO FAR. " +
+            "If no name was chosen, follow the SETTING SKIN Name style and never reuse a name from NAMES SO FAR. " +
             HERO_SKIN_LINE +
-            "Output exactly:\n$HERO_FORM"
+            "Output plain text (no markdown) in exactly this form:\n${heroForm()}"
 
-    fun hero(p: BuildPlan, hasPlayerCanon: Boolean = false): String {
-        val nameInstruction = if (p.naming.equals("themed", ignoreCase = true)) {
-            "If no name was chosen, pick a fitting themed name and never reuse a name from NAMES SO FAR. "
-        } else {
-            "If no name was chosen, use the NAME STYLE and never reuse a name from NAMES SO FAR. "
+    fun hero(p: BuildPlan, hasPlayerCanon: Boolean = false, skin: CampaignSkin? = null): String {
+        val currencyPlural = skin?.currencyPlural?.takeIf { it.isNotBlank() } ?: "coins"
+        val form = heroForm(currencyPlural)
+        val nameInstruction = when (p.naming.trim().lowercase()) {
+            "epithet" -> "If no name was chosen, pick a vivid setting-fitting name or epithet following SETTING SKIN Name style and never reuse a name from NAMES SO FAR. "
+            "themed" -> "If no name was chosen, pick a fitting themed name following SETTING SKIN Name style and never reuse a name from NAMES SO FAR. "
+            else -> "If no name was chosen, follow the SETTING SKIN Name style and never reuse a name from NAMES SO FAR. "
         }
         if (p.isOpenWorld) {
             val personDesc = if (hasPlayerCanon) "a level 1 person" else "an ordinary level 1 person"
@@ -419,16 +420,13 @@ object BuilderPrompts {
                     "The player has chosen the values listed under PLAYER CHOICES. Keep every chosen value exactly, and fill in everything else. " +
                     nameInstruction +
                     HERO_SKIN_LINE +
-                    "Output exactly:\n$HERO_FORM"
+                    "Output plain text (no markdown) in exactly this form:\n$form"
         }
-        if (p.naming.equals("themed", ignoreCase = true)) {
-            return BASE + "You are creating the player character: a level 1 hero who fits the setting and has a believable reason to be at the starting location when the story begins. " +
-                    "The player has chosen the values listed under PLAYER CHOICES. Keep every chosen value exactly, and fill in everything else. " +
-                    nameInstruction +
-                    HERO_SKIN_LINE +
-                    "Output exactly:\n$HERO_FORM"
-        }
-        return HERO
+        return BASE + "You are creating the player character: a level 1 hero who fits the setting and has a believable reason to be at the starting location when the story begins. " +
+                "The player has chosen the values listed under PLAYER CHOICES. Keep every chosen value exactly, and fill in everything else. " +
+                nameInstruction +
+                HERO_SKIN_LINE +
+                "Output plain text (no markdown) in exactly this form:\n$form"
     }
 
     fun npcs(p: BuildPlan): String {
@@ -477,8 +475,11 @@ object BuilderPrompts {
         }
     }
 
-    fun story(p: BuildPlan): String {
-        val common = BASE + "You are plotting the backbone of the campaign. Using everything provided, write the plot. Use only names from the lists. " +
+    fun story(p: BuildPlan, skin: CampaignSkin? = null): String {
+        val currencyPlural = skin?.currencyPlural?.takeIf { it.isNotBlank() }
+            ?: CampaignAliasResolver.getActiveSkin()?.currencyPlural?.takeIf { it.isNotBlank() }
+            ?: "currency"
+        val common = BASE + "You are plotting the backbone of the campaign. Using everything provided (including SETTING SKIN), write the plot. Use only names from the lists. " +
                 "The PLAYER CHARACTER is the hero the user plays. Never treat them as an NPC, and never give the player a task that involves talking to themselves. " +
                 "Use NPCs (and companions in one-shots) along with meaningful player choices to actively push quests and the storyline forward—NPCs should offer leads, react to choices, and prevent dead ends. " +
                 "Length guide: One-shot is a tight story of about 3 sessions, Short arc is about 8 sessions, Long campaign is a large story with a big finale. " +
@@ -491,7 +492,7 @@ object BuilderPrompts {
                 "Player objective: <vague player-facing goal without naming culprits or secrets>\n" +
                 "Steps: <3 to 5 steps in order, separated by semicolons, each naming a place or NPC from the lists>\n" +
                 "Routes: <two ways to do the first step, separated by semicolons>\n" +
-                "Reward: <XP and gold, or an item>\n" +
+                "Reward: <XP and $currencyPlural, or an item>\n" +
                 "Deadline: <only for job-board jobs, in the campaign's clock unit, otherwise none>\n" +
                 "Next: <the first concrete step with at least 2 ways to approach it, naming a place or NPC from the lists>\n\n"
         val tail = if (p.drive.equals("job board", ignoreCase = true)) {
@@ -501,13 +502,13 @@ object BuilderPrompts {
             "Giver: <NPC name from the lists>\nTarget place: <place name from the lists>\n" +
             "Steps: <3 to 5 steps in order, separated by semicolons, each naming a place or NPC from the lists>\n" +
             "Routes: <two ways to do the first step, separated by semicolons>\n" +
-            "Reward: <XP and gold, or an item>\n" +
+            "Reward: <XP and $currencyPlural, or an item>\n" +
             "Deadline: <in ${p.clockUnit.ifBlank { "days" }}, for example 3 days>\n" +
             "Next: <the first concrete step with at least 2 ways to approach it>\n\n" +
-            "Keep every field to one or two sentences. Output only the blocks."
+            "Keep every field to one or two sentences. Output plain text only (no markdown)."
         } else {
             "Then 3 QUEST blocks (1 active Main Quest + 2 offered Side Quests tied to specific NPCs and places) like:\n" + questForm +
-            "Keep every field to one or two sentences. Output only the blocks."
+            "Keep every field to one or two sentences. Output plain text only (no markdown)."
         }
 
         if (p.isEscapeOrSiege) {
@@ -578,24 +579,24 @@ object BuilderPrompts {
                 clueInstructions + tail
     }
 
-    const val OPENING = BASE + "You are now the Dungeon Master opening the campaign for one player. Using the material provided, write the first scene. " +
-            "The player knows nothing about this world except what their character would know, so the opening must orient them. Output exactly:\n" +
+    const val OPENING = BASE + "You are now the Dungeon Master opening the campaign for one player. Using the material provided (including SETTING SKIN), write the first scene. " +
+            "The player knows nothing about this world except what their character would know, so the opening must orient them. Write plain prose with NO markdown (**bold**, *italics*, or # headers). Output exactly:\n" +
             "SCENE:\nLocation: <where>\nPresent: <the player character and anyone else there>\nTime: <time of day>\nSituation: <1 or 2 sentences>\n" +
-            "NARRATION:\n<Write 220 to 280 words in second person, speaking to the player, in three parts with no labels. " +
-            "Part 1, about 90 words: who the character is and why they are here right now, using their background and goal, the event from STORY HOOK that set things in motion, and what is at stake, all as the character would know it. " +
-            "Part 2, about 100 words: the place as the player sees it right now, in plain concrete description. Name at most two NPCs, and the first time you name one, say in a few words who they are and what they are to the player. Only mention places from PLACES, and say what each one is. " +
-            "Part 3: end on a natural moment of tension or choice, leaving the floor open for the player's own action.> " +
+            "NARRATION:\n<Write 180 to 250 words in second person, speaking to the player, in three parts with no labels. " +
+            "Part 1, about 80 words: who the character is and why they are here right now, using their background and goal, the event from STORY HOOK that set things in motion, and what is at stake, all as the character would know it. " +
+            "Part 2, about 90 words: the place as the player sees it right now, in plain concrete description. Name at most two NPCs, and the first time you name one, say in a few words who they are and what they are to the player. Only mention places from PLACES, and say what each one is. " +
+            "Part 3: end on a natural moment of tension, then give 3 concrete numbered choices (1., 2., 3.) the player can take right here with the people and places present.> " +
             "Keep DM-only notes and hidden twists private, briefly explain any unfamiliar order, faction, god, or law in context, and stick to names from the material."
 
     fun opening(p: BuildPlan): String {
         if (p.isOpenWorld) {
-            return BASE + "You are now the Dungeon Master opening an open-world sandbox campaign for one player. Using the material provided, write the first scene. " +
-                    "Start with an ordinary grounded moment in the starting location: a place, a few locals, a small problem or errand, and one subtle background rumor. Output exactly:\n" +
+            return BASE + "You are now the Dungeon Master opening an open-world sandbox campaign for one player. Using the material provided (including SETTING SKIN), write the first scene. " +
+                    "Start with an ordinary grounded moment in the starting location: a place, a few locals, a small problem or errand, and one subtle background rumor. Write plain prose with NO markdown (**bold**, *italics*, or # headers). Output exactly:\n" +
                     "SCENE:\nLocation: <where>\nPresent: <the player character and anyone else there>\nTime: <time of day>\nSituation: <1 or 2 sentences>\n" +
-                    "NARRATION:\n<Write 220 to 280 words in second person, speaking to the player, in three parts with no labels. " +
-                    "Part 1, about 90 words: who the character is and why they are here right now doing an ordinary task or errand, using their background and goal, and a background rumor. " +
-                    "Part 2, about 100 words: the place as the player sees it right now, in plain concrete description. Name at most two NPCs, and the first time you name one, say in a few words who they are and what they are to the player. Only mention places from PLACES, and say what each one is. " +
-                    "Part 3: end on an inviting open moment, leaving the floor open for the player's own action.> " +
+                    "NARRATION:\n<Write 180 to 250 words in second person, speaking to the player, in three parts with no labels. " +
+                    "Part 1, about 80 words: who the character is and why they are here right now doing an ordinary task or errand, using their background and goal, and a background rumor. " +
+                    "Part 2, about 90 words: the place as the player sees it right now, in plain concrete description. Name at most two NPCs, and the first time you name one, say in a few words who they are and what they are to the player. Only mention places from PLACES, and say what each one is. " +
+                    "Part 3: end on an inviting moment, then give 3 concrete numbered choices (1., 2., 3.) the player can take right here with the people and places present.> " +
                     "Keep DM-only notes, hidden twists, and the overarching regional threat private, briefly explain any unfamiliar order, faction, god, or law in context, and stick to names from the material."
         }
         return OPENING
@@ -1299,15 +1300,21 @@ class CampaignBuilder(
         return if (names.isEmpty()) "none" else names.joinToString(", ")
     }
 
-    private fun ctx(state: JSONObject, plan: BuildPlan): String = buildString {
+    internal fun ctx(state: JSONObject, plan: BuildPlan): String = buildString {
         append("BRIEF:\n").append(state.optString("brief")).append("\n\n")
         val canon = CampaignCanon.fromJson(state.optJSONObject("canon"))
         if (canon.hasContent()) {
             append(canon.toBuilderPromptBlock()).append("\n\n")
         }
+        val skinObj = state.optJSONObject("skin")
+        val skin = if (skinObj != null) CampaignSkin.fromJson(skinObj) else null
+        if (skin != null) {
+            append(skin.toCompactSkinBlock()).append("\n\n")
+        }
         if (plan.archetype.isNotBlank()) append("ARCHETYPE: ").append(plan.archetype).append("\n")
-        if (!plan.naming.equals("themed", ignoreCase = true) && plan.nameStyle.isNotBlank()) {
-            append("NAME STYLE: ").append(plan.nameStyle).append("\n")
+        val effectiveNameStyle = skin?.nameStyleSummary()?.takeIf { it.isNotBlank() } ?: plan.nameStyle
+        if (effectiveNameStyle.isNotBlank()) {
+            append("NAME STYLE: ").append(effectiveNameStyle).append("\n")
         }
         append("MAIN LOCATION: ").append(plan.mainLocation).append("\n")
     }
@@ -1388,6 +1395,13 @@ class CampaignBuilder(
         fun num(key: String, def: Int, lo: Int, hi: Int): Int =
             (Regex("\\d+").find(lf[key].orEmpty())?.value?.toIntOrNull() ?: def).coerceIn(lo, hi)
         val locType = lf["location type"].orEmpty().lowercase()
+        val (derivedTradition, derivedEpithet) = CampaignSkin.deriveNameStyleFromBrief(
+            briefText = listOf(input.idea, lf["genre"].orEmpty(), lf["setting"].orEmpty(), lf["premise"].orEmpty(), canon.settingAndTone).joinToString(" "),
+            namingKnob = knobs.naming,
+            genres = input.genres
+        )
+        val initialNameStyle = listOf(derivedTradition, derivedEpithet).filter { it.isNotBlank() }.joinToString(". ")
+        val allowFactions = openWorld || (wantsFactions && !oneShot && !mystery && !escapeSiege && !dungeon)
         return BuildPlan(
             length = input.length,
             structure = when {
@@ -1405,12 +1419,12 @@ class CampaignBuilder(
                 else -> "mixed"
             },
             mainLocation = cap(lf["main location"].orEmpty().ifBlank { lf["title"].orEmpty() }, 50),
-            factions = wantsFactions && !oneShot && !mystery && !escapeSiege && !dungeon,
+            factions = allowFactions,
             religions = wantsReligions,
             lore = lore,
             places = num("place count", if (escapeSiege) 5 else if (oneShot) 4 else if (openWorld) 4 else 5, 3, if (openWorld || oneShot) 5 else 8),
             cast = num("cast size", if (escapeSiege) 5 else if (oneShot) 4 else if (openWorld) 4 else 7, 3, if (openWorld || oneShot) 5 else 9),
-            nameStyle = if (knobs.naming == "themed") "" else NAME_STYLES.shuffled().take(2).joinToString(" and "),
+            nameStyle = initialNameStyle,
             archetype = archetype,
             scale = knobs.scale,
             shape = knobs.shape,
@@ -1476,15 +1490,25 @@ class CampaignBuilder(
         val rawSkin = call(BuilderPrompts.skinPrompt(), userPrompt, DndConfig.BUILD_BRIEF)
         val briefNamesToAvoid = mutableSetOf<String>()
         if (plan.mainLocation.isNotBlank()) briefNamesToAvoid.add(plan.mainLocation)
-        val validation = SkinValidator.validate(rawSkin, briefNamesToAvoid = briefNamesToAvoid)
+        val validation = SkinValidator.validate(
+            rawText = rawSkin,
+            briefNamesToAvoid = briefNamesToAvoid,
+            briefHint = "$briefText ${canon.settingAndTone} ${canon.coreThemes}",
+            namingKnob = plan.naming
+        )
         state.put("skin", validation.skin.toJson())
         state.put("aliasMap", JSONObject(validation.skin.buildAliasMap()))
+        val skinStyle = validation.skin.nameStyleSummary()
+        if (skinStyle.isNotBlank()) {
+            state.put("plan", plan.copy(nameStyle = skinStyle).toJson())
+        }
         CampaignAliasResolver.setActiveSkin(campaignId, validation.skin, plan.knobs, legacyMode = false)
     }
 
     private suspend fun roundWorld(kbId: String, state: JSONObject, plan: BuildPlan) {
+        val skin = state.optJSONObject("skin")?.let { CampaignSkin.fromJson(it) }
         val settings = if (plan.lore == "none") DndConfig.WORLD_BUILD.copy(maxTokens = 400) else DndConfig.WORLD_BUILD
-        val raw = call(BuilderPrompts.world(plan), ctx(state, plan), settings)
+        val raw = call(BuilderPrompts.world(plan, skin), ctx(state, plan), settings)
         clearTopics(kbId, "World", "Lore")
 
         val worldBlocks = parseBlocks(raw)
@@ -1513,8 +1537,9 @@ class CampaignBuilder(
 
     private suspend fun roundFactions(kbId: String, state: JSONObject, plan: BuildPlan) {
         if (!plan.factions) return
+        val skin = state.optJSONObject("skin")?.let { CampaignSkin.fromJson(it) }
         val prompt = ctx(state, plan) + "\n\nNAMES SO FAR: ${namesSoFar(stagedNotes, plan)}"
-        val blocks = generate(BuilderPrompts.factions(plan), prompt, DndConfig.WORLD_BUILD, "FACTION", 2)
+        val blocks = generate(BuilderPrompts.factions(plan, skin), prompt, DndConfig.WORLD_BUILD, "FACTION", 2)
         clearTopics(kbId, "Factions")
         blocks.take(4).forEach { b ->
             if (b.name.isNotBlank()) {
@@ -1528,7 +1553,7 @@ class CampaignBuilder(
         if (!plan.religions || plan.isOneShot) return
         val entries = stagedNotes.toList()
         val skin = CampaignSkin.fromJson(state.optJSONObject("skin"))
-        val skinHint = skin?.let { "\nSKIN VOCABULARY:\nCurrency: ${it.currencySingular}/${it.currencyPlural}\nClasses: ${it.classNames.values.distinct().joinToString(", ")}" }.orEmpty()
+        val skinHint = "\nSKIN VOCABULARY:\nCurrency: ${skin.currencySingular}/${skin.currencyPlural}\nClasses: ${skin.classNames.values.distinct().joinToString(", ")}"
         val prompt = ctx(state, plan) + skinHint + "\n\nNAMES SO FAR: ${namesSoFar(entries, plan)}"
         val sys = BuilderPrompts.religions(plan, state.optString("brief"))
         var raw = call(sys, prompt, DndConfig.WORLD_BUILD)
@@ -1638,7 +1663,7 @@ class CampaignBuilder(
         val entries = stagedNotes.toList()
         val factionNames = entries.filter { it.topic == "Factions" }.map { it.title }.filter { it.isNotBlank() }
         val religionNames = entries.filter { it.topic == "Religions" }.map { it.title }.filter { it.isNotBlank() }
-        val skin = CampaignSkin.fromJson(state.optJSONObject("skin")) ?: CampaignSkin.defaultFantasy()
+        val skin = CampaignSkin.fromJson(state.optJSONObject("skin"))
         val rolled = rollRandomHeroChoices(
             plan = plan,
             skin = skin,
@@ -1741,7 +1766,7 @@ class CampaignBuilder(
         val prompt = ctx(state, plan) + skinBlock + factionsDigest + religionsDigest +
                 "\n\nNAMES SO FAR: ${namesSoFar(entries, plan)}\n\n" +
                 "PLAYER CHOICES:\n$nameChoice\n$levelChoice\n$raceChoice\n$classChoice\n$bgChoice\n$featChoice\n$factionChoice\n$faithChoice$tieInLine"
-        val blocks = generate(BuilderPrompts.hero(plan, hasPlayerCanon = canon.playerCharacterTieIn.isNotBlank()), prompt, DndConfig.BUILD_HERO, "CHARACTER", 1)
+        val blocks = generate(BuilderPrompts.hero(plan, hasPlayerCanon = canon.playerCharacterTieIn.isNotBlank(), skin = skin), prompt, DndConfig.BUILD_HERO, "CHARACTER", 1)
         val rawB = blocks.firstOrNull { it.kind == "CHARACTER" } ?: RawBlock("CHARACTER", input.charName.ifBlank { "Adventurer" }, emptyList())
         val b = sanitizeHeroBlock(rawB, state.optString("brief"), skin)
         val m = fieldsOf(b)
@@ -1793,7 +1818,7 @@ class CampaignBuilder(
         val placeNames = entries.filter { it.topic == "Locations" }.map { it.title }
         val npcNames = entries.filter { it.topic == "NPCs" }.map { it.title }
         val religionsDigest = if (plan.religions) digest(entries, "Religions", listOf("Scale", "Deity or Focus", "Divine Interaction", "Leader or Shrine")) else ""
-        val skin = CampaignSkin.fromJson(state.optJSONObject("skin")) ?: CampaignSkin.defaultFantasy()
+        val skin = CampaignSkin.fromJson(state.optJSONObject("skin"))
         val heroSection = if (hero != null) "PLAYER CHARACTER: ${hero.title}\n${hero.content}\n\n" else "TARGET CHARACTER LEVEL: ${plan.defaultLevelRange().first} to ${plan.defaultLevelRange().last}\n\n"
         val prompt = ctx(state, plan) + "\n\nCAMPAIGN LENGTH: ${input.length}\n\n" +
                 "OVERVIEW:\n${entries.firstOrNull { it.title == "World Overview" }?.content.orEmpty()}\n\n" +
@@ -1809,7 +1834,7 @@ class CampaignBuilder(
             else -> "ARC"
         }
 
-        val baseStoryPrompt = BuilderPrompts.story(plan)
+        val baseStoryPrompt = BuilderPrompts.story(plan, skin)
         var rawBlocks = generate(baseStoryPrompt, prompt, DndConfig.BUILD_STORY, firstKind, 1)
 
         // Structural validation + 1 repair retry
@@ -1968,16 +1993,42 @@ class CampaignBuilder(
                 "NPCS:\n${digest(entries, "NPCs", npcFields)}"
         var raw = ""
         repeat(2) { attempt ->
-            val sys = if (attempt == 0) BuilderPrompts.opening(plan) else BuilderPrompts.opening(plan) + "\n\nInclude both SCENE: and NARRATION: sections clearly, and do NOT include numbered options."
+            val sys = if (attempt == 0) {
+                BuilderPrompts.opening(plan)
+            } else {
+                BuilderPrompts.opening(plan) + "\n\nInclude both SCENE: and NARRATION: sections clearly in plain text (no markdown), and end NARRATION: with 3 concrete numbered choices (1., 2., 3.)."
+            }
             raw = call(sys, prompt, DndConfig.BUILD_OPENING)
-            if (raw.contains("SCENE:") && raw.contains("NARRATION:")) {
-                state.put("opening", raw)
-                saveNoteData(kbId, "DM Only: Story", "LORE", "Opening Scene", mapOf("Notes" to raw))
+            if (raw.contains("SCENE:") && raw.contains("NARRATION:") && countOptions(raw) >= 2) {
+                val cleaned = ensureOpeningChoicesAndClean(raw, entries, plan)
+                state.put("opening", cleaned)
+                saveNoteData(kbId, "DM Only: Story", "LORE", "Opening Scene", mapOf("Notes" to cleaned))
                 return
             }
         }
-        state.put("opening", raw)
-        saveNoteData(kbId, "DM Only: Story", "LORE", "Opening Scene", mapOf("Notes" to raw))
+        val cleaned = ensureOpeningChoicesAndClean(raw, entries, plan)
+        state.put("opening", cleaned)
+        saveNoteData(kbId, "DM Only: Story", "LORE", "Opening Scene", mapOf("Notes" to cleaned))
+    }
+
+    internal fun ensureOpeningChoicesAndClean(raw: String, entries: List<KbEntryEntity>, plan: BuildPlan): String {
+        val (scenePart, narrPart) = splitOpeningScene(raw)
+        val cleanNarr = BeatTextCleaner.stripMarkdown(narrPart.ifBlank { raw })
+        val finalNarr = if (countOptions(cleanNarr) >= 2) {
+            cleanNarr
+        } else {
+            val firstNpc = entries.firstOrNull { it.topic == "NPCs" }?.title?.takeIf { it.isNotBlank() }
+            val otherPlace = entries.filter { it.topic == "Locations" }.getOrNull(1)?.title?.takeIf { it.isNotBlank() }
+            val c1 = if (firstNpc != null) "1. Speak with $firstNpc to learn what is happening." else "1. Speak with a nearby local to ask for news."
+            val c2 = "2. Look around ${plan.mainLocation.ifBlank { "the area" }} for useful leads or details."
+            val c3 = if (otherPlace != null) "3. Head toward $otherPlace to scout the surroundings." else "3. Check your gear and take stock of your next move."
+            "$cleanNarr\n\n$c1\n$c2\n$c3".trim()
+        }
+        return if (scenePart.isNotBlank()) {
+            "SCENE:\n${BeatTextCleaner.stripMarkdown(scenePart)}\n\nNARRATION:\n$finalNarr"
+        } else {
+            finalNarr
+        }
     }
 
     private fun clearTopics(kbId: String, vararg topics: String) {

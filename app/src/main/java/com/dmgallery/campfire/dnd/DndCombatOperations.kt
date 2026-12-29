@@ -968,7 +968,14 @@ suspend fun ChatViewModel.sendCombatTurn(
 
     try {
         val skin = CampaignAliasResolver.getActiveSkin()
-        val sysInst = DndConfig.dmPrompt(CampaignAliasResolver.getActiveKnobs(), skin)
+        val worldCtx = campId?.let { storyRepository.buildDmWorldContext(it) } ?: StoryRepository.DmWorldContext()
+        val sysInst = DndConfig.dmPrompt(
+            knobs = CampaignAliasResolver.getActiveKnobs(),
+            skin = skin,
+            canonDigest = worldCtx.canonDigest,
+            factionSummary = worldCtx.factionSummary,
+            recentWorldFacts = worldCtx.recentWorldFacts
+        )
         val combatPrompt = "$dmText\n\n[Narrate this turn in 2 to 3 sentences. Something in the scene must change. Do not mention numbers, AC, HP or dice. Do not output options or tags.]"
 
         val t0 = System.currentTimeMillis()
@@ -999,12 +1006,14 @@ suspend fun ChatViewModel.sendCombatTurn(
                                 thought = if (thought.isNotEmpty() && t.startsWith(thought)) t else thought + t
                             }
 
-                            val displayReply = reply
-                                .replace(Regex("<\\|tool_call\\>.*?(<\\|\\>|$)", RegexOption.DOT_MATCHES_ALL), "")
-                                .replace("<|tool_call>", "")
-                                .replace("<|observation>", "")
-                                .replace("<|>", "")
-                                .trim()
+                            val displayReply = BeatTextCleaner.stripMarkdown(
+                                reply
+                                    .replace(Regex("<\\|tool_call\\>.*?(<\\|\\>|$)", RegexOption.DOT_MATCHES_ALL), "")
+                                    .replace("<|tool_call>", "")
+                                    .replace("<|observation>", "")
+                                    .replace("<|>", "")
+                                    .trim()
+                            )
 
                             messages[replyIdx] = messages[replyIdx].copy(text = displayReply, thinking = thought)
                         }
@@ -1015,12 +1024,14 @@ suspend fun ChatViewModel.sendCombatTurn(
             reply = RepetitionGuard.trimToLastSentence(reply)
         }
 
-        val cleanReply = reply
-            .replace(Regex("<\\|tool_call\\>.*?<\\|\\>", RegexOption.DOT_MATCHES_ALL), "")
-            .replace("<|tool_call>", "")
-            .replace("<|observation>", "")
-            .replace("<|>", "")
-            .trim()
+        val cleanReply = BeatTextCleaner.stripMarkdown(
+            reply
+                .replace(Regex("<\\|tool_call\\>.*?<\\|\\>", RegexOption.DOT_MATCHES_ALL), "")
+                .replace("<|tool_call>", "")
+                .replace("<|observation>", "")
+                .replace("<|>", "")
+                .trim()
+        )
 
         val total = System.currentTimeMillis() - t0
         val stats = "first text ${if (first >= 0) first else total} ms, total $total ms"

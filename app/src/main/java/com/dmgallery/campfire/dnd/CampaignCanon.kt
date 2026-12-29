@@ -270,6 +270,7 @@ object Session0Prompts {
         "5. Optional player character concept or tie-in to the world\n\n" +
         "RULES:\n" +
         "- Keep replies concise (3 to 5 short sentences or brief bullets). Never write a wall of text.\n" +
+        "- Write plain text only — never use markdown (**bold**, *italics*, or # headers).\n" +
         "- Acknowledge what the player just decided, then pitch 2 or 3 concrete, evocative options for the next open pillar.\n" +
         "- Never force the player to decide every detail; remind them anything left open will be generated to fit their themes.\n" +
         "- At the very end of EVERY reply, output a single line starting with SUGGESTIONS: followed by 3 short tappable reply options separated by ' | ' (each under 8 words). Include a 'Leave open, next topic' style option when moving between pillars.\n" +
@@ -349,15 +350,16 @@ object Session0Prompts {
         val markerRegex = Regex("(?im)^\\s*SUGGESTIONS\\s*:\\s*(.+)$")
         val match = markerRegex.find(clean)
         if (match != null) {
-            val body = clean.substring(0, match.range.first).trim()
+            val body = BeatTextCleaner.stripMarkdown(clean.substring(0, match.range.first))
             val sugLine = match.groupValues[1].trim()
             val sugs = sugLine.split("|", ";")
-                .map { it.trim().trim('"', '\'', '-', '•') }
+                .map { BeatTextCleaner.stripMarkdown(it).trim().trim('"', '\'', '-', '•') }
                 .filter { it.isNotBlank() }
                 .distinct()
                 .take(4)
-            return body.ifBlank { clean } to (sugs.ifEmpty { defaultSuggestions() })
+            return body.ifBlank { BeatTextCleaner.stripMarkdown(clean) } to (sugs.ifEmpty { defaultSuggestions() })
         }
+        return BeatTextCleaner.stripMarkdown(clean) to defaultSuggestions()
         return clean to defaultSuggestions()
     }
 

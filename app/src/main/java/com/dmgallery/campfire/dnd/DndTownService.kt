@@ -118,18 +118,21 @@ object DndTownService {
         val settlementDisplayName = linkedLoc?.name?.takeIf { it.isNotBlank() } ?: settlement.name
         val shopLocationId = linkedLoc?.id ?: settlement.locationId
 
-        val isWastelandOrScifi = skin.currencySingular.contains("scrap", ignoreCase = true) ||
-                skin.currencySingular.contains("credit", ignoreCase = true) ||
-                skin.currencyPlural.contains("credit", ignoreCase = true)
+        val shopTypes = skin.effectiveShopTypes(settlement.type, settlement.region)
+        val shopTypesList = shopTypes.joinToString(", ")
+        val skinBlock = skin.toCompactSkinBlock()
+        val nameStyle = skin.nameStyleSummary()
 
         val canonDigest = storyRepository.loadActiveCanon(campaignId).toCompactDigest(320)
         val generatedSpecs = if (llmCall != null) {
-            val sysPrompt = "Design 3 grounded local shops for a tabletop RPG settlement matching the World Canon and setting. " +
-                "Output exactly 3 lines in this format and nothing else:\n" +
-                "SHOP: <Shop Name> | <Blacksmith or Apothecary or Tavern> | <Proprietor Full Name> | <1-sentence personality> | <1-sentence motivation>"
+            val sysPrompt = "Design 3 grounded local shops for a tabletop RPG settlement matching the World Canon, campaign skin, and naming style. " +
+                "Do not use markdown. Output exactly 3 lines in this format and nothing else:\n" +
+                "SHOP: <Shop Name> | <one of: $shopTypesList> | <Proprietor Name matching the naming style> | <1-sentence personality> | <1-sentence motivation>"
             val userPrompt = buildString {
                 append("SETTLEMENT: $settlementDisplayName (${settlement.type}, ${settlement.region})\n")
-                append("CURRENCY: ${skin.currencySingular}/${skin.currencyPlural}\n")
+                if (skinBlock.isNotBlank()) append("$skinBlock\n")
+                if (nameStyle.isNotBlank()) append("NAMING STYLE: $nameStyle\n")
+                append("SHOP TYPES FOR THIS SETTLEMENT: $shopTypesList\n")
                 if (canonDigest.isNotBlank()) append("WORLD CANON: $canonDigest\n")
             }
             val raw = runCatching { llmCall(sysPrompt, userPrompt) }.getOrDefault("")
@@ -143,28 +146,40 @@ object DndTownService {
         } else {
             val seed = "${campaignId}_${settlement.id}".hashCode().toLong()
             val rand = java.util.Random(seed)
-            val tradition = NameGenerator.selectTradition("", rand)
+            val tradition = NameGenerator.selectTradition(skin.nameTradition, rand)
             val usedOwners = HashSet<String>()
+            val combinedNameHint = "${skin.nameTradition} ${skin.epithetPolicy}".lowercase()
+            val useEpithets = Regex("\\b(epithet|nickname|byname|handle|pirate|nautical|seafaring|buccaneer|corsair|outlaw|gang|moniker|callsign)\\b")
+                .containsMatchIn(combinedNameHint) &&
+                !Regex("\\b(no epithets|without epithets|epithets?:\\s*none|avoid epithets)\\b").containsMatchIn(combinedNameHint)
+            val nauticalContext = Regex("\\b(pirate|nautical|seafaring|maritime|harbor|port|cove|ship|sea|buccaneer|corsair)\\b")
+                .containsMatchIn("$combinedNameHint ${settlement.type} ${settlement.region} ${shopTypesList}".lowercase())
+            val epithetHandles = if (nauticalContext) {
+                listOf("Captain", "Peg-Leg", "Salt-Beard", "Red-Handed", "Iron-Jaw", "Barnacle", "One-Eyed", "Copper-Hook", "Storm-Eye")
+            } else {
+                listOf("Iron-Jaw", "Red-Handed", "Quick-Eye", "Brass-Knuckle", "Cold-Iron", "Ash-Hand", "Long-Shot", "Split-Ear", "Grim-Smile")
+            }
             fun nextProceduralOwner(): String {
-                repeat(20) {
+                repeat(24) {
                     val first = tradition.firstNames[rand.nextInt(tradition.firstNames.size)]
                     val last = tradition.surnames[rand.nextInt(tradition.surnames.size)]
-                    val full = "$first $last"
+                    val full = if (useEpithets) {
+                        val handle = epithetHandles[rand.nextInt(epithetHandles.size)]
+                        if (handle == "Captain") "Captain $last" else "$handle $first"
+                    } else {
+                        "$first $last"
+                    }
                     if (usedOwners.add(full.lowercase())) return full
                 }
                 return "${tradition.firstNames.first()} ${tradition.surnames.last()}"
             }
-            if (isWastelandOrScifi) {
-                listOf(
-                    ShopSpec("$settlementDisplayName Gear & Salvage", "Scrap & Equipment", nextProceduralOwner()),
-                    ShopSpec("$settlementDisplayName Med & Stim Supply", "Apothecary & Stims", nextProceduralOwner()),
-                    ShopSpec("$settlementDisplayName Cantina", "Saloon & Rations", nextProceduralOwner())
-                )
-            } else {
-                listOf(
-                    ShopSpec("$settlementDisplayName Smithy & Forge", "Blacksmith", nextProceduralOwner()),
-                    ShopSpec("$settlementDisplayName Apothecary", "Apothecary", nextProceduralOwner()),
-                    ShopSpec("$settlementDisplayName Common Tavern", "Tavern", nextProceduralOwner())
+            shopTypes.take(3).map { shopType ->
+                val cleanType = shopType.trim()
+                val shopName = "$settlementDisplayName $cleanType"
+                ShopSpec(
+                    name = shopName.take(60),
+                    type = cleanType.take(40),
+                    ownerName = nextProceduralOwner()
                 )
             }
         }
@@ -179,8 +194,15 @@ object DndTownService {
             val ownerName = spec.ownerName
             val typeLow = shopType.lowercase()
             val catalog = when {
-                typeLow.contains("blacksmith") || typeLow.contains("smith") || typeLow.contains("scrap") || typeLow.contains("gear") || typeLow.contains("arm") || typeLow.contains("weapon") -> DndRulesEngine.blacksmithCatalog()
-                typeLow.contains("apoth") || typeLow.contains("stim") || typeLow.contains("med") || typeLow.contains("alchem") || typeLow.contains("heal") -> DndRulesEngine.apothecaryCatalog()
+                typeLow.contains("blacksmith") || typeLow.contains("smith") || typeLow.contains("scrap") ||
+                    typeLow.contains("gear") || typeLow.contains("arm") || typeLow.contains("weapon") ||
+                    typeLow.contains("rigging") || typeLow.contains("shipwright") || typeLow.contains("quartermaster") ||
+                    typeLow.contains("gunsmith") || typeLow.contains("hardware") || typeLow.contains("cyber") ||
+                    typeLow.contains("outfitter") -> DndRulesEngine.blacksmithCatalog()
+                typeLow.contains("apoth") || typeLow.contains("stim") || typeLow.contains("med") ||
+                    typeLow.contains("alchem") || typeLow.contains("heal") || typeLow.contains("witch") ||
+                    typeLow.contains("tonic") || typeLow.contains("remedy") || typeLow.contains("clinic") ||
+                    typeLow.contains("herb") -> DndRulesEngine.apothecaryCatalog()
                 else -> DndRulesEngine.tavernCatalog()
             }
 

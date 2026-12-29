@@ -9,7 +9,7 @@ data class CampaignKnobs(
     val drive: String = "threat clock",    // "hidden answer", "threat clock", "job board", "faction war"
     val clockUnit: String = "days",        // "turns", "days", "per-job deadlines", "none"
     val tone: String = "serious",          // "serious", "light", "absurd"
-    val naming: String = "real-world"      // "real-world", "themed"
+    val naming: String = "real-world"      // "real-world", "themed", "epithet"
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("scale", scale)
@@ -32,7 +32,7 @@ data class CampaignKnobs(
         val VALID_DRIVES = setOf("hidden answer", "threat clock", "job board", "faction war")
         val VALID_CLOCK_UNITS = setOf("turns", "days", "per-job deadlines", "none")
         val VALID_TONES = setOf("serious", "light", "absurd")
-        val VALID_NAMING = setOf("real-world", "themed")
+        val VALID_NAMING = setOf("real-world", "themed", "epithet")
 
         fun fromJson(o: JSONObject?): CampaignKnobs {
             if (o == null) return CampaignKnobs()
@@ -151,12 +151,14 @@ data class CampaignKnobs(
                 else -> "serious"
             }
 
-            // 6. Naming
+            // 6. Naming (real-world / themed / epithet)
             val rawNaming = lf["naming"].orEmpty().lowercase().trim()
             val naming = when {
+                rawNaming.contains("epithet") || rawNaming.contains("nickname") -> "epithet"
                 rawNaming.contains("themed") -> "themed"
                 rawNaming.contains("real-world") || rawNaming.contains("real world") -> "real-world"
-                Regex("\\b(toy\\w*|plastic|plush|action figure\\w*|robot\\w*|android\\w*|machine\\w*|animal\\w*|critter\\w*|insect\\w*|bug\\w*)\\b").containsMatchIn(combined) -> "themed"
+                Regex("\\b(pirate\\w*|buccaneer\\w*|corsair\\w*|privateer\\w*|freebooter\\w*|swashbuckl\\w*|black\\s+flag|sea\\s+dog\\w*|outlaw\\w*|bandit\\w*|gang\\w*|syndicate\\w*|smuggler\\w*|gunslinger\\w*|wrestl\\w*)\\b").containsMatchIn(combined) -> "epithet"
+                Regex("\\b(toy\\w*|plastic|plush|action figure\\w*|robot\\w*|android\\w*|machine\\w*|animal\\w*|critter\\w*|insect\\w*|bug\\w*|cyberpunk|sci[- ]?fi|space\\s+opera|starship|alien\\w*|steampunk|clockwork|eldritch|mythic|fae|fey|high\\s+fantasy|dark\\s+fantasy|magical|sorcer\\w*|post[- ]?apocalyptic|wasteland)\\b").containsMatchIn(combined) -> "themed"
                 else -> "real-world"
             }
 
@@ -268,8 +270,58 @@ data class CampaignSkin(
     val currencyPlural: String = "gold coins",
     val system: CampaignSystem = CampaignSystem.preset5e(),
     val raceNames: Map<String, String> = buildDefaultRaceNames(species),
-    val backgroundNames: Map<String, String> = DndRules.BASE_BACKGROUNDS.associateWith { it }
+    val backgroundNames: Map<String, String> = DndRules.BASE_BACKGROUNDS.associateWith { it },
+    val nameTradition: String = "",
+    val epithetPolicy: String = "",
+    val shopTypes: List<String> = emptyList()
 ) {
+    fun nameStyleSummary(): String {
+        val parts = listOfNotNull(
+            nameTradition.trim().takeIf { it.isNotBlank() }?.let { "Tradition: $it" },
+            epithetPolicy.trim().takeIf { it.isNotBlank() }?.let { "Epithets: $it" }
+        )
+        return parts.joinToString(". ")
+    }
+
+    fun effectiveShopTypes(settlementType: String = "", region: String = ""): List<String> {
+        val explicit = shopTypes.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (explicit.size >= 2) return explicit.take(3)
+        val hint = listOf(
+            nameTradition,
+            epithetPolicy,
+            settlementType,
+            region,
+            currencySingular,
+            currencyPlural,
+            classNames.values.joinToString(" "),
+            weaponNames.values.joinToString(" ")
+        ).joinToString(" ")
+        return deriveShopTypesFromContext(hint, currencySingular, currencyPlural)
+    }
+
+    /** Compact multi-line setting skin block injected into builder rounds via ctx() and generators. */
+    fun toCompactSkinBlock(): String = buildString {
+        appendLine("SETTING SKIN (use these setting terms and naming conventions everywhere):")
+        appendLine("- Currency: $currencySingular / $currencyPlural")
+        appendLine("- Playable kinds: ${species.take(6).joinToString(", ")}")
+        val distinctClasses = classNames.values.distinct().take(8).joinToString(", ")
+        if (distinctClasses.isNotBlank()) appendLine("- Archetypes/Classes: $distinctClasses")
+        val distinctWeapons = weaponNames.values.distinct().take(8).joinToString(", ")
+        if (distinctWeapons.isNotBlank()) appendLine("- Weapons: $distinctWeapons")
+        val enemies = allEnemyDisplayNames().take(8).joinToString(", ")
+        if (enemies.isNotBlank()) appendLine("- Enemies: $enemies")
+        val styleLine = nameStyleSummary()
+        if (styleLine.isNotBlank()) appendLine("- Name style: $styleLine")
+        val shops = effectiveShopTypes()
+        if (shops.isNotEmpty()) append("- Typical local shops: ${shops.joinToString("; ")}")
+    }.trimEnd()
+
+    /** Single-line setting digest for tight token budgets (NPC conversations, episode slot-filler). */
+    fun toCompactSkinLine(): String {
+        val enemies = allEnemyDisplayNames().take(5).joinToString(", ")
+        val stylePart = nameStyleSummary().takeIf { it.isNotBlank() }?.let { " Naming: $it." }.orEmpty()
+        return "Currency: $currencySingular/$currencyPlural. Enemies: $enemies.$stylePart"
+    }
     fun allEnemyDisplayNames(): List<String> =
         enemyNames.values.flatten().map { it.trim() }.filter { it.isNotBlank() }.distinct()
 
@@ -366,6 +418,9 @@ data class CampaignSkin(
         appendLine("Spell names: ${spellNames.entries.joinToString("; ") { "${it.key}=${it.value}" }}")
         appendLine("Armor names: ${armorNames.entries.joinToString("; ") { "${it.key}=${it.value}" }}")
         appendLine("Enemy names: ${enemyNames.entries.joinToString("; ") { "${it.key}=${it.value.joinToString("; ")}" }}")
+        if (nameTradition.isNotBlank()) appendLine("Name tradition: $nameTradition")
+        if (epithetPolicy.isNotBlank()) appendLine("Epithet policy: $epithetPolicy")
+        if (shopTypes.isNotEmpty()) appendLine("Shop types: ${shopTypes.joinToString("; ")}")
         append("Currency: $currencySingular and $currencyPlural")
     }
 
@@ -400,9 +455,91 @@ data class CampaignSkin(
         put("currencySingular", currencySingular)
         put("currencyPlural", currencyPlural)
         put("system", system.toJson())
+        if (nameTradition.isNotBlank()) put("nameTradition", nameTradition)
+        if (epithetPolicy.isNotBlank()) put("epithetPolicy", epithetPolicy)
+        if (shopTypes.isNotEmpty()) put("shopTypes", JSONArray(shopTypes))
     }
 
     companion object {
+        private val PIRATE_OR_NAUTICAL_REGEX = Regex(
+            "\\b(pirate\\w*|buccaneer\\w*|corsair\\w*|privateer\\w*|freebooter\\w*|swashbuckl\\w*|black\\s+flag|caribbean|nautical|seafar\\w*|galleon\\w*|schooner\\w*|tortuga|nassau|archipelago|high\\s+seas|smuggler\\w*|sea\\s+dog\\w*)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val OUTLAW_OR_WESTERN_REGEX = Regex(
+            "\\b(western|cowboy|frontier|gunslinger\\w*|outlaw\\w*|bandit\\w*|gang\\w*|syndicate|mafia|mobster|biker\\w*|noir|crime\\s+ring)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val SCIFI_OR_CYBER_REGEX = Regex(
+            "\\b(sci[- ]?fi|cyberpunk|space\\s+opera|starship|orbital|station|neon|chrome|android|cybernetic|galaxy|planet\\w*|wasteland|post[- ]?apocalyptic|scrap|credit\\w*)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        private val MODERN_REGEX = Regex(
+            "\\b(modern|contemporary|city|urban|detective|police|office|skyscraper|subway|dollar\\w*|usd|zombie\\w*|outbreak)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Derives a setting-appropriate `(nameTradition, epithetPolicy)` pair from the brief/premise
+         * and naming knob. Never picks random unrelated ethnic traditions.
+         */
+        fun deriveNameStyleFromBrief(
+            briefText: String,
+            namingKnob: String = "",
+            genres: List<String> = emptyList()
+        ): Pair<String, String> {
+            val combined = "$briefText ${genres.joinToString(" ")}".trim()
+            val knob = namingKnob.trim().lowercase()
+            return when {
+                PIRATE_OR_NAUTICAL_REGEX.containsMatchIn(combined) -> {
+                    "Maritime Caribbean & Age-of-Sail nautical (English, Spanish, French, and port-town seafaring names)" to
+                        "Frequent colorful pirate epithets, sea nicknames, and ranks (like Captain Peg Leg, Red-Handed Mara, Iron-Jaw Pete, or Calico Jack style) alongside salt-worn crew monikers"
+                }
+                OUTLAW_OR_WESTERN_REGEX.containsMatchIn(combined) -> {
+                    "Frontier & underworld colloquial names fitting the setting's era" to
+                        "Frequent memorable nicknames, handles, and outlaw epithets alongside gritty given names"
+                }
+                knob == "epithet" -> {
+                    "Setting-native names shaped by the premise's culture and era" to
+                        "Frequent colorful epithets, nicknames, and titles earned from deeds, quirks, or reputation"
+                }
+                SCIFI_OR_CYBER_REGEX.containsMatchIn(combined) -> {
+                    "Cosmopolitan sci-fi / tech-frontier names and callsigns" to
+                        "Occasional callsigns, street handles, or hull-tags for runners, pilots, and crew"
+                }
+                MODERN_REGEX.containsMatchIn(combined) -> {
+                    "Grounded contemporary everyday names fitting the city and workplace" to
+                        "Plain everyday names with occasional workplace nicknames"
+                }
+                knob == "themed" -> {
+                    "Distinctive genre-themed names crafted specifically for this world's premise and species" to
+                        "Use evocative setting-specific titles or descriptors where they heighten flavor"
+                }
+                else -> {
+                    "Grounded, plainspoken names rooted in the setting's own culture and era" to
+                        "Use natural trade or local nicknames only when earned by a character's role"
+                }
+            }
+        }
+
+        fun deriveShopTypesFromContext(
+            contextText: String,
+            currencySingular: String = "",
+            currencyPlural: String = ""
+        ): List<String> {
+            val combined = "$contextText $currencySingular $currencyPlural"
+            return when {
+                PIRATE_OR_NAUTICAL_REGEX.containsMatchIn(combined) ->
+                    listOf("Shipwright & Rigging", "Harbor Rumhouse & Tavern", "Quartermaster & Chandlery")
+                SCIFI_OR_CYBER_REGEX.containsMatchIn(combined) ->
+                    listOf("Gear & Salvage Depot", "Med & Stim Dispensary", "Cantina & Rations")
+                OUTLAW_OR_WESTERN_REGEX.containsMatchIn(combined) ->
+                    listOf("Gunsmith & Saddlery", "Sawbones & Tonic Shop", "Saloon & Provisioner")
+                MODERN_REGEX.containsMatchIn(combined) ->
+                    listOf("Hardware & Surplus", "Pharmacy & Clinic", "Corner Diner & Bar")
+                else ->
+                    listOf("Smithy & Armory", "Apothecary & Remedies", "Tavern & Outfitter")
+            }
+        }
         fun buildDefaultRaceNames(speciesList: List<String>): Map<String, String> {
             val res = LinkedHashMap<String, String>()
             val bases = DndRules.BASE_RACES
@@ -454,6 +591,15 @@ data class CampaignSkin(
             val raceMap = if (o.has("raceNames")) readMap("raceNames", DndRules.BASE_RACES) else LinkedHashMap(buildDefaultRaceNames(finalSp))
             val bgMap = readMap("backgroundNames", DndRules.BASE_BACKGROUNDS)
 
+            val shopTypesArr = o.optJSONArray("shopTypes")
+            val shopTypesList = mutableListOf<String>()
+            if (shopTypesArr != null) {
+                for (i in 0 until shopTypesArr.length()) {
+                    val v = shopTypesArr.optString(i).trim()
+                    if (v.isNotBlank()) shopTypesList.add(v)
+                }
+            }
+
             return CampaignSkin(
                 species = finalSp,
                 classNames = readMap("classNames", DndRules.BASE_CLASSES),
@@ -465,7 +611,10 @@ data class CampaignSkin(
                 currencyPlural = o.optString("currencyPlural", "gold coins").ifBlank { "gold coins" },
                 system = sys,
                 raceNames = raceMap,
-                backgroundNames = bgMap
+                backgroundNames = bgMap,
+                nameTradition = o.optString("nameTradition", "").trim(),
+                epithetPolicy = o.optString("epithetPolicy", "").trim(),
+                shopTypes = shopTypesList
             )
         }
     }
@@ -493,7 +642,14 @@ object SkinValidator {
         return HAS_DIGIT_REGEX.containsMatchIn(line) || DICE_OR_NUM_LINE_REGEX.containsMatchIn(line)
     }
 
-    fun validate(rawText: String, briefNamesToAvoid: Set<String> = emptySet()): SkinValidationResult {
+    private val PROSE_SKIN_LABELS = setOf("name tradition", "epithet policy", "name style", "shop types")
+
+    fun validate(
+        rawText: String,
+        briefNamesToAvoid: Set<String> = emptySet(),
+        briefHint: String = "",
+        namingKnob: String = ""
+    ): SkinValidationResult {
         val repairs = mutableListOf<String>()
         val rawLines = LinkedHashMap<String, String>()
 
@@ -504,7 +660,12 @@ object SkinValidator {
             if (colonIdx <= 0) continue
             val label = trimmed.substring(0, colonIdx).trim().lowercase()
             val value = trimmed.substring(colonIdx + 1).trim()
-            if (lineHasNumbersOrDice(value)) {
+            val rejectForNums = if (label in PROSE_SKIN_LABELS) {
+                DICE_OR_NUM_LINE_REGEX.containsMatchIn(value)
+            } else {
+                lineHasNumbersOrDice(value)
+            }
+            if (rejectForNums) {
                 repairs.add("Rejected line '$label' mentioning numbers or dice: '$value'")
                 continue
             }
@@ -715,6 +876,32 @@ object SkinValidator {
             repairs.add("Missing Currency line; fell back to gold coin/gold coins")
         }
 
+        // Name tradition & Epithet policy (derived from brief if omitted)
+        val (derivedTradition, derivedEpithet) = CampaignSkin.deriveNameStyleFromBrief(
+            briefText = "$briefHint ${rawLines["species"].orEmpty()} ${rawLines["enemy names"].orEmpty()}",
+            namingKnob = namingKnob
+        )
+        val parsedTradition = rawLines["name tradition"]?.ifBlank { null }
+            ?: rawLines["name style"]?.ifBlank { null }
+            ?: if (briefHint.isNotBlank() || namingKnob.isNotBlank()) derivedTradition else ""
+        val parsedEpithet = rawLines["epithet policy"]?.ifBlank { null }
+            ?: if (briefHint.isNotBlank() || namingKnob.isNotBlank()) derivedEpithet else ""
+
+        // Shop types (3 setting-fitting local shop categories)
+        val parsedShopTypes = rawLines["shop types"].orEmpty()
+            .split(";", ",")
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it.length <= 48 }
+            .distinct()
+            .take(3)
+        val finalShopTypes = if (parsedShopTypes.size >= 2) {
+            parsedShopTypes
+        } else if (briefHint.isNotBlank()) {
+            CampaignSkin.deriveShopTypesFromContext(briefHint, currSingular, currPlural)
+        } else {
+            emptyList()
+        }
+
         val skin = CampaignSkin(
             species = finalSpecies,
             classNames = classNames,
@@ -725,7 +912,10 @@ object SkinValidator {
             currencySingular = currSingular,
             currencyPlural = currPlural,
             raceNames = raceNames,
-            backgroundNames = backgroundNames
+            backgroundNames = backgroundNames,
+            nameTradition = parsedTradition.take(180),
+            epithetPolicy = parsedEpithet.take(220),
+            shopTypes = finalShopTypes
         )
 
         DndLogger.logTag(

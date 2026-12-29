@@ -33,6 +33,7 @@ object EpisodeSlotFiller {
     suspend fun fillSlots(
         skeleton: EpisodeSkeleton,
         worldContext: String = "",
+        skin: CampaignSkin? = null,
         llmGenerate: suspend (systemPrompt: String, userPrompt: String) -> String
     ): SlotFillResult {
         val batch1 = buildList {
@@ -67,7 +68,7 @@ object EpisodeSlotFiller {
         var llmCalls = 0
 
         for ((batchName, fields) in batches) {
-            val userPrompt = buildBatchPrompt(batchName, fields, worldContext)
+            val userPrompt = buildBatchPrompt(batchName, fields, worldContext, skin)
             llmCalls++
             val rawOut = runCatching { llmGenerate(SYSTEM_PROMPT, userPrompt) }.getOrDefault("")
             val parsed = parseIdTextLines(rawOut, fields.map { it.id }.toSet())
@@ -116,10 +117,13 @@ object EpisodeSlotFiller {
     internal fun buildBatchPrompt(
         batchName: String,
         fields: List<TextField>,
-        worldContext: String
+        worldContext: String,
+        skin: CampaignSkin? = null
     ): String = buildString {
-        if (worldContext.isNotBlank()) {
-            val trimmedContext = EpisodeSkeletonValidator.trimToMaxLength(worldContext.trim(), MAX_WORLD_CONTEXT_CHARS)
+        val skinLine = skin?.toCompactSkinLine().orEmpty()
+        val combinedContext = listOf(skinLine, worldContext.trim()).filter { it.isNotBlank() }.joinToString(" | ")
+        if (combinedContext.isNotBlank()) {
+            val trimmedContext = EpisodeSkeletonValidator.trimToMaxLength(combinedContext, MAX_WORLD_CONTEXT_CHARS)
             appendLine("WORLD CONTEXT: $trimmedContext")
             appendLine()
         }

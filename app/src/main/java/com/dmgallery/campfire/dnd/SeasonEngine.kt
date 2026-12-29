@@ -566,11 +566,12 @@ object SeasonEngine {
         val prebound = WorldSlotBinder.bindForSeasonStep(repo, campaignId, season, skeleton)
         val filledTexts = if (llmGenerate != null) {
             val facName = dao.getFactions(campaignId).firstOrNull { it.id == season.factionId }?.name.orEmpty()
+            val activeSkin = repo.loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin()
             val worldCtx = buildString {
                 if (facName.isNotBlank()) append("Faction: $facName. ")
                 if (season.targetSettlementName.isNotBlank()) append("Settlement: ${season.targetSettlementName}. ")
             }
-            EpisodeSlotFiller.fillSlots(skeleton, worldCtx, llmGenerate).filledTexts
+            EpisodeSlotFiller.fillSlots(skeleton, worldCtx, skin = activeSkin, llmGenerate = llmGenerate).filledTexts
         } else {
             emptyMap()
         }

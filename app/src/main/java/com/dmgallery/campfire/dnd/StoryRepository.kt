@@ -406,6 +406,91 @@ class StoryRepository(
         }
     }
 
+    data class DmWorldContext(
+        val canonDigest: String = "",
+        val factionSummary: String = "",
+        val recentWorldFacts: List<String> = emptyList()
+    )
+
+    suspend fun buildDmWorldContext(campaignId: String): DmWorldContext {
+        val canonDigest = runCatching { loadActiveCanon(campaignId).toCompactDigest(260) }.getOrDefault("")
+        val state = storyDao.getState(campaignId)
+        val flagsObj = runCatching { JSONObject(state?.flags ?: "{}") }.getOrDefault(JSONObject())
+        val factions = storyDao.getFactions(campaignId)
+        val seasons = NestedFlagsCodec.getFactionSeasons(flagsObj)
+        val kbEntriesById = runCatching { getKbEntries(campaignId).associateBy { it.id } }.getOrDefault(emptyMap())
+
+        val matchedSeasonIds = mutableSetOf<String>()
+        val factionLines = mutableListOf<String>()
+        val factionsById = factions.associateBy { it.id }
+        for (f in factions.take(6)) {
+            val matchedSeason = seasons.firstOrNull { s ->
+                s.factionId.equals(f.id, ignoreCase = true)
+            }
+            if (matchedSeason != null) matchedSeasonIds.add(matchedSeason.factionId)
+            val goalFromEntity = f.goals.trim()
+            val goalFromKb = if (goalFromEntity.isBlank() && f.kbEntryId.isNotBlank()) {
+                kbEntriesById[f.kbEntryId]?.let { entry ->
+                    val fields = KbNotes.getOrUpgradeData(entry).fields
+                    val wants = (fields["Goals"] ?: fields["Goal"] ?: fields["Wants"] ?: "").toString().trim()
+                    val progress = (fields["Progress"] ?: "").toString().trim()
+                    val threshold = (fields["Threshold event"] ?: fields["Threshold"] ?: "").toString().trim()
+                    listOfNotNull(
+                        wants.takeIf { it.isNotBlank() },
+                        progress.takeIf { it.isNotBlank() }?.let { "Progress: $it" },
+                        threshold.takeIf { it.isNotBlank() }?.let { "Threshold: $it" }
+                    ).joinToString(" | ")
+                }.orEmpty()
+            } else ""
+            val baseGoal = goalFromEntity.ifBlank { goalFromKb }
+            val seasonBits = matchedSeason?.let { s ->
+                val targetBit = s.targetSettlementName.trim().takeIf { it.isNotBlank() }?.let { "Target: $it" }
+                val agendaBit = s.agendaKind.name.lowercase().replace('_', ' ')
+                listOfNotNull(
+                    "Agenda: $agendaBit",
+                    targetBit,
+                    "Progress: ${s.currentStepIndex}/${s.targetEpisodes}"
+                ).joinToString(" | ")
+            }.orEmpty()
+            val detail = listOf(baseGoal, seasonBits).filter { it.isNotBlank() }.joinToString(" | ")
+            val standingTag = if (f.standing != 0) " (standing ${f.standing})" else ""
+            if (detail.isNotBlank()) {
+                factionLines.add("- ${f.name}$standingTag: $detail")
+            } else if (f.ideology.isNotBlank()) {
+                factionLines.add("- ${f.name}$standingTag: ${f.ideology}")
+            } else {
+                factionLines.add("- ${f.name}$standingTag")
+            }
+        }
+        for (s in seasons) {
+            if (s.factionId !in matchedSeasonIds && factionLines.size < 6) {
+                val facName = factionsById[s.factionId]?.name ?: s.factionId
+                val detail = listOfNotNull(
+                    "Agenda: ${s.agendaKind.name.lowercase().replace('_', ' ')}",
+                    s.targetSettlementName.trim().takeIf { it.isNotBlank() }?.let { "Target: $it" },
+                    "Progress: ${s.currentStepIndex}/${s.targetEpisodes}"
+                ).joinToString(" | ")
+                factionLines.add("- $facName: $detail")
+            }
+        }
+
+        val worldFacts = LinkedHashSet<String>()
+        for (fact in NestedFlagsCodec.getWorldFacts(flagsObj).takeLast(5)) {
+            val clean = fact.trim()
+            if (clean.isNotBlank()) worldFacts.add(clean)
+        }
+        for (ev in storyDao.getAllLocationEvents(campaignId).takeLast(3)) {
+            val clean = ev.text.trim()
+            if (clean.isNotBlank()) worldFacts.add(clean)
+        }
+
+        return DmWorldContext(
+            canonDigest = canonDigest,
+            factionSummary = factionLines.joinToString("\n"),
+            recentWorldFacts = worldFacts.toList().takeLast(6)
+        )
+    }
+
     suspend fun getResolvedSettlements(campaignId: String): List<ResolvedSettlement> {
         val settlements = settlementDao?.getAllForCampaign(campaignId).orEmpty()
         if (settlements.isEmpty()) return emptyList()
@@ -1009,13 +1094,29 @@ class StoryRepository(
 
             val factions = factionEntries.mapIndexed { idx, entry ->
                 val rosterId = "F${idx + 1}"
+                val fields = KbNotes.getOrUpgradeData(entry).fields
+                val ideology = (fields["Ideology"] ?: fields["Role"] ?: fields["Methods"] ?: "").toString().trim()
+                val influence = (fields["Influence"] ?: "Moderate").toString().trim().ifBlank { "Moderate" }
+                val wants = (fields["Goals"] ?: fields["Goal"] ?: fields["Wants"] ?: "").toString().trim()
+                val progress = (fields["Progress"] ?: "").toString().trim()
+                val threshold = (fields["Threshold event"] ?: fields["Threshold"] ?: "").toString().trim()
+                val combinedGoals = listOfNotNull(
+                    wants.takeIf { it.isNotBlank() },
+                    progress.takeIf { it.isNotBlank() }?.let { "Progress: $it" },
+                    threshold.takeIf { it.isNotBlank() }?.let { "Threshold: $it" }
+                ).joinToString(" | ")
+                val rivals = (fields["Rivals"] ?: fields["Rival"] ?: "").toString().trim()
                 FactionEntity(
                     id = "${campaignId}_$rosterId",
                     campaignId = campaignId,
                     rosterId = rosterId,
                     name = entry.title.trim(),
                     kbEntryId = entry.id,
-                    standing = 0
+                    standing = 0,
+                    ideology = ideology,
+                    influence = influence,
+                    goals = combinedGoals,
+                    rivals = rivals
                 )
             }
 
@@ -2824,9 +2925,12 @@ class StoryRepository(
                                 val v = fields.optString("HP change").replace("+", "").trim().toIntOrNull() ?: 0
                                 heroObj.put("hp_change", v)
                             }
-                            if (fields.has("Gold change")) {
+                            if (fields.has("Currency change")) {
+                                val v = fields.optString("Currency change").replace("+", "").trim().toIntOrNull() ?: 0
+                                heroObj.put("currency_change", v)
+                            } else if (fields.has("Gold change")) {
                                 val v = fields.optString("Gold change").replace("+", "").trim().toIntOrNull() ?: 0
-                                heroObj.put("gold_change", v)
+                                heroObj.put("currency_change", v)
                             }
                             if (fields.has("Item gained")) {
                                 heroObj.put("items_gained", JSONArray().put(fields.optString("Item gained")))
@@ -3029,22 +3133,27 @@ class StoryRepository(
                         }
                     }
                 }
-                if (heroObj.has("gold_change")) {
-                    val goldDelta = heroObj.optInt("gold_change", 0)
+                val hasCurrencyChange = heroObj.has("currency_change") || heroObj.has("gold_change")
+                if (hasCurrencyChange) {
+                    val goldDelta = if (heroObj.has("currency_change")) {
+                        heroObj.optInt("currency_change", 0)
+                    } else {
+                        heroObj.optInt("gold_change", 0)
+                    }
                     if (goldDelta != 0) {
                         val currencySingular = Regex.escape(CampaignAliasResolver.getActiveSkin()?.currencySingular ?: "gold")
                         val currencyPlural = Regex.escape(CampaignAliasResolver.getActiveSkin()?.currencyPlural ?: "gold")
-                        val goldRegex = Regex("\\b(gold|coins?|pay|pays|paid|paying|$currencySingular|$currencyPlural)\\b", RegexOption.IGNORE_CASE)
+                        val goldRegex = Regex("\\b(gold|coins?|currency|pay|pays|paid|paying|$currencySingular|$currencyPlural)\\b", RegexOption.IGNORE_CASE)
                         if (goldRegex.containsMatchIn(dmReply)) {
                             val clampedGold = goldDelta.coerceIn(-500, 500)
                             if (clampedGold != goldDelta) {
-                                reject("Clamped out-of-bounds scribe gold_change=$goldDelta to $clampedGold")
+                                reject("Clamped out-of-bounds scribe currency_change=$goldDelta to $clampedGold")
                             }
                             sheet = sheet!!.withGoldChange(clampedGold)
                             sheetChanged = true
                             appliedCount++
                         } else {
-                            reject("Rejected hero gold_change=$goldDelta because DM reply did not state currency change")
+                            reject("Rejected hero currency_change=$goldDelta because DM reply did not state currency change")
                         }
                     }
                 }

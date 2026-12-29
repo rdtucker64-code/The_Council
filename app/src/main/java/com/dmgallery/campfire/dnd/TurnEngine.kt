@@ -960,7 +960,8 @@ class TurnEngine(
         } else {
             val activeCanon = storyRepository.loadActiveCanon(campaignId)
             val canonHint = activeCanon.toCompactDigest(220)
-            val sysPrompt = PromptAssembler.buildNarratorSystemPrompt("serious", activeSkin, canonHint)
+            val activeTone = CampaignAliasResolver.getActiveKnobs().tone.ifBlank { "serious" }
+            val sysPrompt = PromptAssembler.buildNarratorSystemPrompt(activeTone, activeSkin, canonHint, includeChoices = true)
             val turnPrompt = PromptAssembler.buildNarratorTurnPrompt(beat)
             fullDebugPrompt = "=== SYSTEM PROMPT (NARRATION) ===\n$sysPrompt\n\n=== TURN PROMPT ===\n$turnPrompt"
             val allCluesNow = dao.getClues(campaignId)
@@ -998,7 +999,7 @@ class TurnEngine(
 
         val (tagStrippedReply, dmTalkNpc) = NpcConversationEngine.parseAndStripTalkTag(rawReply, presentNpcs)
         val cleanedText = BeatTextCleaner.clean(tagStrippedReply)
-        val finalNarrative = if (roster != null) {
+        val sanitizedNarrative = if (roster != null) {
             NameSanitizer.sanitize(cleanedText, roster).cleanedText
         } else {
             cleanedText
@@ -1035,6 +1036,18 @@ class TurnEngine(
             )
         } else NpcInitOutcome(activeConvNpcName, ChatInteractionMode.NARRATION, null, null, "")
 
+        val finalNarrative = if (!effectiveCombatTriggered && initOut.mode == ChatInteractionMode.NARRATION) {
+            ensureNumberedChoices(
+                narrative = sanitizedNarrative,
+                presentNpcs = presentNpcs,
+                exits = beat.exits,
+                pois = beat.pointsOfInterest,
+                locName = locName
+            )
+        } else {
+            sanitizedNarrative
+        }
+
         return TurnResult(
             narrationText = finalNarrative,
             rollCardStats = rollStats,
@@ -1051,6 +1064,51 @@ class TurnEngine(
             combatEnemyCount = 1,
             combatExtraEnemies = emptyList()
         )
+    }
+
+    internal fun ensureNumberedChoices(
+        narrative: String,
+        presentNpcs: List<NpcEntity>,
+        exits: List<String>,
+        pois: List<String>,
+        locName: String
+    ): String {
+        val trimmed = narrative.trim()
+        if (trimmed.isBlank()) return trimmed
+        val choiceLineRegex = Regex("^\\s*\\d+[.)]\\s+\\S+")
+        val existingChoices = trimmed.lines().count { choiceLineRegex.containsMatchIn(it) }
+        if (existingChoices >= 2) return trimmed
+
+        val options = mutableListOf<String>()
+        val firstNpc = presentNpcs.firstOrNull()?.name?.trim().orEmpty()
+        val secondNpc = presentNpcs.getOrNull(1)?.name?.trim().orEmpty()
+        val firstPoi = pois.firstOrNull()?.trim().orEmpty()
+        val firstExit = exits.firstOrNull()?.trim().orEmpty()
+
+        if (firstNpc.isNotBlank()) {
+            options.add("Speak with $firstNpc.")
+        } else if (firstPoi.isNotBlank()) {
+            options.add("Inspect $firstPoi.")
+        } else {
+            options.add("Look closely around ${locName.ifBlank { "the area" }}.")
+        }
+
+        if (secondNpc.isNotBlank()) {
+            options.add("Approach $secondNpc.")
+        } else if (firstPoi.isNotBlank() && options.none { it.contains(firstPoi, ignoreCase = true) }) {
+            options.add("Examine $firstPoi.")
+        } else {
+            options.add("Search nearby for useful details or leads.")
+        }
+
+        if (firstExit.isNotBlank()) {
+            options.add("Head toward $firstExit.")
+        } else {
+            options.add("Take stock of your surroundings and plan your next move.")
+        }
+
+        val block = options.take(3).mapIndexed { i, opt -> "${i + 1}. $opt" }.joinToString("\n")
+        return "$trimmed\n\n$block"
     }
 
     private data class ClueDiscoveryOutcome(

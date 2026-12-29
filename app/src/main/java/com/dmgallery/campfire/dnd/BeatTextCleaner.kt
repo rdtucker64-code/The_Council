@@ -15,8 +15,98 @@ object BeatTextCleaner {
     private val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?])\\s+")
     private val THE_PLAYER_POSSESSIVE_REGEX = Regex("(?i)\\bthe player's\\b")
     private val THE_PLAYER_REGEX = Regex("(?i)\\bthe player\\b")
+    private val MARKDOWN_FENCE_REGEX = Regex("```[a-zA-Z0-9_-]*")
+    private val MARKDOWN_HEADING_REGEX = Regex("(?m)^\\s{0,3}#{1,6}\\s+")
+    private val MARKDOWN_BOLD_ASTERISK_REGEX = Regex("\\*\\*([^*\\r\\n]+?)\\*\\*")
+    private val MARKDOWN_BOLD_UNDERSCORE_REGEX = Regex("__([^_\\r\\n]+?)__")
+    private val MARKDOWN_ITALIC_ASTERISK_REGEX = Regex("(?<!\\*)\\*([^*\\r\\n]+?)\\*(?!\\*)")
+    private val MARKDOWN_INLINE_CODE_REGEX = Regex("`([^`\\r\\n]+?)`")
+    private val NUMBERED_CHOICE_LINE_REGEX = Regex("^\\s*\\d+[.)]\\s+.*")
+
+    /**
+     * Strips raw Markdown formatting (`**bold**`, `*italic*`, `__bold__`, `# headers`,
+     * inline backticks, code fences) while preserving paragraph breaks and numbered choices.
+     */
+    fun stripMarkdown(text: String): String {
+        if (text.isBlank()) return ""
+        var out = text
+        out = MARKDOWN_FENCE_REGEX.replace(out, "")
+        out = MARKDOWN_HEADING_REGEX.replace(out, "")
+        repeat(2) {
+            out = MARKDOWN_BOLD_ASTERISK_REGEX.replace(out, "$1")
+            out = MARKDOWN_BOLD_UNDERSCORE_REGEX.replace(out, "$1")
+        }
+        out = MARKDOWN_ITALIC_ASTERISK_REGEX.replace(out, "$1")
+        out = MARKDOWN_INLINE_CODE_REGEX.replace(out, "$1")
+        // Remove stray unmatched double asterisks left over from partial streaming or broken LLM output
+        out = out.replace("**", "")
+        return out.trim()
+    }
+
+    /**
+     * Cleans builder live-streaming text for the UI: strips Markdown AND completely redacts
+     * any DM-only / secret / truth / spoiler lines so secrets never flash on screen during build.
+     */
+    private val SECRET_STREAM_HEADER_REGEX = Regex(
+        "(?i)^\\s*(?:DM\\s*only|Secret|Truth|Killer|Saboteur|Villain\\s*plan|Twist|Hidden|Revealed\\s*by|Points\\s*to|Red\\s*herrings|Finale)\\s*:.*$"
+    )
+    private val SECRET_BLOCK_START_REGEX = Regex(
+        "(?i)^\\s*(?:SECRET|CLUE|ARC|ESCAPE\\s+STATE)\\s*:.*$"
+    )
+    private val PARTIAL_DM_ONLY_TAIL_REGEX = Regex(
+        "(?i)(?:^|\\n)\\s*DM\\s*(?:o|on|onl|only)?\\s*:?[^\\n]*$"
+    )
+
+    fun sanitizeBuilderStreamPreview(raw: String): String {
+        if (raw.isBlank()) return ""
+        var inSecretBlock = false
+        val safeLines = mutableListOf<String>()
+        for (line in raw.lines()) {
+            val trimmed = line.trim()
+            if (SECRET_BLOCK_START_REGEX.matches(trimmed)) {
+                inSecretBlock = true
+                continue
+            }
+            if (inSecretBlock) {
+                if (trimmed.matches(Regex("(?i)^(?:OVERVIEW|LORE|FACTION|RELIGION|PLACE|NPC|QUEST|JOB|CHARACTER|SCENE|NARRATION|WORLD\\s+STATE|LOCAL\\s+HOOKS)\\s*:.*$"))) {
+                    inSecretBlock = false
+                } else {
+                    continue
+                }
+            }
+            if (SECRET_STREAM_HEADER_REGEX.matches(trimmed)) continue
+            if (trimmed.contains("DM only", ignoreCase = true)) continue
+            safeLines.add(line)
+        }
+        val joined = PARTIAL_DM_ONLY_TAIL_REGEX.replace(safeLines.joinToString("\n"), "")
+        return stripMarkdown(joined).takeLast(500).trim()
+    }
 
     fun clean(text: String): String {
+        if (text.isBlank()) return ""
+
+        // Preserve trailing numbered choices (1. ... 2. ... 3. ...) cleanly while cleaning narrative prose
+        val rawStripped = stripMarkdown(text)
+        val rawLines = rawStripped.lines()
+        val firstChoiceIdx = rawLines.indexOfFirst { NUMBERED_CHOICE_LINE_REGEX.matches(it.trim()) }
+        if (firstChoiceIdx >= 0) {
+            val prosePart = rawLines.subList(0, firstChoiceIdx).joinToString("\n").trim()
+            val choiceLines = rawLines.subList(firstChoiceIdx, rawLines.size)
+                .map { stripMarkdown(it).trim() }
+                .filter { it.isNotBlank() }
+            val cleanedProse = cleanProseOnly(prosePart)
+            return if (cleanedProse.isNotBlank() && choiceLines.isNotEmpty()) {
+                "$cleanedProse\n\n${choiceLines.joinToString("\n")}"
+            } else if (choiceLines.isNotEmpty()) {
+                choiceLines.joinToString("\n")
+            } else {
+                cleanedProse
+            }
+        }
+        return cleanProseOnly(rawStripped)
+    }
+
+    private fun cleanProseOnly(text: String): String {
         if (text.isBlank()) return ""
 
         var result = text

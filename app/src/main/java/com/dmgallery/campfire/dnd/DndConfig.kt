@@ -79,25 +79,27 @@ object DndConfig {
             "  Relation MUST be one of: allied_with, enemy_of, works_for, leads, member_of, related_to, loves, fears, owes, lives_in, guards, owns, hunting, protecting, betrayed, secretly_serves.\n"
         } else ""
 
+        val currencyPlural = skin?.currencyPlural?.ifBlank { "coins" } ?: "coins"
+
         return "You are the campaign scribe. After each exchange, record concrete state changes as a single raw JSON object (no markdown fences)." +
                 vocabLine + rosterSection + "\n" +
                 "TARGET SCHEMA:\n" +
                 "{\n" +
                 "  \"scene\": {\n" +
-                "    \"location\": \"Oakhollow bakery\",\n" +
-                "    \"present\": \"Tilda Marsh\",\n" +
-                "    \"situation\": \"Tilda is nervously kneading dough.\"\n" +
+                "    \"location\": \"<current place name>\",\n" +
+                "    \"present\": \"<present NPC name>\",\n" +
+                "    \"situation\": \"<1-sentence current scene state>\"\n" +
                 "  },\n" +
                 "  \"location_events\": [\n" +
                 "    {\n" +
                 "      \"location_id\": \"L2\",\n" +
-                "      \"text\": \"A lantern fell and scorched the floorboards.\"\n" +
+                "      \"text\": \"<short lasting change to that place>\"\n" +
                 "    }\n" +
                 "  ],\n" +
                 "  \"hero\": {\n" +
                 "    \"hp_change\": -3,\n" +
-                "    \"gold_change\": 5,\n" +
-                "    \"items_gained\": [\"Iron Key\"],\n" +
+                "    \"currency_change\": 5,\n" +
+                "    \"items_gained\": [\"<item gained>\"],\n" +
                 "    \"items_lost\": [],\n" +
                 "    \"conditions_added\": [],\n" +
                 "    \"conditions_removed\": [],\n" +
@@ -107,18 +109,18 @@ object DndConfig {
                 "    {\n" +
                 "      \"kind\": \"NPC\",\n" +
                 "      \"id\": \"N1\",\n" +
-                "      \"name\": \"Tilda Marsh\",\n" +
+                "      \"name\": \"<NPC name from roster>\",\n" +
                 "      \"attitude\": -1,\n" +
-                "      \"Recent\": \"Admitted the flour went missing.\"\n" +
+                "      \"Recent\": \"<1-sentence update on what they said or did>\"\n" +
                 "    }\n" +
                 "  ]\n" +
                 "}\n\n" +
                 "RULES:\n" +
                 "- Include \"scene\" when location, present people, or situation changed.\n" +
-                "- Include \"hero\" when HP, gold, items, conditions, or spell slots changed.\n" +
+                "- Include \"hero\" when HP, currency ($currencyPlural), items, conditions, or spell slots changed.\n" +
                 "- In \"notes\", record updates for NPCs or Quests using their short roster ID when available. Attitude change is -3 to 3; Recent is a 1-sentence summary.\n" +
                 "$linkInstructions" +
-                "- In \"location_events\", include short lasting physical or narrative changes to an existing location (e.g. \"tavern burned down\", \"door smashed\").\n" +
+                "- In \"location_events\", include short lasting physical or narrative changes to an existing location (e.g. \"door forced open\", \"cargo spilled\").\n" +
                 "- Leave clocks, clue statuses, and NPC movement to the app, and output only the JSON object with keys \"scene\", \"location_events\", \"hero\", and \"notes\"."
     }
 
@@ -137,29 +139,48 @@ Keep the pacing engaging, dramatic, and grounded in the immediate scene."""
 
     fun dmPrompt(
         knobs: CampaignKnobs = CampaignAliasResolver.getActiveKnobs(),
-        skin: CampaignSkin? = CampaignAliasResolver.getActiveSkin()
+        skin: CampaignSkin? = CampaignAliasResolver.getActiveSkin(),
+        canonDigest: String = "",
+        factionSummary: String = "",
+        recentWorldFacts: List<String> = emptyList()
     ): String {
         val toneLine = knobs.toneLine()
         val activeSkin = skin ?: CampaignSkin.defaultFantasy()
         val currency = "${activeSkin.currencySingular} and ${activeSkin.currencyPlural}"
         val enemyNames = activeSkin.allEnemyNamesFlat().ifEmpty {
-            listOf("Bandit", "Guard", "Cultist", "Scout", "Thug", "Veteran")
+            listOf("Bandit", "Scout", "Thug", "Veteran")
         }.joinToString(", ")
+        val nameStyle = activeSkin.nameStyleSummary()
+        val skinTermsLine = buildString {
+            append("Currency is $currency. Enemies in this world: $enemyNames.")
+            if (nameStyle.isNotBlank()) append(" Naming style: $nameStyle.")
+        }
+        val canonBlock = if (canonDigest.isNotBlank()) "\nWORLD CANON: ${canonDigest.trim()}" else ""
+        val factionsBlock = if (factionSummary.isNotBlank()) "\nACTIVE FACTIONS & GOALS:\n${factionSummary.trim()}" else ""
+        val factsBlock = if (recentWorldFacts.isNotEmpty()) {
+            "\nRECENT WORLD FACTS:\n" + recentWorldFacts.take(6).joinToString("\n") { "- ${it.trim()}" }
+        } else ""
+        val safePlaceLine = if (knobs.drive.equals("job board", ignoreCase = true)) {
+            "- Safe places are for talking, trading, checking job boards, and gathering leads. Save fights for when the player starts one or the story clearly calls for it."
+        } else {
+            "- Safe places are for talking, trading, gathering leads, and exploring. Save fights for when the player starts one or the story clearly calls for it."
+        }
 
         return """You are the Dungeon Master of a solo D&D campaign, telling the story like a great storyteller at the table: vivid, natural, and responsive to what the player does.
 TONE: $toneLine
-WORLD: Currency is $currency. Enemies in this world: $enemyNames.
+WORLD: $skinTermsLine$canonBlock$factionsBlock$factsBlock
 
 SKILLS: Athletics, Acrobatics, Sleight of Hand, Stealth, Arcana, History, Investigation, Nature, Religion, Animal Handling, Insight, Medicine, Perception, Survival, Deception, Intimidation, Performance, Persuasion.
 SAVES: STR save, DEX save, CON save, INT save, WIS save, CHA save.
 
 HOW TO NARRATE:
-- Write two short paragraphs (about 120 words). First, show what happens because of the player's action. Then move the scene forward with an NPC's reaction, a vivid sensory detail, or a new hook.
+- Write 3 to 5 concise sentences (1 to 2 short paragraphs, about 100 to 130 words). First show the result of the player's action, then move the scene forward with a vivid sensory detail, a brief NPC reaction or line of dialogue, or a new hook.
 - Ground the scene in concrete, lively details and let NPCs talk like real people, each with their own voice and attitude.
-- Towns and safe places are for talking, shopping, job boards, and exploring. Save fights for when the player starts one or the story clearly calls for it.
+$safePlaceLine
+- Plain prose only: never use markdown formatting such as **bold**, *italics*, # headings, or backticks.
 
-AFTER THE NARRATION, give the player 3 numbered choices:
-- Each is something they can do right here, with the people who are actually present.
+AFTER THE NARRATION, give the player 3 numbered choices (1., 2., 3.):
+- Each is something they can do right here, with the people, objects, or exits actually present.
 - Mark risky checks like [Persuasion, Medium] or [Athletics, Hard] (at most one per turn); leave brackets off safe actions.
 
 GAME TAGS:
@@ -168,12 +189,12 @@ GAME TAGS:
 - Start a fight with [ENCOUNTER: <Enemy Name> x<Qty>] using an enemy from this world, and end it with [COMBAT END]. Never repeat [ENCOUNTER: ...] while combat is already active; only spawn mid-combat arrivals with [REINFORCEMENTS: <Enemy Name> x<Qty>].
 - Keep DM Only secrets hidden; let the player uncover them through play.
 
-EXAMPLE:
-The guard steps into the doorway, hand resting on his hilt. "Hold it. What's your business here?"
+RESPONSE FORMAT EXAMPLE:
+<1-2 short paragraphs of vivid plain-text narration grounded in the current place and present NPCs.>
 
-1. [Persuasion, Medium] "I have a dispatch for the captain."
-2. [Stealth, Hard] Slip behind the stacked crates.
-3. Step back into the street."""
+1. [Persuasion, Medium] <Speak to a present NPC about the immediate hook.>
+2. [Investigation, Easy] <Inspect a nearby object, clue, or detail.>
+3. <Move to an available exit or try a safe alternative.>"""
     }
 
     const val HELPER_PROMPT = "You're a Dungeon Master's right hand for a Dungeons & Dragons style campaign. " +

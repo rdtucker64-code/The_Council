@@ -179,7 +179,11 @@ object NoteFormat {
                 if (heroObj != null) {
                     val fieldsList = mutableListOf<Pair<String, String>>()
                     if (heroObj.has("hp_change")) fieldsList.add("HP change" to heroObj.optString("hp_change"))
-                    if (heroObj.has("gold_change")) fieldsList.add("Gold change" to heroObj.optString("gold_change"))
+                    if (heroObj.has("currency_change")) {
+                        fieldsList.add("Currency change" to heroObj.optString("currency_change"))
+                    } else if (heroObj.has("gold_change")) {
+                        fieldsList.add("Currency change" to heroObj.optString("gold_change"))
+                    }
                     if (heroObj.has("items_gained")) {
                         val arr = heroObj.optJSONArray("items_gained")
                         if (arr != null) {

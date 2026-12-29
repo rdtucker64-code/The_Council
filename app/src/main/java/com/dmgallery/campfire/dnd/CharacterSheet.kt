@@ -723,7 +723,11 @@ data class CharacterSheet(
                 abilities = abilities, skills = skills, attacks = attacks,
                 slotsMax = slots, spells = spells,
                 inventory = baseInventory,
-                gold = num("gold", if (lvl > 1) lvl * 15 else 0).coerceAtLeast(0),
+                gold = run {
+                    val rawCur = f["currency"] ?: f["gold"] ?: f.entries.firstOrNull { it.key.startsWith("currency") }?.value
+                    if (rawCur != null) (NUM_REGEX.find(rawCur)?.value?.toIntOrNull() ?: 0).coerceAtLeast(0)
+                    else (if (lvl > 1) lvl * 15 else 0)
+                },
                 notes = listOf(f["background"], f["personality"], f["goal"], f["notes"]).filter { !it.isNullOrBlank() }.distinct().joinToString(" "),
                 saveProfs = saveProfs,
                 xp = startingXp,

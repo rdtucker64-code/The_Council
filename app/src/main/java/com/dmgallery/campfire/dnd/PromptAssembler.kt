@@ -2,17 +2,34 @@ package com.dmgallery.campfire
 
 object PromptAssembler {
 
-    fun buildNarratorSystemPrompt(tone: String, skin: CampaignSkin, canonHint: String = ""): String {
+    fun buildNarratorSystemPrompt(
+        tone: String,
+        skin: CampaignSkin,
+        canonHint: String = "",
+        includeChoices: Boolean = true
+    ): String {
+        val normalizedTone = tone.trim().ifBlank { "serious" }
+        val toneDetail = when (normalizedTone.lowercase()) {
+            "light" -> "light (witty, fun)"
+            "absurd" -> "absurd (playfully silly)"
+            "serious" -> "serious (grounded, tense)"
+            else -> normalizedTone
+        }
         val currency = skin.currencySingular.ifBlank { "gold" }
         val sampleEnemy = skin.enemyNames["minion"]?.firstOrNull()?.takeIf { it.isNotBlank() }
             ?: skin.enemyNames.values.flatten().firstOrNull { it.isNotBlank() }
             ?: ""
         val settingTerms = if (sampleEnemy.isNotBlank()) "$currency, $sampleEnemy." else "$currency."
         val canonLine = if (canonHint.isNotBlank()) "\nWORLD CANON (honor tone, themes, and lore): $canonHint" else ""
-        return """Second-person RPG narrator ("you"/"your"). Tone: $tone. Terms: $settingTerms
-Write 3-5 concise sentences. On room entry, describe the scene; on an action, state attempt and result.
-Ground every detail in SCENE CARD/APP OUTCOME; items/money change only via TRANSFERS; quote Time.
-Give NPCs posture; spoken words belong to conversation mode.$canonLine"""
+        val endingRule = if (includeChoices) {
+            "Give NPCs posture or 1 brief line; end with 3 numbered choices (1., 2., 3.)."
+        } else {
+            "Give NPCs posture or 1 brief line; full dialogue stays in conversation mode."
+        }
+        return """Second-person RPG narrator ("you"/"your"). Tone: $toneDetail. Terms: $settingTerms
+Write 3-5 concise sentences, plain prose (no markdown). On room entry, describe scene; on action, state attempt and result.
+Ground every detail in SCENE CARD/APP OUTCOME; changes via TRANSFERS; quote Time.
+$endingRule$canonLine"""
     }
 
     fun buildNarratorTurnPrompt(beat: Beat): String {

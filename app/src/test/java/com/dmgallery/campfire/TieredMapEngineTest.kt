@@ -297,8 +297,9 @@ class TieredMapEngineTest {
         assertFalse("Must not leak 'Cultist Robes' before acquisition", capturedTurn.contains("Cultist Robes", ignoreCase = true))
         assertFalse("Turn prompt should not use 'the player'", capturedTurn.contains("the player", ignoreCase = true))
 
-        // 3. BeatTextCleaner fixes any stray "the player" / "the player's" to "you" / "your"
-        assertEquals("Tessa sets a mug in front of you and wipes your table.", turnRes.narrationText)
+        // 3. BeatTextCleaner fixes any stray "the player" / "the player's" to "you" / "your" and TurnEngine keeps numbered choices
+        assertTrue(turnRes.narrationText.startsWith("Tessa sets a mug in front of you and wipes your table."))
+        assertTrue(turnRes.narrationText.contains("1. "))
     }
 
     @Test

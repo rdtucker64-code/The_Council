@@ -1240,8 +1240,8 @@ fun JournalMapTab(
 @Composable
 fun QuestsTabPreview() {
     val quests = listOf(
-        QuestJournalItem("1", "Rescue the Baker", "active", "Find Tilda Marsh's missing flour supplier", "Investigate the old mill", listOf("Footprints leading to the forest", "Sack marked with skull")),
-        QuestJournalItem("2", "Goblin Pest Control", "completed", "Clear goblin camp", "", listOf("Defeated Goblin Boss"))
+        QuestJournalItem("1", "Missing Cargo", "active", "Track down the missing supply shipment", "Inspect the old warehouse", listOf("Boot prints near the gate", "Crate stamped with a red crest")),
+        QuestJournalItem("2", "Border Patrol", "completed", "Clear the roadblock", "", listOf("Cleared the ambush"))
     )
     MaterialTheme { Surface { JournalQuestsTab(quests) } }
 }
@@ -1250,8 +1250,8 @@ fun QuestsTabPreview() {
 @Composable
 fun PeopleTabPreview() {
     val npcs = listOf(
-        NpcJournalItem("1", "Tilda Marsh", "Baker", "friendly", 3, "Admitted flour went missing", "Oakhollow Bakery", listOf(NpcLink("Mayor Hale", "owes money to", false))),
-        NpcJournalItem("2", "Mayor Hale", "Town Mayor", "wary", -3, "Refused to speak with you", "Town Hall", emptyList())
+        NpcJournalItem("1", "Maren Cole", "Quartermaster", "friendly", 3, "Shared the manifest discrepancy", "Harbor Depot", listOf(NpcLink("Harbor Master", "owes money to", false))),
+        NpcJournalItem("2", "Harbor Master", "Port Official", "wary", -3, "Refused to open the ledger", "Customs House", emptyList())
     )
     MaterialTheme { Surface { JournalPeopleTab(npcs) } }
 }
@@ -1260,8 +1260,8 @@ fun PeopleTabPreview() {
 @Composable
 fun PlacesTabPreview() {
     val places = listOf(
-        PlaceJournalItem("1", "Oakhollow Bakery", "Tilda is nervously kneading dough.", listOf("Tilda Marsh")),
-        PlaceJournalItem("2", "Old Mill", "Abandoned stone building near the river.", listOf("Goblin Scout"))
+        PlaceJournalItem("1", "Harbor Depot", "Lanterns sway over stacked crates.", listOf("Maren Cole")),
+        PlaceJournalItem("2", "Old Warehouse", "Weathered timber building near the water.", listOf("Lookout"))
     )
     MaterialTheme { Surface { JournalPlacesTab(places) } }
 }

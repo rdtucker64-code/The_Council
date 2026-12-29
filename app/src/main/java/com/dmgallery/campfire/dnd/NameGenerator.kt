@@ -113,7 +113,7 @@ object NameSanitizer {
         val rosterPlaces = roster.allPlaceNames().toSet()
         val validRosterNames = rosterFirstNames + rosterFullNames + rosterPlaces + setOf(roster.heroName)
 
-        val firstRosterNpc = roster.allNpcFullNames().firstOrNull() ?: "Warden Vance"
+        val firstRosterNpc = roster.allNpcFullNames().firstOrNull() ?: "the local contact"
 
         for (blacklisted in NameGenerator.BLACKLISTED_NAMES) {
             val regex = Regex("\\b" + Regex.escape(blacklisted) + "\\b", RegexOption.IGNORE_CASE)
