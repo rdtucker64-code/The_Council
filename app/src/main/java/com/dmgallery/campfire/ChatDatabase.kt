@@ -177,11 +177,8 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         ClueEntity::class,
         StoryEventEntity::class,
         LocationEventEntity::class,
-        ProposalEntity::class,
-        PlayerStateEntity::class,
         SettlementEntity::class,
         ShopEntity::class,
-        JobEntity::class,
         RoomMapEntity::class,
         TroopEntity::class,
         // ── nudges & brief (v27) ──
@@ -192,7 +189,7 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         BriefFeedEntity::class,
         BriefEntity::class
     ],
-    version = 36
+    version = 37
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao
@@ -207,10 +204,8 @@ abstract class ChatDatabase : RoomDatabase() {
     abstract fun characterDao(): CharacterDao
     abstract fun chessDao(): ChessDao
     abstract fun storyDao(): StoryDao
-    abstract fun playerStateDao(): PlayerStateDao
     abstract fun settlementDao(): SettlementDao
     abstract fun shopDao(): ShopDao
-    abstract fun jobDao(): JobDao
     abstract fun roomMapDao(): RoomMapDao
     abstract fun troopDao(): TroopDao
 

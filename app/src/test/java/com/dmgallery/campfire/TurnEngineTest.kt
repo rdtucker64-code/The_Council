@@ -230,7 +230,6 @@ private class FakeStoryDao : StoryDao {
     val questSteps = mutableListOf<QuestStepEntity>()
     val clues = mutableListOf<ClueEntity>()
     val events = mutableListOf<StoryEventEntity>()
-    val proposals = mutableListOf<ProposalEntity>()
 
     override suspend fun getState(campaignId: String): StoryStateEntity? = states[campaignId]
     override fun observeState(campaignId: String): Flow<StoryStateEntity?> = TODO()
@@ -278,10 +277,6 @@ private class FakeStoryDao : StoryDao {
     override suspend fun saveLocationEvent(event: LocationEventEntity) {}
     override suspend fun saveLocationEvents(events: List<LocationEventEntity>) {}
 
-    override suspend fun getProposals(campaignId: String): List<ProposalEntity> = proposals.filter { it.campaignId == campaignId }
-    override fun observePendingProposals(campaignId: String): Flow<List<ProposalEntity>> = TODO()
-    override suspend fun saveProposal(proposal: ProposalEntity) { proposals.add(proposal) }
-
     override suspend fun deleteStateForCampaign(campaignId: String) {}
     override suspend fun deleteLocationsForCampaign(campaignId: String) {}
     override suspend fun deleteEdgesForCampaign(campaignId: String) {}
@@ -292,7 +287,6 @@ private class FakeStoryDao : StoryDao {
     override suspend fun deleteCluesForCampaign(campaignId: String) {}
     override suspend fun deleteEventsForCampaign(campaignId: String) {}
     override suspend fun deleteLocationEventsForCampaign(campaignId: String) {}
-    override suspend fun deleteProposalsForCampaign(campaignId: String) {}
 }
 
 private class FakeKbDao : KbEntryDao {

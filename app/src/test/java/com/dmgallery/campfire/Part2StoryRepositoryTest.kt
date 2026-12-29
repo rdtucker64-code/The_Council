@@ -19,7 +19,6 @@ class InMemoryStoryDao : StoryDao {
     private val clues = LinkedHashMap<String, ClueEntity>()
     private val events = LinkedHashMap<String, StoryEventEntity>()
     private val locationEvents = LinkedHashMap<String, LocationEventEntity>()
-    private val proposals = LinkedHashMap<String, ProposalEntity>()
 
     override suspend fun getState(campaignId: String): StoryStateEntity? = states[campaignId]
     override fun observeState(campaignId: String): Flow<StoryStateEntity?> = MutableStateFlow(states[campaignId])
@@ -87,12 +86,6 @@ class InMemoryStoryDao : StoryDao {
     override suspend fun saveLocationEvent(event: LocationEventEntity) { locationEvents[event.id] = event }
     override suspend fun saveLocationEvents(events: List<LocationEventEntity>) { events.forEach { locationEvents[it.id] = it } }
 
-    override suspend fun getProposals(campaignId: String): List<ProposalEntity> =
-        proposals.values.filter { it.campaignId == campaignId }
-    override fun observePendingProposals(campaignId: String): Flow<List<ProposalEntity>> =
-        MutableStateFlow(proposals.values.filter { it.campaignId == campaignId && it.status == "PENDING" })
-    override suspend fun saveProposal(proposal: ProposalEntity) { proposals[proposal.id] = proposal }
-
     override suspend fun deleteStateForCampaign(campaignId: String) { states.remove(campaignId) }
     override suspend fun deleteLocationsForCampaign(campaignId: String) { locations.keys.removeAll(locations.filterValues { it.campaignId == campaignId }.keys) }
     override suspend fun deleteEdgesForCampaign(campaignId: String) { edges.keys.removeAll(edges.filterValues { it.campaignId == campaignId }.keys) }
@@ -103,7 +96,6 @@ class InMemoryStoryDao : StoryDao {
     override suspend fun deleteCluesForCampaign(campaignId: String) { clues.keys.removeAll(clues.filterValues { it.campaignId == campaignId }.keys) }
     override suspend fun deleteEventsForCampaign(campaignId: String) { events.keys.removeAll(events.filterValues { it.campaignId == campaignId }.keys) }
     override suspend fun deleteLocationEventsForCampaign(campaignId: String) { locationEvents.keys.removeAll(locationEvents.filterValues { it.campaignId == campaignId }.keys) }
-    override suspend fun deleteProposalsForCampaign(campaignId: String) { proposals.keys.removeAll(proposals.filterValues { it.campaignId == campaignId }.keys) }
 }
 
 class Part2StoryRepositoryTest {

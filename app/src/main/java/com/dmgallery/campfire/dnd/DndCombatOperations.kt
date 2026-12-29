@@ -70,7 +70,6 @@ fun ChatViewModel.doTurnAction(action: (CharacterSheet) -> TurnOutcome) {
         scope.launch {
             try {
                 storyRepository.saveCharacterSheet(cid, outcome.sheet)
-                syncPlayerStateFromSheet(cid, outcome.sheet)
                 val continued = handleWaveClearedOrFinishVictory(
                     campaignId = cid,
                     engagement = activeEng,
@@ -113,7 +112,6 @@ fun ChatViewModel.doTurnAction(action: (CharacterSheet) -> TurnOutcome) {
     if (cid != null) {
         scope.launch {
             storyRepository.saveCharacterSheet(cid, outcome.sheet)
-            syncPlayerStateFromSheet(cid, outcome.sheet)
         }
         saveCombatAndTurnState(cid)
     }
@@ -442,7 +440,6 @@ fun ChatViewModel.levelUp() {
     if (cid != null) {
         scope.launch {
             storyRepository.saveCharacterSheet(cid, newSheet)
-            syncPlayerStateFromSheet(cid, newSheet)
         }
     }
     status = "Leveled up to ${newSheet.level}! ${notes.joinToString("; ")}"
@@ -457,7 +454,6 @@ fun ChatViewModel.applyLevelUpWithChoices(choices: DndData.LevelUpChoices) {
     if (cid != null) {
         scope.launch {
             storyRepository.saveCharacterSheet(cid, newSheet)
-            syncPlayerStateFromSheet(cid, newSheet)
             refreshHudStatus(cid)
         }
     }
@@ -566,7 +562,6 @@ fun ChatViewModel.takeShortRest(hitDiceToSpend: Int) {
         val restedSheet = summary.updatedSheet
         sheet = restedSheet
         storyRepository.saveCharacterSheet(cid, restedSheet)
-        syncPlayerStateFromSheet(cid, restedSheet)
         refreshHudStatus(cid)
         status = summary.toDisplayString(isLongRest = false)
     }
@@ -620,7 +615,6 @@ fun ChatViewModel.takeLongRest() {
         val restedSheet = summary.updatedSheet
         sheet = restedSheet
         storyRepository.saveCharacterSheet(cid, restedSheet)
-        syncPlayerStateFromSheet(cid, restedSheet)
         storyRepository.recordLongRestCompleted(cid)
         refreshHudStatus(cid)
         status = summary.toDisplayString(isLongRest = true)

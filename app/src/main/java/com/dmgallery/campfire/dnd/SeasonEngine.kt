@@ -61,14 +61,19 @@ object FactionGoalDeriver {
         val rivalFaction = matchedRival ?: otherFactions.firstOrNull()
 
         // Match target settlement from goals text or pick a rival/uncontrolled settlement
+        // Prefer ID links (controllingFactionId) before falling back to legacy name strings.
         val normGoals = normalizeName(faction.goals)
         val matchedSettlement = settlements.firstOrNull { s ->
             faction.goals.contains(s.name, ignoreCase = true) ||
                 (normalizeName(s.name).let { ns -> ns.length >= 3 && normGoals.contains(ns) })
         } ?: settlements.firstOrNull { s ->
-            rivalFaction != null && s.controllingFaction.equals(rivalFaction.name, ignoreCase = true)
+            rivalFaction != null && (
+                (s.controllingFactionId.isNotBlank() && s.controllingFactionId == rivalFaction.id) ||
+                    (s.controllingFactionId.isBlank() && s.controllingFaction.equals(rivalFaction.name, ignoreCase = true))
+                )
         } ?: settlements.firstOrNull { s ->
-            !s.controllingFaction.equals(faction.name, ignoreCase = true)
+            if (s.controllingFactionId.isNotBlank()) s.controllingFactionId != faction.id
+            else !s.controllingFaction.equals(faction.name, ignoreCase = true)
         } ?: settlements.firstOrNull()
 
         val basePool = when (agendaKind) {
@@ -435,8 +440,13 @@ object SeasonEngine {
         val rivalFaction = allFactions.firstOrNull { it.id == derived.rivalFactionId }
 
         val leadNpc = npcs.firstOrNull { it.factionId == faction.id } ?: npcs.firstOrNull()
+        val targetSettlementLocId = settlements
+            .firstOrNull { it.name.equals(derived.targetSettlementName, ignoreCase = true) }
+            ?.locationId
+            .orEmpty()
         val leadLoc = locations.firstOrNull { it.id == customLeadLocationId }
             ?: leadNpc?.let { n -> locations.firstOrNull { it.id == n.lastSeenLocationId.ifBlank { n.homeLocationId } } }
+            ?: targetSettlementLocId.takeIf { it.isNotBlank() }?.let { tid -> locations.firstOrNull { it.id == tid } }
             ?: locations.firstOrNull { it.name.equals(derived.targetSettlementName, ignoreCase = true) }
             ?: locations.firstOrNull()
 
@@ -837,7 +847,10 @@ object SeasonEngine {
         val fac = dao.getFactions(campaignId).firstOrNull { it.id == factionId } ?: return
         val isWeak = FactionInfluenceTier.parse(fac.influence) == FactionInfluenceTier.WEAK
         val settlements = repo.getSettlements(campaignId)
-        val controlsAny = settlements.any { it.controllingFaction.equals(fac.name, ignoreCase = true) }
+        val controlsAny = settlements.any {
+            (it.controllingFactionId.isNotBlank() && it.controllingFactionId == fac.id) ||
+                (it.controllingFactionId.isBlank() && it.controllingFaction.equals(fac.name, ignoreCase = true))
+        }
         if (isWeak && !controlsAny) {
             repo.withStateLock(campaignId) {
                 val latest = dao.getState(campaignId) ?: return@withStateLock

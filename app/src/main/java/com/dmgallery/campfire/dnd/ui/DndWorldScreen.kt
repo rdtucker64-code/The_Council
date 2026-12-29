@@ -96,9 +96,9 @@ fun DndWorldScreen(
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            if (vm.activePlayerState != null) {
+            if (activeSheet != null) {
                 HeroStatusPill(
-                    state = vm.activePlayerState!!,
+                    sheet = activeSheet,
                     onModifyHp = { delta -> vm.modifyHeroHp(delta) },
                     onModifyGold = { delta -> vm.modifyHeroGold(delta) },
                     onClick = onOpenSheet

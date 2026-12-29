@@ -116,7 +116,7 @@ object DndConfig {
                 "RULES:\n" +
                 "- Include \"scene\" when location, present people, or situation changed.\n" +
                 "- Include \"hero\" when HP, gold, items, conditions, or spell slots changed.\n" +
-                "- In \"notes\", record updates for NPCs, Quests, or Proposals using their short roster ID when available. Attitude change is -3 to 3; Recent is a 1-sentence summary.\n" +
+                "- In \"notes\", record updates for NPCs or Quests using their short roster ID when available. Attitude change is -3 to 3; Recent is a 1-sentence summary.\n" +
                 "$linkInstructions" +
                 "- In \"location_events\", include short lasting physical or narrative changes to an existing location (e.g. \"tavern burned down\", \"door smashed\").\n" +
                 "- Leave clocks, clue statuses, and NPC movement to the app, and output only the JSON object with keys \"scene\", \"location_events\", \"hero\", and \"notes\"."

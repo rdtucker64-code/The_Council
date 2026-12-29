@@ -215,19 +215,6 @@ data class StoryEventEntity(
     val applied: Boolean = true
 )
 
-@Entity(
-    tableName = "proposal",
-    indices = [Index("campaignId")]
-)
-data class ProposalEntity(
-    @PrimaryKey val id: String,
-    val campaignId: String,
-    val kind: String, // QUEST, NPC, PLACE
-    val payload: String,
-    val status: String = "PENDING", // PENDING, ACCEPTED, REJECTED
-    val sourceTurn: Int = 0
-)
-
 @Dao
 interface StoryDao {
     // story_state
@@ -351,16 +338,6 @@ interface StoryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveLocationEvents(events: List<LocationEventEntity>)
 
-    // proposal
-    @Query("SELECT * FROM proposal WHERE campaignId = :campaignId ORDER BY sourceTurn, id")
-    suspend fun getProposals(campaignId: String): List<ProposalEntity>
-
-    @Query("SELECT * FROM proposal WHERE campaignId = :campaignId AND status = 'PENDING' ORDER BY sourceTurn, id")
-    fun observePendingProposals(campaignId: String): Flow<List<ProposalEntity>>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun saveProposal(proposal: ProposalEntity)
-
     // cleanup
     @Query("DELETE FROM story_state WHERE campaignId = :campaignId")
     suspend fun deleteStateForCampaign(campaignId: String)
@@ -391,9 +368,6 @@ interface StoryDao {
 
     @Query("DELETE FROM location_event WHERE campaignId = :campaignId")
     suspend fun deleteLocationEventsForCampaign(campaignId: String)
-
-    @Query("DELETE FROM proposal WHERE campaignId = :campaignId")
-    suspend fun deleteProposalsForCampaign(campaignId: String)
 }
 
 val MIGRATION_20_21 = object : Migration(20, 21) {

@@ -351,24 +351,21 @@ class RollEngineTest {
     }
 
     @Test
-    fun testJobEntityDefaultsAndDayTracking() {
-        val job = JobEntity(
+    fun testOfferedQuestNoticeBoardDefaultsAndDeadlineTracking() {
+        val lead = QuestEntity(
             id = "job-1",
             campaignId = "camp-1",
-            settlementId = "settle-1",
+            rosterId = "Q1",
             title = "Caravan Guard",
-            jobType = "Escort",
-            issuer = "Trader Hal",
-            description = "Protect shipment through Scorchlands",
-            rewardGp = 50,
+            status = "OFFERED",
+            targetLocationId = "loc-1",
+            rewardGold = 50,
             rewardXp = 100,
-            status = "AVAILABLE",
-            postedDay = 3,
-            expiresDay = 8
+            deadlineDay = 8
         )
-        assertEquals("camp-1", job.campaignId)
-        assertEquals("AVAILABLE", job.status)
-        assertEquals(3, job.postedDay)
-        assertEquals(8, job.expiresDay)
+        assertEquals("camp-1", lead.campaignId)
+        assertEquals("OFFERED", lead.status)
+        assertEquals("loc-1", lead.targetLocationId)
+        assertEquals(8, lead.deadlineDay)
     }
 }

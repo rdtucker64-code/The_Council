@@ -28,19 +28,26 @@ object DndTownService {
         storyRepository: StoryRepository,
         skin: CampaignSkin
     ): SettlementEntity {
-        val existing = storyRepository.getSettlements(campaignId)
-        val matched = existing.firstOrNull {
-            it.name.equals(locationName, ignoreCase = true) ||
-            locationName.contains(it.name, ignoreCase = true) ||
-            it.name.contains(locationName, ignoreCase = true)
-        }
-        if (matched != null) return matched
-
         val locs = storyRepository.getLocations(campaignId)
         val curLoc = locs.firstOrNull {
             it.name.equals(locationName, ignoreCase = true) ||
-            locationName.contains(it.name, ignoreCase = true) ||
-            it.name.contains(locationName, ignoreCase = true)
+                locationName.contains(it.name, ignoreCase = true) ||
+                it.name.contains(locationName, ignoreCase = true)
+        }
+        val existing = storyRepository.getSettlements(campaignId)
+        val matched = (if (curLoc != null) existing.firstOrNull { it.locationId == curLoc.id } else null)
+            ?: existing.firstOrNull {
+                it.name.equals(locationName, ignoreCase = true) ||
+                    locationName.contains(it.name, ignoreCase = true) ||
+                    it.name.contains(locationName, ignoreCase = true)
+            }
+        if (matched != null) {
+            if (matched.locationId.isBlank() && curLoc != null) {
+                val linked = matched.copy(locationId = curLoc.id)
+                storyRepository.saveSettlement(linked)
+                return linked
+            }
+            return matched
         }
 
         val cleanName = curLoc?.name ?: locationName.ifBlank { "Settlement" }
@@ -51,7 +58,10 @@ object DndTownService {
             type = if (cleanName.contains("Outpost", ignoreCase = true)) "Outpost" else "Town",
             region = curLoc?.region?.ifBlank { "Local Region" } ?: "Local Region",
             controllingFaction = "Local Inhabitants",
-            description = curLoc?.region?.ifBlank { "A settlement in the region." } ?: "A settlement in the region."
+            description = curLoc?.baseDescription?.ifBlank { curLoc.region }?.ifBlank { "A settlement in the region." }
+                ?: "A settlement in the region.",
+            locationId = curLoc?.id.orEmpty(),
+            controllingFactionId = ""
         )
         storyRepository.saveSettlement(newSettlement)
         return newSettlement
@@ -103,6 +113,11 @@ object DndTownService {
         val existing = storyRepository.getShopsForSettlement(settlement.id)
         if (existing.isNotEmpty()) return existing
 
+        val locs = storyRepository.getLocations(campaignId)
+        val linkedLoc = settlement.locationId.takeIf { it.isNotBlank() }?.let { lid -> locs.firstOrNull { it.id == lid } }
+        val settlementDisplayName = linkedLoc?.name?.takeIf { it.isNotBlank() } ?: settlement.name
+        val shopLocationId = linkedLoc?.id ?: settlement.locationId
+
         val isWastelandOrScifi = skin.currencySingular.contains("scrap", ignoreCase = true) ||
                 skin.currencySingular.contains("credit", ignoreCase = true) ||
                 skin.currencyPlural.contains("credit", ignoreCase = true)
@@ -113,7 +128,7 @@ object DndTownService {
                 "Output exactly 3 lines in this format and nothing else:\n" +
                 "SHOP: <Shop Name> | <Blacksmith or Apothecary or Tavern> | <Proprietor Full Name> | <1-sentence personality> | <1-sentence motivation>"
             val userPrompt = buildString {
-                append("SETTLEMENT: ${settlement.name} (${settlement.type}, ${settlement.region})\n")
+                append("SETTLEMENT: $settlementDisplayName (${settlement.type}, ${settlement.region})\n")
                 append("CURRENCY: ${skin.currencySingular}/${skin.currencyPlural}\n")
                 if (canonDigest.isNotBlank()) append("WORLD CANON: $canonDigest\n")
             }
@@ -141,21 +156,22 @@ object DndTownService {
             }
             if (isWastelandOrScifi) {
                 listOf(
-                    ShopSpec("${settlement.name} Gear & Salvage", "Scrap & Equipment", nextProceduralOwner()),
-                    ShopSpec("${settlement.name} Med & Stim Supply", "Apothecary & Stims", nextProceduralOwner()),
-                    ShopSpec("${settlement.name} Cantina", "Saloon & Rations", nextProceduralOwner())
+                    ShopSpec("$settlementDisplayName Gear & Salvage", "Scrap & Equipment", nextProceduralOwner()),
+                    ShopSpec("$settlementDisplayName Med & Stim Supply", "Apothecary & Stims", nextProceduralOwner()),
+                    ShopSpec("$settlementDisplayName Cantina", "Saloon & Rations", nextProceduralOwner())
                 )
             } else {
                 listOf(
-                    ShopSpec("${settlement.name} Smithy & Forge", "Blacksmith", nextProceduralOwner()),
-                    ShopSpec("${settlement.name} Apothecary", "Apothecary", nextProceduralOwner()),
-                    ShopSpec("${settlement.name} Common Tavern", "Tavern", nextProceduralOwner())
+                    ShopSpec("$settlementDisplayName Smithy & Forge", "Blacksmith", nextProceduralOwner()),
+                    ShopSpec("$settlementDisplayName Apothecary", "Apothecary", nextProceduralOwner()),
+                    ShopSpec("$settlementDisplayName Common Tavern", "Tavern", nextProceduralOwner())
                 )
             }
         }
 
         val result = mutableListOf<ShopEntity>()
         val npcs = storyRepository.getNpcs(campaignId).toMutableList()
+        val npcHomeId = shopLocationId.ifBlank { settlement.id }
 
         for (spec in shops) {
             val shopName = spec.name
@@ -167,27 +183,16 @@ object DndTownService {
                 typeLow.contains("apoth") || typeLow.contains("stim") || typeLow.contains("med") || typeLow.contains("alchem") || typeLow.contains("heal") -> DndRulesEngine.apothecaryCatalog()
                 else -> DndRulesEngine.tavernCatalog()
             }
-            val shop = ShopEntity(
-                id = "shop_" + UUID.randomUUID().toString().take(8),
-                campaignId = campaignId,
-                settlementId = settlement.id,
-                name = shopName,
-                type = shopType,
-                shopkeeperName = ownerName,
-                inventoryJson = ShopItem.toJson(catalog)
-            )
-            storyRepository.saveShop(shop)
-            result.add(shop)
 
-            // Register shopkeeper NPC
+            // Register shopkeeper NPC first so ShopEntity links by shopkeeperNpcId
             val nextRosterId = StoryRepository.nextRosterId("N", npcs.map { it.rosterId })
             val npcEntity = NpcEntity(
                 id = "${campaignId}_$nextRosterId",
                 campaignId = campaignId,
                 rosterId = nextRosterId,
                 name = ownerName,
-                homeLocationId = settlement.id,
-                lastSeenLocationId = settlement.id,
+                homeLocationId = npcHomeId,
+                lastSeenLocationId = npcHomeId,
                 status = "ALIVE",
                 attitude = 0,
                 metState = "MET",
@@ -198,6 +203,20 @@ object DndTownService {
             )
             storyRepository.saveNpc(npcEntity)
             npcs.add(npcEntity)
+
+            val shop = ShopEntity(
+                id = "shop_" + UUID.randomUUID().toString().take(8),
+                campaignId = campaignId,
+                settlementId = settlement.id,
+                name = shopName,
+                type = shopType,
+                shopkeeperName = npcEntity.name,
+                inventoryJson = ShopItem.toJson(catalog),
+                locationId = shopLocationId,
+                shopkeeperNpcId = npcEntity.id
+            )
+            storyRepository.saveShop(shop)
+            result.add(shop)
         }
 
         return result
@@ -208,8 +227,13 @@ object DndTownService {
         settlement: SettlementEntity,
         storyRepository: StoryRepository,
         skin: CampaignSkin
-    ): List<JobEntity> {
-        val existing = storyRepository.getJobsForSettlement(settlement.id)
+    ): List<QuestEntity> {
+        val targetLocId = settlement.locationId.ifBlank { settlement.id }
+        val existing = storyRepository.getOfferedQuestsForLocation(
+            campaignId = campaignId,
+            locationId = settlement.locationId,
+            settlementId = settlement.id
+        )
         if (existing.isNotEmpty()) return existing
 
         val isWasteland = skin.currencySingular.contains("scrap", ignoreCase = true) ||
@@ -230,24 +254,42 @@ object DndTownService {
             )
         }
 
-        val result = mutableListOf<JobEntity>()
+        val currentDay = storyRepository.getState(campaignId)?.day ?: 1
+        val allQuests = storyRepository.getQuests(campaignId).toMutableList()
+        val result = mutableListOf<QuestEntity>()
         for ((title, desc, reward) in jobData) {
-            val job = JobEntity(
-                id = "job_" + UUID.randomUUID().toString().take(8),
+            val rosterId = StoryRepository.nextRosterId("Q", allQuests.map { it.rosterId })
+            val questId = "job_" + UUID.randomUUID().toString().take(8)
+            val quest = QuestEntity(
+                id = questId,
                 campaignId = campaignId,
-                settlementId = settlement.id,
+                rosterId = rosterId,
                 title = title,
-                jobType = if (title.startsWith("Bounty")) "Bounty" else if (title.startsWith("Escort")) "Escort" else "Investigation",
-                issuer = "${settlement.name} Notice Board",
-                description = desc,
-                rewardGp = reward,
+                status = "OFFERED",
+                giverNpcId = "",
+                targetLocationId = targetLocId,
                 rewardXp = reward * 2,
-                status = "AVAILABLE",
-                postedDay = 1,
-                expiresDay = 5
+                rewardGold = reward,
+                rewardGranted = false,
+                deadlineDay = currentDay + 4,
+                sortIndex = allQuests.size
             )
-            storyRepository.saveJob(job)
-            result.add(job)
+            storyRepository.saveQuest(quest)
+            storyRepository.saveQuestStep(
+                QuestStepEntity(
+                    id = "${questId}_S1",
+                    campaignId = campaignId,
+                    questId = questId,
+                    rosterId = "${rosterId}.1",
+                    idx = 0,
+                    text = desc,
+                    playerText = desc,
+                    status = "ACTIVE",
+                    triggerType = "MANUAL"
+                )
+            )
+            allQuests.add(quest)
+            result.add(quest)
         }
         return result
     }

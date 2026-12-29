@@ -70,11 +70,23 @@ data class QuestTriggerOutcome(
 data class ScribeValidationOutcome(
     val appliedCount: Int = 0,
     val rejectedReasons: List<String> = emptyList(),
-    val shownProposal: ProposalEntity? = null,
     val newlyVisitedLocation: LocationEntity? = null,
     val newlyMetNpcs: List<NpcEntity> = emptyList(),
     val triggerOutcome: QuestTriggerOutcome = QuestTriggerOutcome(),
     val updatedSheet: CharacterSheet? = null
+)
+
+data class ResolvedSettlement(
+    val settlement: SettlementEntity,
+    val displayName: String,
+    val displayDescription: String,
+    val controllingFactionName: String
+)
+
+data class ResolvedShop(
+    val shop: ShopEntity,
+    val displayName: String,
+    val shopkeeperDisplayName: String
 )
 
 private class HeldCampaignStateLocks(
@@ -91,8 +103,6 @@ class StoryRepository(
     private val relationDao: RelationDao? = null,
     private val settlementDao: SettlementDao? = null,
     private val shopDao: ShopDao? = null,
-    private val jobDao: JobDao? = null,
-    private val playerStateDao: PlayerStateDao? = null,
     private val roomMapDao: RoomMapDao? = null,
     private val troopDao: TroopDao? = null,
     private val database: ChatDatabase? = null
@@ -327,16 +337,7 @@ class StoryRepository(
         withStateLock(event.campaignId) { storyDao.saveLocationEvent(event) }
     }
 
-    suspend fun getProposals(campaignId: String): List<ProposalEntity> = storyDao.getProposals(campaignId)
-
-    fun observePendingProposals(campaignId: String): Flow<List<ProposalEntity>> =
-        storyDao.observePendingProposals(campaignId)
-
-    suspend fun saveProposal(proposal: ProposalEntity) {
-        withStateLock(proposal.campaignId) { storyDao.saveProposal(proposal) }
-    }
-
-    // --- Character & legacy PlayerState ---
+    // --- Character (single source of truth: characters table) ---
     suspend fun getCharacterEntity(campaignId: String): CharacterEntity? =
         characterDao?.getForCampaign(campaignId)
 
@@ -351,21 +352,20 @@ class StoryRepository(
         withStateLock(campaignId) { characterDao?.deleteForCampaign(campaignId) }
     }
 
+    suspend fun updateCharacterSheet(
+        campaignId: String,
+        transform: (CharacterSheet) -> CharacterSheet
+    ): CharacterSheet? = withStateLock(campaignId) {
+        val current = getCharacterSheet(campaignId) ?: return@withStateLock null
+        val updated = transform(current)
+        characterDao?.save(CharacterEntity(campaignId, updated.toJson().toString(), System.currentTimeMillis()))
+        updated
+    }
+
     val hasRoomMapStorage: Boolean
         get() = roomMapDao != null
 
-    suspend fun getPlayerState(campaignId: String): PlayerStateEntity? =
-        playerStateDao?.getForCampaign(campaignId)
-
-    suspend fun savePlayerState(player: PlayerStateEntity) {
-        withStateLock(player.campaignId) { playerStateDao?.save(player) }
-    }
-
-    suspend fun deletePlayerStateForCampaign(campaignId: String) {
-        withStateLock(campaignId) { playerStateDao?.deleteForCampaign(campaignId) }
-    }
-
-    // --- Settlements, Shops, Jobs ---
+    // --- Settlements & Shops (subordinate records linked to Location / Faction / NPC by ID) ---
     suspend fun getSettlementById(id: String): SettlementEntity? = settlementDao?.getById(id)
 
     suspend fun saveSettlement(settlement: SettlementEntity) {
@@ -376,7 +376,6 @@ class StoryRepository(
         runAtomicTransaction(campaignId) {
             settlementDao?.delete(settlementId)
             shopDao?.getForSettlement(settlementId)?.forEach { shopDao.delete(it.id) }
-            jobDao?.getForSettlement(settlementId)?.forEach { jobDao.delete(it.id) }
         }
     }
 
@@ -392,20 +391,115 @@ class StoryRepository(
         withStateLock(shop.campaignId) { shopDao?.save(shop) }
     }
 
-    suspend fun getJobsForCampaign(campaignId: String): List<JobEntity> =
-        jobDao?.getAllForCampaign(campaignId).orEmpty()
-
-    suspend fun getJobsForSettlement(settlementId: String): List<JobEntity> =
-        jobDao?.getForSettlement(settlementId).orEmpty()
-
-    suspend fun getJobById(id: String): JobEntity? = jobDao?.getById(id)
-
-    suspend fun saveJob(job: JobEntity) {
-        withStateLock(job.campaignId) { jobDao?.save(job) }
+    suspend fun getOfferedQuestsForLocation(
+        campaignId: String,
+        locationId: String,
+        settlementId: String = ""
+    ): List<QuestEntity> {
+        val offered = storyDao.getQuests(campaignId).filter {
+            it.status.equals("OFFERED", ignoreCase = true)
+        }
+        if (locationId.isBlank() && settlementId.isBlank()) return offered
+        return offered.filter { q ->
+            (locationId.isNotBlank() && q.targetLocationId == locationId) ||
+                (settlementId.isNotBlank() && q.targetLocationId == settlementId)
+        }
     }
 
-    suspend fun updateJobStatus(campaignId: String, jobId: String, status: String) {
-        withStateLock(campaignId) { jobDao?.updateStatus(jobId, status) }
+    suspend fun getResolvedSettlements(campaignId: String): List<ResolvedSettlement> {
+        val settlements = settlementDao?.getAllForCampaign(campaignId).orEmpty()
+        if (settlements.isEmpty()) return emptyList()
+        val locsById = storyDao.getLocations(campaignId).associateBy { it.id }
+        val factionsById = storyDao.getFactions(campaignId).associateBy { it.id }
+        return settlements.map { s ->
+            val linkedLoc = s.locationId.takeIf { it.isNotBlank() }?.let { locsById[it] }
+            val linkedFac = s.controllingFactionId.takeIf { it.isNotBlank() }?.let { factionsById[it] }
+            ResolvedSettlement(
+                settlement = s,
+                displayName = linkedLoc?.name?.takeIf { it.isNotBlank() } ?: s.name,
+                displayDescription = linkedLoc?.baseDescription?.takeIf { it.isNotBlank() }
+                    ?: linkedLoc?.region?.takeIf { it.isNotBlank() }
+                    ?: s.description,
+                controllingFactionName = linkedFac?.name?.takeIf { it.isNotBlank() } ?: s.controllingFaction
+            )
+        }
+    }
+
+    suspend fun getResolvedShops(campaignId: String): List<ResolvedShop> {
+        val shops = shopDao?.getAllForCampaign(campaignId).orEmpty()
+        if (shops.isEmpty()) return emptyList()
+        val settlementsById = settlementDao?.getAllForCampaign(campaignId).orEmpty().associateBy { it.id }
+        val locsById = storyDao.getLocations(campaignId).associateBy { it.id }
+        val npcsById = storyDao.getNpcs(campaignId).associateBy { it.id }
+        return shops.map { shop ->
+            val parentLocId = settlementsById[shop.settlementId]?.locationId.orEmpty()
+            val dedicatedLoc = shop.locationId
+                .takeIf { it.isNotBlank() && it != parentLocId }
+                ?.let { locsById[it] }
+            val linkedNpc = shop.shopkeeperNpcId.takeIf { it.isNotBlank() }?.let { npcsById[it] }
+            ResolvedShop(
+                shop = shop,
+                displayName = dedicatedLoc?.name?.takeIf { it.isNotBlank() } ?: shop.name,
+                shopkeeperDisplayName = linkedNpc?.name?.takeIf { it.isNotBlank() } ?: shop.shopkeeperName
+            )
+        }
+    }
+
+    /**
+     * Resolves missing ID links on existing settlements and shops within [campaignId].
+     * Unresolved links remain empty string `""`.
+     */
+    suspend fun backfillSettlementAndShopLinks(campaignId: String): Pair<Int, Int> {
+        val sDao = settlementDao
+        val shDao = shopDao
+        if (sDao == null && shDao == null) return 0 to 0
+        var unresolvedSettlements = 0
+        var unresolvedShops = 0
+        runAtomicTransaction(campaignId) {
+            val locPairs = storyDao.getLocations(campaignId).map { it.id to it.name }
+            val facPairs = storyDao.getFactions(campaignId).map { it.id to it.name }
+            val npcRefs = storyDao.getNpcs(campaignId).map {
+                Migration36To37.NpcRowRef(it.id, it.name, it.settlementId, it.homeLocationId, it.lastSeenLocationId)
+            }
+            val settlementLocMap = LinkedHashMap<String, String>()
+            if (sDao != null) {
+                for (s in sDao.getAllForCampaign(campaignId)) {
+                    val nextLocId = s.locationId.ifBlank {
+                        Migration36To37.resolveLocationId(s.id, s.name, locPairs)
+                    }
+                    val nextFacId = s.controllingFactionId.ifBlank {
+                        Migration36To37.resolveFactionId(s.controllingFaction, facPairs)
+                    }
+                    settlementLocMap[s.id] = nextLocId
+                    if (nextLocId != s.locationId || nextFacId != s.controllingFactionId) {
+                        sDao.save(s.copy(locationId = nextLocId, controllingFactionId = nextFacId))
+                    }
+                    if (nextLocId.isBlank() || (s.controllingFaction.isNotBlank() && nextFacId.isBlank())) {
+                        unresolvedSettlements++
+                    }
+                }
+            }
+            if (shDao != null) {
+                for (shop in shDao.getAllForCampaign(campaignId)) {
+                    val nextLocId = shop.locationId.ifBlank {
+                        settlementLocMap[shop.settlementId]?.takeIf { it.isNotBlank() }
+                            ?: locPairs.firstOrNull { (id, _) -> id == shop.settlementId }?.first
+                            ?: locPairs.firstOrNull { (_, name) -> name.equals(shop.name, ignoreCase = true) }?.first
+                            ?: ""
+                    }
+                    val nextNpcId = shop.shopkeeperNpcId.ifBlank {
+                        Migration36To37.resolveShopkeeperNpcId(shop.shopkeeperName, shop.settlementId, nextLocId, npcRefs)
+                    }
+                    if (nextLocId != shop.locationId || nextNpcId != shop.shopkeeperNpcId) {
+                        shDao.save(shop.copy(locationId = nextLocId, shopkeeperNpcId = nextNpcId))
+                    }
+                    if (nextLocId.isBlank() || (shop.shopkeeperName.isNotBlank() && nextNpcId.isBlank())) {
+                        unresolvedShops++
+                    }
+                }
+            }
+        }
+        return unresolvedSettlements to unresolvedShops
     }
 
     // --- Frozen RoomMaps & Troops (routed through single door) ---
@@ -575,7 +669,6 @@ class StoryRepository(
         storyDao.deleteCluesForCampaign(campaignId)
         storyDao.deleteEventsForCampaign(campaignId)
         storyDao.deleteLocationEventsForCampaign(campaignId)
-        storyDao.deleteProposalsForCampaign(campaignId)
     }
 
     // =========================================================================
@@ -613,6 +706,7 @@ class StoryRepository(
                         upgradeSchemaV1ToV2(campaignId)
                     }
                     backfillCampaignCanonAndSkinFromLegacy(campaignId, kbEntries = null)
+                    backfillSettlementAndShopLinks(campaignId)
                     val refreshed = storyDao.getState(campaignId) ?: existing
                     storyDao.saveState(refreshed.copy(schemaVersion = 3))
                 }
@@ -643,6 +737,7 @@ class StoryRepository(
                     errorMessage = summary.errorReason
                 )
             } else {
+                backfillSettlementAndShopLinks(campaignId)
                 CampaignOpenResult(
                     ok = true,
                     migratedFromKb = allEntries.isNotEmpty(),
@@ -2669,14 +2764,14 @@ class StoryRepository(
 
     /**
      * Validates scribe output against roster IDs, aliases, and legal transition rules:
-     * - ID or name must resolve through aliases to an existing entity (unless kind == PROPOSE).
+     * - ID or name must resolve through aliases to an existing entity.
      * - Quest steps must complete in order; out-of-order jumps are rejected.
      * - Attitude change is clamped to -3..3 per turn (larger raw jumps log a rejection warning or are rejected if invalid).
      * - HP, gold, and item changes are allowed only when the DM reply explicitly states them.
      * - Scribe changes to quest rewards, deadlines, the clock, or time are rejected.
      * - App decides MET (when NPC is in scene at player's location on a scribe-confirmed turn, or player addressed them) and HEARD_OF.
-     * - App decides visited (when currentLocationId changes, recording firstVisitedDay). Unmatched location names resolve through aliases and fuzzy matching first ("Spire hallway" -> "Spire"); if still unmatched, creates a PLACE proposal card and keeps the last known location until answered.
-     * - Shows at most one proposal card per turn (PROPOSAL_SHOWN).
+     * - App decides visited (when currentLocationId changes, recording firstVisitedDay). Unmatched location names resolve through aliases and fuzzy matching first ("Spire hallway" -> "Spire"); if still unmatched, keeps the last known location and ignores the invented place.
+     * - DM narration never mutates canon through pending proposals; unmatched inventions stay temporary flavor.
      */
     suspend fun validateAndApplyScribeJson(
         campaignId: String,
@@ -2692,51 +2787,15 @@ class StoryRepository(
         val npcs = storyDao.getNpcs(campaignId).toMutableList()
         val quests = storyDao.getQuests(campaignId).toMutableList()
         val allSteps = storyDao.getQuestSteps(campaignId).toMutableList()
-        val existingProposals = storyDao.getProposals(campaignId)
-
-        val flagsObj = runCatching { JSONObject(state.flags) }.getOrNull() ?: JSONObject()
-        val rejectedNamesArr = flagsObj.optJSONArray("rejectedProposals") ?: JSONArray()
-        val rejectedNamesLower = (0 until rejectedNamesArr.length())
-            .map { rejectedNamesArr.optString(it).trim().lowercase() }
-            .filter { it.isNotBlank() }
-            .toMutableSet()
 
         val rejectedReasons = mutableListOf<String>()
         var appliedCount = 0
-        var shownProposal: ProposalEntity? = null
         var newlyVisitedLocation: LocationEntity? = null
         val newlyMetNpcs = mutableListOf<NpcEntity>()
 
         fun reject(reason: String) {
             rejectedReasons.add(reason)
-            DndLogger.logTag("PROPOSAL_REJECTED", "campaign='$campaignId' $reason")
-        }
-
-        fun maybeCreateProposal(kind: String, name: String, summary: String) {
-            if (shownProposal != null) return // at most one card per turn
-            val cleanName = name.trim()
-            if (cleanName.isBlank()) return
-            if (cleanName.lowercase() in rejectedNamesLower) {
-                reject("Proposal '$cleanName' ($kind) was previously rejected by user")
-                return
-            }
-            if (existingProposals.any { it.kind == kind && JSONObject(it.payload).optString("name").equals(cleanName, ignoreCase = true) && it.status == "PENDING" }) {
-                return
-            }
-            val payload = JSONObject()
-                .put("name", cleanName)
-                .put("summary", summary.trim().ifBlank { "Introduced in the story." })
-                .put("fromLocationId", state.currentLocationId)
-                .toString()
-            val prop = ProposalEntity(
-                id = UUID.randomUUID().toString(),
-                campaignId = campaignId,
-                kind = kind.uppercase(),
-                payload = payload,
-                status = "PENDING",
-                sourceTurn = turnNumber
-            )
-            shownProposal = prop
+            DndLogger.logTag("SCRIBE_REJECTED", "campaign='$campaignId' $reason")
         }
 
         val trimmed = rawScribeJson.trim()
@@ -2856,9 +2915,8 @@ class StoryRepository(
                         appliedCount++
                     }
                 } else {
-                    // Unmatched location name: create a PLACE proposal card and keep last known location until answered!
-                    val summary = sceneObj.optString("situation").trim().ifBlank { "New location mentioned by the DM." }
-                    maybeCreateProposal("PLACE", WorldMap.headOf(locRaw).ifBlank { locRaw }, summary)
+                    // Unmatched location name: keep last known location; DM narration stays flavor.
+                    reject("Ignored unmatched scene location '$locRaw' (keeping last known location)")
                 }
             }
 
@@ -2908,8 +2966,6 @@ class StoryRepository(
                         )
                     }
                     appliedCount++
-                } else if (dmReply.contains(cleanNpc, ignoreCase = true)) {
-                    maybeCreateProposal("NPC", cleanNpc, "Character present in the current scene.")
                 }
             }
         }
@@ -3134,16 +3190,7 @@ class StoryRepository(
 
                 if (kind == "PROPOSE") {
                     val propType = noteObj.optString("type").trim().uppercase().ifBlank { "NPC" }
-                    val summary = noteObj.optString("summary").trim().ifBlank { noteObj.optString("notes").trim() }
-                    if (propType in setOf("QUEST", "NPC", "PLACE") && rawName.isNotBlank()) {
-                        if (dmReply.contains(rawName, ignoreCase = true) || dmReply.isBlank()) {
-                            maybeCreateProposal(propType, rawName, summary)
-                        } else {
-                            reject("Rejected PROPOSE '$rawName' ($propType) because DM reply did not introduce it")
-                        }
-                    } else {
-                        reject("Rejected malformed PROPOSE kind='$propType' name='$rawName'")
-                    }
+                    reject("Ignored PROPOSE '$rawName' ($propType): pending proposals are disabled; DM narration does not mutate canon")
                     continue
                 }
 
@@ -3159,10 +3206,8 @@ class StoryRepository(
                         if (npc == null) {
                             if (rawId.isNotBlank()) {
                                 reject("Rejected NPC update with unknown id '$rawId'")
-                            } else if (rawName.isNotBlank() && dmReply.contains(rawName, ignoreCase = true)) {
-                                maybeCreateProposal("NPC", rawName, noteObj.optString("role").ifBlank { "New NPC introduced by DM." })
                             } else {
-                                reject("Rejected unmatched NPC '$rawName' not introduced in DM reply")
+                                reject("Rejected unmatched NPC '$rawName' (not in campaign roster)")
                             }
                             continue
                         }
@@ -3208,8 +3253,6 @@ class StoryRepository(
                             if (quest == null) {
                                 if (rawId.isNotBlank()) {
                                     reject("Rejected unknown quest id '$rawId'")
-                                } else if (rawName.isNotBlank() && dmReply.contains(rawName, ignoreCase = true)) {
-                                    maybeCreateProposal("QUEST", rawName, noteObj.optString("goal").ifBlank { "New quest introduced by DM." })
                                 } else {
                                     reject("Rejected unmatched quest '$rawName'")
                                 }
@@ -3239,7 +3282,7 @@ class StoryRepository(
                             if (rawId.isNotBlank()) {
                                 reject("Rejected unknown location id '$rawId'")
                             } else if (rawName.isNotBlank()) {
-                                maybeCreateProposal("PLACE", WorldMap.headOf(rawName).ifBlank { rawName }, noteObj.optString("notes").ifBlank { "New location introduced by DM." })
+                                reject("Rejected unmatched location '$rawName'")
                             }
                             continue
                         }
@@ -3276,16 +3319,6 @@ class StoryRepository(
             }
         }
 
-        // Save at most one proposal card per turn and log PROPOSAL_SHOWN
-        if (shownProposal != null) {
-            storyDao.saveProposal(shownProposal!!)
-            val pObj = JSONObject(shownProposal!!.payload)
-            DndLogger.logTag(
-                "PROPOSAL_SHOWN",
-                "campaign='$campaignId' id='${shownProposal!!.id}' kind='${shownProposal!!.kind}' name='${pObj.optString("name")}' summary='${pObj.optString("summary")}'"
-            )
-        }
-
         // Evaluate automatic quest triggers for current location / met NPCs / inventory
         val triggerOutcome = evaluateQuestTriggers(
             campaignId = campaignId,
@@ -3296,137 +3329,11 @@ class StoryRepository(
         return ScribeValidationOutcome(
             appliedCount = appliedCount,
             rejectedReasons = rejectedReasons,
-            shownProposal = shownProposal,
             newlyVisitedLocation = newlyVisitedLocation,
             newlyMetNpcs = newlyMetNpcs,
             triggerOutcome = triggerOutcome,
             updatedSheet = updatedSheet
         )
-    }
-
-    suspend fun acceptProposal(campaignId: String, proposalId: String): Boolean {
-        val proposals = storyDao.getProposals(campaignId)
-        val prop = proposals.firstOrNull { it.id == proposalId } ?: return false
-        if (prop.status != "PENDING") return false
-
-        val state = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
-        val payload = JSONObject(prop.payload)
-        val name = payload.optString("name").trim()
-        val summary = payload.optString("summary").trim()
-
-        when (prop.kind.uppercase()) {
-            "NPC" -> {
-                val npcs = storyDao.getNpcs(campaignId)
-                val rosterId = nextRosterId("N", npcs.map { it.rosterId })
-                val newNpc = NpcEntity(
-                    id = "${campaignId}_$rosterId",
-                    campaignId = campaignId,
-                    rosterId = rosterId,
-                    name = name,
-                    aliases = JSONArray().apply {
-                        val first = name.split(" ").firstOrNull().orEmpty()
-                        if (first.length >= 3 && !first.equals(name, ignoreCase = true)) put(first)
-                    }.toString(),
-                    homeLocationId = state.currentLocationId,
-                    lastSeenLocationId = state.currentLocationId,
-                    lastSeenDay = state.day,
-                    metState = "MET",
-                    attitude = 0,
-                    status = "ALIVE",
-                    role = summary.ifBlank { "Met during adventure" }
-                )
-                storyDao.saveNpc(newNpc)
-                DndLogger.logTag("MET_NPC", "campaign='$campaignId' id='$rosterId' name='$name' reason='proposal accepted'")
-            }
-            "PLACE" -> {
-                val locations = storyDao.getLocations(campaignId)
-                val rosterId = nextRosterId("L", locations.map { it.rosterId })
-                val newLocId = "${campaignId}_$rosterId"
-                val fromLocId = payload.optString("fromLocationId").ifBlank { state.currentLocationId }
-                val newLoc = LocationEntity(
-                    id = newLocId,
-                    campaignId = campaignId,
-                    rosterId = rosterId,
-                    name = name,
-                    aliases = JSONArray().put(WorldMap.normalize(name)).toString(),
-                    region = summary,
-                    baseDescription = summary.ifBlank { "Discovered during adventure" },
-                    visited = true,
-                    firstVisitedDay = state.day,
-                    layoutType = BattleMap.inferLayoutType(name, summary),
-                    autoCreated = true
-                )
-                storyDao.saveLocation(newLoc)
-                if (fromLocId.isNotBlank() && fromLocId != newLocId) {
-                    val edges = storyDao.getEdges(campaignId)
-                    val edgeRoster = nextRosterId("E", edges.map { it.id.substringAfterLast("_") })
-                    storyDao.saveEdge(
-                        LocationEdgeEntity(
-                            id = "${campaignId}_$edgeRoster",
-                            campaignId = campaignId,
-                            fromId = fromLocId,
-                            toId = newLocId,
-                            travelMinutes = 10
-                        )
-                    )
-                }
-                movePlayerTo(campaignId, newLocId)
-                DndLogger.logTag("LOC_VISITED", "campaign='$campaignId' id='$rosterId' name='$name' firstVisit=true day=${state.day}")
-            }
-            "QUEST" -> {
-                val quests = storyDao.getQuests(campaignId)
-                val rosterId = nextRosterId("Q", quests.map { it.rosterId })
-                val qId = "${campaignId}_$rosterId"
-                val newQuest = QuestEntity(
-                    id = qId,
-                    campaignId = campaignId,
-                    rosterId = rosterId,
-                    title = name,
-                    status = "ACTIVE",
-                    rewardXp = 50,
-                    rewardGold = 10,
-                    sortIndex = quests.size
-                )
-                val newStep = QuestStepEntity(
-                    id = "${campaignId}_$rosterId.1",
-                    campaignId = campaignId,
-                    questId = qId,
-                    rosterId = "$rosterId.1",
-                    idx = 1,
-                    text = summary.ifBlank { "Complete $name" },
-                    status = "ACTIVE",
-                    triggerType = "MANUAL"
-                )
-                storyDao.saveQuest(newQuest)
-                storyDao.saveQuestStep(newStep)
-            }
-        }
-
-        storyDao.saveProposal(prop.copy(status = "ACCEPTED"))
-        DndLogger.logTag("PROPOSAL_APPLIED", "campaign='$campaignId' id='$proposalId' kind='${prop.kind}' name='$name'")
-        return true
-    }
-
-    suspend fun rejectProposal(campaignId: String, proposalId: String): Boolean {
-        val prop = storyDao.getProposals(campaignId).firstOrNull { it.id == proposalId } ?: return false
-        if (prop.status != "PENDING") return false
-
-        val payload = JSONObject(prop.payload)
-        val name = payload.optString("name").trim()
-
-        updateStateFlags(campaignId, createIfMissing = true) { latest, flagsObj ->
-            val arr = flagsObj.optJSONArray("rejectedProposals") ?: JSONArray()
-            arr.put(name.lowercase())
-            flagsObj.put("rejectedProposals", arr)
-            latest
-        }
-
-        storyDao.saveProposal(prop.copy(status = "REJECTED"))
-        DndLogger.logTag(
-            "PROPOSAL_REJECTED",
-            "campaign='$campaignId' id='$proposalId' kind='${prop.kind}' name='$name' reason='rejected by user'"
-        )
-        return true
     }
 
     suspend fun addLocation(campaignId: String, name: String, parentLocationId: String, region: String = ""): LocationEntity? {
@@ -3854,8 +3761,6 @@ class StoryRepository(
             relationDao = database.relationDao(),
             settlementDao = database.settlementDao(),
             shopDao = database.shopDao(),
-            jobDao = database.jobDao(),
-            playerStateDao = database.playerStateDao(),
             roomMapDao = database.roomMapDao(),
             troopDao = database.troopDao(),
             database = database
@@ -4065,6 +3970,7 @@ class StoryRepository(
             (loc.visited || loc.id == state.currentLocationId) && !EpisodeTownMap.isExteriorLocation(loc)
         }
         val settlements = settlementDao?.getAllForCampaign(campaignId).orEmpty()
+        val factionsById = storyDao.getFactions(campaignId).associateBy { it.id }
         val metNpcs = storyDao.getNpcs(campaignId).filter {
             (it.metState == "MET" || it.metState == "HEARD_OF") && it.isPresentAndTalkable()
         }
@@ -4072,8 +3978,13 @@ class StoryRepository(
 
         return visitedLocs.map { loc ->
             val normLoc = normalizeSettlementName(loc.name)
-            val matchedSettlement = settlements.firstOrNull { it.id == loc.id || it.name.equals(loc.name, ignoreCase = true) }
+            val matchedSettlement = settlements.firstOrNull { it.locationId.isNotBlank() && it.locationId == loc.id }
+                ?: settlements.firstOrNull { it.id == loc.id || it.name.equals(loc.name, ignoreCase = true) }
                 ?: settlements.firstOrNull { normLoc.isNotBlank() && normalizeSettlementName(it.name) == normLoc }
+            val resolvedFactionName = matchedSettlement?.let { s ->
+                s.controllingFactionId.takeIf { it.isNotBlank() }?.let { factionsById[it]?.name }
+                    ?: s.controllingFaction
+            }.orEmpty()
             val peopleHere = metNpcs
                 .filter { it.lastSeenLocationId.ifBlank { it.homeLocationId } == loc.id }
                 .map { it.name }
@@ -4087,7 +3998,7 @@ class StoryRepository(
                 id = loc.id,
                 name = DndJournal.scrubPlayerMetaTerms(loc.name),
                 description = DndJournal.scrubPlayerMetaTerms(loc.baseDescription.ifBlank { loc.region }),
-                controllingFaction = matchedSettlement?.controllingFaction.orEmpty(),
+                controllingFaction = resolvedFactionName,
                 peopleLastSeen = peopleHere,
                 recentNotes = recentNotes
             )
@@ -4143,7 +4054,9 @@ class StoryRepository(
     }
 
     suspend fun saveCharacterSheet(campaignId: String, sheet: CharacterSheet) {
-        characterDao?.save(CharacterEntity(campaignId, sheet.toJson().toString(), System.currentTimeMillis()))
+        withStateLock(campaignId) {
+            characterDao?.save(CharacterEntity(campaignId, sheet.toJson().toString(), System.currentTimeMillis()))
+        }
     }
 
     private fun normalizeSettlementName(raw: String): String {
@@ -4163,18 +4076,39 @@ class StoryRepository(
         val sDao = settlementDao ?: return
         val target = settlementName.trim()
         if (target.isBlank()) return
-        val all = sDao.getAllForCampaign(campaignId)
-        val normTarget = normalizeSettlementName(target)
-        val match = all.firstOrNull { it.name.equals(target, ignoreCase = true) }
-            ?: all.firstOrNull { it.id.equals(target, ignoreCase = true) }
-            ?: all.firstOrNull { normTarget.isNotBlank() && normalizeSettlementName(it.name) == normTarget }
-            ?: all.firstOrNull {
-                val normS = normalizeSettlementName(it.name)
-                normS.length >= 4 && normTarget.length >= 4 &&
-                    (normS.contains(normTarget) || normTarget.contains(normS))
-            }
-            ?: return
-        sDao.save(match.copy(controllingFaction = newControllingFaction))
+        withStateLock(campaignId) {
+            val all = sDao.getAllForCampaign(campaignId)
+            val locsById = storyDao.getLocations(campaignId).associateBy { it.id }
+            val normTarget = normalizeSettlementName(target)
+            val match = all.firstOrNull { it.locationId.isNotBlank() && it.locationId.equals(target, ignoreCase = true) }
+                ?: all.firstOrNull { it.id.equals(target, ignoreCase = true) }
+                ?: all.firstOrNull { s ->
+                    val locName = s.locationId.takeIf { it.isNotBlank() }?.let { locsById[it]?.name }.orEmpty()
+                    locName.equals(target, ignoreCase = true)
+                }
+                ?: all.firstOrNull { it.name.equals(target, ignoreCase = true) }
+                ?: all.firstOrNull { s ->
+                    val locName = s.locationId.takeIf { it.isNotBlank() }?.let { locsById[it]?.name }.orEmpty()
+                    normTarget.isNotBlank() && (
+                        normalizeSettlementName(locName) == normTarget ||
+                            normalizeSettlementName(s.name) == normTarget
+                        )
+                }
+                ?: all.firstOrNull { s ->
+                    val effectiveName = s.locationId.takeIf { it.isNotBlank() }?.let { locsById[it]?.name } ?: s.name
+                    val normS = normalizeSettlementName(effectiveName)
+                    normS.length >= 4 && normTarget.length >= 4 &&
+                        (normS.contains(normTarget) || normTarget.contains(normS))
+                }
+                ?: return@withStateLock
+            val factions = storyDao.getFactions(campaignId)
+            val facId = Migration36To37.resolveFactionId(
+                controllingFaction = newControllingFaction,
+                factions = factions.map { it.id to it.name }
+            )
+            val canonicalFacName = factions.firstOrNull { it.id == facId }?.name ?: newControllingFaction
+            sDao.save(match.copy(controllingFaction = canonicalFacName, controllingFactionId = facId))
+        }
     }
 
     suspend fun recordRelation(

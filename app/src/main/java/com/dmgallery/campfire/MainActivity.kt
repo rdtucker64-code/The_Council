@@ -256,8 +256,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     val voiceEngine = CampfireVoiceEngine(app)
     var walkableExplorationEnabled by mutableStateOf(false)
 
-    var activePlayerState by mutableStateOf<PlayerStateEntity?>(null)
-        internal set
     var activeRoomMap by mutableStateOf<ActiveRoomMapState?>(null)
         internal set
     var activeTownTroops by mutableStateOf<List<TroopEntity>>(emptyList())
@@ -273,6 +271,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     var mapAnimationNonce by mutableStateOf(0L)
         internal set
     var activeSettlements by mutableStateOf<List<SettlementEntity>>(emptyList())
+        internal set
+    var activeResolvedSettlements by mutableStateOf<List<ResolvedSettlement>>(emptyList())
         internal set
     var activeConversationNpcName by mutableStateOf<String?>(null)
         internal set
@@ -369,20 +369,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-    }
-
-    internal suspend fun syncPlayerStateFromSheet(campaignId: String, updatedSheet: CharacterSheet) {
-        val existing = storyRepository.getPlayerState(campaignId) ?: activePlayerState ?: return
-        val synced = existing.copy(
-            hpCurrent = updatedSheet.hp.coerceIn(0, updatedSheet.hpMax.coerceAtLeast(1)),
-            hpMax = updatedSheet.hpMax.coerceAtLeast(1),
-            armorClass = updatedSheet.ac,
-            goldGp = updatedSheet.gold.coerceAtLeast(0),
-            xp = updatedSheet.xp,
-            level = updatedSheet.level
-        )
-        storyRepository.savePlayerState(synced)
-        activePlayerState = synced
     }
 
     internal suspend fun appendAdventureLogEntry(userAction: String, narratorReply: String) {
@@ -1289,9 +1275,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             presentSceneNpcs = storyRepository.getPresentNpcsAtCurrentLocation(cid)
         }
     }
-    var activeJobs by mutableStateOf<List<JobEntity>>(emptyList())
-        internal set
     var activeShops by mutableStateOf<List<ShopEntity>>(emptyList())
+        internal set
+    var activeResolvedShops by mutableStateOf<List<ResolvedShop>>(emptyList())
         internal set
 
     val storyRepository = StoryRepository.fromDatabase(database)
@@ -2748,7 +2734,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             rulesChars = prompt.length
             premiseChars = campaign.premise.length.coerceAtMost(300)
             prompt += "\n\n=== CAMPAIGN: ${campaign.name} ===\n${campaign.premise.take(300)}"
-            val hero = storyRepository.getPlayerState(campaign.id)
+            val hero = storyRepository.getCharacterSheet(campaign.id)
             val st = storyRepository.getState(campaign.id)
             val locs = storyRepository.getLocations(campaign.id)
             val curLoc = locs.firstOrNull { it.id == st?.currentLocationId } ?: locs.firstOrNull()
@@ -2765,7 +2751,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 if (hero != null) {
                     val skin = CampaignAliasResolver.getActiveSkin()
                     val curr = skin?.currencyPlural ?: "gold"
-                    append("\nHERO: ${hero.name} (Level ${hero.level} ${hero.race} ${hero.className}) | HP: ${hero.hpCurrent}/${hero.hpMax} | AC: ${hero.armorClass} | Currency: ${hero.goldGp} $curr")
+                    append("\nHERO: ${hero.name} (Level ${hero.level} ${hero.race} ${hero.cls}) | HP: ${hero.hp}/${hero.hpMax} | AC: ${hero.ac} | Currency: ${hero.gold} $curr")
                 }
             }
             prompt += capsule
@@ -3023,10 +3009,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                     storyRepository = storyRepository,
                                     onAction = { _ ->
                                         scope.launch {
-                                            activePlayerState = storyRepository.getPlayerState(campaign.id)
+                                            sheet = storyRepository.getCharacterSheet(campaign.id) ?: sheet
                                             activeSettlements = storyRepository.getSettlements(campaign.id)
-                                            activeJobs = storyRepository.getJobsForCampaign(campaign.id)
+                                            activeResolvedSettlements = storyRepository.getResolvedSettlements(campaign.id)
                                             activeShops = storyRepository.getShopsForCampaign(campaign.id)
+                                            activeResolvedShops = storyRepository.getResolvedShops(campaign.id)
                                             activeConversationNpcName = storyRepository.getActiveConversationNpcName(campaign.id)
                                             restoreConversationBubbles(storyRepository.getConversationState(campaign.id))
                                             presentSceneNpcs = storyRepository.getPresentNpcsAtCurrentLocation(campaign.id)
@@ -3173,14 +3160,27 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 campaignIdNow, settlement, storyRepository, skin, llmCall = shopLlmCall
             )
             if (shops.isNotEmpty()) {
-                townContext += "\nLOCAL SHOPS & MERCHANTS: " + shops.joinToString("; ") { "${it.name} (${it.type}, Proprietor: ${it.shopkeeperName})" }
+                val resolvedById = storyRepository.getResolvedShops(campaignIdNow).associateBy { it.shop.id }
+                townContext += "\nLOCAL SHOPS & MERCHANTS: " + shops.joinToString("; ") { shop ->
+                    val r = resolvedById[shop.id]
+                    val displayName = r?.displayName ?: shop.name
+                    val keeperName = r?.shopkeeperDisplayName ?: shop.shopkeeperName
+                    "$displayName (${shop.type}, Proprietor: $keeperName)"
+                }
             }
         }
         if (com.dmgallery.campfire.dnd.DndTownService.isJobBoardIntent(promptText)) {
             val settlement = com.dmgallery.campfire.dnd.DndTownService.resolveOrCreateSettlement(campaignIdNow, curLocName, storyRepository, skin)
-            val jobs = com.dmgallery.campfire.dnd.DndTownService.ensureJobsForSettlement(campaignIdNow, settlement, storyRepository, skin)
-            if (jobs.isNotEmpty()) {
-                townContext += "\nTOWN NOTICE BOARD JOBS: " + jobs.filter { it.status == "AVAILABLE" || it.status == "OPEN" }.joinToString("; ") { "${it.title}: ${it.description} (Reward: ${it.rewardGp} GP)" }
+            val boardQuests = com.dmgallery.campfire.dnd.DndTownService.ensureJobsForSettlement(campaignIdNow, settlement, storyRepository, skin)
+            if (boardQuests.isNotEmpty()) {
+                val stepsByQuest = storyRepository.getQuestSteps(campaignIdNow).groupBy { it.questId }
+                townContext += "\nTOWN NOTICE BOARD JOBS: " + boardQuests
+                    .filter { it.status.equals("OFFERED", ignoreCase = true) }
+                    .joinToString("; ") { q ->
+                        val desc = stepsByQuest[q.id]?.firstOrNull()?.let { it.playerText.ifBlank { it.text } }.orEmpty()
+                        val descPart = if (desc.isNotBlank()) ": $desc" else ""
+                        "${q.title}$descPart (Reward: ${q.rewardGold} ${skin.currencyPlural})"
+                    }
             }
         }
 
@@ -10791,10 +10791,10 @@ fun ActiveChatScreen(
                 }
             }
 
-            // 1. Sticky Header (D&D Mode) - Persistent Hero Status Pill or legacy PlayerStickyHeader
-            if (isCampaignChat && vm.activePlayerState != null) {
+            // 1. Sticky Header (D&D Mode) - Persistent Hero Status Pill backed by CharacterSheet
+            if (isCampaignChat && liveSheet != null) {
                 HeroStatusPill(
-                    state = vm.activePlayerState!!,
+                    sheet = liveSheet,
                     onModifyHp = { delta -> vm.modifyHeroHp(delta) },
                     onModifyGold = { delta -> vm.modifyHeroGold(delta) },
                     onClick = { showSheet = true }
@@ -11444,21 +11444,6 @@ fun ActiveChatScreen(
                         }
                     }
                 )
-            }
-
-            // 1.5. DM Story Proposal Card (hidden during player campaign play; never show accept/reject cards to players)
-            if (isDndMode && !isCampaignChat && vm.currentCampaignId != null) {
-                val pendingProposals by remember(vm.currentCampaignId) {
-                    vm.storyRepository.observePendingProposals(vm.currentCampaignId!!)
-                }.collectAsState(initial = emptyList())
-                val proposalToShow = pendingProposals.firstOrNull()
-                if (proposalToShow != null) {
-                    StoryProposalCard(
-                        proposal = proposalToShow,
-                        onAccept = { vm.acceptStoryProposal(proposalToShow.id) },
-                        onReject = { vm.rejectStoryProposal(proposalToShow.id) }
-                    )
-                }
             }
 
             // 1.8. Victory Loot, Level Up, and Death Cards
@@ -12279,19 +12264,7 @@ fun ActiveChatScreen(
             vm.currentCampaignId?.let { cid -> vm.sheet = vm.ensureSheet(cid) }
         }
     }
-    val panelSheet = vm.sheet ?: vm.activePlayerState?.let { ps ->
-        CharacterSheet(
-            name = ps.name,
-            race = ps.race,
-            cls = ps.className,
-            level = ps.level,
-            xp = ps.xp,
-            hp = ps.hpCurrent,
-            hpMax = ps.hpMax,
-            ac = ps.armorClass,
-            gold = ps.goldGp
-        )
-    }
+    val panelSheet = vm.sheet
     if (showSheet && panelSheet != null) {
         val inActiveCombat = vm.combatState.active
         CharacterSheetPanel(
@@ -12589,7 +12562,7 @@ fun ActiveChatScreen(
 
     if (showDiceRollDialog) {
         DiceRollDialog(
-            hero = vm.activePlayerState,
+            sheet = vm.sheet,
             onDismiss = { showDiceRollDialog = false },
             onRollSubmitted = { rollMsg ->
                 showDiceRollDialog = false

@@ -370,7 +370,17 @@ fun DndCampaignScreen(
                 )
 
                 // Discovered Settlements & Shops
-                if (vm.activeSettlements.isNotEmpty()) {
+                val resolvedSettlements = vm.activeResolvedSettlements.ifEmpty {
+                    vm.activeSettlements.map {
+                        ResolvedSettlement(it, it.name, it.description, it.controllingFaction)
+                    }
+                }
+                val resolvedShops = vm.activeResolvedShops.ifEmpty {
+                    vm.activeShops.map {
+                        ResolvedShop(it, it.name, it.shopkeeperName)
+                    }
+                }
+                if (resolvedSettlements.isNotEmpty()) {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(16.dp),
@@ -386,7 +396,8 @@ fun DndCampaignScreen(
                                 fontWeight = FontWeight.Bold
                             )
 
-                            vm.activeSettlements.forEach { settlement ->
+                            resolvedSettlements.forEach { rs ->
+                                val settlement = rs.settlement
                                 Card(
                                     modifier = Modifier.fillMaxWidth(),
                                     shape = RoundedCornerShape(10.dp),
@@ -398,28 +409,28 @@ fun DndCampaignScreen(
                                         verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Text(
-                                            "${settlement.name} (${settlement.type})",
+                                            "${rs.displayName} (${settlement.type})",
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.Bold
                                         )
                                         Text(
-                                            "Region: ${settlement.region} • Faction: ${settlement.controllingFaction}",
+                                            "Region: ${settlement.region} • Faction: ${rs.controllingFactionName}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.primary
                                         )
                                         Text(
-                                            settlement.description,
+                                            rs.displayDescription,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
 
-                                        val localShops = vm.activeShops.filter { it.settlementId == settlement.id }
+                                        val localShops = resolvedShops.filter { it.shop.settlementId == settlement.id }
                                         if (localShops.isNotEmpty()) {
                                             Spacer(Modifier.height(4.dp))
                                             Text("Shops & Taverns:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                                            localShops.forEach { shop ->
+                                            localShops.forEach { rShop ->
                                                 Text(
-                                                    "• ${shop.name} (${shop.type}) — Keeper: ${shop.shopkeeperName}",
+                                                    "• ${rShop.displayName} (${rShop.shop.type}) — Keeper: ${rShop.shopkeeperDisplayName}",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurface
                                                 )

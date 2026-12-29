@@ -864,7 +864,10 @@ fun ChatViewModel.isMerchantNpc(npcToken: MapNpcToken): Boolean {
     val role = npcToken.roleHint.lowercase()
     return listOf("merchant", "shop", "smith", "blacksmith", "apothecary", "trader", "barkeep", "innkeeper", "proprietor", "vendor", "baker")
         .any { role.contains(it) } ||
-        activeShops.any { it.shopkeeperName.equals(npcToken.name, ignoreCase = true) }
+        activeShops.any {
+            (it.shopkeeperNpcId.isNotBlank() && it.shopkeeperNpcId == npcToken.npcId) ||
+                (it.shopkeeperNpcId.isBlank() && it.shopkeeperName.equals(npcToken.name, ignoreCase = true))
+        }
 }
 
 fun ChatViewModel.openShopOverlayForNpc(npcToken: MapNpcToken) {
@@ -886,7 +889,9 @@ fun ChatViewModel.openShopOverlayForNpc(npcToken: MapNpcToken) {
             skin = skin
         )
         activeShops = shops
-        val matched = shops.firstOrNull { it.shopkeeperName.equals(npcToken.name, ignoreCase = true) }
+        activeResolvedShops = storyRepository.getResolvedShops(cid)
+        val matched = shops.firstOrNull { it.shopkeeperNpcId.isNotBlank() && it.shopkeeperNpcId == npcToken.npcId }
+            ?: shops.firstOrNull { it.shopkeeperNpcId.isBlank() && it.shopkeeperName.equals(npcToken.name, ignoreCase = true) }
             ?: shops.firstOrNull {
                 val r = npcToken.roleHint.lowercase()
                 (r.contains("smith") && it.type.contains("smith", ignoreCase = true)) ||
@@ -913,7 +918,6 @@ fun ChatViewModel.buyShopItem(shop: ShopEntity, item: ShopItem) {
         val updated = current.copy(gold = current.gold - item.costGp).withItemAdded(item.name, 1)
         sheet = updated
         storyRepository.saveCharacterEntity(CharacterEntity(cid, updated.toJson().toString(), System.currentTimeMillis()))
-        syncPlayerStateFromSheet(cid, updated)
         val shopTick = com.dmgallery.campfire.dnd.NpcRoutineEngine.advanceWorldTimeByHalfSeconds(
             repo = storyRepository,
             campaignId = cid,
@@ -935,7 +939,6 @@ fun ChatViewModel.sellInventoryItem(item: ItemEntry, sellPriceGp: Int) {
         val updated = current.copy(gold = current.gold + price).withoutItem(ItemEntry(item.name, 1))
         sheet = updated
         storyRepository.saveCharacterEntity(CharacterEntity(cid, updated.toJson().toString(), System.currentTimeMillis()))
-        syncPlayerStateFromSheet(cid, updated)
         val shopTick = com.dmgallery.campfire.dnd.NpcRoutineEngine.advanceWorldTimeByHalfSeconds(
             repo = storyRepository,
             campaignId = cid,
@@ -1077,7 +1080,6 @@ fun ChatViewModel.resolveFurnitureInteraction(
             }
             sheet = nextSheet
             storyRepository.saveCharacterEntity(CharacterEntity(cid, nextSheet.toJson().toString(), System.currentTimeMillis()))
-            syncPlayerStateFromSheet(cid, nextSheet)
         }
 
         val unlockedClue = outcome.unlockedClue
@@ -1291,7 +1293,6 @@ fun ChatViewModel.stepThroughMapExit(exit: MapExit) {
                 if (res.updatedSheet != null && res.updatedSheet != sheet) {
                     sheet = res.updatedSheet
                     storyRepository.saveCharacterEntity(CharacterEntity(cid, res.updatedSheet.toJson().toString(), System.currentTimeMillis()))
-                    syncPlayerStateFromSheet(cid, res.updatedSheet)
                 }
             } else {
                 walkMapMessage = res.message.ifBlank { "That way is blocked." }

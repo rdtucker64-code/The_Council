@@ -1208,9 +1208,7 @@ object NestedFlagsCodec {
         }
     }
 
-    // --- Generic One-Shot Engine Helpers (Retry, Wet, Light, Escape, Lost, Rest, Travel) ---
-
-    const val WET_DURATION_BELLS = 2
+    // --- Generic Retry Helper ---
 
     fun getFailedCheckKeys(flagsObj: JSONObject): MutableSet<String> {
         val arr = flagsObj.optJSONArray("failedCheckKeys") ?: return mutableSetOf()
@@ -1240,70 +1238,6 @@ object NestedFlagsCodec {
      */
     fun effectiveRetryDc(baseDc: Int, flagsObj: JSONObject, checkKey: String): Int {
         return if (hasCheckFailed(flagsObj, checkKey)) (baseDc - 2).coerceAtLeast(5) else baseDc
-    }
-
-    fun isWet(flagsObj: JSONObject): Boolean = flagsObj.optBoolean("wet", false)
-
-    fun setWet(flagsObj: JSONObject, currentBell: Int, durationBells: Int = WET_DURATION_BELLS) {
-        flagsObj.put("wet", true)
-        flagsObj.put("wetSetBell", currentBell)
-        flagsObj.put("wetClearBell", currentBell + durationBells)
-        flagsObj.optJSONObject("oneShotExtra")?.put("wet", true)
-    }
-
-    fun clearWetIfExpired(flagsObj: JSONObject, newBell: Int): Boolean {
-        if (!isWet(flagsObj)) return false
-        val clearBell = flagsObj.optInt("wetClearBell", 0)
-        if (clearBell > 0 && newBell >= clearBell) {
-            flagsObj.put("wet", false)
-            flagsObj.remove("wetSetBell")
-            flagsObj.remove("wetClearBell")
-            flagsObj.optJSONObject("oneShotExtra")?.put("wet", false)
-            return true
-        }
-        return false
-    }
-
-    fun getDangerLevel(flagsObj: JSONObject): DangerLevel =
-        DangerLevel.fromName(flagsObj.optString("dangerLevel", "HIGH"))
-
-    fun setDangerLevel(flagsObj: JSONObject, level: DangerLevel) {
-        flagsObj.put("dangerLevel", level.name)
-        flagsObj.optJSONObject("oneShotExtra")?.put("dangerLevel", level.name)
-    }
-
-    fun isEscapeActive(flagsObj: JSONObject): Boolean =
-        flagsObj.optBoolean("escapeActive", false) ||
-            (flagsObj.optJSONObject("oneShotExtra")?.optBoolean("escapeActive", false) == true)
-
-    fun setEscapeActive(flagsObj: JSONObject, active: Boolean) {
-        flagsObj.put("escapeActive", active)
-        flagsObj.optJSONObject("oneShotExtra")?.put("escapeActive", active)
-    }
-
-    fun getEscapeFights(flagsObj: JSONObject): Int =
-        flagsObj.optInt("escapeFights", flagsObj.optJSONObject("oneShotExtra")?.optInt("escapeFights", 0) ?: 0)
-
-    fun incrementEscapeFights(flagsObj: JSONObject): Int {
-        val next = getEscapeFights(flagsObj) + 1
-        flagsObj.put("escapeFights", next)
-        flagsObj.optJSONObject("oneShotExtra")?.put("escapeFights", next)
-        return next
-    }
-
-    fun isLost(flagsObj: JSONObject): Boolean =
-        flagsObj.optBoolean("lost", false) ||
-            (flagsObj.optJSONObject("oneShotExtra")?.optBoolean("lost", false) == true)
-
-    fun setLost(flagsObj: JSONObject, lost: Boolean) {
-        flagsObj.put("lost", lost)
-        flagsObj.put("dcModifier", if (lost) 2 else 0)
-        flagsObj.optJSONObject("oneShotExtra")?.put("lost", lost)
-    }
-
-    fun getGenericDcModifier(flagsObj: JSONObject): Int {
-        val explicit = flagsObj.optInt("dcModifier", 0)
-        return if (explicit != 0) explicit else if (isLost(flagsObj)) 2 else 0
     }
 
     // --- Overhaul Codecs: Journal Unread Badges, World Travel, Local & World Pursuit ---
@@ -1347,18 +1281,6 @@ object NestedFlagsCodec {
     fun setWorldPursuersJson(flagsObj: JSONObject, arr: JSONArray?) {
         if (arr == null || arr.length() == 0) flagsObj.remove("worldPursuers")
         else flagsObj.put("worldPursuers", arr)
-    }
-}
-
-enum class DangerLevel {
-    LOW,
-    MEDIUM,
-    HIGH,
-    NIGHTMARE;
-
-    companion object {
-        fun fromName(raw: String?): DangerLevel =
-            values().firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: HIGH
     }
 }
 

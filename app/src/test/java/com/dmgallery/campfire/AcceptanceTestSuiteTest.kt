@@ -165,9 +165,6 @@ private class FakeStoryDao2 : StoryDao {
     override suspend fun getAllLocationEvents(campaignId: String) = emptyList<LocationEventEntity>()
     override suspend fun saveLocationEvent(event: LocationEventEntity) {}
     override suspend fun saveLocationEvents(events: List<LocationEventEntity>) {}
-    override suspend fun getProposals(campaignId: String) = emptyList<ProposalEntity>()
-    override fun observePendingProposals(campaignId: String) = TODO()
-    override suspend fun saveProposal(proposal: ProposalEntity) {}
     override suspend fun deleteStateForCampaign(campaignId: String) {}
     override suspend fun deleteLocationsForCampaign(campaignId: String) {}
     override suspend fun deleteEdgesForCampaign(campaignId: String) {}
@@ -178,7 +175,6 @@ private class FakeStoryDao2 : StoryDao {
     override suspend fun deleteCluesForCampaign(campaignId: String) {}
     override suspend fun deleteEventsForCampaign(campaignId: String) {}
     override suspend fun deleteLocationEventsForCampaign(campaignId: String) {}
-    override suspend fun deleteProposalsForCampaign(campaignId: String) {}
 }
 
 private class FakeKbDao2 : KbEntryDao {

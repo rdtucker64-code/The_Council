@@ -14,12 +14,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.dmgallery.campfire.CharacterSheet
 import com.dmgallery.campfire.DndRulesEngine
-import com.dmgallery.campfire.PlayerStateEntity
 
 @Composable
 fun HeroStatusPill(
-    state: PlayerStateEntity,
+    sheet: CharacterSheet,
     onModifyHp: (Int) -> Unit,
     onModifyGold: (Int) -> Unit,
     onClick: () -> Unit = {}
@@ -41,14 +41,14 @@ fun HeroStatusPill(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "${state.name} • Lvl ${state.level} ${state.className}",
+                    text = "${sheet.name} • Lvl ${sheet.level} ${sheet.cls}",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${state.race} • 🛡️ AC ${state.armorClass}",
+                    text = "${sheet.race} • 🛡️ AC ${sheet.ac}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -59,8 +59,8 @@ fun HeroStatusPill(
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 val hpColor = when {
-                    state.hpCurrent <= state.hpMax * 0.25f -> MaterialTheme.colorScheme.error
-                    state.hpCurrent <= state.hpMax * 0.5f -> Color(0xFFFF9800)
+                    sheet.hp <= sheet.hpMax * 0.25f -> MaterialTheme.colorScheme.error
+                    sheet.hp <= sheet.hpMax * 0.5f -> Color(0xFFFF9800)
                     else -> Color(0xFF4CAF50)
                 }
                 IconButton(
@@ -70,7 +70,7 @@ fun HeroStatusPill(
                     Text("-", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
                 }
                 Text(
-                    text = "❤️ ${state.hpCurrent}/${state.hpMax}",
+                    text = "❤️ ${sheet.hp}/${sheet.hpMax}",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     color = hpColor
@@ -95,7 +95,7 @@ fun HeroStatusPill(
                 ) {
                     Text("-", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
                 }
-                val currencyText = com.dmgallery.campfire.CampaignAliasResolver.getActiveSkin()?.formatCurrencyCompact(state.goldGp) ?: "${state.goldGp}g"
+                val currencyText = com.dmgallery.campfire.CampaignAliasResolver.getActiveSkin()?.formatCurrencyCompact(sheet.gold) ?: "${sheet.gold}g"
                 Text(
                     text = if (currencyText.startsWith("$")) currencyText else "🪙 $currencyText",
                     style = MaterialTheme.typography.labelMedium,
@@ -116,7 +116,7 @@ fun HeroStatusPill(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DiceRollDialog(
-    hero: PlayerStateEntity?,
+    sheet: CharacterSheet?,
     onDismiss: () -> Unit,
     onRollSubmitted: (String) -> Unit
 ) {
@@ -155,14 +155,14 @@ fun DiceRollDialog(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     abilities.forEach { ab ->
-                        val mod = if (hero != null) {
+                        val mod = if (sheet != null) {
                             when (ab) {
-                                "Strength" -> DndRulesEngine.modifierFor(hero.str)
-                                "Dexterity" -> DndRulesEngine.modifierFor(hero.dex)
-                                "Constitution" -> DndRulesEngine.modifierFor(hero.con)
-                                "Intelligence" -> DndRulesEngine.modifierFor(hero.intScore)
-                                "Wisdom" -> DndRulesEngine.modifierFor(hero.wis)
-                                "Charisma" -> DndRulesEngine.modifierFor(hero.cha)
+                                "Strength" -> sheet.mod(0)
+                                "Dexterity" -> sheet.mod(1)
+                                "Constitution" -> sheet.mod(2)
+                                "Intelligence" -> sheet.mod(3)
+                                "Wisdom" -> sheet.mod(4)
+                                "Charisma" -> sheet.mod(5)
                                 else -> 0
                             }
                         } else 0
@@ -201,14 +201,14 @@ fun DiceRollDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val mod = if (hero != null) {
+                    val mod = if (sheet != null) {
                         when (selectedAbility) {
-                            "Strength" -> DndRulesEngine.modifierFor(hero.str)
-                            "Dexterity" -> DndRulesEngine.modifierFor(hero.dex)
-                            "Constitution" -> DndRulesEngine.modifierFor(hero.con)
-                            "Intelligence" -> DndRulesEngine.modifierFor(hero.intScore)
-                            "Wisdom" -> DndRulesEngine.modifierFor(hero.wis)
-                            "Charisma" -> DndRulesEngine.modifierFor(hero.cha)
+                            "Strength" -> sheet.mod(0)
+                            "Dexterity" -> sheet.mod(1)
+                            "Constitution" -> sheet.mod(2)
+                            "Intelligence" -> sheet.mod(3)
+                            "Wisdom" -> sheet.mod(4)
+                            "Charisma" -> sheet.mod(5)
                             else -> 0
                         }
                     } else 0

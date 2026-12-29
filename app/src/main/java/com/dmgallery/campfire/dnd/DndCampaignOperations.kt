@@ -8,33 +8,9 @@ import java.util.UUID
 
 fun ChatViewModel.loadCampaignState(campaignId: String) {
     scope.launch {
-        var player = storyRepository.getPlayerState(campaignId)
-        if (player == null) {
-            val char = storyRepository.getCharacterEntity(campaignId)
-            val sheet = char?.let { CharacterSheet.fromJson(JSONObject(it.json)) }
-                ?: DndData.buildCharacterSheet(name = "Adventurer", baseClass = "Fighter", baseRace = "Human", level = 1)
-            player = PlayerStateEntity(
-                campaignId = campaignId,
-                name = sheet.name.ifBlank { "Hero" },
-                race = sheet.race.ifBlank { "Human" },
-                className = sheet.cls.ifBlank { "Fighter" },
-                level = sheet.level.coerceAtLeast(1),
-                xp = sheet.xp,
-                hpCurrent = if (sheet.hp > 0) sheet.hp else 20,
-                hpMax = if (sheet.hpMax > 0) sheet.hpMax else 20,
-                armorClass = if (sheet.ac > 0) sheet.ac else 14,
-                str = sheet.abilities.getOrElse(0) { 14 },
-                dex = sheet.abilities.getOrElse(1) { 12 },
-                con = sheet.abilities.getOrElse(2) { 14 },
-                intScore = sheet.abilities.getOrElse(3) { 10 },
-                wis = sheet.abilities.getOrElse(4) { 10 },
-                cha = sheet.abilities.getOrElse(5) { 10 },
-                goldGp = sheet.gold.coerceAtLeast(10),
-                inventoryJson = "[]"
-            )
-            storyRepository.savePlayerState(player)
+        if (sheet == null) {
+            sheet = storyRepository.getCharacterSheet(campaignId) ?: ensureSheet(campaignId)
         }
-        activePlayerState = player
 
         // One-time cleanup: remove any old dummy "Oakhaven" mock seed from earlier versions
         val existingOakhaven = storyRepository.getSettlements(campaignId).filter {
@@ -45,8 +21,9 @@ fun ChatViewModel.loadCampaignState(campaignId: String) {
         }
 
         activeSettlements = storyRepository.getSettlements(campaignId)
-        activeJobs = storyRepository.getJobsForCampaign(campaignId)
+        activeResolvedSettlements = storyRepository.getResolvedSettlements(campaignId)
         activeShops = storyRepository.getShopsForCampaign(campaignId)
+        activeResolvedShops = storyRepository.getResolvedShops(campaignId)
         syncCampaignCompanions(campaignId)
 
         // Restore mid-conversation, mid-combat, and room-lockout UI state on restart
@@ -143,7 +120,7 @@ suspend fun ChatViewModel.syncCampaignCompanions(campaignId: String) {
         !status.contains("dead") && !status.contains("detained") && (compFlag.startsWith("yes") || compFlag == "true" || role.contains("companion"))
     }
     if (companionNotes.isEmpty()) return
-    val playerLevel = sheet?.level ?: activePlayerState?.level ?: 5
+    val playerLevel = sheet?.level ?: 5
     for (note in companionNotes) {
         val fields = NoteFormat.parseContent(note.content)
         val templateHint = fields["Role"].orEmpty().ifBlank { "Guard" }
@@ -159,36 +136,18 @@ suspend fun ChatViewModel.syncCampaignCompanions(campaignId: String) {
 }
 
 fun ChatViewModel.modifyHeroHp(delta: Int) {
-    val hero = activePlayerState ?: return
+    val cid = currentCampaignId ?: return
     scope.launch {
-        val newHp = (hero.hpCurrent + delta).coerceIn(0, hero.hpMax)
-        val updated = hero.copy(hpCurrent = newHp)
-        storyRepository.savePlayerState(updated)
-        activePlayerState = updated
+        val updated = storyRepository.updateCharacterSheet(cid) { it.withHpChange(delta) }
+        if (updated != null) sheet = updated
     }
 }
 
 fun ChatViewModel.modifyHeroGold(deltaGp: Int) {
-    val hero = activePlayerState ?: return
+    val cid = currentCampaignId ?: return
     scope.launch {
-        val newGold = (hero.goldGp + deltaGp).coerceAtLeast(0)
-        val updated = hero.copy(goldGp = newGold)
-        storyRepository.savePlayerState(updated)
-        activePlayerState = updated
-    }
-}
-
-fun ChatViewModel.acceptStoryProposal(proposalId: String) {
-    val campId = currentCampaignId ?: return
-    scope.launch {
-        storyRepository.acceptProposal(campId, proposalId)
-    }
-}
-
-fun ChatViewModel.rejectStoryProposal(proposalId: String) {
-    val campId = currentCampaignId ?: return
-    scope.launch {
-        storyRepository.rejectProposal(campId, proposalId)
+        val updated = storyRepository.updateCharacterSheet(cid) { it.withGoldChange(deltaGp) }
+        if (updated != null) sheet = updated
     }
 }
 
@@ -198,14 +157,14 @@ fun ChatViewModel.selectCampaign(id: String?) {
     campaignChats = emptyList()
     campaignChatsJob?.cancel()
     if (id != null) loadCampaignState(id) else {
-        activePlayerState = null
         activeRoomMap = null
         activeTownTroops = emptyList()
         activeTroopEngagement = null
         walkMapMessage = ""
         activeSettlements = emptyList()
-        activeJobs = emptyList()
+        activeResolvedSettlements = emptyList()
         activeShops = emptyList()
+        activeResolvedShops = emptyList()
         combatState = CombatState.EMPTY
         turnState = TurnState()
         canYieldCurrentFight = false
@@ -527,7 +486,9 @@ fun ChatViewModel.launchDevFactionSeason(
                         type = "Town",
                         region = "Harbor Coast",
                         controllingFaction = "Oakhaven Watch",
-                        description = "A bustling harbor town square framed by timber warehouses."
+                        description = "A bustling harbor town square framed by timber warehouses.",
+                        locationId = "${cid}_oakhaven",
+                        controllingFactionId = "${cid}_fac_watch"
                     ),
                     SettlementEntity(
                         id = "${cid}_set_millbrook",
@@ -536,7 +497,9 @@ fun ChatViewModel.launchDevFactionSeason(
                         type = "Village",
                         region = "North River",
                         controllingFaction = "Dockside Syndicate",
-                        description = "A quiet riverside crossing two hours inland from the harbor."
+                        description = "A quiet riverside crossing two hours inland from the harbor.",
+                        locationId = "${cid}_millbrook",
+                        controllingFactionId = "${cid}_fac_syndicate"
                     )
                 )
             )

@@ -20,19 +20,73 @@ class DndTools(
         @ToolParam(description = "Atmospheric description of the town") description: String,
         @ToolParam(description = "Name of the controlling faction, guild, or ruler") controllingFaction: String
     ): String = runBlocking {
+        val cleanName = name.trim()
+        val cleanRegion = region.trim()
+        val cleanDesc = description.trim()
+        val cleanFaction = controllingFaction.trim()
+
+        // Ensure a canonical LocationEntity owns the place name and description
+        val existingLocs = storyRepository.getLocations(campaignId)
+        val existingLoc = existingLocs.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+        val locEntity = existingLoc ?: run {
+            val rosterId = StoryRepository.nextRosterId("L", existingLocs.map { it.rosterId })
+            LocationEntity(
+                id = "${campaignId}_$rosterId",
+                campaignId = campaignId,
+                rosterId = rosterId,
+                name = cleanName,
+                region = cleanRegion,
+                baseDescription = cleanDesc,
+                visited = false,
+                autoCreated = true
+            ).also { storyRepository.saveLocation(it) }
+        }
+
+        val factions = storyRepository.getFactions(campaignId)
+        val matchedFactionId = Migration36To37.resolveFactionId(
+            controllingFaction = cleanFaction,
+            factions = factions.map { it.id to it.name }
+        )
+        val canonicalFactionName = factions.firstOrNull { it.id == matchedFactionId }?.name ?: cleanFaction
+
         val id = "settlement_${UUID.randomUUID().toString().take(8)}"
         val entity = SettlementEntity(
             id = id,
             campaignId = campaignId,
-            name = name.trim(),
+            name = locEntity.name,
             type = type.trim(),
-            region = region.trim(),
-            controllingFaction = controllingFaction.trim(),
-            description = description.trim()
+            region = cleanRegion,
+            controllingFaction = canonicalFactionName,
+            description = cleanDesc,
+            locationId = locEntity.id,
+            controllingFactionId = matchedFactionId
         )
         storyRepository.saveSettlement(entity)
 
-        // Seed default tavern and general store
+        // Seed default tavern and general store with linked locationId and shopkeeper NPCs
+        val npcs = storyRepository.getNpcs(campaignId).toMutableList()
+        fun createKeeper(roleTitle: String): NpcEntity {
+            val rid = StoryRepository.nextRosterId("N", npcs.map { it.rosterId })
+            val npc = NpcEntity(
+                id = "${campaignId}_$rid",
+                campaignId = campaignId,
+                rosterId = rid,
+                name = roleTitle,
+                homeLocationId = locEntity.id,
+                lastSeenLocationId = locEntity.id,
+                metState = "HEARD_OF",
+                status = "ALIVE",
+                role = roleTitle,
+                settlementId = id
+            )
+            npcs.add(npc)
+            return npc
+        }
+        val tavernKeeper = createKeeper("Innkeeper")
+        val storeKeeper = createKeeper("Shopkeeper")
+        storyRepository.saveNpc(tavernKeeper)
+        storyRepository.saveNpc(storeKeeper)
+
         val tavernId = "shop_${UUID.randomUUID().toString().take(8)}"
         val storeId = "shop_${UUID.randomUUID().toString().take(8)}"
         storyRepository.saveShop(
@@ -40,10 +94,12 @@ class DndTools(
                 id = tavernId,
                 campaignId = campaignId,
                 settlementId = id,
-                name = "${name.trim()} Tavern",
+                name = "$cleanName Tavern",
                 type = "Tavern",
-                shopkeeperName = "Innkeeper",
-                inventoryJson = ShopItem.toJson(DndRulesEngine.tavernCatalog())
+                shopkeeperName = tavernKeeper.name,
+                inventoryJson = ShopItem.toJson(DndRulesEngine.tavernCatalog()),
+                locationId = locEntity.id,
+                shopkeeperNpcId = tavernKeeper.id
             )
         )
         storyRepository.saveShop(
@@ -51,15 +107,17 @@ class DndTools(
                 id = storeId,
                 campaignId = campaignId,
                 settlementId = id,
-                name = "${name.trim()} Provisions",
+                name = "$cleanName Provisions",
                 type = "General Store",
-                shopkeeperName = "Shopkeeper",
-                inventoryJson = ShopItem.toJson(DndRulesEngine.generalStoreCatalog())
+                shopkeeperName = storeKeeper.name,
+                inventoryJson = ShopItem.toJson(DndRulesEngine.generalStoreCatalog()),
+                locationId = locEntity.id,
+                shopkeeperNpcId = storeKeeper.id
             )
         )
 
-        onAction("Invented town: $name ($type)")
-        "Settlement '$name' ($type) in '$region' registered with standard Tavern and General Store."
+        onAction("Invented town: $cleanName ($type)")
+        "Settlement '$cleanName' ($type) in '$cleanRegion' registered with standard Tavern and General Store."
     }
 
     @Tool(description = "Invent and open a new shop, tavern, blacksmith, or apothecary in a settlement.")
@@ -69,9 +127,34 @@ class DndTools(
         @ToolParam(description = "Type: Blacksmith, Apothecary, General Store, Tavern, Magic Curios") shopType: String,
         @ToolParam(description = "Name of the merchant or proprietor") shopkeeperName: String
     ): String = runBlocking {
-        val settlements = storyRepository.getSettlements(campaignId)
-        val matchedSettlement = settlements.firstOrNull { it.name.contains(settlementName, ignoreCase = true) }
+        val resolvedSettlements = storyRepository.getResolvedSettlements(campaignId)
+        val matchedSettlement = resolvedSettlements.firstOrNull {
+            it.displayName.contains(settlementName, ignoreCase = true) ||
+                it.settlement.name.contains(settlementName, ignoreCase = true)
+        }?.settlement
         val settlementId = matchedSettlement?.id ?: "unknown"
+        val locationId = matchedSettlement?.locationId?.takeIf { it.isNotBlank() }
+            ?: storyRepository.getLocations(campaignId)
+                .firstOrNull { it.name.contains(settlementName, ignoreCase = true) }?.id.orEmpty()
+
+        val cleanKeeper = shopkeeperName.trim()
+        val npcs = storyRepository.getNpcs(campaignId)
+        val existingNpc = npcs.firstOrNull { it.name.equals(cleanKeeper, ignoreCase = true) }
+        val keeperNpc = existingNpc ?: run {
+            val rid = StoryRepository.nextRosterId("N", npcs.map { it.rosterId })
+            NpcEntity(
+                id = "${campaignId}_$rid",
+                campaignId = campaignId,
+                rosterId = rid,
+                name = cleanKeeper,
+                homeLocationId = locationId.ifBlank { settlementId },
+                lastSeenLocationId = locationId.ifBlank { settlementId },
+                metState = "MET",
+                status = "ALIVE",
+                role = "${shopType.trim()} Proprietor at ${shopName.trim()}",
+                settlementId = settlementId
+            ).also { storyRepository.saveNpc(it) }
+        }
 
         val catalog = DndRulesEngine.defaultCatalogForShopType(shopType)
         val id = "shop_${UUID.randomUUID().toString().take(8)}"
@@ -81,12 +164,14 @@ class DndTools(
             settlementId = settlementId,
             name = shopName.trim(),
             type = shopType.trim(),
-            shopkeeperName = shopkeeperName.trim(),
-            inventoryJson = ShopItem.toJson(catalog)
+            shopkeeperName = keeperNpc.name,
+            inventoryJson = ShopItem.toJson(catalog),
+            locationId = locationId,
+            shopkeeperNpcId = keeperNpc.id
         )
         storyRepository.saveShop(shop)
         onAction("Opened shop: $shopName ($shopType) in $settlementName")
-        "Shop '$shopName' ($shopType) operated by $shopkeeperName registered with ${catalog.size} standard wares."
+        "Shop '$shopName' ($shopType) operated by ${keeperNpc.name} registered with ${catalog.size} standard wares."
     }
 
     @Tool(description = "Invent and register a new NPC with a personality and motivation.")
@@ -134,24 +219,56 @@ class DndTools(
         @ToolParam(description = "Details of the objective") description: String,
         @ToolParam(description = "Gold pieces reward") rewardGp: Int
     ): String = runBlocking {
-        val settlements = storyRepository.getSettlements(campaignId)
-        val settlementId = settlements.firstOrNull { it.name.contains(settlementName, ignoreCase = true) }?.id.orEmpty()
-        val id = "job_${UUID.randomUUID().toString().take(8)}"
-        val job = JobEntity(
-            id = id,
+        val resolvedSettlements = storyRepository.getResolvedSettlements(campaignId)
+        val matchedSettlement = resolvedSettlements.firstOrNull {
+            it.displayName.contains(settlementName, ignoreCase = true) ||
+                it.settlement.name.contains(settlementName, ignoreCase = true)
+        }?.settlement
+        val targetLocationId = matchedSettlement?.locationId?.takeIf { it.isNotBlank() }
+            ?: storyRepository.getLocations(campaignId)
+                .firstOrNull { it.name.contains(settlementName, ignoreCase = true) }?.id
+            ?: matchedSettlement?.id.orEmpty()
+        val giverNpcId = storyRepository.getNpcs(campaignId)
+            .firstOrNull { it.name.equals(issuer.trim(), ignoreCase = true) }?.id.orEmpty()
+
+        val existingQuests = storyRepository.getQuests(campaignId)
+        val rosterId = StoryRepository.nextRosterId("Q", existingQuests.map { it.rosterId })
+        val questId = "job_${UUID.randomUUID().toString().take(8)}"
+        val cleanTitle = title.trim().ifBlank { "${jobType.trim()}: Contract" }
+        val cleanDesc = description.trim()
+        val safeGold = rewardGp.coerceAtLeast(1)
+        val safeXp = (safeGold * 10).coerceAtLeast(50)
+        val quest = QuestEntity(
+            id = questId,
             campaignId = campaignId,
-            settlementId = settlementId,
-            title = title.trim(),
-            jobType = jobType.trim(),
-            issuer = issuer.trim(),
-            description = description.trim(),
-            rewardGp = rewardGp.coerceAtLeast(1),
-            rewardXp = (rewardGp * 10).coerceAtLeast(50),
-            status = "AVAILABLE"
+            rosterId = rosterId,
+            title = cleanTitle,
+            status = "OFFERED",
+            giverNpcId = giverNpcId,
+            targetLocationId = targetLocationId,
+            rewardXp = safeXp,
+            rewardGold = safeGold,
+            rewardGranted = false,
+            sortIndex = existingQuests.size
         )
-        storyRepository.saveJob(job)
-        onAction("Posted job: $title ($rewardGp GP)")
-        "Job '$title' posted on notice board in $settlementName for $rewardGp GP."
+        storyRepository.saveQuest(quest)
+        if (cleanDesc.isNotBlank()) {
+            storyRepository.saveQuestStep(
+                QuestStepEntity(
+                    id = "${questId}_S1",
+                    campaignId = campaignId,
+                    questId = questId,
+                    rosterId = "${rosterId}.1",
+                    idx = 0,
+                    text = cleanDesc,
+                    playerText = cleanDesc,
+                    status = "ACTIVE",
+                    triggerType = "MANUAL"
+                )
+            )
+        }
+        onAction("Posted job: $cleanTitle ($safeGold GP)")
+        "Job '$cleanTitle' posted on notice board in $settlementName for $safeGold GP."
     }
 
     @Tool(description = "Perform a deterministic d20 ability or skill check against a Difficulty Class (DC).")
@@ -162,14 +279,14 @@ class DndTools(
         @ToolParam(description = "True if player has advantage") advantage: Boolean,
         @ToolParam(description = "True if player has disadvantage") disadvantage: Boolean
     ): String = runBlocking {
-        val hero = storyRepository.getPlayerState(campaignId)
+        val sheet = storyRepository.getCharacterSheet(campaignId)
         val score = when (ability.trim().uppercase()) {
-            "STR" -> hero?.str ?: 10
-            "DEX" -> hero?.dex ?: 10
-            "CON" -> hero?.con ?: 10
-            "INT" -> hero?.intScore ?: 10
-            "WIS" -> hero?.wis ?: 10
-            "CHA" -> hero?.cha ?: 10
+            "STR" -> sheet?.abilities?.getOrElse(0) { 10 } ?: 10
+            "DEX" -> sheet?.abilities?.getOrElse(1) { 10 } ?: 10
+            "CON" -> sheet?.abilities?.getOrElse(2) { 10 } ?: 10
+            "INT" -> sheet?.abilities?.getOrElse(3) { 10 } ?: 10
+            "WIS" -> sheet?.abilities?.getOrElse(4) { 10 } ?: 10
+            "CHA" -> sheet?.abilities?.getOrElse(5) { 10 } ?: 10
             else -> 10
         }
         val mod = DndRulesEngine.modifierFor(score)
@@ -189,14 +306,12 @@ class DndTools(
     fun modifyHp(
         @ToolParam(description = "HP delta, e.g. -5 for 5 damage, +8 for 8 healing") delta: Int
     ): String = runBlocking {
-        val hero = storyRepository.getPlayerState(campaignId)
-        if (hero == null) {
-            "No player state found."
+        val updated = storyRepository.updateCharacterSheet(campaignId) { it.withHpChange(delta) }
+        if (updated == null) {
+            "No character sheet found."
         } else {
-            val newHp = (hero.hpCurrent + delta).coerceIn(0, hero.hpMax)
-            storyRepository.savePlayerState(hero.copy(hpCurrent = newHp))
-            onAction("HP updated: $newHp / ${hero.hpMax} (delta $delta)")
-            "Player HP is now $newHp / ${hero.hpMax} (change: $delta)."
+            onAction("HP updated: ${updated.hp} / ${updated.hpMax} (delta $delta)")
+            "Player HP is now ${updated.hp} / ${updated.hpMax} (change: $delta)."
         }
     }
 
@@ -204,14 +319,12 @@ class DndTools(
     fun modifyGold(
         @ToolParam(description = "Gold delta, e.g. +25 for reward, -10 for buying an item") deltaGp: Int
     ): String = runBlocking {
-        val hero = storyRepository.getPlayerState(campaignId)
-        if (hero == null) {
-            "No player state found."
+        val updated = storyRepository.updateCharacterSheet(campaignId) { it.withGoldChange(deltaGp) }
+        if (updated == null) {
+            "No character sheet found."
         } else {
-            val newGold = (hero.goldGp + deltaGp).coerceAtLeast(0)
-            storyRepository.savePlayerState(hero.copy(goldGp = newGold))
-            onAction("Gold updated: $newGold GP (delta $deltaGp)")
-            "Player now has $newGold GP (change: $deltaGp)."
+            onAction("Gold updated: ${updated.gold} GP (delta $deltaGp)")
+            "Player now has ${updated.gold} GP (change: $deltaGp)."
         }
     }
 }

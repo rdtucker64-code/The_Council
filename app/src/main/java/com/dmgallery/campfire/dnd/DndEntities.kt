@@ -10,42 +10,6 @@ import kotlinx.coroutines.flow.Flow
 import org.json.JSONArray
 import org.json.JSONObject
 
-@Entity(tableName = "player_states")
-data class PlayerStateEntity(
-    @PrimaryKey val campaignId: String,
-    val name: String,
-    val race: String,
-    val className: String,
-    val level: Int = 1,
-    val xp: Int = 0,
-    val hpCurrent: Int,
-    val hpMax: Int,
-    val armorClass: Int,
-    val str: Int = 10,
-    val dex: Int = 10,
-    val con: Int = 10,
-    val intScore: Int = 10,
-    val wis: Int = 10,
-    val cha: Int = 10,
-    val goldGp: Int = 10,
-    val inventoryJson: String = "[]"
-)
-
-@Dao
-interface PlayerStateDao {
-    @Query("SELECT * FROM player_states WHERE campaignId = :campaignId LIMIT 1")
-    suspend fun getForCampaign(campaignId: String): PlayerStateEntity?
-
-    @Query("SELECT * FROM player_states WHERE campaignId = :campaignId LIMIT 1")
-    fun observeForCampaign(campaignId: String): Flow<PlayerStateEntity?>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun save(state: PlayerStateEntity)
-
-    @Query("DELETE FROM player_states WHERE campaignId = :campaignId")
-    suspend fun deleteForCampaign(campaignId: String)
-}
-
 @Entity(tableName = "settlements")
 data class SettlementEntity(
     @PrimaryKey val id: String,
@@ -54,7 +18,9 @@ data class SettlementEntity(
     val type: String, // "Village", "Town", "City", "Outpost"
     val region: String,
     val controllingFaction: String,
-    val description: String
+    val description: String,
+    val locationId: String = "",
+    val controllingFactionId: String = ""
 )
 
 @Dao
@@ -127,7 +93,9 @@ data class ShopEntity(
     val name: String,
     val type: String, // "Blacksmith", "Apothecary", "General Store", "Tavern", "Magic Curios"
     val shopkeeperName: String,
-    val inventoryJson: String = "[]"
+    val inventoryJson: String = "[]",
+    val locationId: String = "",
+    val shopkeeperNpcId: String = ""
 )
 
 @Dao
@@ -151,48 +119,5 @@ interface ShopDao {
     suspend fun delete(id: String)
 
     @Query("DELETE FROM shops WHERE campaignId = :campaignId")
-    suspend fun deleteForCampaign(campaignId: String)
-}
-
-@Entity(tableName = "jobs")
-data class JobEntity(
-    @PrimaryKey val id: String,
-    val campaignId: String,
-    val settlementId: String,
-    val title: String,
-    val jobType: String, // "Bounty", "Escort", "Gathering", "Investigation", "Monster Hunt"
-    val issuer: String,
-    val description: String,
-    val rewardGp: Int,
-    val rewardXp: Int,
-    val status: String = "AVAILABLE", // "AVAILABLE", "ACTIVE", "COMPLETED"
-    val postedDay: Int = 1,
-    val expiresDay: Int = 0
-)
-
-@Dao
-interface JobDao {
-    @Query("SELECT * FROM jobs WHERE campaignId = :campaignId")
-    suspend fun getAllForCampaign(campaignId: String): List<JobEntity>
-
-    @Query("SELECT * FROM jobs WHERE campaignId = :campaignId")
-    fun observeForCampaign(campaignId: String): Flow<List<JobEntity>>
-
-    @Query("SELECT * FROM jobs WHERE settlementId = :settlementId")
-    suspend fun getForSettlement(settlementId: String): List<JobEntity>
-
-    @Query("SELECT * FROM jobs WHERE id = :id LIMIT 1")
-    suspend fun getById(id: String): JobEntity?
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun save(job: JobEntity)
-
-    @Query("UPDATE jobs SET status = :status WHERE id = :id")
-    suspend fun updateStatus(id: String, status: String)
-
-    @Query("DELETE FROM jobs WHERE id = :id")
-    suspend fun delete(id: String)
-
-    @Query("DELETE FROM jobs WHERE campaignId = :campaignId")
     suspend fun deleteForCampaign(campaignId: String)
 }

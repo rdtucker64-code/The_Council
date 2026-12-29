@@ -332,11 +332,15 @@ class Part5ScribeValidationTest {
     }
 
     @Test
-    fun testProposalLifecycleShowAcceptAndReject() = runBlocking {
-        val campId = "camp_proposals"
+    fun testProposeScribeNotesAreIgnoredAndNeverMutateCanon() = runBlocking {
+        val campId = "camp_proposals_removed"
         seedTestCampaign(campId)
 
-        // 1. Scribe proposes new NPC introduced in DM reply
+        val npcsBefore = storyDao.getNpcs(campId).size
+        val locsBefore = storyDao.getLocations(campId).size
+        val questsBefore = storyDao.getQuests(campId).size
+
+        // 1. Scribe emits PROPOSE for a new NPC introduced in DM reply -> ignored, canon untouched
         val proposeJson = """
         {
             "notes": [
@@ -345,46 +349,7 @@ class Part5ScribeValidationTest {
                     "type": "NPC",
                     "name": "Captain Varis",
                     "summary": "Steadfast guard captain investigating the missing courier."
-                }
-            ]
-        }
-        """.trimIndent()
-
-        val outcome1 = repo.validateAndApplyScribeJson(
-            campaignId = campId,
-            rawScribeJson = proposeJson,
-            playerAction = "Who approaches?",
-            dmReply = "A heavily armored soldier named Captain Varis steps forward."
-        )
-
-        assertNotNull("Proposal card shown", outcome1.shownProposal)
-        val prop = outcome1.shownProposal!!
-        assertEquals("NPC", prop.kind)
-        assertEquals("PENDING", prop.status)
-
-        val logs = DndLogger.getMemoryLogs()
-        assertTrue("PROPOSAL_SHOWN logged", logs.any { it.contains("PROPOSAL_SHOWN") && it.contains("Captain Varis") })
-
-        // 2. Accept proposal: adds to roster as N2 and saves note
-        val acceptResult = repo.acceptProposal(campId, prop.id)
-        assertTrue(acceptResult)
-
-        val freshNpcs = storyDao.getNpcs(campId)
-        val varis = freshNpcs.firstOrNull { it.name == "Captain Varis" }
-        assertNotNull("Varis added to NPC roster", varis)
-        assertEquals("N2", varis!!.rosterId)
-        assertEquals("MET", varis.metState)
-
-        val propAfter = storyDao.getProposals(campId).first { it.id == prop.id }
-        assertEquals("ACCEPTED", propAfter.status)
-
-        val freshLogs = DndLogger.getMemoryLogs()
-        assertTrue("PROPOSAL_APPLIED logged", freshLogs.any { it.contains("PROPOSAL_APPLIED") && it.contains("Captain Varis") })
-
-        // 3. Reject a new proposal: marks REJECTED and adds to rejectedProposals
-        val proposePlaceJson = """
-        {
-            "notes": [
+                },
                 {
                     "kind": "PROPOSE",
                     "type": "PLACE",
@@ -395,33 +360,19 @@ class Part5ScribeValidationTest {
         }
         """.trimIndent()
 
-        val outcome2 = repo.validateAndApplyScribeJson(
+        val outcome = repo.validateAndApplyScribeJson(
             campaignId = campId,
-            rawScribeJson = proposePlaceJson,
-            playerAction = "Where to next?",
-            dmReply = "You could head toward Whispering Woods."
+            rawScribeJson = proposeJson,
+            playerAction = "Who approaches?",
+            dmReply = "Captain Varis mentions Whispering Woods."
         )
-        val placeProp = outcome2.shownProposal!!
 
-        val rejectResult = repo.rejectProposal(campId, placeProp.id)
-        assertTrue(rejectResult)
-
-        val placeAfter = storyDao.getProposals(campId).first { it.id == placeProp.id }
-        assertEquals("REJECTED", placeAfter.status)
-
-        val stateAfter = storyDao.getState(campId)!!
-        val flags = JSONObject(stateAfter.flags)
-        val rejectedArr = flags.getJSONArray("rejectedProposals")
-        assertTrue(rejectedArr.toString().contains("whispering woods"))
-
-        // Future attempt to propose the same place is automatically rejected!
-        val outcome3 = repo.validateAndApplyScribeJson(
-            campaignId = campId,
-            rawScribeJson = proposePlaceJson,
-            playerAction = "Where?",
-            dmReply = "Whispering Woods."
+        assertTrue(
+            "PROPOSE entries must be rejected/ignored",
+            outcome.rejectedReasons.any { it.contains("pending proposals are disabled") }
         )
-        assertNull("Rejected item must not be proposed again", outcome3.shownProposal)
-        assertTrue(outcome3.rejectedReasons.any { it.contains("previously rejected by user") })
+        assertEquals("NPC canon must not change", npcsBefore, storyDao.getNpcs(campId).size)
+        assertEquals("Location canon must not change", locsBefore, storyDao.getLocations(campId).size)
+        assertEquals("Quest canon must not change", questsBefore, storyDao.getQuests(campId).size)
     }
 }
