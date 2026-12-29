@@ -80,7 +80,10 @@ import com.dmgallery.campfire.assistant.AssistantMicPermission
 import com.dmgallery.campfire.assistant.AssistantVoiceLoopController
 import com.dmgallery.campfire.assistant.AssistantVoicePreferences
 import com.dmgallery.campfire.assistant.AutoSpeakPolicy
+import com.dmgallery.campfire.assistant.LiveAmplitudeMeter
 import com.dmgallery.campfire.assistant.VoiceLoopState
+import com.dmgallery.campfire.assistant.voiceErrorTitle
+import com.dmgallery.campfire.keyboard.VoiceErrorKind
 import androidx.compose.ui.platform.LocalContext
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -11861,22 +11864,25 @@ fun ActiveChatScreen(
                                             .fillMaxWidth()
                                             .padding(horizontal = 12.dp, vertical = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        val dotSize = (10f + assistantVoiceAmplitude * 10f).dp
-                                        Box(
-                                            modifier = Modifier
-                                                .size(dotSize)
-                                                .clip(CircleShape)
-                                                .background(MaterialTheme.colorScheme.error)
+                                        LiveAmplitudeMeter(
+                                            amplitude = assistantVoiceAmplitude,
+                                            barColor = MaterialTheme.colorScheme.error
                                         )
-                                        Text(
-                                            text = "Listening... Tap stop to send",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onErrorContainer,
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = if (vs.isFollowUp) "Listening for follow-up..." else "Listening... Tap stop to send",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onErrorContainer
+                                            )
+                                            Text(
+                                                text = String.format(Locale.US, "Mic level: %.3f", assistantVoiceAmplitude),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f)
+                                            )
+                                        }
                                         TextButton(
                                             onClick = { assistantVoiceLoop.cancel() },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
@@ -11914,33 +11920,39 @@ fun ActiveChatScreen(
                                 }
                             }
                             is VoiceLoopState.Error -> {
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(bottom = 6.dp)
-                                ) {
-                                    Row(
+                                if (vs.kind != VoiceErrorKind.NO_PERMISSION || !chatMicPermissionDenied) {
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                            .padding(bottom = 6.dp)
                                     ) {
-                                        Text(
-                                            text = AssistantErrorMapper.sanitizeMessage(
-                                                vs.message,
-                                                "Couldn't capture voice input. Try again."
-                                            ),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onErrorContainer,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        TextButton(
-                                            onClick = { assistantVoiceLoop.clearError() },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text("Dismiss", style = MaterialTheme.typography.labelSmall)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = voiceErrorTitle(vs.kind),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                                )
+                                                Text(
+                                                    text = vs.message,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                                )
+                                            }
+                                            TextButton(
+                                                onClick = { assistantVoiceLoop.clearError() },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                            ) {
+                                                Text("Dismiss", style = MaterialTheme.typography.labelSmall)
+                                            }
                                         }
                                     }
                                 }

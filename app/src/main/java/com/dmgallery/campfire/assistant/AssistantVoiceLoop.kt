@@ -10,6 +10,9 @@ import androidx.core.content.ContextCompat
 import com.dmgallery.campfire.MainActivity
 import com.dmgallery.campfire.keyboard.AudioCapture
 import com.dmgallery.campfire.keyboard.CampfireWhisperTranscriber
+import com.dmgallery.campfire.keyboard.CaptureResult
+import com.dmgallery.campfire.keyboard.DictationPipeline
+import com.dmgallery.campfire.keyboard.VoiceErrorKind
 import com.dmgallery.campfire.keyboard.WhisperTranscriber
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -24,29 +27,47 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * UI state for the assistant tap-to-talk voice loop (shared by general chat and overlay).
+ * UI state for the assistant voice loop (shared by general chat and side-button overlay).
  */
 sealed interface VoiceLoopState {
     data object Idle : VoiceLoopState
-    data object Listening : VoiceLoopState
+    data class Listening(val isFollowUp: Boolean = false) : VoiceLoopState
     data object Transcribing : VoiceLoopState
-    data class Error(val message: String) : VoiceLoopState
+    data class Error(
+        val kind: VoiceErrorKind,
+        val message: String,
+        val peakAmplitude: Float? = null
+    ) : VoiceLoopState
+}
+
+/**
+ * Human-readable diagnostic title for each specific voice error category.
+ */
+fun voiceErrorTitle(kind: VoiceErrorKind): String = when (kind) {
+    VoiceErrorKind.NO_PERMISSION -> "Microphone Permission Needed"
+    VoiceErrorKind.MODEL_MISSING -> "Whisper Model Missing"
+    VoiceErrorKind.NO_AUDIO_DETECTED -> "No Audio Detected"
+    VoiceErrorKind.EMPTY_TRANSCRIPT -> "Empty Transcript"
+    VoiceErrorKind.AUDIO_INIT_FAILED -> "Microphone Error"
+    VoiceErrorKind.TRANSCRIPTION_FAILED -> "Transcription Error"
 }
 
 /**
  * Auto-speak rule shared by general assistant chat and side-button overlay:
- * - If the user explicitly toggled auto-speak in the surface, honor that override.
- * - Otherwise, default ON for voice-initiated turns, and fall back to the profile default
- *   (which defaults to OFF) for typed turns.
+ * - If the user explicitly toggled/muted auto-speak in the session, honor that override.
+ * - In voice-invoked sessions (side-button overlay) or voice-initiated turns, default ON.
+ * - For typed in-app chat turns, fall back to the profile default (default OFF).
  */
 object AutoSpeakPolicy {
     fun shouldAutoSpeak(
         isVoiceInitiated: Boolean,
         userToggleOverride: Boolean?,
-        profileDefaultAutoSpeak: Boolean = false
+        profileDefaultAutoSpeak: Boolean = false,
+        isVoiceInvokedSession: Boolean = false
     ): Boolean {
         if (userToggleOverride != null) return userToggleOverride
-        return if (isVoiceInitiated) true else profileDefaultAutoSpeak
+        if (isVoiceInvokedSession || isVoiceInitiated) return true
+        return profileDefaultAutoSpeak
     }
 }
 
@@ -177,9 +198,11 @@ interface VoiceAudioCapture {
     fun start(
         scope: CoroutineScope,
         onSilenceTimeout: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        noSpeechTimeoutMs: Long = 0L,
+        onNoSpeechTimeout: (() -> Unit)? = null
     )
-    fun stop(): ByteArray
+    fun stopWithMetrics(): CaptureResult
     fun release()
 }
 
@@ -187,7 +210,7 @@ class AudioCaptureAdapter(
     private val delegate: AudioCapture = AudioCapture(silenceTimeoutMs = DEFAULT_VOICE_COMMAND_SILENCE_MS)
 ) : VoiceAudioCapture {
     companion object {
-        const val DEFAULT_VOICE_COMMAND_SILENCE_MS = 3000L
+        const val DEFAULT_VOICE_COMMAND_SILENCE_MS = 2000L
     }
 
     override val amplitude: StateFlow<Float> get() = delegate.amplitude
@@ -195,24 +218,33 @@ class AudioCaptureAdapter(
     override fun start(
         scope: CoroutineScope,
         onSilenceTimeout: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        noSpeechTimeoutMs: Long,
+        onNoSpeechTimeout: (() -> Unit)?
     ) {
-        delegate.start(scope = scope, onSilenceTimeout = onSilenceTimeout, onError = onError)
+        delegate.start(
+            scope = scope,
+            onSilenceTimeout = onSilenceTimeout,
+            onError = onError,
+            noSpeechTimeoutMs = noSpeechTimeoutMs,
+            onNoSpeechTimeout = onNoSpeechTimeout
+        )
     }
 
-    override fun stop(): ByteArray = delegate.stop()
+    override fun stopWithMetrics(): CaptureResult = delegate.stopWithMetrics()
 
     override fun release() = delegate.release()
 }
 
 /**
- * Tap-to-talk controller shared between General Assistant Chat and the Side-Button Overlay.
+ * Voice loop controller shared between General Assistant Chat and the Side-Button Overlay.
  *
  * Pipeline:
  * 1. Barge-in: immediately halts any active TTS via [onStopSpeaking].
- * 2. Captures 16kHz PCM audio via existing [AudioCapture].
- * 3. Transcribes via existing [WhisperTranscriber] on IO dispatcher.
- * 4. Skips LLM transcript cleanup (passes Whisper's trimmed transcript straight to chat/overlay)
+ * 2. Captures 16kHz PCM audio via existing [AudioCapture] with peak amplitude metrics.
+ * 3. Validates audible audio was captured; reports NO_AUDIO_DETECTED with peak amplitude if not.
+ * 4. Transcribes via existing [WhisperTranscriber] on IO dispatcher.
+ * 5. Skips LLM transcript cleanup (passes Whisper's trimmed transcript straight to chat/overlay)
  *    to avoid redundant on-device LLM latency and EngineLock contention.
  */
 class AssistantVoiceLoopController(
@@ -229,8 +261,10 @@ class AssistantVoiceLoopController(
          */
         const val LLM_CLEANUP_ENABLED_FOR_VOICE_COMMANDS = false
 
-        const val EMPTY_AUDIO_MESSAGE = "No audio captured. Tap the mic and speak."
-        const val EMPTY_TRANSCRIPT_MESSAGE = "Couldn't catch any speech. Tap the mic to try again."
+        /**
+         * Brief post-reply follow-up listening window when no speech arrives.
+         */
+        const val FOLLOW_UP_NO_SPEECH_TIMEOUT_MS = 4500L
 
         fun create(context: Context): AssistantVoiceLoopController {
             val appCtx = context.applicationContext
@@ -249,9 +283,33 @@ class AssistantVoiceLoopController(
 
     private var transcribeJob: Job? = null
 
+    fun reportPermissionDenied() {
+        synchronized(transitionLock) {
+            _state.value = VoiceLoopState.Error(
+                kind = VoiceErrorKind.NO_PERMISSION,
+                message = DictationPipeline.NO_PERMISSION_MESSAGE
+            )
+        }
+    }
+
+    fun startFollowUpListening(
+        onStopSpeaking: () -> Unit,
+        onTranscript: (String) -> Unit,
+        noSpeechTimeoutMs: Long = FOLLOW_UP_NO_SPEECH_TIMEOUT_MS
+    ) {
+        startListening(
+            onStopSpeaking = onStopSpeaking,
+            onTranscript = onTranscript,
+            isFollowUp = true,
+            noSpeechTimeoutMs = noSpeechTimeoutMs
+        )
+    }
+
     fun startListening(
         onStopSpeaking: () -> Unit,
-        onTranscript: (String) -> Unit
+        onTranscript: (String) -> Unit,
+        isFollowUp: Boolean = false,
+        noSpeechTimeoutMs: Long = 0L
     ) {
         // Always stop any active TTS playback immediately when the user starts talking.
         onStopSpeaking()
@@ -261,10 +319,13 @@ class AssistantVoiceLoopController(
                 return
             }
             if (!transcriber.isModelAvailable()) {
-                _state.value = VoiceLoopState.Error(transcriber.getMissingModelMessage())
+                _state.value = VoiceLoopState.Error(
+                    kind = VoiceErrorKind.MODEL_MISSING,
+                    message = transcriber.getMissingModelMessage()
+                )
                 return
             }
-            _state.value = VoiceLoopState.Listening
+            _state.value = VoiceLoopState.Listening(isFollowUp = isFollowUp)
         }
 
         audioCapture.start(
@@ -274,8 +335,16 @@ class AssistantVoiceLoopController(
             },
             onError = { errMsg ->
                 synchronized(transitionLock) {
-                    _state.value = VoiceLoopState.Error(errMsg)
+                    _state.value = VoiceLoopState.Error(
+                        kind = VoiceErrorKind.AUDIO_INIT_FAILED,
+                        message = errMsg
+                    )
                 }
+            },
+            noSpeechTimeoutMs = noSpeechTimeoutMs,
+            onNoSpeechTimeout = {
+                // Follow-up window expired quietly with no speech: close mic and return to Idle.
+                cancel()
             }
         )
     }
@@ -288,14 +357,18 @@ class AssistantVoiceLoopController(
 
         transcribeJob?.cancel()
         transcribeJob = scope.launch {
-            val audioBytes = withContext(ioDispatcher) {
-                audioCapture.stop()
+            val capture = withContext(ioDispatcher) {
+                audioCapture.stopWithMetrics()
             }
 
-            if (audioBytes.isEmpty()) {
+            if (capture.pcmBytes.isEmpty() || capture.peakAmplitude < AudioCapture.MIN_AUDIBLE_PEAK_AMPLITUDE) {
                 synchronized(transitionLock) {
                     if (_state.value is VoiceLoopState.Transcribing) {
-                        _state.value = VoiceLoopState.Error(EMPTY_AUDIO_MESSAGE)
+                        _state.value = VoiceLoopState.Error(
+                            kind = VoiceErrorKind.NO_AUDIO_DETECTED,
+                            message = DictationPipeline.formatNoAudioMessage(capture.peakAmplitude),
+                            peakAmplitude = capture.peakAmplitude
+                        )
                     }
                 }
                 return@launch
@@ -303,7 +376,7 @@ class AssistantVoiceLoopController(
 
             val result = withContext(ioDispatcher) {
                 try {
-                    transcriber.transcribe(audioBytes)
+                    transcriber.transcribe(capture.pcmBytes)
                 } catch (t: Throwable) {
                     Result.failure(t)
                 }
@@ -314,7 +387,11 @@ class AssistantVoiceLoopController(
                     ?: "Whisper transcription failed."
                 synchronized(transitionLock) {
                     if (_state.value is VoiceLoopState.Transcribing) {
-                        _state.value = VoiceLoopState.Error(msg)
+                        _state.value = VoiceLoopState.Error(
+                            kind = VoiceErrorKind.TRANSCRIPTION_FAILED,
+                            message = msg,
+                            peakAmplitude = capture.peakAmplitude
+                        )
                     }
                 }
                 return@launch
@@ -324,7 +401,11 @@ class AssistantVoiceLoopController(
             if (transcript.isBlank()) {
                 synchronized(transitionLock) {
                     if (_state.value is VoiceLoopState.Transcribing) {
-                        _state.value = VoiceLoopState.Error(EMPTY_TRANSCRIPT_MESSAGE)
+                        _state.value = VoiceLoopState.Error(
+                            kind = VoiceErrorKind.EMPTY_TRANSCRIPT,
+                            message = DictationPipeline.formatEmptyTranscriptMessage(capture.peakAmplitude),
+                            peakAmplitude = capture.peakAmplitude
+                        )
                     }
                 }
                 return@launch
@@ -354,7 +435,7 @@ class AssistantVoiceLoopController(
             _state.value = VoiceLoopState.Idle
         }
         try {
-            audioCapture.stop()
+            audioCapture.stopWithMetrics()
         } catch (_: Exception) {
         }
     }

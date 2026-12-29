@@ -4,6 +4,9 @@ import android.content.Context
 import android.os.Bundle
 import android.service.voice.VoiceInteractionSession
 import android.view.View
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.lifecycle.Lifecycle
@@ -19,12 +22,17 @@ import com.dmgallery.campfire.ui.theme.CampfireTheme
 /**
  * Active VoiceInteractionSession presented when the user triggers the side/power button.
  * Hosts the CampfireAssistantOverlay Jetpack Compose UI with full system tool calling.
+ * Increments [sessionInvocationId] on every onShow() so each side-button invocation
+ * auto-listens immediately without requiring a mic tap.
  */
 class CampfireAssistantSession(context: Context) : VoiceInteractionSession(context),
     LifecycleOwner, SavedStateRegistryOwner {
 
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val savedStateRegistryController = SavedStateRegistryController.create(this)
+
+    private var sessionInvocationId by mutableIntStateOf(0)
+    private var sessionHideId by mutableIntStateOf(0)
 
     override val lifecycle: Lifecycle
         get() = lifecycleRegistry
@@ -47,7 +55,9 @@ class CampfireAssistantSession(context: Context) : VoiceInteractionSession(conte
                 CampfireTheme {
                     CampfireAssistantOverlay(
                         context = context,
-                        onDismiss = { finish() }
+                        onDismiss = { finish() },
+                        sessionInvocationId = sessionInvocationId,
+                        sessionHideId = sessionHideId
                     )
                 }
             }
@@ -59,10 +69,12 @@ class CampfireAssistantSession(context: Context) : VoiceInteractionSession(conte
         super.onShow(args, showFlags)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        sessionInvocationId++
     }
 
     override fun onHide() {
         super.onHide()
+        sessionHideId++
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
     }

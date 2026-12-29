@@ -30,6 +30,10 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
     val piperEngine = PiperOnnxEngine(context)
     private val coroutineScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var activeJob: kotlinx.coroutines.Job? = null
+    @Volatile
+    private var speakGeneration: Long = 0L
+    @Volatile
+    private var pendingOnFinished: (() -> Unit)? = null
 
     var isTtsReady by mutableStateOf(false)
         private set
@@ -60,17 +64,27 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
                 override fun onDone(utteranceId: String?) {
                     isSpeaking = false
                     currentlySpeakingText = ""
+                    val expectedId = "campfire_tts_$speakGeneration"
+                    if (utteranceId == expectedId) {
+                        val cb = pendingOnFinished
+                        pendingOnFinished = null
+                        if (cb != null) {
+                            coroutineScope.launch(Dispatchers.Main) { cb() }
+                        }
+                    }
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
                     isSpeaking = false
                     currentlySpeakingText = ""
+                    pendingOnFinished = null
                 }
 
                 override fun onError(utteranceId: String?, errorCode: Int) {
                     isSpeaking = false
                     currentlySpeakingText = ""
+                    pendingOnFinished = null
                 }
             })
 
@@ -203,13 +217,21 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
      * Routes Piper voices to PiperOnnxEngine for neural VITS synthesis,
      * and routes system profiles to TextToSpeech with distinct voice/pitch mapping.
      */
-    fun speak(text: String, voiceId: String, speed: Float = 1.0f) {
+    fun speak(
+        text: String,
+        voiceId: String,
+        speed: Float = 1.0f,
+        onFinished: (() -> Unit)? = null
+    ) {
         if (voiceId == "disabled" || text.isBlank()) return
 
         stopSpeaking()
 
         val textToSpeak = cleanTextForSpeech(text)
         if (textToSpeak.isBlank()) return
+
+        val gen = ++speakGeneration
+        pendingOnFinished = onFinished
 
         if (voiceId.startsWith("piper_")) {
             val modelName = voiceId.removePrefix("piper_")
@@ -225,6 +247,7 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
                 isSpeaking = true
 
                 activeJob = coroutineScope.launch {
+                    var hadError = false
                     try {
                         piperEngine.speak(
                             text = textToSpeak,
@@ -237,11 +260,20 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
                             onDone = {
                                 isSpeaking = false
                                 currentlySpeakingText = ""
+                                if (!hadError && gen == speakGeneration) {
+                                    val cb = pendingOnFinished
+                                    pendingOnFinished = null
+                                    cb?.invoke()
+                                }
                             },
                             onError = { err: String ->
+                                hadError = true
                                 Log.e(tag, "Piper synthesis error: $err")
                                 isSpeaking = false
                                 currentlySpeakingText = ""
+                                if (gen == speakGeneration) {
+                                    pendingOnFinished = null
+                                }
                             }
                         )
                     } finally {
@@ -254,23 +286,32 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
                 Log.w(tag, "Piper model $modelName not ready on disk (size=${modelFile.length()})")
                 isSpeaking = false
                 currentlySpeakingText = ""
+                pendingOnFinished = null
                 return
             }
         }
 
         // System voice path
-        if (!isTtsReady) return
-        val engine = tts ?: return
+        if (!isTtsReady) {
+            pendingOnFinished = null
+            return
+        }
+        val engine = tts ?: run {
+            pendingOnFinished = null
+            return
+        }
         applySystemVoice(voiceId)
         engine.setSpeechRate(speed)
 
         currentlySpeakingText = textToSpeak
         isSpeaking = true
         val params = Bundle()
-        engine.speak(textToSpeak, TextToSpeech.QUEUE_FLUSH, params, "campfire_tts_${System.currentTimeMillis()}")
+        engine.speak(textToSpeak, TextToSpeech.QUEUE_FLUSH, params, "campfire_tts_$gen")
     }
 
     fun stopSpeaking() {
+        speakGeneration++
+        pendingOnFinished = null
         activeJob?.cancel()
         activeJob = null
         piperEngine.stop()

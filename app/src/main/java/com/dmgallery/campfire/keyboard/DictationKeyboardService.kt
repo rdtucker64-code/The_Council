@@ -1,9 +1,12 @@
 package com.dmgallery.campfire.keyboard
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.inputmethodservice.InputMethodService
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.View
+import androidx.core.content.ContextCompat
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,7 +54,17 @@ class DictationKeyboardService : InputMethodService(),
         audioCapture = AudioCapture()
         transcriber = CampfireWhisperTranscriber(applicationContext)
         cleaner = CampfireLiteRtCleaner(applicationContext)
-        pipeline = DictationPipeline(audioCapture, transcriber, cleaner)
+        pipeline = DictationPipeline(
+            audioCapture = audioCapture,
+            transcriber = transcriber,
+            cleaner = cleaner,
+            hasAudioPermission = {
+                ContextCompat.checkSelfPermission(
+                    applicationContext,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        )
     }
 
     override fun onCreateInputView(): View {

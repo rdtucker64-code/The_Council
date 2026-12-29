@@ -1,5 +1,9 @@
 package com.dmgallery.campfire.assistant
 
+import com.dmgallery.campfire.keyboard.AudioCapture
+import com.dmgallery.campfire.keyboard.CampfireWhisperTranscriber
+import com.dmgallery.campfire.keyboard.CaptureResult
+import com.dmgallery.campfire.keyboard.VoiceErrorKind
 import com.dmgallery.campfire.keyboard.WhisperTranscriber
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,7 +24,9 @@ import java.util.concurrent.atomic.AtomicInteger
 class AssistantVoiceLoopTest {
 
     private class FakeVoiceAudioCapture(
-        var pcmToReturn: ByteArray = byteArrayOf(1, 2, 3, 4)
+        var pcmToReturn: ByteArray = byteArrayOf(1, 2, 3, 4),
+        var peakToReturn: Float = 0.125f,
+        var hasSpokenToReturn: Boolean = true
     ) : VoiceAudioCapture {
         private val _amplitude = MutableStateFlow(0f)
         override val amplitude: StateFlow<Float> = _amplitude.asStateFlow()
@@ -28,22 +34,33 @@ class AssistantVoiceLoopTest {
         var startCount = 0
         var stopCount = 0
         var releaseCount = 0
+        var lastNoSpeechTimeoutMs: Long = -1L
         var lastOnSilenceTimeout: (() -> Unit)? = null
+        var lastOnNoSpeechTimeout: (() -> Unit)? = null
         var lastOnError: ((String) -> Unit)? = null
 
         override fun start(
             scope: CoroutineScope,
             onSilenceTimeout: () -> Unit,
-            onError: (String) -> Unit
+            onError: (String) -> Unit,
+            noSpeechTimeoutMs: Long,
+            onNoSpeechTimeout: (() -> Unit)?
         ) {
             startCount++
+            lastNoSpeechTimeoutMs = noSpeechTimeoutMs
             lastOnSilenceTimeout = onSilenceTimeout
+            lastOnNoSpeechTimeout = onNoSpeechTimeout
             lastOnError = onError
         }
 
-        override fun stop(): ByteArray {
+        override fun stopWithMetrics(): CaptureResult {
             stopCount++
-            return pcmToReturn
+            return CaptureResult(
+                pcmBytes = pcmToReturn,
+                peakAmplitude = peakToReturn,
+                hasSpoken = hasSpokenToReturn,
+                durationMs = 1200L
+            )
         }
 
         override fun release() {
@@ -53,7 +70,9 @@ class AssistantVoiceLoopTest {
 
     private class FakeWhisperTranscriber(
         var available: Boolean = true,
-        var missingMessage: String = "Download Whisper in Model Manager",
+        var missingMessage: String = CampfireWhisperTranscriber.formatMissingModelMessage(
+            "/storage/emulated/0/Android/data/com.dmgallery.campfire/files/models/audio/stt/ggml-tiny.en.bin"
+        ),
         var result: Result<String> = Result.success("set an alarm for 7 am")
     ) : WhisperTranscriber {
         val transcribeCalls = AtomicInteger(0)
@@ -82,26 +101,49 @@ class AssistantVoiceLoopTest {
     }
 
     @Test
-    fun autoSpeakDefaultsOnForVoiceTurnsAndOffForTypedTurns() {
+    fun autoSpeakDefaultsOnForVoiceInvokedSessionsAndVoiceTurnsAndOffForTypedChat() {
+        // Side-button / voice-invoked session defaults ON even before first turn or if typed inside overlay
+        assertTrue(
+            AutoSpeakPolicy.shouldAutoSpeak(
+                isVoiceInitiated = false,
+                userToggleOverride = null,
+                profileDefaultAutoSpeak = false,
+                isVoiceInvokedSession = true
+            )
+        )
+        // Session mute speaker icon silences the voice-invoked session
+        assertFalse(
+            AutoSpeakPolicy.shouldAutoSpeak(
+                isVoiceInitiated = true,
+                userToggleOverride = false,
+                profileDefaultAutoSpeak = true,
+                isVoiceInvokedSession = true
+            )
+        )
+        // In-app chat voice-initiated turn defaults ON
         assertTrue(
             AutoSpeakPolicy.shouldAutoSpeak(
                 isVoiceInitiated = true,
                 userToggleOverride = null,
-                profileDefaultAutoSpeak = false
+                profileDefaultAutoSpeak = false,
+                isVoiceInvokedSession = false
             )
         )
+        // Typed in-app chat unchanged: defaults OFF unless profile auto-speak is enabled
         assertFalse(
             AutoSpeakPolicy.shouldAutoSpeak(
                 isVoiceInitiated = false,
                 userToggleOverride = null,
-                profileDefaultAutoSpeak = false
+                profileDefaultAutoSpeak = false,
+                isVoiceInvokedSession = false
             )
         )
         assertTrue(
             AutoSpeakPolicy.shouldAutoSpeak(
                 isVoiceInitiated = false,
                 userToggleOverride = null,
-                profileDefaultAutoSpeak = true
+                profileDefaultAutoSpeak = true,
+                isVoiceInvokedSession = false
             )
         )
     }
@@ -189,9 +231,9 @@ class AssistantVoiceLoopTest {
     }
 
     @Test
-    fun startListeningStopsSpeakingImmediatelyEvenIfModelMissing() {
+    fun startListeningStopsSpeakingImmediatelyAndReportsModelMissingWithPath() {
         val capture = FakeVoiceAudioCapture()
-        val transcriber = FakeWhisperTranscriber(available = false, missingMessage = "Whisper missing")
+        val transcriber = FakeWhisperTranscriber(available = false)
         val controller = newController(capture, transcriber)
 
         var stopSpeakingCalls = 0
@@ -202,9 +244,9 @@ class AssistantVoiceLoopTest {
 
         assertEquals(1, stopSpeakingCalls)
         assertEquals(0, capture.startCount)
-        val state = controller.state.value
-        assertTrue(state is VoiceLoopState.Error)
-        assertEquals("Whisper missing", (state as VoiceLoopState.Error).message)
+        val state = controller.state.value as VoiceLoopState.Error
+        assertEquals(VoiceErrorKind.MODEL_MISSING, state.kind)
+        assertTrue(state.message.contains("models/audio/stt/ggml-tiny.en.bin"))
         controller.release()
     }
 
@@ -213,7 +255,7 @@ class AssistantVoiceLoopTest {
         assertFalse(AssistantVoiceLoopController.LLM_CLEANUP_ENABLED_FOR_VOICE_COMMANDS)
 
         val pcm = byteArrayOf(10, 20, 30, 40)
-        val capture = FakeVoiceAudioCapture(pcmToReturn = pcm)
+        val capture = FakeVoiceAudioCapture(pcmToReturn = pcm, peakToReturn = 0.18f)
         val rawSpoken = "  um set an alarm for 6 actually 7  "
         val transcriber = FakeWhisperTranscriber(result = Result.success(rawSpoken))
         val controller = newController(capture, transcriber)
@@ -232,7 +274,7 @@ class AssistantVoiceLoopTest {
 
         assertEquals(1, stopSpeakingCalls)
         assertEquals(1, capture.startCount)
-        assertEquals(VoiceLoopState.Listening, controller.state.value)
+        assertEquals(VoiceLoopState.Listening(isFollowUp = false), controller.state.value)
 
         controller.stopAndTranscribe {
             deliveredTranscript = it
@@ -240,7 +282,6 @@ class AssistantVoiceLoopTest {
         }
 
         assertTrue(latch.await(2, TimeUnit.SECONDS))
-        // Raw trimmed Whisper output delivered directly without LLM rewrite/cleanup.
         assertEquals("um set an alarm for 6 actually 7", deliveredTranscript)
         assertArrayEquals(pcm, transcriber.lastAudioPcm)
         assertEquals(1, transcriber.transcribeCalls.get())
@@ -249,8 +290,31 @@ class AssistantVoiceLoopTest {
     }
 
     @Test
-    fun silenceTimeoutAutoStopsAndOnlyTranscribesOnce() {
+    fun followUpListeningOpensWithTimeoutAndClosesQuietlyOnNoSpeech() {
         val capture = FakeVoiceAudioCapture()
+        val transcriber = FakeWhisperTranscriber()
+        val controller = newController(capture, transcriber)
+
+        var delivered = 0
+        controller.startFollowUpListening(
+            onStopSpeaking = {},
+            onTranscript = { delivered++ }
+        )
+
+        assertEquals(VoiceLoopState.Listening(isFollowUp = true), controller.state.value)
+        assertEquals(AssistantVoiceLoopController.FOLLOW_UP_NO_SPEECH_TIMEOUT_MS, capture.lastNoSpeechTimeoutMs)
+
+        // Quiet expiry returns to Idle with no error and no transcription call.
+        capture.lastOnNoSpeechTimeout?.invoke()
+        assertEquals(VoiceLoopState.Idle, controller.state.value)
+        assertEquals(0, transcriber.transcribeCalls.get())
+        assertEquals(0, delivered)
+        controller.release()
+    }
+
+    @Test
+    fun silenceTimeoutAutoStopsAndOnlyTranscribesOnce() {
+        val capture = FakeVoiceAudioCapture(peakToReturn = 0.22f)
         val transcriber = FakeWhisperTranscriber(result = Result.success("what is on my calendar"))
         val controller = newController(capture, transcriber)
 
@@ -261,7 +325,6 @@ class AssistantVoiceLoopTest {
         )
 
         capture.lastOnSilenceTimeout?.invoke()
-        // A second manual stop right after timeout must be a safe no-op.
         controller.stopAndTranscribe { deliveredCount++ }
 
         assertEquals(1, transcriber.transcribeCalls.get())
@@ -271,52 +334,68 @@ class AssistantVoiceLoopTest {
     }
 
     @Test
-    fun emptyAudioBlankTranscriptAndFailureReportErrorsWithoutSending() {
-        val emptyCapture = FakeVoiceAudioCapture(pcmToReturn = ByteArray(0))
-        val transcriber = FakeWhisperTranscriber(result = Result.success("ignored"))
-        val controller1 = newController(emptyCapture, transcriber)
-        var sentCount = 0
+    fun specificErrorStatesCoverNoPermissionNoAudioWithPeakEmptyTranscriptAndDecoderFailure() {
+        val capture = FakeVoiceAudioCapture()
+        val transcriber = FakeWhisperTranscriber()
+        val controller0 = newController(capture, transcriber)
+        controller0.reportPermissionDenied()
+        val permErr = controller0.state.value as VoiceLoopState.Error
+        assertEquals(VoiceErrorKind.NO_PERMISSION, permErr.kind)
+        assertEquals("Microphone Permission Needed", voiceErrorTitle(permErr.kind))
+        controller0.release()
 
+        // Zeroed/inaudible PCM (below MIN_AUDIBLE_PEAK_AMPLITUDE) -> NO_AUDIO_DETECTED with peak amplitude
+        val silentCapture = FakeVoiceAudioCapture(
+            pcmToReturn = ByteArray(3200),
+            peakToReturn = 0.0005f,
+            hasSpokenToReturn = false
+        )
+        val controller1 = newController(silentCapture, transcriber)
+        var sentCount = 0
         controller1.startListening(onStopSpeaking = {}, onTranscript = { sentCount++ })
         controller1.stopAndTranscribe { sentCount++ }
         assertEquals(0, sentCount)
         assertEquals(0, transcriber.transcribeCalls.get())
-        assertEquals(
-            VoiceLoopState.Error(AssistantVoiceLoopController.EMPTY_AUDIO_MESSAGE),
-            controller1.state.value
-        )
+        val noAudioErr = controller1.state.value as VoiceLoopState.Error
+        assertEquals(VoiceErrorKind.NO_AUDIO_DETECTED, noAudioErr.kind)
+        assertTrue(noAudioErr.message.contains("0.001") || noAudioErr.message.contains("0.000"))
+        assertEquals(0.0005f, noAudioErr.peakAmplitude!!, 0.0001f)
         controller1.release()
 
-        val blankCapture = FakeVoiceAudioCapture()
+        // Audible PCM + blank Whisper output -> EMPTY_TRANSCRIPT (includes peak)
+        val audibleCapture = FakeVoiceAudioCapture(pcmToReturn = ByteArray(3200), peakToReturn = 0.142f)
         val blankTranscriber = FakeWhisperTranscriber(result = Result.success("   "))
-        val controller2 = newController(blankCapture, blankTranscriber)
+        val controller2 = newController(audibleCapture, blankTranscriber)
         controller2.startListening(onStopSpeaking = {}, onTranscript = { sentCount++ })
         controller2.stopAndTranscribe { sentCount++ }
         assertEquals(0, sentCount)
-        assertEquals(
-            VoiceLoopState.Error(AssistantVoiceLoopController.EMPTY_TRANSCRIPT_MESSAGE),
-            controller2.state.value
-        )
+        val emptyErr = controller2.state.value as VoiceLoopState.Error
+        assertEquals(VoiceErrorKind.EMPTY_TRANSCRIPT, emptyErr.kind)
+        assertTrue(emptyErr.message.contains("0.142"))
         controller2.release()
 
-        val failCapture = FakeVoiceAudioCapture()
-        val failTranscriber = FakeWhisperTranscriber(result = Result.failure(IllegalStateException("decoder error")))
-        val controller3 = newController(failCapture, failTranscriber)
+        // Whisper failure (e.g. WhisperDecoderUnavailableException) -> TRANSCRIPTION_FAILED
+        val failTranscriber = FakeWhisperTranscriber(
+            result = Result.failure(IllegalStateException("native whisper.cpp decoding is not bundled"))
+        )
+        val controller3 = newController(audibleCapture, failTranscriber)
         controller3.startListening(onStopSpeaking = {}, onTranscript = { sentCount++ })
         controller3.stopAndTranscribe { sentCount++ }
         assertEquals(0, sentCount)
-        assertEquals(VoiceLoopState.Error("decoder error"), controller3.state.value)
+        val failErr = controller3.state.value as VoiceLoopState.Error
+        assertEquals(VoiceErrorKind.TRANSCRIPTION_FAILED, failErr.kind)
+        assertTrue(failErr.message.contains("whisper.cpp"))
         controller3.release()
     }
 
     @Test
-    fun cancelStopsCaptureWithoutTranscribingAndAudioErrorSetsErrorState() {
+    fun cancelStopsCaptureWithoutTranscribingAndAudioErrorSetsAudioInitFailed() {
         val capture = FakeVoiceAudioCapture()
         val transcriber = FakeWhisperTranscriber()
         val controller = newController(capture, transcriber)
 
         controller.startListening(onStopSpeaking = {}, onTranscript = {})
-        assertEquals(VoiceLoopState.Listening, controller.state.value)
+        assertEquals(VoiceLoopState.Listening(isFollowUp = false), controller.state.value)
 
         controller.cancel()
         assertEquals(VoiceLoopState.Idle, controller.state.value)
@@ -325,10 +404,16 @@ class AssistantVoiceLoopTest {
 
         controller.startListening(onStopSpeaking = {}, onTranscript = {})
         capture.lastOnError?.invoke("Microphone unavailable")
-        assertEquals(VoiceLoopState.Error("Microphone unavailable"), controller.state.value)
+        val err = controller.state.value as VoiceLoopState.Error
+        assertEquals(VoiceErrorKind.AUDIO_INIT_FAILED, err.kind)
+        assertEquals("Microphone unavailable", err.message)
 
         controller.clearError()
         assertEquals(VoiceLoopState.Idle, controller.state.value)
         controller.release()
+
+        // Sanity check tuned VAD thresholds
+        assertTrue(AudioCapture.DEFAULT_SPEECH_THRESHOLD_RMS > AudioCapture.DEFAULT_SILENCE_THRESHOLD_RMS)
+        assertTrue(AudioCapture.DEFAULT_SPEECH_THRESHOLD_RMS <= 0.03f)
     }
 }

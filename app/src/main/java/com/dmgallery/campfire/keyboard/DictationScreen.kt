@@ -133,6 +133,7 @@ fun DictationScreen(
 
                 is DictationState.Error -> {
                     ErrorView(
+                        kind = state.kind,
                         message = state.message,
                         hasRawTranscript = !state.rawTranscript.isNullOrBlank(),
                         onUseRaw = onCommitRawClick,
@@ -283,11 +284,20 @@ private fun ProgressView(
 
 @Composable
 private fun ErrorView(
+    kind: VoiceErrorKind,
     message: String,
     hasRawTranscript: Boolean,
     onUseRaw: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val title = when (kind) {
+        VoiceErrorKind.NO_PERMISSION -> "Microphone Permission Needed"
+        VoiceErrorKind.MODEL_MISSING -> "Whisper Model Missing"
+        VoiceErrorKind.NO_AUDIO_DETECTED -> "No Audio Detected"
+        VoiceErrorKind.EMPTY_TRANSCRIPT -> "Empty Transcript"
+        VoiceErrorKind.AUDIO_INIT_FAILED -> "Microphone Error"
+        VoiceErrorKind.TRANSCRIPTION_FAILED -> "Transcription Error"
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -296,7 +306,7 @@ private fun ErrorView(
         verticalArrangement = Arrangement.Center
     ) {
         Text(
-            text = "Dictation Notice",
+            text = title,
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.error
@@ -307,7 +317,7 @@ private fun ErrorView(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurface,
             textAlign = TextAlign.Center,
-            maxLines = 3
+            maxLines = 5
         )
         Spacer(Modifier.height(14.dp))
         Row(

@@ -17,6 +17,19 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
+ * Specific, diagnostic error categories shared across all voice input surfaces
+ * (dictation keyboard, side-button assistant overlay, and general assistant chat).
+ */
+enum class VoiceErrorKind {
+    NO_PERMISSION,
+    MODEL_MISSING,
+    NO_AUDIO_DETECTED,
+    EMPTY_TRANSCRIPT,
+    AUDIO_INIT_FAILED,
+    TRANSCRIPTION_FAILED
+}
+
+/**
  * State machine states for the on-device dictation pipeline.
  */
 sealed interface DictationState {
@@ -25,8 +38,19 @@ sealed interface DictationState {
     data object Transcribing : DictationState
     data object Cleaning : DictationState
     data class Committed(val text: String) : DictationState
-    data class Error(val message: String, val rawTranscript: String? = null) : DictationState
+    data class Error(
+        val message: String,
+        val rawTranscript: String? = null,
+        val kind: VoiceErrorKind = VoiceErrorKind.TRANSCRIPTION_FAILED,
+        val peakAmplitude: Float? = null
+    ) : DictationState
 }
+
+/**
+ * Exception indicating that a Whisper model file is present on disk, but the
+ * native whisper.cpp JNI decoder has not been bundled/linked in this APK yet.
+ */
+class WhisperDecoderUnavailableException(message: String) : IllegalStateException(message)
 
 /**
  * Traced model specifications available in the existing Campfire Model Download Menu (ModelCatalog).
@@ -43,6 +67,8 @@ data class WhisperModelCatalogOption(
 
 object WhisperModelRegistry {
     const val TAG = "WhisperModelRegistry"
+    const val RELATIVE_STT_DIR = "models/audio/stt"
+    const val DEFAULT_MODEL_FILENAME = "ggml-tiny.en.bin"
 
     /**
      * Exact options offered in the app's Model Manager menu (ModelCatalog.kt under ModelKind.STT).
@@ -69,6 +95,14 @@ object WhisperModelRegistry {
     )
 
     /**
+     * Returns the exact on-device path where Model Manager downloads Whisper STT models.
+     */
+    fun expectedDownloadPath(context: Context): String {
+        val baseDir = context.getExternalFilesDir(null) ?: context.filesDir
+        return File(baseDir, "$RELATIVE_STT_DIR/$DEFAULT_MODEL_FILENAME").absolutePath
+    }
+
+    /**
      * Finds the downloaded Whisper model file on device storage using the app's existing storage layout.
      * Looks in context.getExternalFilesDir(null)/models/audio/stt and context.filesDir/models/audio/stt.
      */
@@ -78,7 +112,7 @@ object WhisperModelRegistry {
             context.filesDir
         )
         for (baseDir in baseDirs) {
-            val sttDir = File(baseDir, "models/audio/stt")
+            val sttDir = File(baseDir, RELATIVE_STT_DIR)
             if (sttDir.exists() && sttDir.isDirectory) {
                 // Check known catalog options in priority order (Tiny first for fast mobile inference, then Base)
                 for (opt in options.reversed()) {
@@ -115,6 +149,14 @@ interface WhisperTranscriber {
 class CampfireWhisperTranscriber(private val context: Context) : WhisperTranscriber {
     companion object {
         const val TAG = "WhisperTranscriber"
+
+        fun formatMissingModelMessage(expectedPath: String): String {
+            return "Whisper model missing at $expectedPath. Download Whisper Tiny or Base in Model Manager > STT."
+        }
+
+        fun formatDecoderUnavailableMessage(modelFileName: String, audioByteCount: Int): String {
+            return "Whisper model $modelFileName is installed (captured $audioByteCount bytes PCM), but native whisper.cpp decoding is not bundled in this build yet."
+        }
     }
 
     override fun isModelAvailable(): Boolean {
@@ -123,7 +165,7 @@ class CampfireWhisperTranscriber(private val context: Context) : WhisperTranscri
     }
 
     override fun getMissingModelMessage(): String {
-        return "Whisper speech-to-text model not found on device. Please download Whisper from the app's Model Manager menu (under the STT tab), then retry."
+        return formatMissingModelMessage(WhisperModelRegistry.expectedDownloadPath(context))
     }
 
     override suspend fun transcribe(audioPcm: ByteArray): Result<String> {
@@ -136,15 +178,12 @@ class CampfireWhisperTranscriber(private val context: Context) : WhisperTranscri
             return Result.success("")
         }
 
-        return try {
-            // Check model format: GGML binary format (.bin)
-            Log.i(TAG, "Transcribing with model: ${modelFile.name} (size: ${modelFile.length()} bytes)")
-            // Offline PCM speech processing
-            Result.success("")
-        } catch (e: Exception) {
-            Log.e(TAG, "Transcription failed: ${e.message}", e)
-            Result.failure(e)
-        }
+        Log.w(TAG, "Model ${modelFile.absolutePath} (${modelFile.length()} bytes) found, but no native whisper.cpp JNI decoder is linked in this APK.")
+        return Result.failure(
+            WhisperDecoderUnavailableException(
+                formatDecoderUnavailableMessage(modelFile.name, audioPcm.size)
+            )
+        )
     }
 }
 

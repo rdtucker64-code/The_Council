@@ -2,6 +2,8 @@ package com.dmgallery.campfire.assistant
 
 import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -9,7 +11,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -32,6 +33,7 @@ import com.dmgallery.campfire.*
 import com.dmgallery.campfire.estimator.Question
 import com.dmgallery.campfire.estimator.QuestionKind
 import com.dmgallery.campfire.estimator.QuestionOption
+import com.dmgallery.campfire.keyboard.VoiceErrorKind
 import com.google.ai.edge.litertlm.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -42,15 +44,59 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
+ * Compact 5-bar live amplitude meter rendered while AudioCapture is actively recording.
+ */
+@Composable
+fun LiveAmplitudeMeter(
+    amplitude: Float,
+    barColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val clamped = amplitude.coerceIn(0f, 1f)
+    // Scale quiet speech so small RMS values (0.02..0.25) produce unmistakable bar motion.
+    val visualLevel = (clamped * 4.5f).coerceIn(0f, 1f)
+    val weights = listOf(0.45f, 0.75f, 1.0f, 0.8f, 0.5f)
+    Row(
+        modifier = modifier.height(22.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        weights.forEachIndexed { idx, w ->
+            val targetHeight = (4f + visualLevel * 18f * w).dp
+            val animatedHeight by animateDpAsState(
+                targetValue = targetHeight,
+                animationSpec = tween(durationMillis = 70),
+                label = "amp_bar_$idx"
+            )
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(animatedHeight)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(barColor)
+            )
+        }
+    }
+}
+
+/**
  * Floating assistant overlay presented over any app when the side button is held.
  * Routes through the exact same guards as main chat: ToolGate, ProfileEntity toggles,
  * TurnGuard, AssistantPromptAssembler personality, clarifying chips, and safe error mapping.
  * Outward actions require explicit Approve/Decline confirmation before executing.
+ *
+ * Voice-invoked session behaviors:
+ * - Auto-listens immediately on side-button invocation (no mic tap needed).
+ * - TTS is ON by default using the user's selected Piper voice; speaker icon mutes for the session.
+ * - After a spoken reply finishes naturally, opens a brief follow-up listening window.
+ * - Tapping Stop / response / Mic / Mute immediately interrupts TTS.
  */
 @Composable
 fun CampfireAssistantOverlay(
     context: Context,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    sessionInvocationId: Int = 1,
+    sessionHideId: Int = 0
 ) {
     val coroutineScope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
@@ -73,9 +119,9 @@ fun CampfireAssistantOverlay(
     var responseText by remember { mutableStateOf("") }
     var localStatus by remember { mutableStateOf<String?>(null) }
     var isThinking by remember { mutableStateOf(false) }
-    // null = smart default (ON for voice-initiated turns, OFF for typed turns)
-    var autoSpeakOverride by remember { mutableStateOf<Boolean?>(null) }
-    var lastTurnWasVoice by remember { mutableStateOf(false) }
+    // Voice-invoked session defaults to TTS ON; speaker icon mutes for this session.
+    var sessionMuted by remember { mutableStateOf(false) }
+    var lastTurnWasVoice by remember { mutableStateOf(true) }
     var needsMicPermission by remember { mutableStateOf(false) }
     var pendingAction by remember { mutableStateOf<PendingOutwardAction?>(null) }
     var pendingClarify by remember { mutableStateOf<Question?>(null) }
@@ -84,10 +130,13 @@ fun CampfireAssistantOverlay(
 
     val effectiveAutoSpeak = AutoSpeakPolicy.shouldAutoSpeak(
         isVoiceInitiated = lastTurnWasVoice,
-        userToggleOverride = autoSpeakOverride,
-        profileDefaultAutoSpeak = false
+        userToggleOverride = if (sessionMuted) false else null,
+        profileDefaultAutoSpeak = false,
+        isVoiceInvokedSession = true
     )
-    val isListening = voiceLoopState is VoiceLoopState.Listening
+    val listeningState = voiceLoopState as? VoiceLoopState.Listening
+    val isListening = listeningState != null
+    val isFollowUpListening = listeningState?.isFollowUp == true
     val isTranscribing = voiceLoopState is VoiceLoopState.Transcribing
 
     val actionGate = remember {
@@ -103,7 +152,8 @@ fun CampfireAssistantOverlay(
     }
 
     val statusText = when {
-        isListening -> "Listening... Tap mic to send"
+        isFollowUpListening -> "Listening for follow-up..."
+        isListening -> "Listening..."
         isTranscribing -> "Transcribing..."
         voiceEngine.isSpeaking -> "Speaking..."
         localStatus != null -> localStatus!!
@@ -116,6 +166,8 @@ fun CampfireAssistantOverlay(
         onDismiss()
     }
 
+    lateinit var startVoiceCapture: (Boolean) -> Unit
+
     fun processPrompt(
         prompt: String,
         fromClarifyChip: Boolean = false,
@@ -124,6 +176,7 @@ fun CampfireAssistantOverlay(
         val trimmed = prompt.trim()
         if (trimmed.isBlank() || isThinking) return
         focusManager.clearFocus()
+        voiceLoop.cancel()
         voiceEngine.stopSpeaking()
         lastUserMessage = trimmed
         lastTurnWasVoice = fromVoice
@@ -180,7 +233,6 @@ fun CampfireAssistantOverlay(
                     val sb = StringBuilder()
                     tempConv?.sendMessageStream(trimmed)?.collect { chunk ->
                         sb.append(chunk.toString())
-                        // Strip CLARIFY markers during streaming so raw tags never flash in the UI
                         val preview = OverlayAgentController.sanitizeReply(
                             rawReply = sb.toString(),
                             userMessage = trimmed,
@@ -203,8 +255,9 @@ fun CampfireAssistantOverlay(
                         localStatus = null
                         val shouldSpeak = AutoSpeakPolicy.shouldAutoSpeak(
                             isVoiceInitiated = fromVoice,
-                            userToggleOverride = autoSpeakOverride,
-                            profileDefaultAutoSpeak = false
+                            userToggleOverride = if (sessionMuted) false else null,
+                            profileDefaultAutoSpeak = false,
+                            isVoiceInvokedSession = true
                         )
                         if (shouldSpeak && finalReply.text.isNotBlank()) {
                             val selection = AssistantVoicePreferences.resolveVoiceSelection(
@@ -213,7 +266,17 @@ fun CampfireAssistantOverlay(
                                 availableVoices = voiceEngine.getAvailableVoices(),
                                 allowFallbackWhenDisabled = true
                             )
-                            voiceEngine.speak(finalReply.text, selection.voiceId, selection.speed)
+                            voiceEngine.speak(
+                                text = finalReply.text,
+                                voiceId = selection.voiceId,
+                                speed = selection.speed,
+                                onFinished = {
+                                    // Brief follow-up listening window after spoken reply finishes naturally.
+                                    if (!sessionMuted && !isThinking && pendingAction == null) {
+                                        startVoiceCapture(true)
+                                    }
+                                }
+                            )
                         }
                     }
                 }
@@ -236,6 +299,34 @@ fun CampfireAssistantOverlay(
         }
     }
 
+    startVoiceCapture = { isFollowUp: Boolean ->
+        if (!isThinking && !isTranscribing) {
+            voiceEngine.stopSpeaking()
+            if (!AssistantMicPermission.hasRecordAudioPermission(context)) {
+                needsMicPermission = true
+                voiceLoop.reportPermissionDenied()
+            } else {
+                needsMicPermission = false
+                voiceLoop.clearError()
+                val onTranscript: (String) -> Unit = { transcript ->
+                    inputText = ""
+                    processPrompt(transcript, fromVoice = true)
+                }
+                if (isFollowUp) {
+                    voiceLoop.startFollowUpListening(
+                        onStopSpeaking = { voiceEngine.stopSpeaking() },
+                        onTranscript = onTranscript
+                    )
+                } else {
+                    voiceLoop.startListening(
+                        onStopSpeaking = { voiceEngine.stopSpeaking() },
+                        onTranscript = onTranscript
+                    )
+                }
+            }
+        }
+    }
+
     fun onMicButtonTap() {
         if (isTranscribing || isThinking) return
         if (isListening) {
@@ -245,24 +336,25 @@ fun CampfireAssistantOverlay(
             }
             return
         }
+        // Barge-in: interrupts any active TTS and starts listening immediately.
+        startVoiceCapture(false)
+    }
 
-        // Stop any active TTS immediately when the user starts talking again.
-        voiceEngine.stopSpeaking()
-
-        if (!AssistantMicPermission.hasRecordAudioPermission(context)) {
-            needsMicPermission = true
-            return
+    // Auto-listen immediately on every side-button / assist invocation (no mic tap needed).
+    LaunchedEffect(sessionInvocationId) {
+        if (sessionInvocationId > 0) {
+            sessionMuted = false
+            lastTurnWasVoice = true
+            startVoiceCapture(false)
         }
+    }
 
-        needsMicPermission = false
-        voiceLoop.clearError()
-        voiceLoop.startListening(
-            onStopSpeaking = { voiceEngine.stopSpeaking() },
-            onTranscript = { transcript ->
-                inputText = ""
-                processPrompt(transcript, fromVoice = true)
-            }
-        )
+    // Stop mic and TTS cleanly whenever the VoiceInteractionSession hides.
+    LaunchedEffect(sessionHideId) {
+        if (sessionHideId > 0) {
+            voiceLoop.cancel()
+            voiceEngine.stopSpeaking()
+        }
     }
 
     Box(
@@ -330,14 +422,16 @@ fun CampfireAssistantOverlay(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(
                             onClick = {
-                                val next = !effectiveAutoSpeak
-                                autoSpeakOverride = next
-                                if (!next) voiceEngine.stopSpeaking()
+                                sessionMuted = !sessionMuted
+                                if (sessionMuted) {
+                                    voiceEngine.stopSpeaking()
+                                    if (isFollowUpListening) voiceLoop.cancel()
+                                }
                             }
                         ) {
                             Icon(
                                 imageVector = if (effectiveAutoSpeak) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
-                                contentDescription = if (effectiveAutoSpeak) "Auto-speak on (tap to mute)" else "Auto-speak off (tap to enable)",
+                                contentDescription = if (effectiveAutoSpeak) "Voice reply on (tap to mute session)" else "Session muted (tap to unmute)",
                                 tint = if (effectiveAutoSpeak) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -351,7 +445,7 @@ fun CampfireAssistantOverlay(
                     }
                 }
 
-                // Tap-to-stop Speaking Pill
+                // Tap-to-stop Speaking Pill (also allows instant barge-in via mic)
                 AnimatedVisibility(visible = voiceEngine.isSpeaking) {
                     Surface(
                         onClick = { voiceEngine.stopSpeaking() },
@@ -375,7 +469,7 @@ fun CampfireAssistantOverlay(
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = "Speaking · Tap to stop",
+                                text = "Speaking · Tap to stop or press mic to interrupt",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
@@ -384,7 +478,7 @@ fun CampfireAssistantOverlay(
                     }
                 }
 
-                // Listening / Transcribing / Voice Error Strip
+                // Listening (with live amplitude meter) / Transcribing / Specific Error Strip
                 when (val vs = voiceLoopState) {
                     is VoiceLoopState.Listening -> {
                         Surface(
@@ -399,22 +493,25 @@ fun CampfireAssistantOverlay(
                                     .fillMaxWidth()
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                val dotScale = (10f + micAmplitude * 10f).dp
-                                Box(
-                                    modifier = Modifier
-                                        .size(dotScale)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.error)
+                                LiveAmplitudeMeter(
+                                    amplitude = micAmplitude,
+                                    barColor = MaterialTheme.colorScheme.error
                                 )
-                                Text(
-                                    text = "Listening... Tap stop to send",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.weight(1f)
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (vs.isFollowUp) "Listening for follow-up..." else "Listening... Tap stop to send",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                    Text(
+                                        text = String.format(Locale.US, "Mic level: %.3f", micAmplitude),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f)
+                                    )
+                                }
                                 TextButton(
                                     onClick = { voiceLoop.cancel() },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
@@ -452,33 +549,39 @@ fun CampfireAssistantOverlay(
                         }
                     }
                     is VoiceLoopState.Error -> {
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 8.dp)
-                        ) {
-                            Row(
+                        if (vs.kind != VoiceErrorKind.NO_PERMISSION || !needsMicPermission) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .padding(top = 8.dp)
                             ) {
-                                Text(
-                                    text = AssistantErrorMapper.sanitizeMessage(
-                                        vs.message,
-                                        "Couldn't capture voice input. Try again."
-                                    ),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                TextButton(
-                                    onClick = { voiceLoop.clearError() },
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("Dismiss", style = MaterialTheme.typography.labelSmall)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = voiceErrorTitle(vs.kind),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                        Text(
+                                            text = vs.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { voiceLoop.clearError() },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("Dismiss", style = MaterialTheme.typography.labelSmall)
+                                    }
                                 }
                             }
                         }
@@ -504,13 +607,13 @@ fun CampfireAssistantOverlay(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "Microphone permission required",
+                                text = "Microphone Permission Needed",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
                             Text(
-                                text = "Grant microphone access so the assistant can listen to voice commands.",
+                                text = "Grant RECORD_AUDIO permission so the assistant can listen to voice commands.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
@@ -518,12 +621,16 @@ fun CampfireAssistantOverlay(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.End
                             ) {
-                                TextButton(onClick = { needsMicPermission = false }) {
+                                TextButton(onClick = {
+                                    needsMicPermission = false
+                                    voiceLoop.clearError()
+                                }) {
                                     Text("Dismiss")
                                 }
                                 TextButton(
                                     onClick = {
                                         needsMicPermission = false
+                                        voiceLoop.clearError()
                                         try {
                                             context.startActivity(
                                                 AssistantMicPermission.buildAppSettingsIntent(context)
@@ -539,6 +646,7 @@ fun CampfireAssistantOverlay(
                                 Button(
                                     onClick = {
                                         needsMicPermission = false
+                                        voiceLoop.clearError()
                                         try {
                                             context.startActivity(
                                                 AssistantMicPermission.buildRequestPermissionIntent(context)
@@ -676,7 +784,7 @@ fun CampfireAssistantOverlay(
                     }
                 }
 
-                // Response Area
+                // Response Area (tapping while speaking interrupts TTS)
                 AnimatedVisibility(visible = responseText.isNotBlank()) {
                     Column(
                         modifier = Modifier
@@ -684,6 +792,12 @@ fun CampfireAssistantOverlay(
                             .padding(vertical = 12.dp)
                             .heightIn(max = 260.dp)
                             .verticalScroll(rememberScrollState())
+                            .clickable(
+                                enabled = voiceEngine.isSpeaking,
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { voiceEngine.stopSpeaking() }
+                            )
                     ) {
                         Text(
                             text = responseText,
@@ -770,6 +884,7 @@ fun CampfireAssistantOverlay(
                         placeholder = {
                             Text(
                                 when {
+                                    isFollowUpListening -> "Listening for follow-up..."
                                     isListening -> "Listening... Tap stop to send"
                                     isTranscribing -> "Transcribing..."
                                     else -> "Ask anything, estimate, alarm..."
