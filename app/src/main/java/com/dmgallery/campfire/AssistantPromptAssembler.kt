@@ -25,6 +25,9 @@ object AssistantPromptAssembler {
 
     const val DEFAULT_SYSTEM_PROMPT = DEFAULT_PERSONALITY_PROMPT
 
+    const val CONCISE_FORMATTING_NOTE =
+        "Keep replies short, direct, and cleanly formatted (brief paragraphs or tight bullets); only expand when the question genuinely warrants depth."
+
     fun isBuiltInDefaultPrompt(prompt: String): Boolean {
         val trimmed = prompt.trimStart()
         return trimmed.startsWith("You are Campfire") ||
@@ -51,6 +54,8 @@ object AssistantPromptAssembler {
             add("Copy years, part numbers, codes, and quantities verbatim.")
             if (responseBudgetTokens > 0) {
                 add(ResponseBudgetPolicy.buildLengthGuidance(responseBudgetTokens, budgetMode))
+            } else if (budgetMode == ResponseBudgetPolicy.BudgetMode.ASSISTANT_CHAT) {
+                add(CONCISE_FORMATTING_NOTE)
             }
             if (includeClarifyHint) {
                 add(

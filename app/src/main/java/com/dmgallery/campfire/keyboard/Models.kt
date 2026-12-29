@@ -59,10 +59,37 @@ data class WhisperModelCatalogOption(
     val expectedSize: Long
 )
 
+enum class PreferredSttModel(
+    val id: String,
+    val fileName: String,
+    val label: String,
+    val detail: String
+) {
+    TINY(
+        id = "whisper_tiny",
+        fileName = "ggml-tiny.en.bin",
+        label = "Whisper Tiny",
+        detail = "Faster · ~78 MB"
+    ),
+    BASE(
+        id = "whisper_base",
+        fileName = "ggml-base.en.bin",
+        label = "Whisper Base",
+        detail = "More accurate · ~148 MB"
+    );
+
+    companion object {
+        fun fromId(raw: String?): PreferredSttModel =
+            entries.firstOrNull { it.id == raw } ?: TINY
+    }
+}
+
 object WhisperModelRegistry {
     const val TAG = "WhisperModelRegistry"
     const val RELATIVE_STT_DIR = "models/audio/stt"
     const val DEFAULT_MODEL_FILENAME = "ggml-tiny.en.bin"
+    const val PREFS_NAME = "campfire_stt_prefs"
+    const val KEY_PREFERRED_STT = "preferred_stt_model_id"
 
     /**
      * Exact options offered in the app's Model Manager menu (ModelCatalog.kt under ModelKind.STT).
@@ -88,34 +115,65 @@ object WhisperModelRegistry {
         )
     )
 
+    fun getPreferredModel(context: Context): PreferredSttModel {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return PreferredSttModel.fromId(prefs.getString(KEY_PREFERRED_STT, PreferredSttModel.TINY.id))
+    }
+
+    fun setPreferredModel(context: Context, model: PreferredSttModel) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PREFERRED_STT, model.id)
+            .apply()
+        WhisperEngineManager.unloadAsync()
+    }
+
+    fun isModelInstalled(context: Context, model: PreferredSttModel): Boolean {
+        val baseDirs = listOfNotNull(
+            context.getExternalFilesDir(null),
+            context.filesDir
+        )
+        return baseDirs.any { baseDir ->
+            val candidate = File(File(baseDir, RELATIVE_STT_DIR), model.fileName)
+            candidate.exists() && candidate.length() > 10_000L
+        }
+    }
+
     /**
      * Returns the exact on-device path where Model Manager downloads Whisper STT models.
      */
     fun expectedDownloadPath(context: Context): String {
         val baseDir = context.getExternalFilesDir(null) ?: context.filesDir
-        return File(baseDir, "$RELATIVE_STT_DIR/$DEFAULT_MODEL_FILENAME").absolutePath
+        val preferred = getPreferredModel(context)
+        return File(baseDir, "$RELATIVE_STT_DIR/${preferred.fileName}").absolutePath
     }
 
     /**
-     * Finds the downloaded Whisper model file on device storage using the app's existing storage layout.
-     * Looks in context.getExternalFilesDir(null)/models/audio/stt and context.filesDir/models/audio/stt.
+     * Pure directory resolution helper for deterministic JVM unit testing.
+     * Checks the user's preferred Whisper model (Tiny or Base) first across all base dirs,
+     * then falls back to the alternate catalog option or any installed .bin/.onnx STT file.
      */
-    fun resolveInstalledModelFile(context: Context): File? {
-        val baseDirs = listOfNotNull(
-            context.getExternalFilesDir(null),
-            context.filesDir
-        )
+    internal fun resolveInstalledModelFileInDirs(
+        baseDirs: List<File>,
+        preferred: PreferredSttModel = PreferredSttModel.TINY
+    ): File? {
+        val orderedFileNames = buildList {
+            add(preferred.fileName)
+            options.reversed().map { it.fileName }.forEach { name ->
+                if (name !in this) add(name)
+            }
+        }
+        for (fileName in orderedFileNames) {
+            for (baseDir in baseDirs) {
+                val candidate = File(File(baseDir, RELATIVE_STT_DIR), fileName)
+                if (candidate.exists() && candidate.length() > 10_000L) {
+                    return candidate
+                }
+            }
+        }
         for (baseDir in baseDirs) {
             val sttDir = File(baseDir, RELATIVE_STT_DIR)
             if (sttDir.exists() && sttDir.isDirectory) {
-                // Check known catalog options in priority order (Tiny first for fast mobile inference, then Base)
-                for (opt in options.reversed()) {
-                    val candidate = File(sttDir, opt.fileName)
-                    if (candidate.exists() && candidate.length() > 10_000L) {
-                        return candidate
-                    }
-                }
-                // Check any .bin or .onnx STT model file in models/audio/stt
                 val anyModel = sttDir.listFiles { f ->
                     f.isFile && (f.name.endsWith(".bin") || f.name.endsWith(".onnx")) && f.length() > 10_000L
                 }?.firstOrNull()
@@ -123,6 +181,19 @@ object WhisperModelRegistry {
             }
         }
         return null
+    }
+
+    /**
+     * Finds the downloaded Whisper model file on device storage using the app's existing storage layout.
+     * Looks in context.getExternalFilesDir(null)/models/audio/stt and context.filesDir/models/audio/stt,
+     * honoring the user's Tiny/Base preference when installed.
+     */
+    fun resolveInstalledModelFile(context: Context): File? {
+        val baseDirs = listOfNotNull(
+            context.getExternalFilesDir(null),
+            context.filesDir
+        )
+        return resolveInstalledModelFileInDirs(baseDirs, getPreferredModel(context))
     }
 }
 

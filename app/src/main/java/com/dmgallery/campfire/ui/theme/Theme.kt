@@ -8,7 +8,7 @@ import androidx.compose.ui.graphics.Color
 private val CampfireDarkColorScheme = darkColorScheme(
     primary = RedPrimary,
     onPrimary = Color.White,
-    primaryContainer = Color(0xFF3b1111),
+    primaryContainer = Color(0xFF3A1416),
     onPrimaryContainer = Color(0xFFFFDAD6),
     secondary = Silver,
     onSecondary = DarkGray,
@@ -20,7 +20,7 @@ private val CampfireDarkColorScheme = darkColorScheme(
     surface = SurfaceDark,
     onSurface = TextLight,
     surfaceVariant = SurfaceVariantDark,
-    onSurfaceVariant = SilverLight,
+    onSurfaceVariant = TextMuted,
     outline = SilverDark
 )
 

@@ -119,7 +119,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import com.dmgallery.campfire.ui.theme.CampfireTheme
+import com.dmgallery.campfire.ui.theme.CardBorderSubtle
 import com.dmgallery.campfire.ui.ChatMarkdownView
+import com.dmgallery.campfire.ui.shell.*
+import com.dmgallery.campfire.keyboard.PreferredSttModel
+import com.dmgallery.campfire.keyboard.WhisperModelRegistry
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -190,6 +195,10 @@ private class StallTimeoutException(message: String) : CancellationException(mes
 enum class AppScreen {
     HOME,
     CHAT,
+    PROJECTS,
+    SETTINGS,
+    SETTINGS_USER_DATA,
+    SETTINGS_PERMISSIONS,
     CREATE_PROFILE,
     RECENT_CHATS,
     MODEL_MANAGER,
@@ -2042,8 +2051,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
         val offlineNotice = if (!online && activeProfile?.webSearchEnabled == true) "Offline: researched using the offline library only." else ""
 
-        val thinkOn = (activeProfile?.thinkingEnabled ?: true) &&
-            (LlmEngineManager.activeModelCapabilities?.supportsThinking != false)
+        val thinkOn = (LlmEngineManager.activeModelCapabilities?.supportsThinking != false)
         val sysTokens = SentencePieceTokenEstimator.countTokens(activeProfile?.systemPrompt ?: SYSTEM_PROMPT) +
             SentencePieceTokenEstimator.countTokens(sessionNotes) + 500
         val evidenceBudget = EvidencePacker.evidenceBudgetTokens(
@@ -2678,14 +2686,23 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             if (profileId == HELPER_PROFILE_ID) DndConfig.DM_HELPER else DndConfig.DM_PLAY
         } else null
         val modelCaps = LlmEngineManager.activeModelCapabilities
-        val rawThinkingEnabled = genSettingsOverride?.thinking ?: dnd?.thinking ?: selectedProfile?.thinkingEnabled ?: true
+        // Assistant chat: thinking is always ON with max budgets; short/formatted replies are guided by prompt.
+        val rawThinkingEnabled = if (campaign == null) {
+            true
+        } else {
+            genSettingsOverride?.thinking ?: dnd?.thinking ?: selectedProfile?.thinkingEnabled ?: true
+        }
         val thinkingEnabled = rawThinkingEnabled && (modelCaps?.supportsThinking != false)
         val rawMtpEnabled = selectedProfile?.mtpEnabled ?: true
         val mtpEnabled = rawMtpEnabled && (modelCaps?.supportsSpeculativeDecoding != false)
         val temperature = genSettingsOverride?.temperature ?: dnd?.temperature ?: selectedProfile?.temperature ?: 0.7f
         val topK = genSettingsOverride?.topK ?: dnd?.topK ?: selectedProfile?.topK ?: 40
         val topP = genSettingsOverride?.topP ?: dnd?.topP ?: selectedProfile?.topP ?: 0.95f
-        val requestedMaxTokens = responseTokensOverride ?: genSettingsOverride?.maxTokens ?: dnd?.maxTokens ?: selectedProfile?.maxTokens ?: 1024
+        val requestedMaxTokens = if (campaign == null) {
+            responseTokensOverride ?: ResponseBudgetPolicy.ASSISTANT_MAX_RESPONSE_TOKENS
+        } else {
+            responseTokensOverride ?: genSettingsOverride?.maxTokens ?: dnd?.maxTokens ?: selectedProfile?.maxTokens ?: 1024
+        }
         val requestedCtx = LlmEngineManager.clampContextToModel(
             (contextWindowOverride ?: selectedProfile?.contextWindowSize ?: LlmEngineManager.DEFAULT_CONTEXT_WINDOW).coerceAtLeast(1024),
             modelCaps
@@ -2726,7 +2743,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 gatedTools = effectiveGatedTools,
                 includeClarifyHint = true,
                 hasSessionOverrides = sessionNotesOn && activeSessionNotes.contains("[OVERRIDE]", ignoreCase = true),
-                responseBudgetTokens = requestedMaxTokens,
+                responseBudgetTokens = if (budgetMode == ResponseBudgetPolicy.BudgetMode.DEEP_RESEARCH_SYNTHESIS) requestedMaxTokens else 0,
                 budgetMode = budgetMode
             )
             prompt += toolPrompt
@@ -3247,10 +3264,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy", java.util.Locale.ENGLISH)
                 )
             } catch (_: Throwable) { "" }
-            val requestedMaxTokens = activeProfile?.maxTokens ?: 1024
+            val requestedMaxTokens = ResponseBudgetPolicy.ASSISTANT_MAX_RESPONSE_TOKENS
             val requestedCtx = (activeProfile?.contextWindowSize ?: LlmEngineManager.DEFAULT_CONTEXT_WINDOW).coerceAtLeast(1024)
-            val fallbackThinking = (activeProfile?.thinkingEnabled ?: false) &&
-                (LlmEngineManager.activeModelCapabilities?.supportsThinking != false)
+            val fallbackThinking = (LlmEngineManager.activeModelCapabilities?.supportsThinking != false)
             val effectivePrompt = activeChatPromptOverride ?: activeProfile?.systemPrompt ?: SYSTEM_PROMPT
             val fallbackSys = AssistantPromptAssembler.assemble(
                 basePrompt = effectivePrompt,
@@ -3260,7 +3276,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 sessionNotes = if (activeProfile?.sessionNotesEnabled != false) sessionNotes else "",
                 extraSystemContext = extraSystemContext,
                 earlierMessageCount = recentHist.size,
-                responseBudgetTokens = requestedMaxTokens
+                responseBudgetTokens = 0
             ) + ChatReplyGuard.buildRecoveryDirective(okOutcomes)
             val fallbackBudgets = ResponseBudgetPolicy.resolve(
                 requestedResponseTokens = requestedMaxTokens,
@@ -4825,8 +4841,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             val baseTemp = if (isDndTurn) DndConfig.DM_PLAY.temperature else (activeProfile?.temperature ?: 0.7f)
                             val baseTopK = if (isDndTurn) DndConfig.DM_PLAY.topK else (activeProfile?.topK ?: 40)
                             val baseTopP = if (isDndTurn) DndConfig.DM_PLAY.topP else (activeProfile?.topP ?: 0.95f)
-                            val baseMaxTokens = if (isDndTurn) DndConfig.DM_PLAY.maxTokens else (activeProfile?.maxTokens ?: 1024)
-                            val baseThinking = if (isDndTurn) DndConfig.DM_PLAY.thinking else (activeProfile?.thinkingEnabled ?: false)
+                            val baseMaxTokens = if (isDndTurn) DndConfig.DM_PLAY.maxTokens else ResponseBudgetPolicy.ASSISTANT_MAX_RESPONSE_TOKENS
+                            val baseThinking = if (isDndTurn) DndConfig.DM_PLAY.thinking else true
                             val retryConfig = GenSettings(
                                 temperature = (baseTemp + 0.15f).coerceAtMost(1.2f),
                                 topK = (baseTopK - 10).coerceAtLeast(10),
@@ -5193,6 +5209,53 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 status = "Could not start a new chat: ${t.message}"
             } finally {
                 busy = false
+            }
+        }
+    }
+
+    /**
+     * Starts a fresh general Assistant chat and immediately sends [text] (used by Home message dock).
+     */
+    fun startNewChatAndSend(text: String, fromVoice: Boolean = false) {
+        if (busy || (text.isBlank() && pendingAttachmentPath.isNullOrBlank())) return
+        if (currentCampaignId != null) {
+            currentCampaignId = null
+            activeRoomMap = null
+            walkMapMessage = ""
+            currentProfileId = "general"
+        }
+        currentChatId = java.util.UUID.randomUUID().toString()
+        currentSessionNotes = ""
+        messages.clear()
+        activeChatPromptOverride = null
+        activeChatProfileOverride = null
+        activeChatVoiceOverride = null
+        activeChatVoiceSpeedOverride = null
+        activeChatAutoSpeakOverride = null
+        lastTurnWasVoice = false
+        status = ""
+        conversation?.close()
+        conversation = null
+        send(text, fromVoice = fromVoice)
+    }
+
+    /**
+     * Ensures a general Assistant chat is active when switching to the Chat shell pill.
+     */
+    fun ensureGeneralChatActive() {
+        if (currentCampaignId != null) {
+            val latestGeneral = chats.firstOrNull { it.campaignId == null }
+            if (latestGeneral != null) {
+                openChat(latestGeneral.id)
+            } else {
+                newChat(inCampaign = false)
+            }
+        } else if (currentChatId.isBlank()) {
+            val latestGeneral = chats.firstOrNull { it.campaignId == null }
+            if (latestGeneral != null) {
+                openChat(latestGeneral.id)
+            } else if (ready && !busy) {
+                newChat(inCampaign = false)
             }
         }
     }
@@ -6441,9 +6504,9 @@ private var scribeJob: Job? = null
                             temperature = 0.7f,
                             topK = 40,
                             topP = 0.95f,
-                            maxTokens = 1024,
+                            maxTokens = ResponseBudgetPolicy.ASSISTANT_MAX_RESPONSE_TOKENS,
                             contextWindowSize = 8192,
-                            thinkingEnabled = false,
+                            thinkingEnabled = true,
                             mtpEnabled = false,
                             toolsEnabled = true,
                             webSearchEnabled = true,
@@ -6486,6 +6549,12 @@ private var scribeJob: Job? = null
                     val isBuiltInPrompt = AssistantPromptAssembler.isBuiltInDefaultPrompt(updatedGeneral.systemPrompt)
                     if (isBuiltInPrompt && updatedGeneral.systemPrompt != SYSTEM_PROMPT) {
                         updatedGeneral = updatedGeneral.copy(systemPrompt = SYSTEM_PROMPT)
+                    }
+                    if (!updatedGeneral.thinkingEnabled || updatedGeneral.maxTokens < ResponseBudgetPolicy.ASSISTANT_MAX_RESPONSE_TOKENS) {
+                        updatedGeneral = updatedGeneral.copy(
+                            thinkingEnabled = true,
+                            maxTokens = ResponseBudgetPolicy.ASSISTANT_MAX_RESPONSE_TOKENS
+                        )
                     }
                     if (updatedGeneral != generalProfile) {
                         profileDao.save(updatedGeneral)
@@ -6795,7 +6864,7 @@ fun CampfireSideDrawerSheet(
 ) {
     ModalDrawerSheet(
         drawerContainerColor = MaterialTheme.colorScheme.surface,
-        drawerShape = RoundedCornerShape(0.dp)
+        drawerShape = RoundedCornerShape(topEnd = 24.dp, bottomEnd = 24.dp)
     ) {
         Column(
             modifier = Modifier
@@ -6837,12 +6906,12 @@ fun CampfireSideDrawerSheet(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+            HorizontalDivider(color = CardBorderSubtle)
 
             // Section 1: Recent Chats on top
             if (vm.chats.isNotEmpty()) {
                 Text(
-                    "RECENT CHATS",
+                    "CHATS",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
@@ -6852,7 +6921,7 @@ fun CampfireSideDrawerSheet(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    vm.chats.take(8).forEach { chat ->
+                    vm.chats.take(12).forEach { chat ->
                         val isSelected = (chat.id == vm.currentChatId && currentScreen == AppScreen.CHAT)
                         NavigationDrawerItem(
                             icon = {
@@ -6889,15 +6958,42 @@ fun CampfireSideDrawerSheet(
                                     )
                                 }
                             },
-                            shape = RoundedCornerShape(0.dp)
+                            shape = RoundedCornerShape(14.dp)
                         )
                     }
                 }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+                HorizontalDivider(color = CardBorderSubtle)
             }
 
-            // Options under recent chats without emojis
+            NavigationDrawerItem(
+                icon = {
+                    Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                },
+                label = { Text("Settings") },
+                selected = currentScreen == AppScreen.SETTINGS ||
+                    currentScreen == AppScreen.SETTINGS_USER_DATA ||
+                    currentScreen == AppScreen.SETTINGS_PERMISSIONS,
+                onClick = {
+                    onNavigateToScreen(AppScreen.SETTINGS)
+                    onCloseDrawer()
+                },
+                shape = RoundedCornerShape(14.dp)
+            )
+
+            NavigationDrawerItem(
+                icon = {
+                    Icon(Icons.Default.Book, contentDescription = null, modifier = Modifier.size(18.dp))
+                },
+                label = { Text("Knowledge Bases") },
+                selected = currentScreen == AppScreen.KB_HUB,
+                onClick = {
+                    onNavigateToScreen(AppScreen.KB_HUB)
+                    onCloseDrawer()
+                },
+                shape = RoundedCornerShape(14.dp)
+            )
+
             NavigationDrawerItem(
                 icon = {
                     Icon(Icons.Default.Storage, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -6908,46 +7004,7 @@ fun CampfireSideDrawerSheet(
                     onNavigateToScreen(AppScreen.MODEL_MANAGER)
                     onCloseDrawer()
                 },
-                shape = RoundedCornerShape(0.dp)
-            )
-
-            NavigationDrawerItem(
-                icon = {
-                    Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(18.dp))
-                },
-                label = { Text("Manage AI Personas") },
-                selected = currentScreen == AppScreen.CREATE_PROFILE,
-                onClick = {
-                    onNavigateToScreen(AppScreen.CREATE_PROFILE)
-                    onCloseDrawer()
-                },
-                shape = RoundedCornerShape(0.dp)
-            )
-
-            NavigationDrawerItem(
-                icon = {
-                    Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(18.dp))
-                },
-                label = { Text("Nudges & Brief") },
-                selected = currentScreen == AppScreen.NUDGES,
-                onClick = {
-                    onNavigateToScreen(AppScreen.NUDGES)
-                    onCloseDrawer()
-                },
-                shape = RoundedCornerShape(0.dp)
-            )
-
-            NavigationDrawerItem(
-                icon = {
-                    Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(18.dp))
-                },
-                label = { Text("Open-Source Credits") },
-                selected = currentScreen == AppScreen.CREDITS,
-                onClick = {
-                    onNavigateToScreen(AppScreen.CREDITS)
-                    onCloseDrawer()
-                },
-                shape = RoundedCornerShape(0.dp)
+                shape = RoundedCornerShape(14.dp)
             )
         }
     }
@@ -6976,9 +7033,28 @@ fun CampfireApp(
     }
     var highlightProjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var kiwixReaderUrl by rememberSaveable { mutableStateOf("https://campfire.zim/main") }
+    var settingsReturnTarget by rememberSaveable { mutableStateOf(AppScreen.HOME) }
+    var subscreenBackTarget by rememberSaveable { mutableStateOf(AppScreen.HOME) }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val appContext = LocalContext.current
+    val estimatorProjects by estimatorVm.projects.collectAsState()
+
+    fun selectShellTab(tab: CouncilShellTab) {
+        when (tab) {
+            CouncilShellTab.HOME -> currentScreen = AppScreen.HOME
+            CouncilShellTab.CHAT -> {
+                vm.ensureGeneralChatActive()
+                currentScreen = AppScreen.CHAT
+            }
+            CouncilShellTab.PROJECTS -> currentScreen = AppScreen.PROJECTS
+        }
+    }
+
+    fun openSettingsFrom(origin: AppScreen) {
+        settingsReturnTarget = origin
+        currentScreen = AppScreen.SETTINGS
+    }
 
     val pendingDest = com.dmgallery.campfire.nudge.NudgeNavigator.pending
     LaunchedEffect(pendingDest) {
@@ -7023,33 +7099,106 @@ fun CampfireApp(
         }
     ) {
         when (currentScreen) {
-            AppScreen.HOME -> HomeScreen(
+            AppScreen.HOME -> CouncilHomeScreen(
                 vm = vm,
+                estimatorProjects = estimatorProjects,
+                onSelectTab = ::selectShellTab,
+                onOpenDrawer = { scope.launch { drawerState.open() } },
+                onOpenSettings = { openSettingsFrom(AppScreen.HOME) },
                 onNavigateToScreen = { screen ->
                     if (screen == AppScreen.LOCAL_DREAM) {
                         vm.unloadEngineForDream()
                     }
+                    subscreenBackTarget = AppScreen.HOME
                     currentScreen = screen
+                },
+                onSendFromDock = { text, fromVoice ->
+                    vm.startNewChatAndSend(text, fromVoice = fromVoice)
+                    currentScreen = AppScreen.CHAT
                 }
+            )
+            AppScreen.PROJECTS -> CouncilProjectsScreen(
+                ownerName = vm.ownerName,
+                estimatorProjects = estimatorProjects,
+                campaigns = vm.campaigns,
+                onSelectTab = ::selectShellTab,
+                onOpenDrawer = { scope.launch { drawerState.open() } },
+                onOpenSettings = { openSettingsFrom(AppScreen.PROJECTS) },
+                onOpenEstimatorProject = { projectId ->
+                    estimatorVm.selectProject(projectId)
+                    currentScreen = AppScreen.PROJECT_DETAIL
+                },
+                onOpenEstimatorHome = { currentScreen = AppScreen.ESTIMATOR_HOME },
+                onOpenCampaign = { id ->
+                    vm.selectCampaign(id)
+                    currentScreen = AppScreen.DND_CAMPAIGN
+                },
+                onOpenCampaignList = { currentScreen = AppScreen.DND_LIST },
+                onOpenPersonalProjects = { id ->
+                    highlightProjectId = id
+                    subscreenBackTarget = AppScreen.PROJECTS
+                    currentScreen = AppScreen.PERSONAL_PROJECTS
+                }
+            )
+            AppScreen.SETTINGS -> SettingsHomeScreen(
+                vm = vm,
+                onBack = { currentScreen = settingsReturnTarget },
+                onOpenUserData = { currentScreen = AppScreen.SETTINGS_USER_DATA },
+                onOpenModelManager = {
+                    subscreenBackTarget = AppScreen.SETTINGS
+                    currentScreen = AppScreen.MODEL_MANAGER
+                },
+                onOpenNudgesAndBrief = {
+                    subscreenBackTarget = AppScreen.SETTINGS
+                    currentScreen = AppScreen.NUDGES
+                },
+                onOpenLicenses = {
+                    subscreenBackTarget = AppScreen.SETTINGS
+                    currentScreen = AppScreen.CREDITS
+                },
+                onOpenPermissions = { currentScreen = AppScreen.SETTINGS_PERMISSIONS }
+            )
+            AppScreen.SETTINGS_USER_DATA -> UserDataSettingsScreen(
+                vm = vm,
+                onBack = { currentScreen = AppScreen.SETTINGS },
+                onOpenPersonas = {
+                    subscreenBackTarget = AppScreen.SETTINGS_USER_DATA
+                    currentScreen = AppScreen.CREATE_PROFILE
+                },
+                onOpenKnowledgeBases = {
+                    subscreenBackTarget = AppScreen.SETTINGS_USER_DATA
+                    currentScreen = AppScreen.KB_HUB
+                }
+            )
+            AppScreen.SETTINGS_PERMISSIONS -> PermissionsDefaultsScreen(
+                onBack = { currentScreen = AppScreen.SETTINGS }
             )
             AppScreen.CHAT -> {
                 ActiveChatScreen(
                     vm = vm,
                     onOpenDrawer = { scope.launch { drawerState.open() } },
-                    onNavigateToModelManager = { currentScreen = AppScreen.MODEL_MANAGER },
-                    onNavigateToCreateProfile = { currentScreen = AppScreen.CREATE_PROFILE },
-                    onBackToCampaign = { currentScreen = AppScreen.DND_CAMPAIGN }
+                    onNavigateToModelManager = {
+                        subscreenBackTarget = AppScreen.CHAT
+                        currentScreen = AppScreen.MODEL_MANAGER
+                    },
+                    onNavigateToCreateProfile = {
+                        subscreenBackTarget = AppScreen.CHAT
+                        currentScreen = AppScreen.CREATE_PROFILE
+                    },
+                    onBackToCampaign = { currentScreen = AppScreen.DND_CAMPAIGN },
+                    onSelectTab = ::selectShellTab,
+                    onOpenSettings = { openSettingsFrom(AppScreen.CHAT) }
                 )
             }
             AppScreen.KB_HUB -> KnowledgeBasesHubScreen(
                 vm = vm,
-                onNavigateHome = { currentScreen = AppScreen.HOME },
+                onNavigateHome = { currentScreen = subscreenBackTarget },
                 onNavigateToScreen = { currentScreen = it }
             )
             AppScreen.CREATE_PROFILE -> CreateProfileScreen(
                 vm = vm,
-                onNavigateHome = { currentScreen = AppScreen.HOME },
-                onProfileSaved = { currentScreen = AppScreen.HOME }
+                onNavigateHome = { currentScreen = subscreenBackTarget },
+                onProfileSaved = { currentScreen = subscreenBackTarget }
             )
             AppScreen.RECENT_CHATS -> RecentChatsScreen(
                 vm = vm,
@@ -7061,7 +7210,9 @@ fun CampfireApp(
             )
             AppScreen.MODEL_MANAGER -> ModelManagerScreen(
                 vm = vm,
-                onNavigateHome = { currentScreen = AppScreen.HOME }
+                onNavigateHome = {
+                    currentScreen = if (subscreenBackTarget == AppScreen.SETTINGS) AppScreen.SETTINGS else AppScreen.HOME
+                }
             )
             AppScreen.KIWIX_LIBRARY -> KiwixLibraryScreen(
                 vm = vm,
@@ -7184,7 +7335,9 @@ fun CampfireApp(
                 }
             )
             AppScreen.CREDITS -> CreditsScreen(
-                onNavigateHome = { currentScreen = AppScreen.HOME }
+                onNavigateHome = {
+                    currentScreen = if (subscreenBackTarget == AppScreen.SETTINGS) AppScreen.SETTINGS else AppScreen.HOME
+                }
             )
             AppScreen.CHESS -> ChessHubScreen(
                 vm = chessVm,
@@ -7192,9 +7345,12 @@ fun CampfireApp(
                 onNavigateHome = { currentScreen = AppScreen.HOME }
             )
             AppScreen.NUDGES -> com.dmgallery.campfire.nudge.ui.NudgeSettingsScreen(
-                onNavigateHome = { currentScreen = AppScreen.HOME },
+                onNavigateHome = {
+                    currentScreen = if (subscreenBackTarget == AppScreen.SETTINGS) AppScreen.SETTINGS else AppScreen.HOME
+                },
                 onOpenProjects = {
                     highlightProjectId = null
+                    subscreenBackTarget = AppScreen.NUDGES
                     currentScreen = AppScreen.PERSONAL_PROJECTS
                 },
                 onOpenTodos = { currentScreen = AppScreen.TODO_LIST }
@@ -7203,7 +7359,7 @@ fun CampfireApp(
                 highlightProjectId = highlightProjectId,
                 onBack = {
                     highlightProjectId = null
-                    currentScreen = AppScreen.NUDGES
+                    currentScreen = if (subscreenBackTarget == AppScreen.PROJECTS) AppScreen.PROJECTS else AppScreen.NUDGES
                 }
             )
             AppScreen.TODO_LIST -> com.dmgallery.campfire.nudge.ui.TodoScreen(
@@ -8649,6 +8805,88 @@ fun ModelManagerScreen(
             }
             val currentEntries = (ModelCatalog.entries.filter { it.kind == currentKind } + vm.customModelEntries.filter { it.kind == currentKind }).distinctBy { it.id }
 
+            if (currentKind == ModelKind.STT) {
+                var preferredStt by remember { mutableStateOf(WhisperModelRegistry.getPreferredModel(context)) }
+                val activeSttFile = remember(preferredStt, downloadStates) {
+                    WhisperModelRegistry.resolveInstalledModelFile(context)
+                }
+                CouncilFeedCard {
+                    Text(
+                        text = "Active Speech-to-Text Model",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Choose Whisper Tiny (faster) or Whisper Base (more accurate). Falls back automatically if the chosen model isn't downloaded yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        PreferredSttModel.entries.forEach { option ->
+                            val isChosen = preferredStt == option
+                            val isOptionInstalled = remember(downloadStates, option) {
+                                WhisperModelRegistry.isModelInstalled(context, option)
+                            }
+                            Surface(
+                                onClick = {
+                                    preferredStt = option
+                                    WhisperModelRegistry.setPreferredModel(context, option)
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (isChosen) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isChosen) MaterialTheme.colorScheme.primary else CardBorderSubtle
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = option.label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (isChosen) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        }
+                                    )
+                                    Text(
+                                        text = option.detail,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = if (isOptionInstalled) "Installed" else "Not downloaded",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isOptionInstalled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        text = if (activeSttFile != null) {
+                            "Currently resolved: ${activeSttFile.name}"
+                        } else {
+                            "No Whisper STT model downloaded yet — download Tiny or Base below."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
             currentEntries.forEach { entry ->
                 val installed = ModelDownloadService.isInstalled(filesDir, entry)
                 val rawState = downloadStates[entry.id] ?: DownloadItemState()
@@ -8894,12 +9132,50 @@ data class OpenSourceCredit(
 fun CreditsScreen(
     onNavigateHome: () -> Unit
 ) {
+    val whisperMitFullText = remember {
+        """
+        MIT License
+
+        Copyright (c) 2023-2025 The ggml authors
+
+        Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+        The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+        THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+        """.trimIndent()
+    }
+    val noticeSummaryText = remember {
+        """
+        Campfire Third-Party Notices & Attribution (NOTICE):
+        • whisper.cpp (v1.8.3, commit 2eeeba56e9edd762b4b38467bab96c2517163158) — https://github.com/ggml-org/whisper.cpp — MIT License, Copyright (c) 2023-2025 The ggml authors.
+        • LocalDream (xororz) — https://github.com/xororz/local-dream — Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0), Copyright (c) 2024 xororz. Adapted QNN process management and localhost HTTP client into Kotlin (QnnDreamEngine.kt).
+        • Qualcomm QNN AI Engine Direct SDK — Vendor: Qualcomm Technologies, Inc. Subject to Qualcomm Developer Network License Terms.
+        """.trimIndent()
+    }
+    var showFullWhisperMit by remember { mutableStateOf(false) }
+
     val creditsList = remember {
         listOf(
             OpenSourceCredit(
-                name = "Absolute Reality / Local Dream",
-                description = "Absolute Reality by Lykon, converted for Qualcomm NPU via the Local Dream project (xororz).",
-                licenseText = "Licensed under CreativeML Open RAIL-M."
+                name = "whisper.cpp (v1.8.3)",
+                description = "Offline C/C++ inference of OpenAI's Whisper speech-to-text model (ggml-org/whisper.cpp, commit 2eeeba56).",
+                licenseText = "MIT License · Copyright (c) 2023-2025 The ggml authors."
+            ),
+            OpenSourceCredit(
+                name = "LocalDream & Absolute Reality",
+                description = "QNN process management adapted from LocalDream (xororz) and Absolute Reality by Lykon for Snapdragon NPU.",
+                licenseText = "LocalDream: CC BY-NC 4.0 · Absolute Reality: CreativeML Open RAIL-M."
+            ),
+            OpenSourceCredit(
+                name = "Qualcomm QNN AI Engine Direct SDK",
+                description = "Qualcomm Hexagon NPU acceleration runtime for on-device image generation.",
+                licenseText = "Subject to Qualcomm Developer Network License Terms."
+            ),
+            OpenSourceCredit(
+                name = "Piper Neural TTS (Rhasspy)",
+                description = "Fast local neural text-to-speech VITS voices running via ONNX Runtime.",
+                licenseText = "MIT License / individual voice dataset licenses."
             ),
             OpenSourceCredit(
                 name = "LiteRT (TensorFlow Lite)",
@@ -8917,6 +9193,11 @@ fun CreditsScreen(
                 licenseText = "Licensed under Qwen License Agreement."
             ),
             OpenSourceCredit(
+                name = "Kiwix (libkiwix)",
+                description = "Offline ZIM archive reader for local Wikipedia and technical references.",
+                licenseText = "Licensed under GNU General Public License v3.0 (GPLv3)."
+            ),
+            OpenSourceCredit(
                 name = "Stockfish Chess Engine",
                 description = "World-class open-source chess evaluation & play engine.",
                 licenseText = "Licensed under GNU General Public License v3.0 (GPLv3)."
@@ -8930,14 +9211,24 @@ fun CreditsScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("Open-Source Credits", fontWeight = FontWeight.Bold) },
+                title = {
+                    Text(
+                        "Licenses & NOTICE",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onNavigateHome) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
-                }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                )
             )
         }
     ) { innerPadding ->
@@ -8945,38 +9236,59 @@ fun CreditsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            items(creditsList) { credit ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(0.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+            item {
+                CouncilFeedCard {
+                    Text(
+                        text = "THIRD-PARTY NOTICE",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = noticeSummaryText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(
+                        onClick = { showFullWhisperMit = !showFullWhisperMit },
+                        contentPadding = PaddingValues(0.dp)
                     ) {
                         Text(
-                            credit.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            credit.description,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            credit.licenseText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.outline
+                            if (showFullWhisperMit) "Hide whisper.cpp MIT License" else "Read full whisper.cpp MIT License",
+                            style = MaterialTheme.typography.labelMedium
                         )
                     }
+                    AnimatedVisibility(visible = showFullWhisperMit) {
+                        Text(
+                            text = whisperMitFullText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+            items(creditsList) { credit ->
+                CouncilFeedCard {
+                    Text(
+                        credit.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        credit.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        credit.licenseText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
             }
         }
@@ -9845,7 +10157,9 @@ fun ActiveChatScreen(
     onOpenDrawer: () -> Unit,
     onNavigateToModelManager: () -> Unit,
     onNavigateToCreateProfile: () -> Unit = {},
-    onBackToCampaign: () -> Unit = {}
+    onBackToCampaign: () -> Unit = {},
+    onSelectTab: (CouncilShellTab) -> Unit = {},
+    onOpenSettings: () -> Unit = {}
 ) {
     val ctx = LocalContext.current
     var input by rememberSaveable { mutableStateOf("") }
@@ -10519,10 +10833,11 @@ fun ActiveChatScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = {
-                    if (isCampaignChat) {
+            if (isCampaignChat) {
+                TopAppBar(
+                    title = {
                         val campaignName = vm.campaigns.firstOrNull { it.id == vm.currentCampaignId }?.name ?: "Campaign"
                         Text(
                             campaignName,
@@ -10530,143 +10845,13 @@ fun ActiveChatScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                    } else {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box {
-                                TextButton(
-                                    onClick = { profileMenuExpanded = true },
-                                    enabled = vm.ready && !vm.busy
-                                ) {
-                                    Text(
-                                        "Profile: ${selectedProfile?.name ?: "General"}",
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-
-                                DropdownMenu(
-                                    expanded = profileMenuExpanded,
-                                    onDismissRequest = { profileMenuExpanded = false }
-                                ) {
-                                    // DM personas are not user-selectable; they only drive campaigns.
-                                    vm.profiles
-                                        .filterNot { it.id == DM_PROFILE_ID || it.id == HELPER_PROFILE_ID }
-                                        .forEach { profile ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    profile.name,
-                                                    fontWeight = if (profile.id == vm.currentProfileId) FontWeight.Bold else FontWeight.Normal
-                                                )
-                                            },
-                                            onClick = {
-                                                profileMenuExpanded = false
-                                                vm.switchProfile(profile.id)
-                                            }
-                                        )
-                                    }
-                                    HorizontalDivider()
-                                    DropdownMenuItem(
-                                        text = { Text("(create/Manage profiles)", fontWeight = FontWeight.Medium) },
-                                        onClick = {
-                                            profileMenuExpanded = false
-                                            onNavigateToCreateProfile()
-                                        }
-                                    )
-                                }
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    val willBeOn = !vm.thinkingOn
-                                    thinkingBadgeText = if (willBeOn) "Thinking ON" else "Thinking OFF"
-                                    vm.toggleThinking()
-                                },
-                                modifier = Modifier
-                                    .padding(start = 4.dp)
-                                    .size(36.dp)
-                                    .border(
-                                        if (!vm.thinkingOn) BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
-                                        else BorderStroke(0.dp, androidx.compose.ui.graphics.Color.Transparent),
-                                        CircleShape
-                                    )
-                                    .background(
-                                        if (vm.thinkingOn) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent,
-                                        shape = CircleShape
-                                    )
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Psychology,
-                                    contentDescription = if (vm.thinkingOn) "Thinking enabled (tap to disable)" else "Thinking disabled (tap to enable)",
-                                    tint = if (vm.thinkingOn) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-
-                            AnimatedVisibility(
-                                visible = thinkingBadgeText != null,
-                                enter = fadeIn(),
-                                exit = fadeOut()
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.secondaryContainer,
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
-                                    modifier = Modifier.padding(start = 4.dp)
-                                ) {
-                                    Text(
-                                        text = thinkingBadgeText.orEmpty(),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-
-                            if (selectedProfile?.sessionNotesEnabled != false) {
-                                val factCount = remember(vm.currentSessionNotes) {
-                                    SessionFactsScribe.countFacts(vm.currentSessionNotes)
-                                }
-                                Surface(
-                                    onClick = { vm.showSessionFactsDialog = true },
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = if (factCount > 0) MaterialTheme.colorScheme.primaryContainer
-                                    else MaterialTheme.colorScheme.surfaceVariant,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
-                                    ),
-                                    modifier = Modifier.padding(start = 6.dp)
-                                ) {
-                                    Text(
-                                        text = if (factCount > 0) "Facts ($factCount)" else "Facts",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (factCount > 0) MaterialTheme.colorScheme.onPrimaryContainer
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                },
-                navigationIcon = {
-                    if (isCampaignChat) {
+                    },
+                    navigationIcon = {
                         IconButton(onClick = onBackToCampaign) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                         }
-                    } else {
-                        IconButton(onClick = onOpenDrawer) {
-                            Icon(Icons.Default.Menu, contentDescription = "Menu")
-                        }
-                    }
-                },
-                actions = {
-                    if (isCampaignChat) {
+                    },
+                    actions = {
                         if (isMapFirstGame && vm.walkableExplorationEnabled) {
                             Surface(
                                 onClick = { vm.showDmChatScreen = !vm.showDmChatScreen },
@@ -10730,32 +10915,222 @@ fun ActiveChatScreen(
                                 Text("DEV", style = MaterialTheme.typography.labelSmall)
                             }
                         }
-                    } else {
-                        IconButton(
-                            onClick = {
-                                val next = !effectiveChatAutoSpeak
-                                vm.activeChatAutoSpeakOverride = next
-                                if (!next) vm.stopSpeaking()
+                    }
+                )
+            } else {
+                // Phase 1 Shell: Floating top pill nav + clean secondary chat control strip
+                // (Persona selector, Deep-reasoning toggle in thinking-head position, auto-speak, chat tune).
+                // Facts button and top-right New Chat (+) are removed.
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    CouncilTopPillBar(
+                        selectedTab = CouncilShellTab.CHAT,
+                        ownerName = vm.ownerName,
+                        onSelectTab = onSelectTab,
+                        onOpenDrawer = onOpenDrawer,
+                        onOpenSettings = onOpenSettings
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box {
+                                Surface(
+                                    onClick = { if (vm.ready && !vm.busy) profileMenuExpanded = true },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, CardBorderSubtle)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = selectedProfile?.name ?: "Chat",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Default.ExpandMore,
+                                            contentDescription = "Switch persona",
+                                            modifier = Modifier.size(16.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+
+                                DropdownMenu(
+                                    expanded = profileMenuExpanded,
+                                    onDismissRequest = { profileMenuExpanded = false }
+                                ) {
+                                    vm.profiles
+                                        .filterNot { it.id == DM_PROFILE_ID || it.id == HELPER_PROFILE_ID }
+                                        .forEach { profile ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        profile.name,
+                                                        fontWeight = if (profile.id == vm.currentProfileId) FontWeight.Bold else FontWeight.Normal
+                                                    )
+                                                },
+                                                onClick = {
+                                                    profileMenuExpanded = false
+                                                    vm.switchProfile(profile.id)
+                                                }
+                                            )
+                                        }
+                                    HorizontalDivider()
+                                    DropdownMenuItem(
+                                        text = { Text("Manage Personas", fontWeight = FontWeight.Medium) },
+                                        onClick = {
+                                            profileMenuExpanded = false
+                                            onNavigateToCreateProfile()
+                                        }
+                                    )
+                                }
                             }
-                        ) {
-                            Icon(
-                                imageVector = if (effectiveChatAutoSpeak) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
-                                contentDescription = if (effectiveChatAutoSpeak) "Auto-speak on (tap to mute)" else "Auto-speak off (tap to enable)",
-                                tint = if (effectiveChatAutoSpeak) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+
+                            // Deep-reasoning toggle in the thinking-head header position
+                            // (thinking is always on for Assistant chat; this cycles Deep Research depth).
+                            val canDeepReason = effectiveProfile?.webSearchEnabled == true ||
+                                effectiveProfile?.smartSearchEnabled == true ||
+                                effectiveProfile?.kiwixEnabled == true
+                            if (canDeepReason) {
+                                Surface(
+                                    onClick = {
+                                        if (vm.ready && !vm.busy) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            if (!vm.deepResearchArmed) {
+                                                vm.researchDepth = com.dmgallery.campfire.research.ResearchDepth.QUICK
+                                                vm.deepResearchArmed = true
+                                                thinkingBadgeText = "Deep: Quick"
+                                            } else {
+                                                when (vm.researchDepth) {
+                                                    com.dmgallery.campfire.research.ResearchDepth.QUICK -> {
+                                                        vm.researchDepth = com.dmgallery.campfire.research.ResearchDepth.STANDARD
+                                                        thinkingBadgeText = "Deep: Standard"
+                                                    }
+                                                    com.dmgallery.campfire.research.ResearchDepth.STANDARD -> {
+                                                        vm.researchDepth = com.dmgallery.campfire.research.ResearchDepth.DEEP
+                                                        thinkingBadgeText = "Deep: Deep"
+                                                    }
+                                                    com.dmgallery.campfire.research.ResearchDepth.DEEP -> {
+                                                        vm.deepResearchArmed = false
+                                                        thinkingBadgeText = "Deep: Off"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (vm.deepResearchArmed) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surface
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (vm.deepResearchArmed) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            CardBorderSubtle
+                                        }
+                                    )
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(
+                                            horizontal = if (vm.deepResearchArmed) 10.dp else 8.dp,
+                                            vertical = 6.dp
+                                        ),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Psychology,
+                                            contentDescription = if (vm.deepResearchArmed) {
+                                                "Deep reasoning armed (${vm.researchDepth.label}); tap to cycle"
+                                            } else {
+                                                "Deep reasoning off; tap to arm"
+                                            },
+                                            tint = if (vm.deepResearchArmed) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        if (vm.deepResearchArmed) {
+                                            Text(
+                                                text = vm.researchDepth.label,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            AnimatedVisibility(
+                                visible = thinkingBadgeText != null,
+                                enter = fadeIn(),
+                                exit = fadeOut()
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    border = BorderStroke(1.dp, CardBorderSubtle)
+                                ) {
+                                    Text(
+                                        text = thinkingBadgeText.orEmpty(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
                         }
-                        IconButton(
-                            onClick = { vm.newChat(inCampaign = vm.currentCampaignId != null) },
-                            enabled = vm.ready && !vm.busy
-                        ) {
-                            Icon(Icons.Default.Add, contentDescription = "New Chat")
-                        }
-                        IconButton(onClick = { showSettingsDialog = true }) {
-                            Icon(Icons.Default.Settings, contentDescription = "Settings")
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = {
+                                    val next = !effectiveChatAutoSpeak
+                                    vm.activeChatAutoSpeakOverride = next
+                                    if (!next) vm.stopSpeaking()
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (effectiveChatAutoSpeak) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                                    contentDescription = if (effectiveChatAutoSpeak) "Auto-speak on (tap to mute)" else "Auto-speak off (tap to enable)",
+                                    tint = if (effectiveChatAutoSpeak) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = { showSettingsDialog = true },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Tune,
+                                    contentDescription = "Active Chat Options",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
                         }
                     }
                 }
-            )
+            }
         }
     ) { innerPadding ->
         if (isMapFirstGame && vm.walkableExplorationEnabled && !vm.showDmChatScreen) {
@@ -11995,62 +12370,7 @@ fun ActiveChatScreen(
                         }
                     }
 
-                    if (!inExpandedConv) Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (!isCampaignChat) {
-                            val canResearch = effectiveProfile?.webSearchEnabled == true ||
-                                effectiveProfile?.smartSearchEnabled == true ||
-                                effectiveProfile?.kiwixEnabled == true
-                            if (canResearch) {
-                                FilterChip(
-                                    selected = vm.deepResearchArmed,
-                                    onClick = {
-                                        // Tap cycles: off -> Quick -> Standard -> Deep -> off
-                                        if (!vm.deepResearchArmed) {
-                                            vm.researchDepth = com.dmgallery.campfire.research.ResearchDepth.QUICK
-                                            vm.deepResearchArmed = true
-                                        } else {
-                                            when (vm.researchDepth) {
-                                                com.dmgallery.campfire.research.ResearchDepth.QUICK ->
-                                                    vm.researchDepth = com.dmgallery.campfire.research.ResearchDepth.STANDARD
-                                                com.dmgallery.campfire.research.ResearchDepth.STANDARD ->
-                                                    vm.researchDepth = com.dmgallery.campfire.research.ResearchDepth.DEEP
-                                                com.dmgallery.campfire.research.ResearchDepth.DEEP ->
-                                                    vm.deepResearchArmed = false
-                                            }
-                                        }
-                                    },
-                                    enabled = vm.ready && !vm.busy,
-                                    label = {
-                                        Text(if (vm.deepResearchArmed) "\uD83D\uDD2C ${vm.researchDepth.label}" else "\uD83D\uDD2C")
-                                    }
-                                )
-                                Spacer(Modifier.width(6.dp))
-                            }
-                        }
-                        if (!isCampaignChat) {
-                            IconButton(
-                                onClick = {
-                                    showAttachmentDialog = true
-                                },
-                                enabled = vm.ready && !vm.busy,
-                                modifier = Modifier
-                                    .size(50.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = "Attach photo or file",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                            Spacer(Modifier.width(8.dp))
-                        }
-
+                    if (!inExpandedConv) {
                         val haptic = LocalHapticFeedback.current
                         val assistantIsListening = assistantVoiceState is VoiceLoopState.Listening
                         val assistantIsTranscribing = assistantVoiceState is VoiceLoopState.Transcribing
@@ -12131,132 +12451,132 @@ fun ActiveChatScreen(
                             }
                         }
 
-                        val fieldModifier = if (isCampaignChat) {
-                            Modifier
-                                .weight(1f)
-                                .focusRequester(focusRequester)
-                                .pointerInput(Unit) {
-                                    awaitEachGesture {
-                                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                                        val longPressTimeout = viewConfiguration.longPressTimeoutMillis
-                                        val upOrCancel = withTimeoutOrNull(longPressTimeout) {
-                                            waitForUpOrCancellation(pass = PointerEventPass.Initial)
-                                        }
-                                        if (upOrCancel == null) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            startSttListening()
-                                            waitForUpOrCancellation(pass = PointerEventPass.Initial)
-                                            if (vm.voiceEngine.isListening) {
-                                                vm.voiceEngine.stopListening()
-                                            }
-                                        }
-                                    }
-                                }
-                        } else {
-                            Modifier
-                                .weight(1f)
-                                .focusRequester(focusRequester)
-                        }
-
-                        OutlinedTextField(
-                            value = input,
-                            onValueChange = { input = it },
-                            modifier = fieldModifier,
-                            enabled = vm.ready && !vm.busy && (isCampaignChat || !assistantIsTranscribing),
-                            placeholder = {
-                                Text(
-                                    if (isCampaignChat) {
-                                        if (vm.voiceEngine.isListening) "🎙️ Listening... Release to finish"
-                                        else "Type a message... (Hold to speak)"
-                                    } else {
-                                        when {
-                                            assistantIsListening -> "Listening... Tap stop to send"
-                                            assistantIsTranscribing -> "Transcribing..."
-                                            else -> "Type a message or tap mic..."
-                                        }
-                                    }
-                                )
-                            },
-                            leadingIcon = if (isCampaignChat && vm.voiceEngine.isListening) {
-                                {
-                                    Icon(
-                                        imageVector = Icons.Default.Mic,
-                                        contentDescription = "Listening",
-                                        tint = MaterialTheme.colorScheme.error
-                                    )
-                                }
-                            } else null,
-                            trailingIcon = if (isCampaignChat || isDndMode) {
-                                {
-                                    IconButton(
-                                        onClick = { showJournalModal = true }
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.AutoMirrored.Filled.MenuBook,
-                                            contentDescription = "Open Campaign Journal",
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                }
-                            } else null,
-                            shape = RoundedCornerShape(24.dp)
-                        )
-
                         if (!isCampaignChat) {
-                            Spacer(Modifier.width(6.dp))
-                            FilledIconButton(
-                                onClick = { onAssistantMicTap() },
-                                enabled = vm.ready && !vm.busy && !assistantIsTranscribing,
-                                colors = IconButtonDefaults.filledIconButtonColors(
-                                    containerColor = if (assistantIsListening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondaryContainer,
-                                    contentColor = if (assistantIsListening) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onSecondaryContainer
-                                ),
-                                modifier = Modifier.size(50.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (assistantIsListening) Icons.Default.Stop else Icons.Default.Mic,
-                                    contentDescription = if (assistantIsListening) "Stop recording and send" else "Tap to talk",
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.width(8.dp))
-
-                        if (vm.busy) {
-                            FloatingActionButton(
-                                onClick = { vm.stopGeneration() },
-                                modifier = Modifier.size(50.dp),
-                                containerColor = MaterialTheme.colorScheme.error,
-                                contentColor = MaterialTheme.colorScheme.onError
-                            ) {
-                                Icon(
-                                    Icons.Default.Delete,
-                                    contentDescription = "Stop",
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        } else {
-                            FloatingActionButton(
-                                onClick = {
+                            // Unified Phase 1 Shell composer: +, mic, and send neatly INSIDE the chatbox.
+                            // Bottom-left microscope button removed (moved to thinking-head header position).
+                            CouncilUnifiedComposer(
+                                value = input,
+                                onValueChange = { input = it },
+                                placeholder = when {
+                                    assistantIsListening -> "Listening... Tap stop to send"
+                                    assistantIsTranscribing -> "Transcribing..."
+                                    else -> "Message the Council..."
+                                },
+                                enabled = vm.ready,
+                                busy = vm.busy,
+                                canSend = input.isNotBlank() || !vm.pendingAttachmentPath.isNullOrBlank(),
+                                isListening = assistantIsListening,
+                                isTranscribing = assistantIsTranscribing,
+                                onAttachClick = { showAttachmentDialog = true },
+                                onMicClick = { onAssistantMicTap() },
+                                onSendClick = {
                                     if (input.isNotBlank() || !vm.pendingAttachmentPath.isNullOrBlank()) {
                                         vm.pendingClarifyRequest = null
                                         vm.send(input, fromVoice = false)
                                         input = ""
                                     }
                                 },
-                                modifier = Modifier.size(50.dp),
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = MaterialTheme.colorScheme.onPrimary
+                                onStopClick = { vm.stopGeneration() },
+                                focusRequester = focusRequester
+                            )
+                        } else {
+                            // Campaign (D&D) composer preserved untouched
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "Send",
-                                    modifier = Modifier.size(20.dp)
+                                val fieldModifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(focusRequester)
+                                    .pointerInput(Unit) {
+                                        awaitEachGesture {
+                                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                            val longPressTimeout = viewConfiguration.longPressTimeoutMillis
+                                            val upOrCancel = withTimeoutOrNull(longPressTimeout) {
+                                                waitForUpOrCancellation(pass = PointerEventPass.Initial)
+                                            }
+                                            if (upOrCancel == null) {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                startSttListening()
+                                                waitForUpOrCancellation(pass = PointerEventPass.Initial)
+                                                if (vm.voiceEngine.isListening) {
+                                                    vm.voiceEngine.stopListening()
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                OutlinedTextField(
+                                    value = input,
+                                    onValueChange = { input = it },
+                                    modifier = fieldModifier,
+                                    enabled = vm.ready && !vm.busy,
+                                    placeholder = {
+                                        Text(
+                                            if (vm.voiceEngine.isListening) "🎙️ Listening... Release to finish"
+                                            else "Type a message... (Hold to speak)"
+                                        )
+                                    },
+                                    leadingIcon = if (vm.voiceEngine.isListening) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Default.Mic,
+                                                contentDescription = "Listening",
+                                                tint = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                    } else null,
+                                    trailingIcon = {
+                                        IconButton(
+                                            onClick = { showJournalModal = true }
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                                                contentDescription = "Open Campaign Journal",
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(24.dp)
                                 )
+
+                                Spacer(Modifier.width(8.dp))
+
+                                if (vm.busy) {
+                                    FloatingActionButton(
+                                        onClick = { vm.stopGeneration() },
+                                        modifier = Modifier.size(50.dp),
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = MaterialTheme.colorScheme.onError
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = "Stop",
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                } else {
+                                    FloatingActionButton(
+                                        onClick = {
+                                            if (input.isNotBlank() || !vm.pendingAttachmentPath.isNullOrBlank()) {
+                                                vm.pendingClarifyRequest = null
+                                                vm.send(input, fromVoice = false)
+                                                input = ""
+                                            }
+                                        },
+                                        modifier = Modifier.size(50.dp),
+                                        containerColor = MaterialTheme.colorScheme.primary,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Filled.Send,
+                                            contentDescription = "Send",
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
-
                     }
                 }
             }

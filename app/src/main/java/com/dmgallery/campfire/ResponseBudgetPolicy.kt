@@ -11,6 +11,9 @@ package com.dmgallery.campfire
  */
 object ResponseBudgetPolicy {
 
+    /** Max visible output token budget used for Assistant Chat so replies are never token-starved. */
+    const val ASSISTANT_MAX_RESPONSE_TOKENS = 4096
+
     enum class BudgetMode {
         ASSISTANT_CHAT,
         DEEP_RESEARCH_SYNTHESIS
