@@ -1,0 +1,12 @@
+Upstream Repository: https://github.com/ggml-org/whisper.cpp
+Release Tag: v1.8.3
+Upstream Commit SHA: 2eeeba56e9edd762b4b38467bab96c2517163158
+License: MIT (see LICENSE in this directory)
+GGML Version (bundled in tag): 0.9.5
+
+Vendored Subset:
+- Minimal CPU-only ARM64 subset for Android (arm64-v8a)
+- Included: include/whisper.h, src/whisper.cpp, src/whisper-arch.h,
+  ggml/include/* (CPU/core headers), ggml/src/* (core + ggml-cpu + arch/arm + llamafile/sgemm)
+- Excluded: GPU/accelerator backends (CUDA, Metal, OpenCL, Vulkan, SYCL, HIP, WebGPU, Hexagon, CoreML, OpenVINO),
+  non-ARM arch files, examples, tests, bindings, scripts, models.

@@ -255,6 +255,7 @@ class ImageDreamViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 LlmEngineManager.unloadEngine()
+                com.dmgallery.campfire.keyboard.WhisperEngineManager.unload()
                 onPrepareMemory?.invoke()
                 LocalDreamEngine.releaseNative()
                 System.gc()
@@ -408,6 +409,7 @@ fun LocalDreamScreen(
 
     DisposableEffect(Unit) {
         LlmEngineManager.isUnloadedForImageGen = true
+        com.dmgallery.campfire.keyboard.WhisperEngineManager.unloadAsync()
         onPrepareMemory?.invoke()
         onDispose {
             LocalDreamEngine.releaseNative()

@@ -18,3 +18,8 @@ Qualcomm QNN AI Engine Direct SDK
 Vendor: Qualcomm Technologies, Inc.
 Website: https://www.qualcomm.com/developer/software/qualcomm-ai-engine-direct-sdk
 Subject to Qualcomm Developer Network License Terms.
+
+whisper.cpp (v1.8.3, commit 2eeeba56e9edd762b4b38467bab96c2517163158)
+Repository: https://github.com/ggml-org/whisper.cpp
+License: MIT License (see app/src/main/cpp/whisper/LICENSE)
+Copyright (c) 2023-2025 The ggml authors

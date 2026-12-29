@@ -159,3 +159,90 @@ endif()
 if (vulkan-lib AND SD_VULKAN)
     target_link_libraries(stablediffusion_jni ${vulkan-lib})
 endif()
+
+# ---------------------------------------------------------------------------
+# Isolated CPU-only whisper.cpp v1.8.3 JNI library (arm64-v8a only).
+# Compiled directly with hidden visibility + version script so ZERO ggml_*
+# or whisper_* symbols can collide with libstablediffusion_jni.so.
+# ---------------------------------------------------------------------------
+if (ANDROID_ABI STREQUAL "arm64-v8a")
+    set(WHISPER_VENDOR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/whisper")
+    set(WHISPER_GGML_DIR "${WHISPER_VENDOR_DIR}/ggml")
+
+    set(WHISPER_JNI_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/whisper_jni.cpp"
+        "${WHISPER_VENDOR_DIR}/src/whisper.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml.c"
+        "${WHISPER_GGML_DIR}/src/ggml.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-alloc.c"
+        "${WHISPER_GGML_DIR}/src/ggml-backend.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-backend-reg.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-opt.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-quants.c"
+        "${WHISPER_GGML_DIR}/src/ggml-threading.cpp"
+        "${WHISPER_GGML_DIR}/src/gguf.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/ggml-cpu.c"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/ggml-cpu.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/repack.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/hbm.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/quants.c"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/traits.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/amx/amx.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/amx/mmq.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/binary-ops.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/unary-ops.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/vec.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/ops.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/arch/arm/quants.c"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/arch/arm/repack.cpp"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu/llamafile/sgemm.cpp"
+    )
+
+    add_library(whisper_jni SHARED ${WHISPER_JNI_SOURCES})
+
+    target_include_directories(whisper_jni BEFORE PRIVATE
+        "${WHISPER_VENDOR_DIR}/include"
+        "${WHISPER_VENDOR_DIR}/src"
+        "${WHISPER_GGML_DIR}/include"
+        "${WHISPER_GGML_DIR}/src"
+        "${WHISPER_GGML_DIR}/src/ggml-cpu"
+    )
+
+    target_compile_definitions(whisper_jni PRIVATE
+        WHISPER_VERSION="1.8.3"
+        GGML_VERSION="0.9.5"
+        GGML_COMMIT="2eeeba56"
+        GGML_USE_CPU
+        GGML_USE_LLAMAFILE
+        GGML_SCHED_MAX_COPIES=4
+        _XOPEN_SOURCE=600
+        _GNU_SOURCE
+    )
+
+    target_compile_options(whisper_jni PRIVATE
+        -O3
+        -fno-fast-math
+        -fno-openmp
+        -march=armv8.2-a+fp16+dotprod
+        -fvisibility=hidden
+        $<$<COMPILE_LANGUAGE:CXX>:-fvisibility-inlines-hidden>
+        -ffunction-sections
+        -fdata-sections
+        -Wno-unused-function
+    )
+
+    target_link_options(whisper_jni PRIVATE
+        -fno-openmp
+        -Wl,--gc-sections
+        -Wl,--exclude-libs,ALL
+        -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/whisper_jni.map
+    )
+
+    target_link_libraries(whisper_jni PRIVATE
+        ${log-lib}
+        ${android-lib}
+        dl
+        m
+        atomic
+    )
+endif()

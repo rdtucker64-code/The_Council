@@ -47,12 +47,6 @@ sealed interface DictationState {
 }
 
 /**
- * Exception indicating that a Whisper model file is present on disk, but the
- * native whisper.cpp JNI decoder has not been bundled/linked in this APK yet.
- */
-class WhisperDecoderUnavailableException(message: String) : IllegalStateException(message)
-
-/**
  * Traced model specifications available in the existing Campfire Model Download Menu (ModelCatalog).
  */
 data class WhisperModelCatalogOption(
@@ -153,10 +147,6 @@ class CampfireWhisperTranscriber(private val context: Context) : WhisperTranscri
         fun formatMissingModelMessage(expectedPath: String): String {
             return "Whisper model missing at $expectedPath. Download Whisper Tiny or Base in Model Manager > STT."
         }
-
-        fun formatDecoderUnavailableMessage(modelFileName: String, audioByteCount: Int): String {
-            return "Whisper model $modelFileName is installed (captured $audioByteCount bytes PCM), but native whisper.cpp decoding is not bundled in this build yet."
-        }
     }
 
     override fun isModelAvailable(): Boolean {
@@ -178,12 +168,8 @@ class CampfireWhisperTranscriber(private val context: Context) : WhisperTranscri
             return Result.success("")
         }
 
-        Log.w(TAG, "Model ${modelFile.absolutePath} (${modelFile.length()} bytes) found, but no native whisper.cpp JNI decoder is linked in this APK.")
-        return Result.failure(
-            WhisperDecoderUnavailableException(
-                formatDecoderUnavailableMessage(modelFile.name, audioPcm.size)
-            )
-        )
+        Log.i(TAG, "Transcribing ${audioPcm.size} bytes PCM with ${modelFile.name}")
+        return WhisperEngineManager.transcribe(modelFile, audioPcm)
     }
 }
 

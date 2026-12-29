@@ -2,3 +2,4 @@
 -keep class org.kiwix.kiwixlib.** { *; }
 -keep class org.kiwix.libkiwix.** { *; }
 -keep class com.getkeepsafe.relinker.** { *; }
+-keep class com.dmgallery.campfire.keyboard.WhisperNative { *; }

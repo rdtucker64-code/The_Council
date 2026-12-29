@@ -1,0 +1,6 @@
+{
+  global:
+    Java_com_dmgallery_campfire_keyboard_WhisperNative_*;
+  local:
+    *;
+};

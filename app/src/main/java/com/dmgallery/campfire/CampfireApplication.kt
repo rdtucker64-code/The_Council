@@ -3,7 +3,9 @@ package com.dmgallery.campfire
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ComponentCallbacks2
 import android.os.Build
+import com.dmgallery.campfire.keyboard.WhisperEngineManager
 import com.dmgallery.campfire.nudge.NudgeNotifier
 
 /**
@@ -18,6 +20,21 @@ class CampfireApplication : Application() {
         LlmEngineManager.checkAndHandlePreviousLoadCrash(this)
         createNotificationChannels()
         NudgeNotifier.createChannels(this)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            WhisperEngineManager.unloadAsync()
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        WhisperEngineManager.unloadAsync()
     }
 
     private fun createNotificationChannels() {
