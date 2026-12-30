@@ -227,7 +227,7 @@ class PromptRoundAcceptanceTest {
         assertTrue("Narrator prompt must contain 'light' tone", lightPrompt.contains("light", ignoreCase = true))
         assertFalse("Narrator prompt must not fall back to serious when tone is light", lightPrompt.contains("Tone: serious"))
         assertTrue("Narrator prompt must forbid markdown", lightPrompt.contains("no markdown", ignoreCase = true))
-        assertTrue("Narrator prompt must ask for 3 numbered choices", lightPrompt.contains("numbered choices", ignoreCase = true))
+        assertTrue("Narrator prompt must enforce STATE-only narration", lightPrompt.contains("Never invent items, quests, or prices outside STATE"))
 
         // End-to-end TurnEngine check with knobs tone = "absurd"
         val storyDao = InMemoryStoryDao()
@@ -528,10 +528,15 @@ class PromptRoundAcceptanceTest {
         )
         val plan = BuildPlan(length = "Open world", structure = "sandbox", mainLocation = "Port Scurvy")
         val rawOpening = "SCENE:\nLocation: **Port Scurvy**\n\nNARRATION:\n**Salt spray** stings your cheeks on the lantern-lit pier of Port Scurvy as bells toll from the harbor."
-        val cleanedOpening = builder.ensureOpeningChoicesAndClean(rawOpening, emptyList(), plan)
+        val sampleEntries = listOf(
+            KbEntryEntity(id = "e_npc", kbId = "kb", topic = "NPCs", title = "Peg-Leg Nora", content = "Role: Quartermaster", pinned = false, createdAt = 1L, updatedAt = 1L),
+            KbEntryEntity(id = "e_l1", kbId = "kb", topic = "Locations", title = "Port Scurvy", content = "Description: Pier", pinned = false, createdAt = 1L, updatedAt = 1L),
+            KbEntryEntity(id = "e_l2", kbId = "kb", topic = "Locations", title = "Rum Row", content = "Description: Market", pinned = false, createdAt = 1L, updatedAt = 1L)
+        )
+        val cleanedOpening = builder.ensureOpeningChoicesAndClean(rawOpening, sampleEntries, plan)
         assertFalse("Opening must strip markdown", cleanedOpening.contains("**"))
         val openingChoices = cleanedOpening.lines().filter { Regex("^\\s*\\d+\\.\\s+\\S+").containsMatchIn(it) }
-        assertTrue("Opening must include 3 numbered choices, got:\n$cleanedOpening", openingChoices.size >= 3)
+        assertTrue("Opening must include 3 state-grounded numbered choices, got:\n$cleanedOpening", openingChoices.size >= 3)
 
         // 5. Scribe prompt is currency-neutral and placeholder-free, and Scribe parses currency_change + gold_change
         val scribePrompt = DndConfig.scribePrompt(CampaignSkin(currencySingular = "doubloon", currencyPlural = "doubloons"))

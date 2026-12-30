@@ -2760,26 +2760,16 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             premiseChars = campaign.premise.length.coerceAtMost(300)
             prompt += "\n\n=== CAMPAIGN: ${campaign.name} ===\n${campaign.premise.take(300)}"
             val hero = storyRepository.getCharacterSheet(campaign.id)
-            val st = storyRepository.getState(campaign.id)
-            val locs = storyRepository.getLocations(campaign.id)
-            val curLoc = locs.firstOrNull { it.id == st?.currentLocationId } ?: locs.firstOrNull()
-            val activeQuest = storyRepository.getQuests(campaign.id).firstOrNull { it.status == "ACTIVE" }
-
-            val capsule = buildString {
-                append("\n\n=== CAMPAIGN CONTEXT ===")
-                if (curLoc != null) {
-                    append("\nSTARTING REGION/LOCATION: ${curLoc.name} (${curLoc.region.ifBlank { "Local area" }})")
-                }
-                if (activeQuest != null) {
-                    append("\nACTIVE QUEST: ${activeQuest.title}")
-                }
-                if (hero != null) {
-                    val skin = CampaignAliasResolver.getActiveSkin()
-                    val curr = skin?.currencyPlural ?: "gold"
-                    append("\nHERO: ${hero.name} (Level ${hero.level} ${hero.race} ${hero.cls}) | HP: ${hero.hp}/${hero.hpMax} | AC: ${hero.ac} | Currency: ${hero.gold} $curr")
-                }
-            }
-            prompt += capsule
+            val snapshot = storyRepository.buildDmStateSnapshot(campaign.id, sheetOverride = hero)
+            val stateBlock = storyRepository.formatDmStateBlock(
+                snapshot = snapshot,
+                includeExitsAndPois = true,
+                includeMerchantCatalog = true
+            )
+            val heroLine = hero?.let {
+                "\nHERO: ${it.name} (Level ${it.level} ${it.race} ${it.cls}) | HP: ${it.hp}/${it.hpMax} | AC: ${it.ac}"
+            }.orEmpty()
+            prompt += "\n\n$stateBlock$heroLine"
         }
 
         val summary = chatRow?.summary.orEmpty()
@@ -3169,8 +3159,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             null
         }
         val storyBlock = storyRepository.buildStoryBlock(campaignIdNow)
-        val allNotes = kbEntryDao.getAllForKb(campaignKbId(campaignIdNow))
-        val (curLocName, _, _) = extractSceneContext(allNotes)
+        val curState = storyRepository.getState(campaignIdNow)
+        val curLocName = storyRepository.getLocations(campaignIdNow)
+            .firstOrNull { it.id == curState?.currentLocationId }?.name.orEmpty()
         val skin = CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
 
         var townContext = ""

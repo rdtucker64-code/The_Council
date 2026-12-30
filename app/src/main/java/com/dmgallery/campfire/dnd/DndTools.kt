@@ -252,6 +252,17 @@ class DndTools(
             sortIndex = existingQuests.size
         )
         storyRepository.saveQuest(quest)
+        storyRepository.saveEvent(
+            StoryEventEntity(
+                id = "ev_postjob_${UUID.randomUUID().toString().take(8)}",
+                campaignId = campaignId,
+                day = storyRepository.getState(campaignId)?.day ?: 1,
+                minute = storyRepository.getState(campaignId)?.minuteOfDay ?: 480,
+                type = "QUEST_OFFERED",
+                payload = "Quest offered (NOTICE_BOARD): ${quest.title} [${quest.id}]",
+                source = "APP"
+            )
+        )
         if (cleanDesc.isNotBlank()) {
             storyRepository.saveQuestStep(
                 QuestStepEntity(

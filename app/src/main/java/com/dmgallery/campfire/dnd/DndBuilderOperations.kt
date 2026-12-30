@@ -570,35 +570,18 @@ private suspend fun ChatViewModel.applyOpeningSceneToStoryRepository(
 ) {
     val sceneFields = NoteFormat.parseContent(scenePart)
     val locName = sceneFields["Location"]?.trim().orEmpty()
-    if (locName.isNotBlank()) {
-        val locs = storyRepository.getLocations(campaignId)
-        val matched = locs.firstOrNull {
-            it.name.equals(locName, ignoreCase = true) ||
-                locName.contains(it.name, ignoreCase = true) ||
-                it.name.contains(locName, ignoreCase = true)
-        }
-        if (matched != null) {
-            if (!matched.visited) {
-                storyRepository.saveLocation(matched.copy(visited = true, firstVisitedDay = matched.firstVisitedDay.coerceAtLeast(1)))
-            }
-            storyRepository.movePlayerTo(campaignId, matched.id)
-        }
-    }
     val presentStr = sceneFields["Present"].orEmpty()
-    if (presentStr.isNotBlank()) {
-        val npcNames = presentStr.split(",", ";", "and", "&")
+    val npcNames = if (presentStr.isNotBlank()) {
+        presentStr.split(",", ";", "and", "&")
             .map { it.trim().split("(", " - ").first().trim() }
             .filter { it.isNotBlank() && !it.equals("Player", ignoreCase = true) }
-        val allNpcs = storyRepository.getNpcs(campaignId)
-        for (n in npcNames) {
-            val match = allNpcs.firstOrNull {
-                it.name.equals(n, ignoreCase = true) || it.name.startsWith(n, ignoreCase = true)
-            }
-            if (match != null && match.metState != "MET") {
-                storyRepository.saveNpc(match.copy(metState = "MET"))
-            }
-        }
-    }
+    } else emptyList()
+    storyRepository.commitOpeningState(
+        campaignId = campaignId,
+        preferredLocationName = locName,
+        preferredPresentNpcNames = npcNames,
+        allowActiveQuest = true
+    )
 }
 
 suspend fun ChatViewModel.repairStuckCampaign(campaignId: String, chatId: String) {

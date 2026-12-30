@@ -89,6 +89,77 @@ data class ResolvedShop(
     val shopkeeperDisplayName: String
 )
 
+data class DmStateExit(
+    val locationId: String,
+    val name: String,
+    val travelMinutes: Int = 10,
+    val visited: Boolean = false,
+    val locked: Boolean = false,
+    val isPreviousLocation: Boolean = false
+)
+
+data class DmStateShop(
+    val shopId: String,
+    val displayName: String,
+    val type: String,
+    val keeperNpcId: String,
+    val keeperName: String,
+    val catalog: List<ShopItem>
+)
+
+data class DmStateNpc(
+    val id: String,
+    val displayName: String,
+    val role: String,
+    val attitudeWord: String,
+    val attitudeScore: Int,
+    val publicWant: String = "",
+    val shopName: String = "",
+    val shopCatalog: List<ShopItem> = emptyList(),
+    val hasQuestLead: Boolean = false
+)
+
+data class DmStateFaction(
+    val id: String,
+    val name: String,
+    val standing: Int,
+    val goalSummary: String = ""
+)
+
+data class DmStateSnapshot(
+    val campaignId: String,
+    val day: Int = 1,
+    val minuteOfDay: Int = 480,
+    val locationId: String = "",
+    val locationName: String = "Unknown",
+    val locationRegion: String = "",
+    val locationDescription: String = "",
+    val previousLocationId: String = "",
+    val exits: List<DmStateExit> = emptyList(),
+    val pois: List<String> = emptyList(),
+    val presentNpcs: List<DmStateNpc> = emptyList(),
+    val presentShops: List<DmStateShop> = emptyList(),
+    val activeQuestTitle: String = "",
+    val activeQuestStep: String = "",
+    val offeredQuestTitles: List<String> = emptyList(),
+    val inventory: List<ItemEntry> = emptyList(),
+    val currencyAmount: Int = 0,
+    val currencySingular: String = "gold coin",
+    val currencyPlural: String = "gold coins",
+    val factions: List<DmStateFaction> = emptyList(),
+    val recentConsequenceEvents: List<String> = emptyList(),
+    val relevantWorldFacts: List<String> = emptyList()
+)
+
+data class TradeResolutionResult(
+    val success: Boolean,
+    val summary: String,
+    val failureReason: String = "",
+    val updatedSheet: CharacterSheet? = null,
+    val transfers: List<String> = emptyList(),
+    val eventRecorded: Boolean = false
+)
+
 private class HeldCampaignStateLocks(
     val heldIds: Set<String>
 ) : AbstractCoroutineContextElement(Key) {
@@ -720,7 +791,12 @@ class StoryRepository(
             val actuallyMoved = targetLoc.isNotBlank() && targetLoc != current.currentLocationId
             if (!actuallyMoved && transform == null) return@withStateLock
 
-            val base = if (actuallyMoved) current.copy(currentLocationId = targetLoc) else current
+            val base = if (actuallyMoved) {
+                if (current.currentLocationId.isNotBlank()) {
+                    flagsObj.put("previousLocationId", current.currentLocationId)
+                }
+                current.copy(currentLocationId = targetLoc)
+            } else current
             val next = if (transform != null) transform(base, flagsObj) else base
             val finalState = next.copy(flags = flagsObj.toString())
             storyDao.saveState(finalState)
@@ -764,14 +840,802 @@ class StoryRepository(
         val ok: Boolean,
         val migratedFromKb: Boolean = false,
         val schemaVersion: Int = 3,
-        val errorMessage: String = ""
+        val errorMessage: String = "",
+        val demotedPhantomOfferedCount: Int = 0
     )
 
     /**
+     * One-time idempotent cleanup for existing saves (e.g., Void Flag / Black Flag):
+     * demotes any `OFFERED` quest that has neither a `QUEST_OFFERED` StoryEvent nor a `MET` giver NPC
+     * back to `LEAD`, recording `phantomOfferedCleanupV1 = true` and the demoted count in `story_state.flags`.
+     */
+    suspend fun cleanupPhantomOfferedQuests(campaignId: String): Int {
+        var demoted = 0
+        runAtomicTransaction(campaignId) {
+            val state = storyDao.getState(campaignId) ?: return@runAtomicTransaction
+            val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+            if (flagsObj.optBoolean("phantomOfferedCleanupV1", false)) return@runAtomicTransaction
+
+            val quests = storyDao.getQuests(campaignId)
+            val offeredQuests = quests.filter { it.status.equals("OFFERED", ignoreCase = true) }
+            if (offeredQuests.isNotEmpty()) {
+                val events = storyDao.getEvents(campaignId)
+                val offeredEvents = events.filter { it.type.equals("QUEST_OFFERED", ignoreCase = true) }
+                val npcsById = storyDao.getNpcs(campaignId).associateBy { it.id }
+
+                for (q in offeredQuests) {
+                    val hasOfferEvent = offeredEvents.any { ev ->
+                        ev.payload.contains(q.id, ignoreCase = true) ||
+                            (q.title.isNotBlank() && ev.payload.contains(q.title, ignoreCase = true))
+                    }
+                    val giverMet = q.giverNpcId.isNotBlank() &&
+                        npcsById[q.giverNpcId]?.metState.equals("MET", ignoreCase = true)
+                    if (!hasOfferEvent && !giverMet) {
+                        storyDao.saveQuest(q.copy(status = "LEAD"))
+                        demoted++
+                    }
+                }
+            }
+
+            flagsObj.put("phantomOfferedCleanupV1", true)
+            flagsObj.put("phantomOfferedDemotedCount", demoted)
+            storyDao.saveState(state.copy(flags = flagsObj.toString()))
+        }
+        if (demoted > 0) {
+            DndLogger.logTag("QUEST_CLEANUP", "Demoted $demoted phantom OFFERED quests to LEAD for campaign=$campaignId")
+        }
+        return demoted
+    }
+
+    /**
+     * Transitions a seeded `LEAD` quest to `OFFERED` strictly on an in-play offer event,
+     * recording a durable `QUEST_OFFERED` StoryEventEntity atomically under lock.
+     */
+    suspend fun markQuestOffered(
+        campaignId: String,
+        questId: String,
+        offeredByNpcId: String = "",
+        source: String = "NPC"
+    ): QuestEntity? {
+        var result: QuestEntity? = null
+        runAtomicTransaction(campaignId) {
+            val existing = storyDao.getQuests(campaignId).firstOrNull { it.id == questId } ?: return@runAtomicTransaction
+            if (!existing.status.equals("LEAD", ignoreCase = true)) {
+                result = existing
+                return@runAtomicTransaction
+            }
+            val updated = existing.copy(
+                status = "OFFERED",
+                giverNpcId = existing.giverNpcId.ifBlank { offeredByNpcId }
+            )
+            storyDao.saveQuest(updated)
+            val st = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
+            val giverName = updated.giverNpcId.takeIf { it.isNotBlank() }?.let { gid ->
+                storyDao.getNpcs(campaignId).firstOrNull { it.id == gid }?.name
+            }.orEmpty()
+            val bySuffix = if (giverName.isNotBlank()) " by $giverName" else " ($source)"
+            storyDao.saveEvent(
+                StoryEventEntity(
+                    id = "ev_qoffer_${UUID.randomUUID().toString().take(8)}",
+                    campaignId = campaignId,
+                    day = st.day,
+                    minute = st.minuteOfDay,
+                    type = "QUEST_OFFERED",
+                    payload = "Quest offered$bySuffix: ${updated.title} [${updated.id}]",
+                    source = "APP"
+                )
+            )
+            result = updated
+        }
+        return result
+    }
+
+    /**
+     * Commits opening scene state into Room BEFORE opening narration is generated:
+     * starting location (visited), starting present NPCs (MET + public want), hero sheet
+     * (inventory + currency), and quest initial statuses (`LEAD` unless explicitly active).
+     */
+    suspend fun commitOpeningState(
+        campaignId: String,
+        preferredLocationName: String = "",
+        preferredPresentNpcNames: List<String> = emptyList(),
+        allowActiveQuest: Boolean = false
+    ): DmStateSnapshot {
+        runAtomicTransaction(campaignId) {
+            val st = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId, schemaVersion = 3)
+            val flagsObj = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
+            val locs = storyDao.getLocations(campaignId)
+            val chosenLoc = preferredLocationName.trim().takeIf { it.isNotBlank() }?.let { hint ->
+                locs.firstOrNull {
+                    it.name.equals(hint, ignoreCase = true) ||
+                        hint.contains(it.name, ignoreCase = true) ||
+                        it.name.contains(hint, ignoreCase = true)
+                }
+            } ?: locs.firstOrNull { it.id == st.currentLocationId }
+                ?: locs.firstOrNull()
+
+            var updatedState = st
+            if (chosenLoc != null) {
+                if (!chosenLoc.visited) {
+                    storyDao.saveLocation(
+                        chosenLoc.copy(visited = true, firstVisitedDay = chosenLoc.firstVisitedDay.coerceAtLeast(1))
+                    )
+                }
+                updatedState = updatedState.copy(currentLocationId = chosenLoc.id)
+            }
+
+            val allNpcs = storyDao.getNpcs(campaignId)
+            val shopsHere = shopDao?.getAllForCampaign(campaignId).orEmpty()
+                .filter { chosenLoc != null && it.locationId == chosenLoc.id }
+            val shopByKeeperId = shopsHere.associateBy { it.shopkeeperNpcId }
+
+            val presentCandidates = mutableListOf<NpcEntity>()
+            if (preferredPresentNpcNames.isNotEmpty()) {
+                for (nameHint in preferredPresentNpcNames) {
+                    val clean = nameHint.trim()
+                    if (clean.isBlank() || clean.equals("Player", ignoreCase = true)) continue
+                    val matched = allNpcs.firstOrNull {
+                        it.name.equals(clean, ignoreCase = true) || it.name.startsWith(clean, ignoreCase = true)
+                    }
+                    if (matched != null && presentCandidates.none { it.id == matched.id }) {
+                        presentCandidates.add(matched)
+                    }
+                }
+            }
+            if (chosenLoc != null) {
+                for (npc in allNpcs) {
+                    val locMatch = npc.lastSeenLocationId == chosenLoc.id ||
+                        (npc.lastSeenLocationId.isBlank() && npc.homeLocationId == chosenLoc.id)
+                    if (locMatch && npc.isPresentAndTalkable() && presentCandidates.none { it.id == npc.id }) {
+                        presentCandidates.add(npc)
+                    }
+                }
+            }
+
+            for (npc in presentCandidates) {
+                val targetLocId = chosenLoc?.id ?: npc.lastSeenLocationId.ifBlank { npc.homeLocationId }
+                val updatedNpc = npc.copy(
+                    metState = "MET",
+                    lastSeenLocationId = targetLocId
+                )
+                if (updatedNpc != npc) {
+                    storyDao.saveNpc(updatedNpc)
+                }
+                val existingProf = NestedFlagsCodec.getNpcProfile(flagsObj, npc.id)
+                val existingWant = existingProf?.publicWant?.ifBlank { existingProf.wantsAndFears }.orEmpty()
+                if (existingWant.isBlank()) {
+                    val shop = shopByKeeperId[npc.id]
+                    val safeWant = when {
+                        shop != null -> "Trade wares at ${shop.name}"
+                        npc.role.isNotBlank() && !isSecretRoleText(npc.role) -> "Tend to duties as ${npc.role.trim()}"
+                        else -> "Keep local affairs running smoothly"
+                    }
+                    val nextProf = (existingProf ?: NpcCharacterProfile()).copy(
+                        publicRole = existingProf?.publicRole?.ifBlank { if (isSecretRoleText(npc.role)) "local contact" else npc.role } ?: "",
+                        publicWant = safeWant
+                    )
+                    NestedFlagsCodec.setNpcProfile(flagsObj, npc.id, nextProf)
+                }
+            }
+
+            // Ensure CharacterSheet exists in characters table before opening narration
+            if (characterDao != null && characterDao.getForCampaign(campaignId) == null) {
+                val defaultSheet = CharacterSheet()
+                characterDao.save(CharacterEntity(campaignId, defaultSheet.toJson().toString(), System.currentTimeMillis()))
+            }
+
+            // Enforce quest opening rules: seeded OFFERED quests start as LEAD; if !allowActiveQuest, seeded ACTIVE starts as LEAD too
+            val quests = storyDao.getQuests(campaignId)
+            val stepsByQuest = storyDao.getQuestSteps(campaignId).groupBy { it.questId }
+            for (q in quests) {
+                val shouldDemote = q.status.equals("OFFERED", ignoreCase = true) ||
+                    (!allowActiveQuest && q.status.equals("ACTIVE", ignoreCase = true))
+                if (shouldDemote) {
+                    storyDao.saveQuest(q.copy(status = "LEAD"))
+                    for (step in stepsByQuest[q.id].orEmpty()) {
+                        if (step.status.equals("ACTIVE", ignoreCase = true)) {
+                            storyDao.saveQuestStep(step.copy(status = "PENDING"))
+                        }
+                    }
+                }
+            }
+
+            flagsObj.put("phantomOfferedCleanupV1", true)
+            storyDao.saveState(updatedState.copy(flags = flagsObj.toString(), schemaVersion = maxOf(updatedState.schemaVersion, 3)))
+        }
+        return buildDmStateSnapshot(campaignId)
+    }
+
+    /**
+     * After opening narration is written, verify any ACTIVE quest was actually presented as the job
+     * in the opening narration; if not, demote it to LEAD so no phantom active quest appears.
+     */
+    suspend fun reconcileOpeningActiveQuest(campaignId: String, openingNarration: String): Int {
+        val narrLower = openingNarration.lowercase()
+        var demoted = 0
+        runAtomicTransaction(campaignId) {
+            val activeQuests = storyDao.getQuests(campaignId).filter { it.status.equals("ACTIVE", ignoreCase = true) }
+            if (activeQuests.isEmpty()) return@runAtomicTransaction
+            val stepsByQuest = storyDao.getQuestSteps(campaignId).groupBy { it.questId }
+            val stopWords = setOf("the", "and", "for", "with", "from", "that", "this", "into", "your", "their", "about", "find", "quest", "job", "task")
+            for (q in activeQuests) {
+                val titleLower = q.title.trim().lowercase()
+                val titleMatch = titleLower.length >= 4 && narrLower.contains(titleLower)
+                val keywords = (q.title + " " + stepsByQuest[q.id]?.firstOrNull()?.playerText.orEmpty())
+                    .lowercase()
+                    .split(Regex("[^a-z0-9]+"))
+                    .filter { it.length >= 4 && it !in stopWords }
+                    .distinct()
+                val keywordHits = keywords.count { kw -> Regex("\\b${Regex.escape(kw)}\\b").containsMatchIn(narrLower) }
+                val presented = titleMatch || (keywords.size >= 2 && keywordHits >= 2)
+                if (!presented) {
+                    storyDao.saveQuest(q.copy(status = "LEAD"))
+                    for (step in stepsByQuest[q.id].orEmpty()) {
+                        if (step.status.equals("ACTIVE", ignoreCase = true)) {
+                            storyDao.saveQuestStep(step.copy(status = "PENDING"))
+                        }
+                    }
+                    demoted++
+                }
+            }
+        }
+        return demoted
+    }
+
+    // --- Atomic Commerce & Transfers (Single Door under runAtomicTransaction) ---
+
+    suspend fun resolveTradePurchase(
+        campaignId: String,
+        itemName: String,
+        quantity: Int = 1,
+        unitPrice: Int,
+        merchantName: String = "",
+        locationId: String = ""
+    ): TradeResolutionResult {
+        val qty = quantity.coerceAtLeast(1)
+        val price = unitPrice.coerceAtLeast(0)
+        val totalCost = price * qty
+        val skin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+        val currLabel = if (totalCost == 1) skin.currencySingular else skin.currencyPlural
+
+        var outcome: TradeResolutionResult? = null
+        runAtomicTransaction(campaignId) {
+            val sheet = getCharacterSheetUnlocked(campaignId)
+            if (sheet == null) {
+                outcome = TradeResolutionResult(false, "No character sheet found.", failureReason = "NO_SHEET")
+                return@runAtomicTransaction
+            }
+            if (sheet.gold < totalCost) {
+                outcome = TradeResolutionResult(
+                    success = false,
+                    summary = "Not enough ${skin.currencyPlural} to buy $itemName (have ${sheet.gold}, need $totalCost $currLabel).",
+                    failureReason = "INSUFFICIENT_FUNDS",
+                    updatedSheet = sheet
+                )
+                return@runAtomicTransaction
+            }
+            val updated = sheet.withGoldChange(-totalCost).withItemAdded(itemName.trim(), qty)
+            characterDao?.save(CharacterEntity(campaignId, updated.toJson().toString(), System.currentTimeMillis()))
+            val st = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
+            val fromPart = if (merchantName.isNotBlank()) " from $merchantName" else ""
+            val qtyPart = if (qty > 1) "${qty}x " else ""
+            val summary = "Bought $qtyPart${itemName.trim()}$fromPart for $totalCost $currLabel."
+            storyDao.saveEvent(
+                StoryEventEntity(
+                    id = "ev_buy_${UUID.randomUUID().toString().take(8)}",
+                    campaignId = campaignId,
+                    day = st.day,
+                    minute = st.minuteOfDay,
+                    type = "TRADE_BUY",
+                    payload = summary,
+                    source = "APP"
+                )
+            )
+            outcome = TradeResolutionResult(
+                success = true,
+                summary = summary,
+                updatedSheet = updated,
+                transfers = listOf("Paid $totalCost $currLabel", "Received $qtyPart${itemName.trim()}"),
+                eventRecorded = true
+            )
+        }
+        return outcome ?: TradeResolutionResult(false, "Trade could not be completed.", failureReason = "ERROR")
+    }
+
+    suspend fun resolveTradeSale(
+        campaignId: String,
+        itemName: String,
+        quantity: Int = 1,
+        unitPrice: Int,
+        merchantName: String = "",
+        locationId: String = ""
+    ): TradeResolutionResult {
+        val qty = quantity.coerceAtLeast(1)
+        val price = unitPrice.coerceAtLeast(1)
+        val totalEarned = price * qty
+        val skin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+        val currLabel = if (totalEarned == 1) skin.currencySingular else skin.currencyPlural
+
+        var outcome: TradeResolutionResult? = null
+        runAtomicTransaction(campaignId) {
+            val sheet = getCharacterSheetUnlocked(campaignId)
+            if (sheet == null) {
+                outcome = TradeResolutionResult(false, "No character sheet found.", failureReason = "NO_SHEET")
+                return@runAtomicTransaction
+            }
+            val owned = sheet.inventory.firstOrNull {
+                it.name.equals(itemName.trim(), ignoreCase = true) ||
+                    it.name.contains(itemName.trim(), ignoreCase = true)
+            }
+            if (owned == null || owned.qty < qty) {
+                outcome = TradeResolutionResult(
+                    success = false,
+                    summary = "You do not have ${itemName.trim()} to sell.",
+                    failureReason = "ITEM_NOT_OWNED",
+                    updatedSheet = sheet
+                )
+                return@runAtomicTransaction
+            }
+            val updated = sheet.withoutItem(ItemEntry(owned.name, qty)).withGoldChange(totalEarned)
+            characterDao?.save(CharacterEntity(campaignId, updated.toJson().toString(), System.currentTimeMillis()))
+            val st = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
+            val toPart = if (merchantName.isNotBlank()) " to $merchantName" else ""
+            val qtyPart = if (qty > 1) "${qty}x " else ""
+            val summary = "Sold $qtyPart${owned.name}$toPart for $totalEarned $currLabel."
+            storyDao.saveEvent(
+                StoryEventEntity(
+                    id = "ev_sell_${UUID.randomUUID().toString().take(8)}",
+                    campaignId = campaignId,
+                    day = st.day,
+                    minute = st.minuteOfDay,
+                    type = "TRADE_SELL",
+                    payload = summary,
+                    source = "APP"
+                )
+            )
+            outcome = TradeResolutionResult(
+                success = true,
+                summary = summary,
+                updatedSheet = updated,
+                transfers = listOf("Sold $qtyPart${owned.name}", "Received $totalEarned $currLabel"),
+                eventRecorded = true
+            )
+        }
+        return outcome ?: TradeResolutionResult(false, "Sale could not be completed.", failureReason = "ERROR")
+    }
+
+    suspend fun resolveCurrencyPayment(
+        campaignId: String,
+        amount: Int,
+        recipientNpcId: String = "",
+        recipientName: String = "",
+        reason: String = "",
+        locationId: String = ""
+    ): TradeResolutionResult {
+        val payAmt = amount.coerceAtLeast(0)
+        val skin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+        val currLabel = if (payAmt == 1) skin.currencySingular else skin.currencyPlural
+        if (payAmt <= 0) {
+            return TradeResolutionResult(false, "Payment amount must be greater than zero.", failureReason = "INVALID_AMOUNT")
+        }
+
+        var outcome: TradeResolutionResult? = null
+        runAtomicTransaction(campaignId) {
+            val sheet = getCharacterSheetUnlocked(campaignId)
+            if (sheet == null) {
+                outcome = TradeResolutionResult(false, "No character sheet found.", failureReason = "NO_SHEET")
+                return@runAtomicTransaction
+            }
+            if (sheet.gold < payAmt) {
+                outcome = TradeResolutionResult(
+                    success = false,
+                    summary = "Not enough ${skin.currencyPlural} to pay $payAmt $currLabel (have ${sheet.gold}).",
+                    failureReason = "INSUFFICIENT_FUNDS",
+                    updatedSheet = sheet
+                )
+                return@runAtomicTransaction
+            }
+            val st = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
+            val effectiveLocId = locationId.ifBlank { st.currentLocationId }
+            val resolvedRecipientName = if (recipientNpcId.isNotBlank()) {
+                val npc = storyDao.getNpcs(campaignId).firstOrNull { it.id == recipientNpcId }
+                val npcLoc = npc?.lastSeenLocationId?.ifBlank { npc.homeLocationId }.orEmpty()
+                if (npc == null || !npc.isPresentAndTalkable() || (effectiveLocId.isNotBlank() && npcLoc != effectiveLocId)) {
+                    outcome = TradeResolutionResult(
+                        success = false,
+                        summary = "${recipientName.ifBlank { "That person" }} is not here to accept payment.",
+                        failureReason = "RECIPIENT_ABSENT",
+                        updatedSheet = sheet
+                    )
+                    return@runAtomicTransaction
+                }
+                npc.name
+            } else {
+                recipientName.trim()
+            }
+
+            val updated = sheet.withGoldChange(-payAmt)
+            characterDao?.save(CharacterEntity(campaignId, updated.toJson().toString(), System.currentTimeMillis()))
+            val toPart = if (resolvedRecipientName.isNotBlank()) " to $resolvedRecipientName" else ""
+            val reasonPart = if (reason.isNotBlank()) " ($reason)" else ""
+            val summary = "Paid $payAmt $currLabel$toPart$reasonPart."
+            storyDao.saveEvent(
+                StoryEventEntity(
+                    id = "ev_pay_${UUID.randomUUID().toString().take(8)}",
+                    campaignId = campaignId,
+                    day = st.day,
+                    minute = st.minuteOfDay,
+                    type = "PAYMENT",
+                    payload = summary,
+                    source = "APP"
+                )
+            )
+            outcome = TradeResolutionResult(
+                success = true,
+                summary = summary,
+                updatedSheet = updated,
+                transfers = listOf("Paid $payAmt $currLabel$toPart"),
+                eventRecorded = true
+            )
+        }
+        return outcome ?: TradeResolutionResult(false, "Payment could not be completed.", failureReason = "ERROR")
+    }
+
+    suspend fun resolveItemTransfer(
+        campaignId: String,
+        itemName: String,
+        quantity: Int = 1,
+        recipientNpcId: String = "",
+        recipientName: String = "",
+        locationId: String = ""
+    ): TradeResolutionResult {
+        val qty = quantity.coerceAtLeast(1)
+        var outcome: TradeResolutionResult? = null
+        runAtomicTransaction(campaignId) {
+            val sheet = getCharacterSheetUnlocked(campaignId)
+            if (sheet == null) {
+                outcome = TradeResolutionResult(false, "No character sheet found.", failureReason = "NO_SHEET")
+                return@runAtomicTransaction
+            }
+            val owned = sheet.inventory.firstOrNull {
+                it.name.equals(itemName.trim(), ignoreCase = true) ||
+                    it.name.contains(itemName.trim(), ignoreCase = true)
+            }
+            if (owned == null || owned.qty < qty) {
+                outcome = TradeResolutionResult(
+                    success = false,
+                    summary = "You do not have ${itemName.trim()} to give.",
+                    failureReason = "ITEM_NOT_OWNED",
+                    updatedSheet = sheet
+                )
+                return@runAtomicTransaction
+            }
+            val st = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
+            val effectiveLocId = locationId.ifBlank { st.currentLocationId }
+            val resolvedRecipientName = if (recipientNpcId.isNotBlank()) {
+                val npc = storyDao.getNpcs(campaignId).firstOrNull { it.id == recipientNpcId }
+                val npcLoc = npc?.lastSeenLocationId?.ifBlank { npc.homeLocationId }.orEmpty()
+                if (npc == null || !npc.isPresentAndTalkable() || (effectiveLocId.isNotBlank() && npcLoc != effectiveLocId)) {
+                    outcome = TradeResolutionResult(
+                        success = false,
+                        summary = "${recipientName.ifBlank { "That person" }} is not here right now.",
+                        failureReason = "RECIPIENT_ABSENT",
+                        updatedSheet = sheet
+                    )
+                    return@runAtomicTransaction
+                }
+                npc.name
+            } else {
+                recipientName.trim()
+            }
+
+            val updated = sheet.withoutItem(ItemEntry(owned.name, qty))
+            characterDao?.save(CharacterEntity(campaignId, updated.toJson().toString(), System.currentTimeMillis()))
+            val toPart = if (resolvedRecipientName.isNotBlank()) " to $resolvedRecipientName" else ""
+            val qtyPart = if (qty > 1) "${qty}x " else ""
+            val summary = "Gave $qtyPart${owned.name}$toPart."
+            storyDao.saveEvent(
+                StoryEventEntity(
+                    id = "ev_give_${UUID.randomUUID().toString().take(8)}",
+                    campaignId = campaignId,
+                    day = st.day,
+                    minute = st.minuteOfDay,
+                    type = "ITEM_GIVEN",
+                    payload = summary,
+                    source = "APP"
+                )
+            )
+            outcome = TradeResolutionResult(
+                success = true,
+                summary = summary,
+                updatedSheet = updated,
+                transfers = listOf("Gave $qtyPart${owned.name}$toPart"),
+                eventRecorded = true
+            )
+        }
+        return outcome ?: TradeResolutionResult(false, "Item transfer could not be completed.", failureReason = "ERROR")
+    }
+
+    private suspend fun getCharacterSheetUnlocked(campaignId: String): CharacterSheet? {
+        val raw = characterDao?.getForCampaign(campaignId)?.json ?: return null
+        return runCatching { CharacterSheet.fromJson(JSONObject(raw)) }.getOrNull()
+    }
+
+    private fun isSecretRoleText(text: String): Boolean {
+        val low = text.lowercase()
+        return listOf("hidden", "secret", "cover", "spy", "traitor", "disguise", "cultist", "saboteur", "killer")
+            .any { low.contains(it) }
+    }
+
+    /**
+     * Builds the single canonical, player-safe Room state snapshot for DM turns, opening scenes,
+     * commerce resolution, and deterministic option generation.
+     */
+    suspend fun buildDmStateSnapshot(
+        campaignId: String,
+        sheetOverride: CharacterSheet? = null
+    ): DmStateSnapshot {
+        val state = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
+        val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        val locations = storyDao.getLocations(campaignId)
+        val locById = locations.associateBy { it.id }
+        val curLoc = locById[state.currentLocationId]
+            ?: locations.firstOrNull { it.visited }
+            ?: locations.firstOrNull()
+        val curLocId = curLoc?.id.orEmpty()
+        val prevLocId = flagsObj.optString("previousLocationId", "").trim()
+
+        val edges = storyDao.getEdges(campaignId)
+        val exits = if (curLocId.isNotBlank()) {
+            edges.filter { !it.hidden && (it.fromId == curLocId || it.toId == curLocId) }
+                .mapNotNull { e ->
+                    val otherId = if (e.fromId == curLocId) e.toId else e.fromId
+                    if (otherId == curLocId) return@mapNotNull null
+                    val otherLoc = locById[otherId] ?: return@mapNotNull null
+                    DmStateExit(
+                        locationId = otherLoc.id,
+                        name = otherLoc.name,
+                        travelMinutes = e.travelMinutes,
+                        visited = otherLoc.visited,
+                        locked = e.locked,
+                        isPreviousLocation = otherLoc.id == prevLocId
+                    )
+                }
+                .distinctBy { it.locationId }
+        } else emptyList()
+
+        val rawPoiStr = curLoc?.pointsOfInterest?.trim().orEmpty()
+        val parsedPois = if (rawPoiStr.startsWith("[")) {
+            jsonArrayToStrings(rawPoiStr)
+        } else if (rawPoiStr.isNotBlank()) {
+            rawPoiStr.split(",", ";", "|").map { it.trim() }
+        } else {
+            emptyList()
+        }
+        val pois = parsedPois
+            .filterNot { it.contains("DM only", ignoreCase = true) || it.contains("secret", ignoreCase = true) }
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+
+        val allQuests = storyDao.getQuests(campaignId)
+        val allSteps = storyDao.getQuestSteps(campaignId)
+        val npcs = storyDao.getNpcs(campaignId)
+        val allShops = shopDao?.getAllForCampaign(campaignId).orEmpty()
+        val settlementsHere = settlementDao?.getAllForCampaign(campaignId).orEmpty()
+            .filter { curLocId.isNotBlank() && it.locationId == curLocId }
+            .map { it.id }
+            .toSet()
+        val shopsAtLoc = allShops.filter { s ->
+            curLocId.isNotBlank() && (s.locationId == curLocId || s.settlementId in settlementsHere)
+        }
+        val npcsById = npcs.associateBy { it.id }
+        val presentShops = shopsAtLoc.map { s ->
+            val keeper = s.shopkeeperNpcId.takeIf { it.isNotBlank() }?.let { npcsById[it] }
+            DmStateShop(
+                shopId = s.id,
+                displayName = s.name,
+                type = s.type,
+                keeperNpcId = keeper?.id ?: s.shopkeeperNpcId,
+                keeperName = keeper?.name?.takeIf { it.isNotBlank() } ?: s.shopkeeperName,
+                catalog = ShopItem.fromJson(s.inventoryJson)
+            )
+        }
+        val shopByKeeperId = presentShops.filter { it.keeperNpcId.isNotBlank() }.associateBy { it.keeperNpcId }
+
+        val seasons = NestedFlagsCodec.getFactionSeasons(flagsObj)
+        val leadNpcIds = buildSet {
+            allQuests.filter {
+                (it.status.equals("LEAD", ignoreCase = true) || it.status.equals("OFFERED", ignoreCase = true)) &&
+                    it.giverNpcId.isNotBlank()
+            }.forEach { add(it.giverNpcId) }
+            seasons.filter { it.status == SeasonStatus.ACTIVE && it.activeEpisodeId.isBlank() && it.leadNpcId.isNotBlank() }
+                .forEach { add(it.leadNpcId) }
+        }
+
+        val presentNpcEntities = if (curLocId.isNotBlank()) {
+            npcs.filter {
+                it.isPresentAndTalkable() &&
+                    (it.lastSeenLocationId == curLocId || (it.lastSeenLocationId.isBlank() && it.homeLocationId == curLocId))
+            }
+        } else emptyList()
+
+        val presentNpcs = presentNpcEntities.map { npc ->
+            val profile = NestedFlagsCodec.getNpcProfile(flagsObj, npc.id)
+            val shop = shopByKeeperId[npc.id]
+            val safeRole = profile?.publicRole?.takeIf { it.isNotBlank() }
+                ?: npc.role.takeIf { it.isNotBlank() && !isSecretRoleText(it) }
+                ?: shop?.let { "${it.type} keeper" }
+                ?: "local"
+            val publicWant = profile?.publicWant?.takeIf { it.isNotBlank() }
+                ?: profile?.wantsAndFears?.takeIf { it.isNotBlank() }
+                ?: shop?.let { "Sell wares at ${it.displayName}" }
+                ?: ""
+            DmStateNpc(
+                id = npc.id,
+                displayName = NpcConversationEngine.publicDisplayName(npc),
+                role = safeRole,
+                attitudeWord = NoteFormat.attitudeLabel(npc.attitude),
+                attitudeScore = npc.attitude,
+                publicWant = publicWant,
+                shopName = shop?.displayName.orEmpty(),
+                shopCatalog = shop?.catalog.orEmpty(),
+                hasQuestLead = npc.id in leadNpcIds
+            )
+        }
+
+        val pinnedId = NestedFlagsCodec.getPinnedQuestId(flagsObj)
+        val activeQuest = allQuests.firstOrNull { it.id == pinnedId && it.status.equals("ACTIVE", ignoreCase = true) }
+            ?: allQuests.firstOrNull { it.status.equals("ACTIVE", ignoreCase = true) }
+        val activeStepText = activeQuest?.let { aq ->
+            val qSteps = allSteps.filter { it.questId == aq.id && it.idx >= 0 }.sortedBy { it.idx }
+            val step = qSteps.firstOrNull { it.status.equals("ACTIVE", ignoreCase = true) }
+                ?: qSteps.firstOrNull { it.status.equals("PENDING", ignoreCase = true) }
+            step?.playerText?.ifBlank { PlayerSafeView.sanitizeObjective(step.text, curLoc?.name.orEmpty()) }.orEmpty()
+        }.orEmpty()
+
+        val offeredQuestTitles = allQuests
+            .filter { it.status.equals("OFFERED", ignoreCase = true) }
+            .map { it.title.trim() }
+            .filter { it.isNotBlank() }
+
+        val sheet = sheetOverride ?: getCharacterSheet(campaignId)
+        val skin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+
+        val factions = storyDao.getFactions(campaignId).take(5).map { f ->
+            val matchedSeason = seasons.firstOrNull { it.factionId.equals(f.id, ignoreCase = true) }
+            val goalSummary = listOfNotNull(
+                f.goals.trim().takeIf { it.isNotBlank() },
+                matchedSeason?.let { "Step ${it.currentStepIndex}/${it.targetEpisodes}" }
+            ).joinToString(" | ")
+            DmStateFaction(
+                id = f.id,
+                name = f.name,
+                standing = f.standing,
+                goalSummary = goalSummary
+            )
+        }
+
+        val recentEvents = LinkedHashSet<String>()
+        storyDao.getEvents(campaignId)
+            .filter { it.applied && it.payload.isNotBlank() }
+            .takeLast(4)
+            .forEach { ev -> recentEvents.add(ev.payload.trim()) }
+        if (curLocId.isNotBlank()) {
+            storyDao.getLocationEvents(campaignId, curLocId)
+                .takeLast(3)
+                .forEach { ev -> if (ev.text.isNotBlank()) recentEvents.add(ev.text.trim()) }
+        }
+
+        val worldFacts = NestedFlagsCodec.getWorldFacts(flagsObj)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .takeLast(4)
+
+        return DmStateSnapshot(
+            campaignId = campaignId,
+            day = state.day,
+            minuteOfDay = state.minuteOfDay,
+            locationId = curLocId,
+            locationName = curLoc?.name ?: "Unknown",
+            locationRegion = curLoc?.region.orEmpty(),
+            locationDescription = curLoc?.baseDescription.orEmpty(),
+            previousLocationId = prevLocId,
+            exits = exits,
+            pois = pois,
+            presentNpcs = presentNpcs,
+            presentShops = presentShops,
+            activeQuestTitle = activeQuest?.title.orEmpty(),
+            activeQuestStep = activeStepText,
+            offeredQuestTitles = offeredQuestTitles,
+            inventory = sheet?.inventory.orEmpty(),
+            currencyAmount = sheet?.gold ?: 0,
+            currencySingular = skin.currencySingular.ifBlank { "gold coin" },
+            currencyPlural = skin.currencyPlural.ifBlank { "gold coins" },
+            factions = factions,
+            recentConsequenceEvents = recentEvents.toList().takeLast(5),
+            relevantWorldFacts = worldFacts
+        )
+    }
+
+    /**
+     * Renders the structured, strictly Room-grounded `STATE:` block injected into every DM turn prompt.
+     */
+    fun formatDmStateBlock(
+        snapshot: DmStateSnapshot,
+        includeExitsAndPois: Boolean = false,
+        includeMerchantCatalog: Boolean = true
+    ): String = buildString {
+        appendLine("STATE (authoritative — narrate ONLY from this):")
+        val regionSuffix = if (snapshot.locationRegion.isNotBlank()) " (${snapshot.locationRegion})" else ""
+        appendLine("Location: ${snapshot.locationName}$regionSuffix")
+        val npcLine = if (snapshot.presentNpcs.isEmpty()) {
+            "none"
+        } else {
+            snapshot.presentNpcs.joinToString("; ") { npc ->
+                val parts = mutableListOf("${npc.role}, ${npc.attitudeWord}")
+                if (npc.publicWant.isNotBlank()) parts.add("wants: ${npc.publicWant}")
+                if (includeMerchantCatalog && npc.shopCatalog.isNotEmpty()) {
+                    val wares = npc.shopCatalog.take(4).joinToString(", ") { "${it.name} (${it.costGp} ${snapshot.currencyPlural})" }
+                    parts.add("sells: $wares")
+                }
+                "${npc.displayName} (${parts.joinToString("; ")})"
+            }
+        }
+        appendLine("Present NPCs: $npcLine")
+        val activeQuestLine = if (snapshot.activeQuestTitle.isNotBlank()) {
+            if (snapshot.activeQuestStep.isNotBlank()) "${snapshot.activeQuestTitle} — ${snapshot.activeQuestStep}"
+            else snapshot.activeQuestTitle
+        } else {
+            "none"
+        }
+        appendLine("Active Quest: $activeQuestLine")
+        if (snapshot.offeredQuestTitles.isNotEmpty()) {
+            appendLine("Offered Quests: ${snapshot.offeredQuestTitles.joinToString("; ")}")
+        }
+        val invLine = if (snapshot.inventory.isEmpty()) {
+            "empty"
+        } else {
+            snapshot.inventory.take(12).joinToString(", ") { item ->
+                if (item.qty > 1) "${item.name} x${item.qty}" else item.name
+            }
+        }
+        appendLine("Inventory: $invLine")
+        val currLabel = if (snapshot.currencyAmount == 1) snapshot.currencySingular else snapshot.currencyPlural
+        appendLine("Currency: ${snapshot.currencyAmount} $currLabel")
+        if (snapshot.factions.isNotEmpty()) {
+            val facLine = snapshot.factions.joinToString("; ") { f ->
+                val goalBit = if (f.goalSummary.isNotBlank()) " — ${f.goalSummary.take(65)}" else ""
+                "${f.name} (standing ${f.standing})$goalBit"
+            }
+            appendLine("Factions: $facLine")
+        }
+        if (snapshot.recentConsequenceEvents.isNotEmpty()) {
+            appendLine("Recent Events: ${snapshot.recentConsequenceEvents.joinToString(" | ")}")
+        }
+        if (snapshot.relevantWorldFacts.isNotEmpty()) {
+            appendLine("World Facts: ${snapshot.relevantWorldFacts.joinToString(" | ")}")
+        }
+        if (includeExitsAndPois) {
+            if (snapshot.exits.isNotEmpty()) {
+                val exitStr = snapshot.exits.joinToString(", ") { ex ->
+                    val lockTag = if (ex.locked) " (locked)" else ""
+                    val prevTag = if (ex.isPreviousLocation) " [came from here]" else ""
+                    "${ex.name} (${ex.travelMinutes}m)$lockTag$prevTag"
+                }
+                appendLine("Exits: $exitStr")
+            }
+            if (snapshot.pois.isNotEmpty()) {
+                appendLine("Points of interest: ${snapshot.pois.joinToString("; ")}")
+            }
+        }
+    }.trimEnd()
+
+    /**
      * Single entry point when opening a campaign.
-     * - If `storyState != null && storyState.schemaVersion >= 3`: fast-path Room read (zero KB reads).
-     * - If `storyState != null && storyState.schemaVersion in 1..2`: upgrades to schemaVersion = 3
-     *   and backfills `campaigns.canonJson`/`skinJson` if needed.
+     * - If `storyState != null && storyState.schemaVersion >= 3`: fast-path Room read (zero KB reads)
+     *   plus idempotent one-time phantom-OFFERED cleanup.
+     * - If `storyState != null && storyState.schemaVersion in 1..2`: upgrades to schemaVersion = 3,
+     *   backfills `campaigns.canonJson`/`skinJson`, and runs one-time phantom-OFFERED cleanup.
      * - If `storyState == null`: runs one-time legacy KB import into Room atomically and stamps
      *   `schemaVersion = 3`. On any error, leaves original KB notes untouched and returns
      *   `CampaignOpenResult(ok = false, errorMessage = ...)` — never opens an empty campaign silently.
@@ -782,7 +1646,13 @@ class StoryRepository(
     ): CampaignOpenResult {
         val existing = storyDao.getState(campaignId)
         if (existing != null && existing.schemaVersion >= 3 && corruptInputHook == null) {
-            return CampaignOpenResult(ok = true, migratedFromKb = false, schemaVersion = existing.schemaVersion)
+            val demoted = cleanupPhantomOfferedQuests(campaignId)
+            return CampaignOpenResult(
+                ok = true,
+                migratedFromKb = false,
+                schemaVersion = existing.schemaVersion,
+                demotedPhantomOfferedCount = demoted
+            )
         }
         if (existing != null && existing.schemaVersion in 1..2 && corruptInputHook == null) {
             return try {
@@ -795,7 +1665,13 @@ class StoryRepository(
                     val refreshed = storyDao.getState(campaignId) ?: existing
                     storyDao.saveState(refreshed.copy(schemaVersion = 3))
                 }
-                CampaignOpenResult(ok = true, migratedFromKb = false, schemaVersion = 3)
+                val demoted = cleanupPhantomOfferedQuests(campaignId)
+                CampaignOpenResult(
+                    ok = true,
+                    migratedFromKb = false,
+                    schemaVersion = 3,
+                    demotedPhantomOfferedCount = demoted
+                )
             } catch (t: Throwable) {
                 CampaignOpenResult(
                     ok = false,
@@ -823,10 +1699,12 @@ class StoryRepository(
                 )
             } else {
                 backfillSettlementAndShopLinks(campaignId)
+                val demoted = cleanupPhantomOfferedQuests(campaignId)
                 CampaignOpenResult(
                     ok = true,
                     migratedFromKb = allEntries.isNotEmpty(),
-                    schemaVersion = 3
+                    schemaVersion = 3,
+                    demotedPhantomOfferedCount = demoted
                 )
             }
         } catch (t: Throwable) {
@@ -1306,7 +2184,7 @@ class StoryRepository(
                 val qStatus = when {
                     statusRaw.contains("done") || statusRaw.contains("complete") -> "DONE"
                     statusRaw.contains("fail") || statusRaw.contains("expired") || statusRaw.contains("lost") -> "FAILED"
-                    statusRaw.contains("offer") || statusRaw.contains("available") -> "OFFERED"
+                    statusRaw.contains("offer") || statusRaw.contains("available") || statusRaw.contains("lead") -> "LEAD"
                     statusRaw.contains("hidden") || statusRaw.contains("secret") -> "HIDDEN"
                     else -> "ACTIVE"
                 }
@@ -1612,10 +2490,11 @@ class StoryRepository(
                 }
             )
 
-            val statusUi = when (q.status) {
+            val statusUi = when (q.status.uppercase()) {
                 "DONE" -> "completed"
                 "FAILED" -> "failed"
                 "OFFERED" -> "offered"
+                "LEAD" -> "lead"
                 else -> "active"
             }
 
@@ -1671,8 +2550,9 @@ class StoryRepository(
             when (it.status) {
                 "active" -> 0
                 "offered" -> 1
-                "completed" -> 2
-                else -> 3
+                "lead" -> 2
+                "completed" -> 3
+                else -> 4
             }
         }.thenBy { it.title })
     }
@@ -2339,106 +3219,7 @@ class StoryRepository(
         triggeredStageDetail: String? = null
     ): String {
         val state = storyDao.getState(campaignId) ?: return ""
-        val locations = storyDao.getLocations(campaignId)
-        val edges = storyDao.getEdges(campaignId)
-        val npcs = storyDao.getNpcs(campaignId)
-        val quests = storyDao.getQuests(campaignId)
-        val steps = storyDao.getQuestSteps(campaignId)
-
-        val locById = locations.associateBy { it.id }
-        val curLoc = locById[state.currentLocationId] ?: locations.firstOrNull { it.visited } ?: locations.firstOrNull()
-        val parentLocName = curLoc?.parentId?.takeIf { it.isNotBlank() }?.let { pid ->
-            locById[pid]?.name ?: pid
-        }
-        val locLine = when {
-            curLoc == null -> "Unknown"
-            !parentLocName.isNullOrBlank() -> "${curLoc.name} ($parentLocName)"
-            else -> curLoc.name
-        }
-
-        val presentNpcs = if (curLoc != null) {
-            npcs.filter {
-                it.isPresentAndTalkable() &&
-                    (it.lastSeenLocationId == curLoc.id || (it.lastSeenLocationId.isBlank() && it.homeLocationId == curLoc.id)) &&
-                    it.metState == "MET"
-            }
-        } else emptyList()
-
-        val presentLine = if (presentNpcs.isEmpty()) {
-            "none"
-        } else {
-            val (_, allEntries) = resolveKbIdAndEntries(campaignId)
-            presentNpcs.joinToString(", ") { npc ->
-                val note = allEntries.firstOrNull {
-                    (it.topic.equals("NPCs", ignoreCase = true) || it.topic.equals("NPC", ignoreCase = true)) &&
-                        it.title.equals(npc.name, ignoreCase = true)
-                }
-                if (note != null) {
-                    val safeFields = PlayerSafeView.fields(note)
-                    val role = safeFields["Role"].orEmpty()
-                    val personality = safeFields["Personality"].orEmpty()
-                    val voice = safeFields["Voice"].orEmpty()
-                    buildString {
-                        append("${npc.name} (${NoteFormat.attitudeLabel(npc.attitude)}")
-                        if (role.isNotBlank()) append(", Role: $role")
-                        if (personality.isNotBlank()) append(" | Personality: $personality")
-                        if (voice.isNotBlank()) append(" | Voice: $voice")
-                        append(")")
-                    }
-                } else {
-                    "${npc.name} (${NoteFormat.attitudeLabel(npc.attitude)})"
-                }
-            }
-        }
-
-        val activeQuest = quests.firstOrNull { it.status == "ACTIVE" }
-        val activeSteps = if (activeQuest != null) {
-            steps.filter { it.questId == activeQuest.id }.sortedBy { it.idx }
-        } else emptyList()
-        val activeStep = activeSteps.firstOrNull { it.status == "ACTIVE" || it.status == "PENDING" }
-        val deadlineWords = if (activeQuest != null) formatDeadlineTimeLeft(state, activeQuest) else ""
-
-        val offeredQuests = quests.filter { it.status == "OFFERED" }
-        val offeredSuffix = if (offeredQuests.isNotEmpty()) {
-            " | Offered Jobs/Quests: " + offeredQuests.joinToString("; ") { it.title }
-        } else ""
-
-        val objectiveLine = if (activeQuest != null) {
-            buildString {
-                append(activeQuest.title)
-                if (activeStep != null) {
-                    val safeStepText = activeStep.playerText.ifBlank {
-                        PlayerSafeView.sanitizeObjective(activeStep.text, curLoc?.name.orEmpty())
-                    }
-                    append(" — Current step: $safeStepText")
-                }
-                if (deadlineWords.isNotBlank()) {
-                    append(" [$deadlineWords]")
-                }
-                append(offeredSuffix)
-            }
-        } else {
-            val flags = runCatching { JSONObject(state.flags) }.getOrNull()
-            val baseObj = flags?.optString("objective").orEmpty().ifBlank { "Explore and advance the story" }
-            baseObj + offeredSuffix
-        }
-
-        val exitNames = if (curLoc != null) {
-            edges.filter { !it.hidden && (it.fromId == curLoc.id || it.toId == curLoc.id) }
-                .mapNotNull { e ->
-                    val otherId = if (e.fromId == curLoc.id) e.toId else e.fromId
-                    locById[otherId]?.name?.let { name ->
-                        val lockedSuffix = if (e.locked) " (locked)" else ""
-                        "$name (${e.travelMinutes}m)$lockedSuffix"
-                    }
-                }.distinct()
-        } else emptyList()
-
-        val pois = curLoc?.let { jsonArrayToStrings(it.pointsOfInterest) }.orEmpty()
-            .filterNot { it.contains("DM only", ignoreCase = true) || it.contains("secret", ignoreCase = true) }
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-
+        val snapshot = buildDmStateSnapshot(campaignId)
         val safeStage = sanitizePlayerSafeStageLabel(state.worldStage)
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrNull()
         val activeRumor = flagsObj?.optString("activeRumor").orEmpty()
@@ -2447,18 +3228,7 @@ class StoryRepository(
         return buildString {
             appendLine("[STORY STATE]")
             appendLine("Time: ${formatDayAndTime(state.day, state.minuteOfDay)}")
-            appendLine("Location: $locLine")
-            if (!curLoc?.layoutType.isNullOrBlank()) {
-                appendLine("Layout: ${curLoc?.layoutType}")
-            }
-            appendLine("Present: $presentLine")
-            appendLine("Objective: $objectiveLine")
-            if (exitNames.isNotEmpty()) {
-                appendLine("Exits: ${exitNames.joinToString(", ")}")
-            }
-            if (pois.isNotEmpty()) {
-                appendLine("Points of interest: ${pois.joinToString("; ")}")
-            }
+            appendLine(formatDmStateBlock(snapshot, includeExitsAndPois = true, includeMerchantCatalog = true))
             if (!safeClock.isNullOrBlank()) {
                 appendLine("Clock: $safeClock")
             } else if (safeStage.isNotBlank()) {

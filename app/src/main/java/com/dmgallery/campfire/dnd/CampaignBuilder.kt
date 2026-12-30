@@ -1250,7 +1250,15 @@ class CampaignBuilder(
                         state.remove("awaitingCharacterCreation")
                         roundHero(campaignId, kbId, state, plan, input)
                     }
-                    "opening" -> roundOpening(kbId, state, plan)
+                    "opening" -> {
+                        storyRepository?.materializeCampaignFromNotes(campaignId, stagedNotes.toList())
+                        storyRepository?.commitOpeningState(
+                            campaignId = campaignId,
+                            preferredLocationName = plan.mainLocation,
+                            allowActiveQuest = !plan.isOpenWorld
+                        )
+                        roundOpening(campaignId, kbId, state, plan)
+                    }
                 }
                 done.add(round.id)
                 state.put("done", JSONArray(done.toList()))
@@ -1261,8 +1269,10 @@ class CampaignBuilder(
                 throw t
             }
         }
-        // Materialize all generated world entities directly into Room through StoryRepository (zero kb_entries writes)
-        storyRepository?.materializeCampaignFromNotes(campaignId, stagedNotes.toList())
+        // If opening was already done on an earlier resumed run, ensure Room entities are materialized
+        if ("opening" !in done || storyRepository?.getState(campaignId) == null) {
+            storyRepository?.materializeCampaignFromNotes(campaignId, stagedNotes.toList())
+        }
         state.remove("awaitingCharacterCreation")
         state.put("complete", true)
         persist(campaignId, state, includeStaged = false)
@@ -1958,12 +1968,17 @@ class CampaignBuilder(
         val questBlocks = blocks.filter { (it.kind == "QUEST" || it.kind == "JOB") && it.name.isNotBlank() }
         questBlocks.forEachIndexed { idx, b ->
             val m = fieldsOf(b)
-            if (b.kind == "JOB") {
-                m["Status"] = if (idx == 0) "active" else "offered"
+            if (plan.isOpenWorld) {
+                // Open-world campaigns start with no phantom active/offered quests; all seeded hooks begin as LEAD
+                m["Status"] = "lead"
+            } else if (b.kind == "JOB") {
+                m["Status"] = if (idx == 0) "active" else "lead"
             } else if (!m.containsKey("Status")) {
-                m["Status"] = if (idx == 0) "active" else "offered"
+                m["Status"] = if (idx == 0) "active" else "lead"
             } else if (idx == 0) {
                 m["Status"] = "active"
+            } else {
+                m["Status"] = "lead"
             }
             val heroName = hero?.title.orEmpty()
             if (heroName.isNotBlank()) {
@@ -1978,14 +1993,21 @@ class CampaignBuilder(
         return text.lines().count { Regex("^\\s*\\d+[.)]\\s").containsMatchIn(it) }
     }
 
-    private suspend fun roundOpening(kbId: String, state: JSONObject, plan: BuildPlan) {
+    private suspend fun roundOpening(campaignId: String, kbId: String, state: JSONObject, plan: BuildPlan) {
         val entries = stagedNotes.toList()
         val hero = entries.firstOrNull { it.topic == "Player" }
         val hook = entries.firstOrNull { it.title == "Escape State" || it.title == "Story Arc" || it.title == "World State" }
             ?.content?.lines()?.firstOrNull { it.contains(":") }
         val religionsDigest = if (plan.religions) digest(entries, "Religions", listOf("Scale", "Deity or Focus")) else ""
         val npcFields = if (plan.isOneShot) listOf("Role", "Found at", "Companion", "Combat help", "Exploration help") else listOf("Role", "Found at")
-        val prompt = ctx(state, plan) + "\n\n" +
+        val committedSnapshot = storyRepository?.buildDmStateSnapshot(campaignId)
+        val committedStateBlock = if (committedSnapshot != null && storyRepository != null) {
+            storyRepository.formatDmStateBlock(committedSnapshot, includeExitsAndPois = true, includeMerchantCatalog = true)
+        } else ""
+        val stateRule = if (committedStateBlock.isNotBlank()) {
+            "\n\n$committedStateBlock\n\nSTRICT OPENING RULE: Narrate strictly from the committed STATE above (exact inventory, currency, active quest or explicit none, and present NPCs with their role/want/wares). Do NOT invent extra items, quests, quest offers, or prices."
+        } else ""
+        val prompt = ctx(state, plan) + stateRule + "\n\n" +
                 "STORY HOOK:\n${hook?.removePrefix("DM only: ").orEmpty()}\n\n" +
                 "PLAYER CHARACTER: ${hero?.title.orEmpty()}\n${hero?.content.orEmpty()}\n\n" +
                 (if (religionsDigest.isNotBlank()) "RELIGIONS:\n$religionsDigest\n\n" else "") +
@@ -1996,33 +2018,50 @@ class CampaignBuilder(
             val sys = if (attempt == 0) {
                 BuilderPrompts.opening(plan)
             } else {
-                BuilderPrompts.opening(plan) + "\n\nInclude both SCENE: and NARRATION: sections clearly in plain text (no markdown), and end NARRATION: with 3 concrete numbered choices (1., 2., 3.)."
+                BuilderPrompts.opening(plan) + "\n\nInclude both SCENE: and NARRATION: sections clearly in plain text (no markdown). Narrate strictly from STATE."
             }
             raw = call(sys, prompt, DndConfig.BUILD_OPENING)
-            if (raw.contains("SCENE:") && raw.contains("NARRATION:") && countOptions(raw) >= 2) {
-                val cleaned = ensureOpeningChoicesAndClean(raw, entries, plan)
+            if (raw.contains("SCENE:") && raw.contains("NARRATION:")) {
+                val (_, rawNarr) = splitOpeningScene(raw)
+                storyRepository?.reconcileOpeningActiveQuest(campaignId, rawNarr.ifBlank { raw })
+                val finalSnap = storyRepository?.buildDmStateSnapshot(campaignId)
+                val cleaned = ensureOpeningChoicesAndClean(raw, entries, plan, finalSnap)
                 state.put("opening", cleaned)
                 saveNoteData(kbId, "DM Only: Story", "LORE", "Opening Scene", mapOf("Notes" to cleaned))
                 return
             }
         }
-        val cleaned = ensureOpeningChoicesAndClean(raw, entries, plan)
+        val (_, rawNarr) = splitOpeningScene(raw)
+        storyRepository?.reconcileOpeningActiveQuest(campaignId, rawNarr.ifBlank { raw })
+        val finalSnap = storyRepository?.buildDmStateSnapshot(campaignId)
+        val cleaned = ensureOpeningChoicesAndClean(raw, entries, plan, finalSnap)
         state.put("opening", cleaned)
         saveNoteData(kbId, "DM Only: Story", "LORE", "Opening Scene", mapOf("Notes" to cleaned))
     }
 
-    internal fun ensureOpeningChoicesAndClean(raw: String, entries: List<KbEntryEntity>, plan: BuildPlan): String {
+    internal fun ensureOpeningChoicesAndClean(
+        raw: String,
+        entries: List<KbEntryEntity>,
+        plan: BuildPlan,
+        committedSnapshot: DmStateSnapshot? = null
+    ): String {
         val (scenePart, narrPart) = splitOpeningScene(raw)
         val cleanNarr = BeatTextCleaner.stripMarkdown(narrPart.ifBlank { raw })
-        val finalNarr = if (countOptions(cleanNarr) >= 2) {
-            cleanNarr
+        val finalNarr = if (committedSnapshot != null) {
+            com.dmgallery.campfire.dnd.TurnOptionGenerator.appendStateGroundedOptions(cleanNarr, committedSnapshot)
         } else {
+            val body = com.dmgallery.campfire.dnd.TurnOptionGenerator.stripLlmNumberedChoices(cleanNarr)
             val firstNpc = entries.firstOrNull { it.topic == "NPCs" }?.title?.takeIf { it.isNotBlank() }
-            val otherPlace = entries.filter { it.topic == "Locations" }.getOrNull(1)?.title?.takeIf { it.isNotBlank() }
-            val c1 = if (firstNpc != null) "1. Speak with $firstNpc to learn what is happening." else "1. Speak with a nearby local to ask for news."
-            val c2 = "2. Look around ${plan.mainLocation.ifBlank { "the area" }} for useful leads or details."
-            val c3 = if (otherPlace != null) "3. Head toward $otherPlace to scout the surroundings." else "3. Check your gear and take stock of your next move."
-            "$cleanNarr\n\n$c1\n$c2\n$c3".trim()
+            val otherPlace = entries.filter { it.topic == "Locations" }
+                .firstOrNull { !it.title.equals(plan.mainLocation, ignoreCase = true) }
+                ?.title?.takeIf { it.isNotBlank() }
+            val opts = buildList {
+                if (firstNpc != null) add("Speak with $firstNpc.")
+                if (plan.mainLocation.isNotBlank()) add("Look around ${plan.mainLocation}.")
+                if (otherPlace != null) add("Head toward $otherPlace.")
+            }
+            if (opts.isEmpty()) body
+            else "$body\n\n${com.dmgallery.campfire.dnd.TurnOptionGenerator.formatBlock(opts)}"
         }
         return if (scenePart.isNotBlank()) {
             "SCENE:\n${BeatTextCleaner.stripMarkdown(scenePart)}\n\nNARRATION:\n$finalNarr"

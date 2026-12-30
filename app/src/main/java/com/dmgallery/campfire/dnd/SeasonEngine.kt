@@ -357,7 +357,9 @@ object SeasonEngine {
                 }
             }
             for (qId in skippedQuestIds) {
-                dao.getQuests(campaignId).firstOrNull { it.id == qId && it.status == "OFFERED" }?.let {
+                dao.getQuests(campaignId).firstOrNull {
+                    it.id == qId && (it.status == "LEAD" || it.status == "OFFERED")
+                }?.let {
                     dao.saveQuest(it.copy(status = "HIDDEN"))
                 }
             }
@@ -469,7 +471,7 @@ object SeasonEngine {
                 campaignId = campaignId,
                 rosterId = "Q_${seasonId.takeLast(6)}_0",
                 title = leadTitle,
-                status = "OFFERED",
+                status = "LEAD",
                 giverNpcId = leadNpc?.id.orEmpty(),
                 targetLocationId = leadLoc?.id.orEmpty(),
                 rewardXp = 200,
@@ -754,7 +756,7 @@ object SeasonEngine {
                     campaignId = campaignId,
                     rosterId = "Q_${season.seasonId.takeLast(6)}_$nextStepIdx",
                     title = leadTitle,
-                    status = "OFFERED",
+                    status = "LEAD",
                     giverNpcId = aliveLeadNpcId,
                     targetLocationId = season.leadLocationId,
                     rewardXp = 225,

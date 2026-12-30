@@ -6,7 +6,7 @@ object PromptAssembler {
         tone: String,
         skin: CampaignSkin,
         canonHint: String = "",
-        includeChoices: Boolean = true
+        includeChoices: Boolean = false
     ): String {
         val normalizedTone = tone.trim().ifBlank { "serious" }
         val toneDetail = when (normalizedTone.lowercase()) {
@@ -21,15 +21,10 @@ object PromptAssembler {
             ?: ""
         val settingTerms = if (sampleEnemy.isNotBlank()) "$currency, $sampleEnemy." else "$currency."
         val canonLine = if (canonHint.isNotBlank()) "\nWORLD CANON (honor tone, themes, and lore): $canonHint" else ""
-        val endingRule = if (includeChoices) {
-            "Give NPCs posture or 1 brief line; end with 3 numbered choices (1., 2., 3.)."
-        } else {
-            "Give NPCs posture or 1 brief line; full dialogue stays in conversation mode."
-        }
         return """Second-person RPG narrator ("you"/"your"). Tone: $toneDetail. Terms: $settingTerms
 Write 3-5 concise sentences, plain prose (no markdown). On room entry, describe scene; on action, state attempt and result.
-Ground every detail in SCENE CARD/APP OUTCOME; changes via TRANSFERS; quote Time.
-$endingRule$canonLine"""
+Ground every detail in STATE/SCENE CARD/APP OUTCOME; changes via TRANSFERS only; quote Time.
+Never invent items, quests, or prices outside STATE.$canonLine"""
     }
 
     fun buildNarratorTurnPrompt(beat: Beat): String {
@@ -105,7 +100,8 @@ $endingRule$canonLine"""
             val recentLine = if (includeRecent && beat.recentExchangeSummary.isNotBlank()) {
                 "\nRecent:\n${beat.recentExchangeSummary}"
             } else ""
-            return """SCENE CARD:
+            val stateSection = if (beat.dmStateBlock.isNotBlank()) "${beat.dmStateBlock.trimEnd()}\n\n" else ""
+            return """${stateSection}SCENE CARD:
 $arcLine$crawlLine$questLine$evidenceLine$foundCluesLine$lockoutLine$factsLine$timeLine$moodLine$locHeader$layoutLine$locEventsLine$visibleRecordsLine$poiLine
 Present: $presentLine$recentLine
 

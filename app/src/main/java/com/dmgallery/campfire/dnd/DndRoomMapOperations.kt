@@ -909,15 +909,20 @@ fun ChatViewModel.openShopOverlayForNpc(npcToken: MapNpcToken) {
 
 fun ChatViewModel.buyShopItem(shop: ShopEntity, item: ShopItem) {
     val cid = currentCampaignId ?: return
-    val current = sheet ?: return
-    if (current.gold < item.costGp) {
-        walkMapMessage = "Not enough gold (${current.gold} < ${item.costGp})."
-        return
-    }
     scope.launch {
-        val updated = current.copy(gold = current.gold - item.costGp).withItemAdded(item.name, 1)
-        sheet = updated
-        storyRepository.saveCharacterEntity(CharacterEntity(cid, updated.toJson().toString(), System.currentTimeMillis()))
+        val res = storyRepository.resolveTradePurchase(
+            campaignId = cid,
+            itemName = item.name,
+            quantity = 1,
+            unitPrice = item.costGp,
+            merchantName = shop.shopkeeperName.ifBlank { shop.name },
+            locationId = shop.locationId
+        )
+        res.updatedSheet?.let { sheet = it }
+        if (!res.success) {
+            walkMapMessage = res.summary
+            return@launch
+        }
         val shopTick = com.dmgallery.campfire.dnd.NpcRoutineEngine.advanceWorldTimeByHalfSeconds(
             repo = storyRepository,
             campaignId = cid,
@@ -926,19 +931,31 @@ fun ChatViewModel.buyShopItem(shop: ShopEntity, item: ShopItem) {
         )
         shopTick.updatedRoomMap?.let { activeRoomMap = it }
         refreshHudStatus(cid)
-        walkMapMessage = "Bought ${item.name} for ${item.costGp} gold."
+        walkMapMessage = res.summary
     }
 }
 
 fun ChatViewModel.sellInventoryItem(item: ItemEntry, sellPriceGp: Int) {
     val cid = currentCampaignId ?: return
-    val current = sheet ?: return
     if (item.qty <= 0) return
     scope.launch {
-        val price = sellPriceGp.coerceAtLeast(1)
-        val updated = current.copy(gold = current.gold + price).withoutItem(ItemEntry(item.name, 1))
-        sheet = updated
-        storyRepository.saveCharacterEntity(CharacterEntity(cid, updated.toJson().toString(), System.currentTimeMillis()))
+        val deterministicPrice = if (sellPriceGp > 0) {
+            sellPriceGp
+        } else {
+            val snap = storyRepository.buildDmStateSnapshot(cid)
+            com.dmgallery.campfire.dnd.CommerceActionResolver.computeDeterministicSellPrice(item.name, snap.presentShops)
+        }
+        val res = storyRepository.resolveTradeSale(
+            campaignId = cid,
+            itemName = item.name,
+            quantity = 1,
+            unitPrice = deterministicPrice
+        )
+        res.updatedSheet?.let { sheet = it }
+        if (!res.success) {
+            walkMapMessage = res.summary
+            return@launch
+        }
         val shopTick = com.dmgallery.campfire.dnd.NpcRoutineEngine.advanceWorldTimeByHalfSeconds(
             repo = storyRepository,
             campaignId = cid,
@@ -947,7 +964,7 @@ fun ChatViewModel.sellInventoryItem(item: ItemEntry, sellPriceGp: Int) {
         )
         shopTick.updatedRoomMap?.let { activeRoomMap = it }
         refreshHudStatus(cid)
-        walkMapMessage = "Sold ${item.name} for $price gold."
+        walkMapMessage = res.summary
     }
 }
 

@@ -477,14 +477,28 @@ class TurnEngine(
             findInspectedFoundClueResult(allCluesNow, locId, sheet, lowerAction)?.let { return it }
         }
 
+        var activeSheet = sheet
+        val commerceTransfers = mutableListOf<String>()
+        val commerceAttempt = tryResolveCommerceTurn(dao, campaignId, actionText, classified, sheet)
+
         val effectiveRollSkill: String? = when {
+            commerceAttempt.handled -> null
             classified.requiresRoll && classified.skill != null -> classified.skill
             matchedTriggerRecord != null && !matchedTriggerRecord.plainSight ->
                 matchedTriggerRecord.triggerSkill.ifBlank { "Investigation" }
             else -> null
         }
 
-        if (effectiveRollSkill != null) {
+        if (commerceAttempt.handled) {
+            outcomeText = commerceAttempt.outcomeForNarrator
+            commerceAttempt.resolved?.let { resolved ->
+                if (resolved.success) {
+                    isSuccess = true
+                    resolved.updatedSheet?.let { activeSheet = it }
+                    commerceTransfers.addAll(resolved.transfers)
+                }
+            }
+        } else if (effectiveRollSkill != null) {
             val res = RollEngine.modifierFor(sheet, effectiveRollSkill)
             val targetNpc = metNpcIdForBeat?.let { id -> presentNpcs.firstOrNull { it.id == id } } ?: presentNpcs.firstOrNull()
             val baseRollMode = if (effectiveRollSkill.equals("Persuasion", ignoreCase = true) && NestedArcEngine.hasPersuasionAdvantage(targetNpc)) {
@@ -707,7 +721,7 @@ class TurnEngine(
             presentNpcNames = presentNpcNames,
             allLocations = locations,
             exits = exits,
-            sheet = sheet
+            sheet = activeSheet
         )
         var revealLine = discovery.revealLine
         val revealedClue = discovery.revealedClue
@@ -725,7 +739,7 @@ class TurnEngine(
             visitedLocationId = newLocationId,
             metNpcId = metNpcIdForBeat,
             foundClueId = revealedClueEntityId,
-            sheetIn = sheet
+            sheetIn = activeSheet
         )
         // Room 1 plain-sight pointer & helpful "nothing hidden here" next-room guidance
         if (isInvestigatingAction && matchedTriggerRecord == null && revealLine == null) {
@@ -781,16 +795,20 @@ class TurnEngine(
         }.orEmpty()
 
         // Compute app-verified item/gold transfers this turn (narrator is forbidden from inventing any others)
-        val transfersThisTurn = triggerTransfers.toMutableList()
+        val transfersThisTurn = (commerceTransfers + triggerTransfers).toMutableList()
         val updatedSheetAfterBeat = beatOutcome.updatedSheet
-        if (sheet != null && updatedSheetAfterBeat != null) {
-            val prevNames = sheet.inventory.map { it.name.lowercase() }.toSet()
-            updatedSheetAfterBeat.inventory
-                .filter { it.name.lowercase() !in prevNames }
-                .forEach { transfersThisTurn.add("Received ${it.name}") }
-            val goldDiff = updatedSheetAfterBeat.gold - sheet.gold
-            if (goldDiff > 0) transfersThisTurn.add("Received $goldDiff ${activeSkin.currencyPlural}")
-            else if (goldDiff < 0) transfersThisTurn.add("Paid ${-goldDiff} ${activeSkin.currencyPlural}")
+        if (updatedSheetAfterBeat != null) {
+            val baseSheet = activeSheet ?: sheet
+            if (baseSheet != null) {
+                val prevNames = baseSheet.inventory.map { it.name.lowercase() }.toSet()
+                updatedSheetAfterBeat.inventory
+                    .filter { it.name.lowercase() !in prevNames }
+                    .forEach { transfersThisTurn.add("Received ${it.name}") }
+                val goldDiff = updatedSheetAfterBeat.gold - baseSheet.gold
+                if (goldDiff > 0) transfersThisTurn.add("Received $goldDiff ${activeSkin.currencyPlural}")
+                else if (goldDiff < 0) transfersThisTurn.add("Paid ${-goldDiff} ${activeSkin.currencyPlural}")
+            }
+            activeSheet = updatedSheetAfterBeat
         }
 
         // Safe scene focus: never leak an unacquired ACQUIRE item or secret goal to the 4B narrator
@@ -827,7 +845,7 @@ class TurnEngine(
         val isLookingAround = Regex("\\b(look\\s+around|scan\\s+the\\s+room|survey|observe\\s+the\\s+room|what\\s+do\\s+i\\s+see)\\b", RegexOption.IGNORE_CASE)
             .containsMatchIn(actionText)
 
-        // 4. Beat Assembly & Prompts (enrich with found clues, evidence count, current quest step, journal notes, lockout — NEVER unfound clues or solution)
+        // 4. Beat Assembly & Prompts (STATE block attached inside finalizeNarrationAndResult after all mutations commit)
         val beat = buildEnrichedBeat(
             dao = dao,
             state = state,
@@ -884,7 +902,7 @@ class TurnEngine(
             worldClockEvent = hookOutcome.worldClockEvent,
             activeSkin = activeSkin,
             roster = roster,
-            sheet = sheet,
+            sheet = activeSheet,
             beat = beat,
             mergedRecentExchange = mergedRecentExchange,
             visibleCluesAndItems = visibleCluesAndItems,
@@ -892,6 +910,21 @@ class TurnEngine(
             activeConvNpcName = activeConvNpcName,
             llmGenerate = llmGenerate
         )
+    }
+
+    private suspend fun tryResolveCommerceTurn(
+        dao: StoryRepository,
+        campaignId: String,
+        actionText: String,
+        classified: ClassifiedAction,
+        sheet: CharacterSheet?
+    ): CommerceActionResolver.CommerceAttemptResult {
+        if (classified.isAttackIntent || classified.isMovementIntent) {
+            return CommerceActionResolver.CommerceAttemptResult(handled = false)
+        }
+        val currentSheet = sheet ?: dao.getCharacterSheet(campaignId)
+        val preSnapshot = dao.buildDmStateSnapshot(campaignId, sheetOverride = currentSheet)
+        return CommerceActionResolver.tryResolve(dao, campaignId, actionText, preSnapshot)
     }
 
     private suspend fun finalizeNarrationAndResult(
@@ -939,6 +972,14 @@ class TurnEngine(
             storyRepository.saveStateLocked(campaignId, stNow.copy(flags = flNow.toString()))
         }
 
+        val stateSnapshot = dao.buildDmStateSnapshot(campaignId, sheetOverride = sheet)
+        val dmStateBlock = dao.formatDmStateBlock(
+            snapshot = stateSnapshot,
+            includeExitsAndPois = false,
+            includeMerchantCatalog = true
+        )
+        val beatWithState = beat.copy(dmStateBlock = dmStateBlock)
+
         val isRepeatQuietTravel = justMoved &&
             destWasVisitedBeforeMove &&
             !roadCombatTriggered &&
@@ -961,8 +1002,8 @@ class TurnEngine(
             val activeCanon = storyRepository.loadActiveCanon(campaignId)
             val canonHint = activeCanon.toCompactDigest(220)
             val activeTone = CampaignAliasResolver.getActiveKnobs().tone.ifBlank { "serious" }
-            val sysPrompt = PromptAssembler.buildNarratorSystemPrompt(activeTone, activeSkin, canonHint, includeChoices = true)
-            val turnPrompt = PromptAssembler.buildNarratorTurnPrompt(beat)
+            val sysPrompt = PromptAssembler.buildNarratorSystemPrompt(activeTone, activeSkin, canonHint, includeChoices = false)
+            val turnPrompt = PromptAssembler.buildNarratorTurnPrompt(beatWithState)
             fullDebugPrompt = "=== SYSTEM PROMPT (NARRATION) ===\n$sysPrompt\n\n=== TURN PROMPT ===\n$turnPrompt"
             val allCluesNow = dao.getClues(campaignId)
             val secretIndex = SecretIndex(
@@ -1037,15 +1078,9 @@ class TurnEngine(
         } else NpcInitOutcome(activeConvNpcName, ChatInteractionMode.NARRATION, null, null, "")
 
         val finalNarrative = if (!effectiveCombatTriggered && initOut.mode == ChatInteractionMode.NARRATION) {
-            ensureNumberedChoices(
-                narrative = sanitizedNarrative,
-                presentNpcs = presentNpcs,
-                exits = beat.exits,
-                pois = beat.pointsOfInterest,
-                locName = locName
-            )
+            TurnOptionGenerator.appendStateGroundedOptions(sanitizedNarrative, stateSnapshot)
         } else {
-            sanitizedNarrative
+            TurnOptionGenerator.stripLlmNumberedChoices(sanitizedNarrative)
         }
 
         return TurnResult(
@@ -1240,7 +1275,8 @@ class TurnEngine(
         activeConvNpcName: String?,
         locationLayoutNotes: String,
         locationEventTexts: List<String>,
-        visibleCluesAndItems: List<String>
+        visibleCluesAndItems: List<String>,
+        dmStateBlock: String = ""
     ): Beat {
         val latestStateForBeat = dao.getState(campaignId) ?: state
         val latestFlagsForBeat = runCatching { JSONObject(latestStateForBeat.flags) }.getOrDefault(JSONObject())
@@ -1344,7 +1380,8 @@ class TurnEngine(
             journalNotes = emptyList(),
             lockoutNotice = lockoutNotice,
             allyBellActions = allyBellActions,
-            sceneMoodLine = EpisodeRunner.sceneMoodLine(NestedFlagsCodec.getActiveEpisode(latestFlagsForBeat))
+            sceneMoodLine = EpisodeRunner.sceneMoodLine(NestedFlagsCodec.getActiveEpisode(latestFlagsForBeat)),
+            dmStateBlock = dmStateBlock
         )
     }
 

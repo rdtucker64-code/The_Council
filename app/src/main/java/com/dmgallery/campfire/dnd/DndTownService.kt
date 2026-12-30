@@ -297,6 +297,17 @@ object DndTownService {
                 sortIndex = allQuests.size
             )
             storyRepository.saveQuest(quest)
+            storyRepository.saveEvent(
+                StoryEventEntity(
+                    id = "ev_board_${UUID.randomUUID().toString().take(8)}",
+                    campaignId = campaignId,
+                    day = currentDay,
+                    minute = storyRepository.getState(campaignId)?.minuteOfDay ?: 480,
+                    type = "QUEST_OFFERED",
+                    payload = "Quest offered (NOTICE_BOARD): ${quest.title} [${quest.id}]",
+                    source = "APP"
+                )
+            )
             storyRepository.saveQuestStep(
                 QuestStepEntity(
                     id = "${questId}_S1",

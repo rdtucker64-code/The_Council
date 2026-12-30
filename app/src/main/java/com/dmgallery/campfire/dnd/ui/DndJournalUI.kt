@@ -297,7 +297,26 @@ fun JournalQuestsTab(
                     }
                 }
             }
-            quests.forEach { quest ->
+            val activeQuests = quests.filter { it.status == "active" }
+            val offeredQuests = quests.filter { it.status == "offered" }
+            val leadQuests = quests.filter { it.status == "lead" }
+            val resolvedQuests = quests.filter { it.status == "completed" || it.status == "failed" }
+            val questSections = listOf(
+                "Active" to activeQuests,
+                "Offered" to offeredQuests,
+                "Leads" to leadQuests,
+                "Completed & Failed" to resolvedQuests
+            ).filter { it.second.isNotEmpty() }
+
+            questSections.forEach { (sectionTitle, sectionQuests) ->
+                Text(
+                    sectionTitle,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                )
+                sectionQuests.forEach { quest ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp)
@@ -327,14 +346,19 @@ fun JournalQuestsTab(
                             val (bgColor, fgColor) = when (quest.status) {
                                 "completed" -> Color(0xFFE8F5E9) to Color(0xFF2E7D32)
                                 "failed" -> Color(0xFFFFEBEE) to Color(0xFFC62828)
+                                "lead" -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
                                 else -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+                            }
+                            val statusLabel = when (quest.status) {
+                                "lead" -> "Lead"
+                                else -> quest.status.replaceFirstChar { it.uppercase() }
                             }
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = bgColor
                             ) {
                                 Text(
-                                    quest.status.replaceFirstChar { it.uppercase() },
+                                    statusLabel,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = fgColor,
@@ -459,6 +483,7 @@ fun JournalQuestsTab(
                             }
                         }
                     }
+                }
                 }
             }
 

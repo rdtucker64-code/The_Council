@@ -993,7 +993,7 @@ object NpcConversationEngine {
 
         val questContextParts = mutableListOf<String>()
         val offeredByNpc = allQuests.filter { q ->
-            q.status.equals("OFFERED", ignoreCase = true) &&
+            (q.status.equals("LEAD", ignoreCase = true) || q.status.equals("OFFERED", ignoreCase = true)) &&
                 (q.giverNpcId == npc.id || (q.giverNpcId.isNotBlank() && q.giverNpcId.equals(npc.rosterId, ignoreCase = true)))
         }
         val coveredQuestIds = mutableSetOf<String>()
@@ -2204,6 +2204,17 @@ PLAYER: $playerMessage"""
         } else card.knows
 
         for (fid in newlyRevealed) {
+            if (fid.startsWith("QUEST_LEAD_") && !fid.startsWith("QUEST_LEAD_SEASON_")) {
+                val offeredQuestId = fid.removePrefix("QUEST_LEAD_")
+                if (offeredQuestId.isNotBlank()) {
+                    repo.markQuestOffered(
+                        campaignId = campaignId,
+                        questId = offeredQuestId,
+                        offeredByNpcId = effectiveNpc.id,
+                        source = "NPC_CONVERSATION"
+                    )
+                }
+            }
             val fact = knownAndTradedFacts.firstOrNull { it.id == fid } ?: continue
             if (fact.revealCondition != null) revealedGatedFact = true
             if (fact.revealCondition != null || !fact.unlocksClueId.isNullOrBlank()) {

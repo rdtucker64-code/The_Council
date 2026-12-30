@@ -11,7 +11,7 @@ data class QuestStepJournalItem(
 data class QuestJournalItem(
     val id: String,
     val title: String,
-    val status: String, // "active", "completed", "failed", "offered"
+    val status: String, // "active", "offered", "lead", "completed", "failed"
     val goal: String,
     val nextStep: String,
     val clues: List<String>,

@@ -139,7 +139,7 @@ class NestedArcGenerationTest {
         assertTrue("Delegated hook expansion must create an active faction season", seasons.any { it.status == SeasonStatus.ACTIVE })
         val leadQuest = dao.getQuests(cid).firstOrNull { it.id == seasons.first().leadQuestId }
         assertNotNull("Delegated season must seed a lead quest", leadQuest)
-        assertEquals("OFFERED", leadQuest!!.status)
+        assertEquals("LEAD", leadQuest!!.status)
 
         // Between-turn prefetch still caches an upcoming DUNGEON_CRAWL beat when a multi-step quest has one
         val crawlQuestId = "${cid}_Q_CRAWL"
