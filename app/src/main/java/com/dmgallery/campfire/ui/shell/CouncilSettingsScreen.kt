@@ -69,6 +69,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.dmgallery.campfire.ChatViewModel
 import com.dmgallery.campfire.CouncilRenameDialog
 import com.dmgallery.campfire.assistant.AssistantMicPermission
+import com.dmgallery.campfire.assistant.PhonePermissions
 import com.dmgallery.campfire.keyboard.WhisperModelRegistry
 import com.dmgallery.campfire.nudge.NudgeNotifier
 import com.dmgallery.campfire.ui.theme.CardBorderSubtle
@@ -101,7 +102,11 @@ data class PermissionsDefaultsSnapshot(
     val hasMicPermission: Boolean,
     val hasNotificationPermission: Boolean,
     val hasCalendarPermission: Boolean,
-    val isIgnoringBatteryOptimizations: Boolean
+    val isIgnoringBatteryOptimizations: Boolean,
+    val hasReadContactsPermission: Boolean = false,
+    val hasWriteContactsPermission: Boolean = false,
+    val hasReadSmsPermission: Boolean = false,
+    val hasSendSmsPermission: Boolean = false
 )
 
 fun inspectPermissionsDefaults(context: Context): PermissionsDefaultsSnapshot {
@@ -130,6 +135,22 @@ fun inspectPermissionsDefaults(context: Context): PermissionsDefaultsSnapshot {
         context,
         Manifest.permission.READ_CALENDAR
     ) == PackageManager.PERMISSION_GRANTED
+    val hasReadContacts = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.READ_CONTACTS
+    ) == PackageManager.PERMISSION_GRANTED
+    val hasWriteContacts = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.WRITE_CONTACTS
+    ) == PackageManager.PERMISSION_GRANTED
+    val hasReadSms = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.READ_SMS
+    ) == PackageManager.PERMISSION_GRANTED
+    val hasSendSms = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.SEND_SMS
+    ) == PackageManager.PERMISSION_GRANTED
     val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
     val ignoringBattery = runCatching { pm?.isIgnoringBatteryOptimizations(pkg) == true }.getOrDefault(false)
 
@@ -140,7 +161,11 @@ fun inspectPermissionsDefaults(context: Context): PermissionsDefaultsSnapshot {
         hasMicPermission = hasMic,
         hasNotificationPermission = hasNotif,
         hasCalendarPermission = hasCal,
-        isIgnoringBatteryOptimizations = ignoringBattery
+        isIgnoringBatteryOptimizations = ignoringBattery,
+        hasReadContactsPermission = hasReadContacts,
+        hasWriteContactsPermission = hasWriteContacts,
+        hasReadSmsPermission = hasReadSms,
+        hasSendSmsPermission = hasSendSms
     )
 }
 
@@ -504,6 +529,14 @@ fun PermissionsDefaultsScreen(
         ActivityResultContracts.RequestPermission()
     ) { refreshTick++ }
 
+    val contactsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { refreshTick++ }
+
+    val smsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { refreshTick++ }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -659,7 +692,51 @@ fun PermissionsDefaultsScreen(
                 }
             )
 
-            // 5. Calendar (Local)
+            // 5. Contacts (Read & Write)
+            val allContactsGranted = snapshot.hasReadContactsPermission && snapshot.hasWriteContactsPermission
+            PermissionStatusCard(
+                title = "Contacts (Read & Write)",
+                subtitle = "Lets the assistant look up contacts (no card) and stage new/edited/deleted contacts for explicit approval.",
+                statusLabel = when {
+                    allContactsGranted -> "Granted"
+                    snapshot.hasReadContactsPermission -> "Read only"
+                    snapshot.hasWriteContactsPermission -> "Write only"
+                    else -> "Not granted"
+                },
+                isHealthy = allContactsGranted,
+                actionLabel = if (allContactsGranted) "App Settings" else "Grant Contacts",
+                onAction = {
+                    if (allContactsGranted) {
+                        runCatching { context.startActivity(PhonePermissions.buildAppSettingsIntent(context)) }
+                    } else {
+                        contactsLauncher.launch(PhonePermissions.CONTACTS_PERMISSIONS)
+                    }
+                }
+            )
+
+            // 6. SMS Messages (Read & Send)
+            val allSmsGranted = snapshot.hasReadSmsPermission && snapshot.hasSendSmsPermission
+            PermissionStatusCard(
+                title = "SMS Messages (Read & Send)",
+                subtitle = "Lets the assistant read recent texts and stage outgoing SMS for explicit approval. Android limits SMS deletion to the default SMS app.",
+                statusLabel = when {
+                    allSmsGranted -> "Granted"
+                    snapshot.hasReadSmsPermission -> "Read only"
+                    snapshot.hasSendSmsPermission -> "Send only"
+                    else -> "Not granted"
+                },
+                isHealthy = allSmsGranted,
+                actionLabel = if (allSmsGranted) "App Settings" else "Grant SMS",
+                onAction = {
+                    if (allSmsGranted) {
+                        runCatching { context.startActivity(PhonePermissions.buildAppSettingsIntent(context)) }
+                    } else {
+                        smsLauncher.launch(PhonePermissions.SMS_PERMISSIONS)
+                    }
+                }
+            )
+
+            // 7. Calendar (Local)
             PermissionStatusCard(
                 title = "Calendar (Local Read)",
                 subtitle = "Optional local-only access for calendar nudges and event summaries.",

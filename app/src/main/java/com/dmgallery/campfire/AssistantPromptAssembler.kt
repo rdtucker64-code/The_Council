@@ -1,5 +1,7 @@
 package com.dmgallery.campfire
 
+import com.dmgallery.campfire.assistant.PhoneCapabilitySnapshot
+
 /**
  * Lightweight, modular prompt assembler for Assistant chat turns.
  * Keeps the base persona concise and injects only the active gated tools,
@@ -42,7 +44,9 @@ object AssistantPromptAssembler {
         includeClarifyHint: Boolean = true,
         hasSessionOverrides: Boolean = false,
         responseBudgetTokens: Int = 0,
-        budgetMode: ResponseBudgetPolicy.BudgetMode = ResponseBudgetPolicy.BudgetMode.ASSISTANT_CHAT
+        budgetMode: ResponseBudgetPolicy.BudgetMode = ResponseBudgetPolicy.BudgetMode.ASSISTANT_CHAT,
+        phoneCapabilities: PhoneCapabilitySnapshot? = null,
+        contactsOrSmsIntent: Boolean = false
     ): String = buildString {
         if (todayStr.isNotBlank()) {
             append("\n\nCurrent Date: $todayStr.\n")
@@ -88,10 +92,23 @@ object AssistantPromptAssembler {
                 append("- Clock Time: Call getDateTime if you need the exact current clock time.\n")
             }
             if (GatedTool.CONTACTS in gatedTools) {
-                append("- Contacts & Messaging: Call searchContacts, sendTextMessage, or composeEmail. Confirm before sending.\n")
+                append(
+                    "- Contacts & SMS: Reads (no approval card): listContacts, readContact, searchContacts, listSms, readSms. " +
+                        "Writes (always require user approval card): sendTextMessage, deleteSms (Android restricts SMS deletion to the default SMS app; this stages opening the thread), addContact, editContact (empty fields keep existing values), deleteContact, composeEmail. " +
+                        "Confirm before sending.\n"
+                )
+                if (phoneCapabilities != null) {
+                    val missing = phoneCapabilities.missingContactsAndSmsPermissions()
+                    if (missing.isNotEmpty()) {
+                        append(
+                            "  Missing Android permissions right now: ${missing.joinToString(", ")}. " +
+                                "If a needed permission is missing, tell the user which permission to grant in Settings > Permissions & Defaults (or the Grant button) — never claim you have no access to phone data.\n"
+                        )
+                    }
+                }
             }
             if (GatedTool.PHONE in gatedTools) {
-                append("- Phone & Reminders: Call addReminder, setAlarm, setTimer, or calendarAdd. Check getDateTime first.\n")
+                append("- Phone & Reminders: Call calendarEvents, calendarToday, calendarUpcoming, calendarAdd, listReminders, addReminder, cancelReminder, setAlarm, dismissAlarm, setTimer, or saveToSamsungNotes. Check getDateTime first.\n")
             }
             if (GatedTool.IMAGE_GEN in gatedTools) {
                 append("- Image Generation: Call requestImageGeneration with a descriptive visual prompt.\n")
@@ -107,6 +124,23 @@ object AssistantPromptAssembler {
             }
             if (GatedTool.ESTIMATOR in gatedTools) {
                 append("- Cost Estimator (launch/review only): Call startEstimatorBrief(projectName, brief) to prefill a new brief, or openEstimateReview(projectQuery) to view an existing estimate. You cannot approve scope or send customer copies.\n")
+            }
+        }
+        if (contactsOrSmsIntent && GatedTool.CONTACTS !in gatedTools && phoneCapabilities != null) {
+            append("\nPhone access status for this turn:\n")
+            if (!phoneCapabilities.contactsToggleOn) {
+                append(
+                    "- Contacts & Messaging toggle is currently OFF for this chat/persona. " +
+                        "Tell the user plainly that the Contacts & Messaging toggle is off in Active Chat Settings or Persona Settings so they can turn it on — never claim you have no access to phone data.\n"
+                )
+            } else {
+                val missing = phoneCapabilities.missingContactsAndSmsPermissions()
+                if (missing.isNotEmpty()) {
+                    append(
+                        "- Contacts & Messaging is enabled, but these Android permissions are not granted yet: ${missing.joinToString(", ")}. " +
+                            "Tell the user which permission is missing and where to grant it (Settings > Permissions & Defaults) — never claim you have no access to phone data.\n"
+                    )
+                }
             }
         }
     }
@@ -128,7 +162,9 @@ object AssistantPromptAssembler {
         extraSystemContext: String = "",
         earlierMessageCount: Int = 0,
         responseBudgetTokens: Int = 0,
-        budgetMode: ResponseBudgetPolicy.BudgetMode = ResponseBudgetPolicy.BudgetMode.ASSISTANT_CHAT
+        budgetMode: ResponseBudgetPolicy.BudgetMode = ResponseBudgetPolicy.BudgetMode.ASSISTANT_CHAT,
+        phoneCapabilities: PhoneCapabilitySnapshot? = null,
+        contactsOrSmsIntent: Boolean = false
     ): String = buildString {
         append(basePrompt.ifBlank { DEFAULT_SYSTEM_PROMPT })
         append(
@@ -138,7 +174,9 @@ object AssistantPromptAssembler {
                 includeClarifyHint = includeClarifyHint,
                 hasSessionOverrides = sessionNotes.contains("[OVERRIDE]", ignoreCase = true),
                 responseBudgetTokens = responseBudgetTokens,
-                budgetMode = budgetMode
+                budgetMode = budgetMode,
+                phoneCapabilities = phoneCapabilities,
+                contactsOrSmsIntent = contactsOrSmsIntent
             )
         )
         if (summary.isNotBlank()) {

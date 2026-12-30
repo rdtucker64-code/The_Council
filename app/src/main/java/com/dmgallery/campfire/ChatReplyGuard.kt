@@ -61,6 +61,14 @@ object ChatReplyGuard {
             return ToolOutcome(toolName, ToolCallStatus.EMPTY, "")
         }
         val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower.startsWith("awaiting_user_approval:") ||
+            lower.startsWith("permission_required:") ||
+            lower.startsWith("android_limitation:") ||
+            lower.startsWith("approval gate unavailable:") ||
+            lower.startsWith("duplicate phone number:")
+        ) {
+            return ToolOutcome(toolName, ToolCallStatus.OK, trimmed.take(400))
+        }
         val isError = lower.startsWith("error:") ||
                 lower.contains(" search error:") ||
                 lower.startsWith("could not ") ||

@@ -123,6 +123,7 @@ fun CampfireAssistantOverlay(
     var sessionMuted by remember { mutableStateOf(false) }
     var lastTurnWasVoice by remember { mutableStateOf(true) }
     var needsMicPermission by remember { mutableStateOf(false) }
+    var pendingPhonePermissions by remember { mutableStateOf<List<String>>(emptyList()) }
     var pendingAction by remember { mutableStateOf<PendingOutwardAction?>(null) }
     var pendingClarify by remember { mutableStateOf<Question?>(null) }
     var nextFromClarifyChip by remember { mutableStateOf(false) }
@@ -184,6 +185,7 @@ fun CampfireAssistantOverlay(
         localStatus = "Thinking..."
         responseText = ""
         pendingClarify = null
+        pendingPhonePermissions = emptyList()
         actionPills.clear()
 
         coroutineScope.launch(Dispatchers.IO) {
@@ -200,17 +202,30 @@ fun CampfireAssistantOverlay(
                     ""
                 }
 
+                val permissionChecker = AndroidPhonePermissionChecker(context)
+                val phoneCaps = permissionChecker.snapshot(
+                    contactsToggleOn = generalProfile?.contactsEnabled == true,
+                    phoneToolsToggleOn = generalProfile?.phoneToolsEnabled == true
+                )
+
                 val plan = OverlayAgentController.planTurn(
                     userMessage = trimmed,
                     profile = generalProfile,
-                    todayStr = todayStr
+                    todayStr = todayStr,
+                    phoneCapabilities = phoneCaps
                 )
 
                 val toolList = OverlayAgentController.buildToolProviders(
                     context = context,
                     plan = plan,
                     actionGate = actionGate,
-                    onSources = { s -> coroutineScope.launch(Dispatchers.Main) { actionPills.add(s) } }
+                    onSources = { s -> coroutineScope.launch(Dispatchers.Main) { actionPills.add(s) } },
+                    onPermissionRequired = { perms ->
+                        coroutineScope.launch(Dispatchers.Main) {
+                            pendingPhonePermissions = (pendingPhonePermissions + perms).distinct()
+                        }
+                    },
+                    permissionChecker = permissionChecker
                 )
 
                 val engine = LlmEngineManager.ensureEngine(context)
@@ -707,81 +722,53 @@ fun CampfireAssistantOverlay(
                     }
                 }
 
-                // Explicit Outward-Action Approval Card
+                // Phone Contacts/SMS Permission Request Card (routes through MainActivity)
+                AnimatedVisibility(visible = pendingPhonePermissions.isNotEmpty()) {
+                    PhonePermissionPromptCard(
+                        permissions = pendingPhonePermissions,
+                        onGrant = {
+                            val toRequest = pendingPhonePermissions.toTypedArray()
+                            pendingPhonePermissions = emptyList()
+                            try {
+                                context.startActivity(
+                                    PhonePermissions.buildRequestPermissionsIntent(context, toRequest)
+                                )
+                                dismissOverlay()
+                            } catch (_: Exception) {
+                                localStatus = "Open Settings > Permissions & Defaults to grant access."
+                            }
+                        },
+                        onOpenSettings = {
+                            pendingPhonePermissions = emptyList()
+                            try {
+                                context.startActivity(PhonePermissions.buildAppSettingsIntent(context))
+                                dismissOverlay()
+                            } catch (_: Exception) {
+                                localStatus = "Open Android Settings to grant phone permissions."
+                            }
+                        },
+                        onDismiss = { pendingPhonePermissions = emptyList() },
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
+
+                // Explicit Outward-Action Approval Card (shared with Main Chat)
                 pendingAction?.let { action ->
                     Spacer(modifier = Modifier.height(10.dp))
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (action.irreversible) {
-                                MaterialTheme.colorScheme.errorContainer
-                            } else {
-                                MaterialTheme.colorScheme.secondaryContainer
-                            }
-                        )
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = "Confirm Action: ${action.title}",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = action.irreversibilityLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (action.irreversible) {
-                                    MaterialTheme.colorScheme.onErrorContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                }
-                            )
-                            if (action.recipient.isNotBlank()) {
-                                Text(
-                                    text = "To: ${action.recipient}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                            if (action.content.isNotBlank()) {
-                                Text(
-                                    text = action.content,
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End
-                            ) {
-                                TextButton(
-                                    onClick = {
-                                        val msg = actionGate.decline(action.id)
-                                        pendingAction = null
-                                        actionPills.add("Cancelled")
-                                        responseText = msg
-                                    }
-                                ) {
-                                    Text("Decline")
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Button(
-                                    onClick = {
-                                        val msg = actionGate.approve(action.id)
-                                        pendingAction = null
-                                        responseText = msg
-                                    }
-                                ) {
-                                    Text("Approve")
-                                }
-                            }
+                    OutwardActionApprovalCard(
+                        action = action,
+                        onApprove = {
+                            val msg = actionGate.approve(action.id)
+                            pendingAction = null
+                            responseText = msg
+                        },
+                        onDecline = {
+                            val msg = actionGate.decline(action.id)
+                            pendingAction = null
+                            actionPills.add("Cancelled")
+                            responseText = msg
                         }
-                    }
+                    )
                 }
 
                 // Response Area (tapping while speaking interrupts TTS)

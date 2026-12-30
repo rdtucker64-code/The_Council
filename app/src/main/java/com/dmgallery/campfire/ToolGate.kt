@@ -58,8 +58,14 @@ object ToolGate {
     )
 
     private val CONTACTS_REGEX = Regex(
-        """(?i)\b(send\s+(?:a\s+)?(?:text|sms|message|email)|text\s+[A-Z]?[a-z]{2,}|email\s+[A-Z]?[a-z]{2,}|compose\s+(?:an\s+)?email|search\s+contacts?|find\s+contact|phone\s+number\s+for|call\s+info\s+for)\b"""
+        """(?i)\b(send\s+(?:a\s+)?(?:text|sms|message|email)|text\s+[A-Z]?[a-z]{2,}|email\s+[A-Z]?[a-z]{2,}|compose\s+(?:an?\s+)?email|(?:read|check|show|list|get|find|view|see|open|any|last|recent|latest)\s+(?:my\s+|the\s+|any\s+)?(?:texts?|sms|text\s+messages?|messages?)|did\s+\w+\s+text|(?:texts?|sms|text\s+messages?)\s+from\b|(?:delete|remove|clear)\s+(?:that\s+|the\s+|a\s+|my\s+|last\s+|recent\s+)?(?:text|sms|text\s+message|message)\b|(?:list|show|read|view|check|search|find|get|look\s+up|open)\s+(?:my\s+|all\s+)?contacts?\b|contact\s+(?:for|info|details|number|card)\b|(?:phone|cell|mobile)\s+number\s+(?:for|of)\b|what(?:'s|\s+is)\s+[a-z]+(?:'s)?\s+(?:phone\s+|cell\s+|mobile\s+)?number\b|who\s+is\s+in\s+my\s+contacts|call\s+info\s+for\b|(?:add|create|save|new)\s+(?:a\s+|new\s+)?contact\b|(?:add|save)\s+[a-z]+\s+(?:to\s+|in\s+)?(?:my\s+)?contacts\b|(?:edit|update|change|modify|rename)\s+(?:a\s+|the\s+|my\s+)?contact\b|(?:update|change|edit)\s+[a-z]+(?:'s)?\s+(?:phone\s+|cell\s+|mobile\s+)?(?:number|contact)\b|(?:delete|remove)\s+(?:a\s+|the\s+|my\s+)?contact\b|(?:delete|remove)\s+[a-z]+\s+from\s+(?:my\s+)?contacts\b|(?:do\s+you|can\s+you|are\s+you\s+able\s+to)\s+(?:access|read|see|check|use|send|delete|edit|add|list|manage)\s+(?:my\s+)?(?:phone(?:\s+data)?|contacts?|texts?|sms|text\s+messages?|messages?)\b)"""
     )
+
+    fun hasContactsOrSmsIntent(userMessage: String): Boolean {
+        val trimmed = userMessage.trim()
+        if (trimmed.isBlank()) return false
+        return CONTACTS_REGEX.containsMatchIn(trimmed)
+    }
 
     private val IMAGE_GEN_REGEX = Regex(
         """(?i)\b(draw\s+(?:me\s+)?(?:a|an|the)?|generate\s+(?:an?\s+)?(?:image|picture|photo|illustration)|create\s+(?:an?\s+)?(?:image|picture|illustration)|make\s+(?:a\s+)?picture|paint\s+(?:a\s+)?(?:picture|scene|portrait)|photorealistic\s+image)\b"""

@@ -1015,23 +1015,22 @@ class CalendarTools(
                 "Opened the calendar for the user to confirm. Not saved until they tap Save."
             }
 
-            if (actionGate != null) {
-                val details = buildString {
-                    append("${title.trim()} at ${startDateTime.trim()} (${dur} min)")
-                    if (location.isNotBlank()) append(" • ${location.trim()}")
-                }
-                actionGate.requestApproval(
-                    kind = OutwardActionKind.CALENDAR_ADD,
-                    title = "Add Calendar Event",
-                    recipient = "Device Calendar",
-                    content = details,
-                    irreversible = false,
-                    irreversibilityLabel = "Reversible — opens calendar event draft",
-                    execute = openCalendarAction
-                )
-            } else {
-                openCalendarAction()
+            val gate = actionGate
+                ?: return "Approval gate unavailable: cannot add calendar event without explicit user approval."
+
+            val details = buildString {
+                append("${title.trim()} at ${startDateTime.trim()} (${dur} min)")
+                if (location.isNotBlank()) append(" • ${location.trim()}")
             }
+            gate.requestApproval(
+                kind = OutwardActionKind.CALENDAR_ADD,
+                title = "Add Calendar Event",
+                recipient = "Device Calendar",
+                content = details,
+                irreversible = false,
+                irreversibilityLabel = "Reversible — opens calendar event draft",
+                execute = openCalendarAction
+            )
         } catch (t: Throwable) {
             Log.e("CalendarTools", "calendarAdd error", t)
             "Could not open calendar: ${t.message}"

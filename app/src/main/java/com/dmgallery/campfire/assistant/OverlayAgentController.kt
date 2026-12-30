@@ -1,18 +1,12 @@
 package com.dmgallery.campfire.assistant
 
 import android.content.Context
-import com.dmgallery.campfire.AlarmTools
 import com.dmgallery.campfire.AssistantPromptAssembler
 import com.dmgallery.campfire.CalculateTools
-import com.dmgallery.campfire.CalendarTools
 import com.dmgallery.campfire.ChatClarificationTools
 import com.dmgallery.campfire.DateTimeTools
 import com.dmgallery.campfire.GatedTool
-import com.dmgallery.campfire.GmailTools
 import com.dmgallery.campfire.ProfileEntity
-import com.dmgallery.campfire.ReminderTools
-import com.dmgallery.campfire.SamsungNotesTools
-import com.dmgallery.campfire.SmsTools
 import com.dmgallery.campfire.ToolGate
 import com.dmgallery.campfire.TurnGuard
 import com.dmgallery.campfire.estimator.Question
@@ -41,7 +35,8 @@ object OverlayAgentController {
     fun planTurn(
         userMessage: String,
         profile: ProfileEntity?,
-        todayStr: String = ""
+        todayStr: String = "",
+        phoneCapabilities: PhoneCapabilitySnapshot? = null
     ): OverlayTurnPlan {
         val selectedTools = ToolGate.selectTools(
             userMessage = userMessage,
@@ -56,7 +51,9 @@ object OverlayAgentController {
             todayStr = todayStr,
             gatedTools = selectedTools,
             includeClarifyHint = true,
-            responseBudgetTokens = profile?.maxTokens ?: 512
+            responseBudgetTokens = profile?.maxTokens ?: 512,
+            phoneCapabilities = phoneCapabilities,
+            contactsOrSmsIntent = ToolGate.hasContactsOrSmsIntent(userMessage)
         )
         return OverlayTurnPlan(
             systemPrompt = prompt,
@@ -69,7 +66,12 @@ object OverlayAgentController {
         context: Context,
         plan: OverlayTurnPlan,
         actionGate: PhoneActionGate,
-        onSources: (String) -> Unit = {}
+        onSources: (String) -> Unit = {},
+        onPhoneReadUsed: () -> Unit = {},
+        onPermissionRequired: (List<String>) -> Unit = {},
+        contactsProvider: ContactsProvider = AndroidContactsProvider(context),
+        smsProvider: SmsProvider = AndroidSmsProvider(context),
+        permissionChecker: PhonePermissionChecker = AndroidPhonePermissionChecker(context)
     ): List<ToolProvider> {
         val toolList = mutableListOf<ToolProvider>()
         fun safeTool(block: () -> ToolProvider): ToolProvider? = try { block() } catch (_: Exception) { null }
@@ -80,28 +82,20 @@ object OverlayAgentController {
         if (GatedTool.CALCULATE in plan.gatedTools) {
             safeTool { tool(CalculateTools(onSources = onSources)) }?.let { toolList.add(it) }
         }
-        if (GatedTool.PHONE in plan.gatedTools) {
-            safeTool {
-                tool(CalendarTools(context, onSources = onSources, turnGuard = plan.turnGuard, actionGate = actionGate))
-            }?.let { toolList.add(it) }
-            safeTool {
-                tool(AlarmTools(context, turnGuard = plan.turnGuard, onSources = onSources, actionGate = actionGate))
-            }?.let { toolList.add(it) }
-            safeTool {
-                tool(ReminderTools(context, turnGuard = plan.turnGuard, onSources = onSources, actionGate = actionGate))
-            }?.let { toolList.add(it) }
-            safeTool {
-                tool(SamsungNotesTools(context, turnGuard = plan.turnGuard, onSources = onSources, actionGate = actionGate))
-            }?.let { toolList.add(it) }
-        }
-        if (GatedTool.CONTACTS in plan.gatedTools) {
-            safeTool {
-                tool(SmsTools(context, turnGuard = plan.turnGuard, onSources = onSources, actionGate = actionGate))
-            }?.let { toolList.add(it) }
-            safeTool {
-                tool(GmailTools(context, turnGuard = plan.turnGuard, onSources = onSources, actionGate = actionGate))
-            }?.let { toolList.add(it) }
-        }
+        toolList.addAll(
+            PhoneToolsSpine.buildContactsAndPhoneToolProviders(
+                context = context,
+                gatedTools = plan.gatedTools,
+                turnGuard = plan.turnGuard,
+                actionGate = actionGate,
+                onSources = { _, msg -> onSources(msg) },
+                onPhoneReadUsed = onPhoneReadUsed,
+                onPermissionRequired = onPermissionRequired,
+                contactsProvider = contactsProvider,
+                smsProvider = smsProvider,
+                permissionChecker = permissionChecker
+            )
+        )
         if (GatedTool.ESTIMATOR in plan.gatedTools) {
             safeTool {
                 tool(EstimatorAgentTools(context, onSources = onSources))

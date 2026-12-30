@@ -153,24 +153,23 @@ class AlarmTools(
                 "Requested alarm for $time with label '$label'. The Clock app was triggered."
             }
 
-            if (actionGate != null) {
-                val detail = buildString {
-                    append("$time")
-                    if (label.isNotBlank()) append(" — ${label.trim()}")
-                    if (days.isNotBlank()) append(" (${days.trim()})")
-                }
-                actionGate.requestApproval(
-                    kind = OutwardActionKind.SET_ALARM,
-                    title = "Set Alarm",
-                    recipient = "Device Clock",
-                    content = detail,
-                    irreversible = false,
-                    irreversibilityLabel = "Reversible — can be toggled off or deleted in Clock",
-                    execute = setAction
-                )
-            } else {
-                setAction()
+            val gate = actionGate
+                ?: return "Approval gate unavailable: cannot set alarm without explicit user approval."
+
+            val detail = buildString {
+                append("$time")
+                if (label.isNotBlank()) append(" — ${label.trim()}")
+                if (days.isNotBlank()) append(" (${days.trim()})")
             }
+            gate.requestApproval(
+                kind = OutwardActionKind.SET_ALARM,
+                title = "Set Alarm",
+                recipient = "Device Clock",
+                content = detail,
+                irreversible = false,
+                irreversibilityLabel = "Reversible — can be toggled off or deleted in Clock",
+                execute = setAction
+            )
         } catch (t: Throwable) {
             "Could not set alarm: ${t.message}"
         }
@@ -182,18 +181,36 @@ class AlarmTools(
     fun dismissAlarm(
         @ToolParam(description = "Alarm label to dismiss, or 'all' for any active alarm") label: String
     ): String {
+        if (turnGuard?.isWebSearchTurn == true) {
+            actionGate?.recordBlocked(OutwardActionKind.DISMISS_ALARM, "", "Blocked by TurnGuard: ${label.trim()}")
+            return "Refused: Web search was used in this turn. Dismissing alarms based on web content requires explicit user confirmation."
+        }
         val cleanLabel = if (label.trim().equals("all", ignoreCase = true)) "" else label.trim()
+        val gate = actionGate
+            ?: return "Approval gate unavailable: cannot dismiss alarm without explicit user approval."
+
         return try {
-            val intent = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
-                if (cleanLabel.isNotBlank()) {
-                    putExtra(AlarmClock.EXTRA_MESSAGE, cleanLabel)
+            val dismissAction: () -> String = {
+                val intent = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
+                    if (cleanLabel.isNotBlank()) {
+                        putExtra(AlarmClock.EXTRA_MESSAGE, cleanLabel)
+                    }
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
                 }
-                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                context.startActivity(intent)
+                onSources("Alarm dismissal requested")
+                "Requested dismissal of clock alarm."
             }
-            context.startActivity(intent)
-            onSources("Alarm dismissal requested")
-            "Requested dismissal of clock alarm."
+            gate.requestApproval(
+                kind = OutwardActionKind.DISMISS_ALARM,
+                title = "Dismiss Alarm",
+                recipient = "Device Clock",
+                content = if (cleanLabel.isNotBlank()) "Alarm: $cleanLabel" else "Active alarm",
+                irreversible = false,
+                irreversibilityLabel = "Dismisses matching alarm in Clock",
+                execute = dismissAction
+            )
         } catch (t: Throwable) {
             "Could not dismiss alarm: ${t.message}"
         }
@@ -222,19 +239,18 @@ class AlarmTools(
                 "Requested $durationSeconds-second timer for '$label'. The Clock app was triggered."
             }
 
-            if (actionGate != null) {
-                actionGate.requestApproval(
-                    kind = OutwardActionKind.SET_TIMER,
-                    title = "Set Timer",
-                    recipient = "Device Clock",
-                    content = "${durationSeconds}s" + if (label.isNotBlank()) " — ${label.trim()}" else "",
-                    irreversible = false,
-                    irreversibilityLabel = "Reversible — can be cancelled in Clock",
-                    execute = setTimerAction
-                )
-            } else {
-                setTimerAction()
-            }
+            val gate = actionGate
+                ?: return "Approval gate unavailable: cannot set timer without explicit user approval."
+
+            gate.requestApproval(
+                kind = OutwardActionKind.SET_TIMER,
+                title = "Set Timer",
+                recipient = "Device Clock",
+                content = "${durationSeconds}s" + if (label.isNotBlank()) " — ${label.trim()}" else "",
+                irreversible = false,
+                irreversibilityLabel = "Reversible — can be cancelled in Clock",
+                execute = setTimerAction
+            )
         } catch (t: Throwable) {
             "Could not set timer: ${t.message}"
         }
@@ -376,19 +392,18 @@ class ReminderTools(
                 "Added reminder '$title' for $dateTime.$externalSyncNote"
             }
 
-            if (actionGate != null) {
-                actionGate.requestApproval(
-                    kind = OutwardActionKind.CALENDAR_REMINDER,
-                    title = "Add Reminder",
-                    recipient = "Reminders & Calendar",
-                    content = "${title.trim()} at ${dateTime.trim()}",
-                    irreversible = false,
-                    irreversibilityLabel = "Reversible — can be cancelled anytime",
-                    execute = executeAdd
-                )
-            } else {
-                executeAdd()
-            }
+            val gate = actionGate
+                ?: return "Approval gate unavailable: cannot add reminder without explicit user approval."
+
+            gate.requestApproval(
+                kind = OutwardActionKind.CALENDAR_REMINDER,
+                title = "Add Reminder",
+                recipient = "Reminders & Calendar",
+                content = "${title.trim()} at ${dateTime.trim()}",
+                irreversible = false,
+                irreversibilityLabel = "Reversible — can be cancelled anytime",
+                execute = executeAdd
+            )
         } catch (t: Throwable) {
             "Could not set reminder: ${t.message}"
         }
@@ -413,23 +428,43 @@ class ReminderTools(
     ): String {
         val idLong = reminderId.trim().toLongOrNull()
             ?: return "Invalid reminder ID '$reminderId'. Please specify the numeric reminder ID."
-        val removed = ReminderStore.remove(context, idLong)
-        if (removed) {
-            val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            val intent = Intent(context, ReminderReceiver::class.java)
-            val pendingIntent = PendingIntent.getBroadcast(
-                context,
-                idLong.toInt(),
-                intent,
-                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
-            )
-            if (pendingIntent != null) {
-                alarmManager.cancel(pendingIntent)
-            }
-            return "Cancelled reminder $idLong."
-        } else {
-            return "No reminder found with ID $idLong."
+        val target = ReminderStore.getAll(context).firstOrNull { it.id == idLong }
+            ?: return "No reminder found with ID $idLong."
+        if (turnGuard?.isWebSearchTurn == true) {
+            actionGate?.recordBlocked(OutwardActionKind.CANCEL_REMINDER, "", "Blocked by TurnGuard: reminder $idLong")
+            return "Refused: Web search was used in this turn. Cancelling reminders based on web content requires explicit user confirmation."
         }
+        val gate = actionGate
+            ?: return "Approval gate unavailable: cannot cancel reminder without explicit user approval."
+
+        return gate.requestApproval(
+            kind = OutwardActionKind.CANCEL_REMINDER,
+            title = "Cancel Reminder",
+            recipient = "Reminders",
+            content = "${target.title} (ID: $idLong)",
+            irreversible = false,
+            irreversibilityLabel = "Cancels scheduled reminder",
+            execute = {
+                val removed = ReminderStore.remove(context, idLong)
+                if (removed) {
+                    val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                    val intent = Intent(context, ReminderReceiver::class.java)
+                    val pendingIntent = PendingIntent.getBroadcast(
+                        context,
+                        idLong.toInt(),
+                        intent,
+                        PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    if (pendingIntent != null) {
+                        alarmManager.cancel(pendingIntent)
+                    }
+                    onSources("Cancelled reminder $idLong")
+                    "Cancelled reminder $idLong."
+                } else {
+                    "No reminder found with ID $idLong."
+                }
+            }
+        )
     }
 }
 
@@ -480,19 +515,18 @@ class SamsungNotesTools(
                 "Could not open notes app: ${t.message}"
             }
         }
-        return if (actionGate != null) {
-            actionGate.requestApproval(
-                kind = OutwardActionKind.SAVE_NOTE,
-                title = "Save Note Draft",
-                recipient = "Samsung Notes",
-                content = if (title.isNotBlank()) "$title\n$body" else body,
-                irreversible = false,
-                irreversibilityLabel = "Reversible — opens note draft for confirmation",
-                execute = openNotesAction
-            )
-        } else {
-            openNotesAction()
-        }
+        val gate = actionGate
+            ?: return "Approval gate unavailable: cannot save note draft without explicit user approval."
+
+        return gate.requestApproval(
+            kind = OutwardActionKind.SAVE_NOTE,
+            title = "Save Note Draft",
+            recipient = "Samsung Notes",
+            content = if (title.isNotBlank()) "$title\n$body" else body,
+            irreversible = false,
+            irreversibilityLabel = "Reversible — opens note draft for confirmation",
+            execute = openNotesAction
+        )
     }
 }
 

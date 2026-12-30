@@ -77,19 +77,18 @@ class GmailTools(
             }
         }
 
-        return if (actionGate != null) {
-            actionGate.requestApproval(
-                kind = OutwardActionKind.COMPOSE_EMAIL,
-                title = "Compose Email Draft",
-                recipient = recipient.trim(),
-                content = "Subject: ${subject.trim()}\n${body.trim()}",
-                irreversible = false,
-                irreversibilityLabel = "Reversible — opens email draft for review",
-                execute = openDraftAction
-            )
-        } else {
-            openDraftAction()
-        }
+        val gate = actionGate
+            ?: return "Approval gate unavailable: cannot compose email without explicit user approval."
+
+        return gate.requestApproval(
+            kind = OutwardActionKind.COMPOSE_EMAIL,
+            title = "Compose Email Draft",
+            recipient = recipient.trim(),
+            content = "Subject: ${subject.trim()}\n${body.trim()}",
+            irreversible = false,
+            irreversibilityLabel = "Reversible — opens email draft for review",
+            execute = openDraftAction
+        )
     }
 
     @Tool(description = "Open the Gmail application or email client to view the inbox.")

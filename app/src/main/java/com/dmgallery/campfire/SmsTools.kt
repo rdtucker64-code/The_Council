@@ -2,17 +2,19 @@ package com.dmgallery.campfire
 
 import android.Manifest
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.net.Uri
-import android.os.Build
-import android.provider.ContactsContract
-import android.provider.Telephony
-import android.telephony.SmsManager
 import android.util.Log
-import androidx.core.content.ContextCompat
+import com.dmgallery.campfire.assistant.AndroidContactsProvider
+import com.dmgallery.campfire.assistant.AndroidPhonePermissionChecker
+import com.dmgallery.campfire.assistant.AndroidSmsProvider
+import com.dmgallery.campfire.assistant.ContactRecord
+import com.dmgallery.campfire.assistant.ContactsProvider
 import com.dmgallery.campfire.assistant.OutwardActionKind
 import com.dmgallery.campfire.assistant.PhoneActionGate
+import com.dmgallery.campfire.assistant.PhoneNumberNormalizer
+import com.dmgallery.campfire.assistant.PhonePermissionChecker
+import com.dmgallery.campfire.assistant.PhonePrivacyPolicy
+import com.dmgallery.campfire.assistant.SmsProvider
+import com.dmgallery.campfire.assistant.SmsRecord
 import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.google.ai.edge.litertlm.ToolSet
@@ -22,13 +24,26 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
- * Assistant toolset for reading and sending text messages (SMS) and looking up contacts.
+ * Assistant toolset for permission-gated SMS reads and approval-gated SMS writes.
+ *
+ * - Reads (listSms, readSms, readRecentMessages) require READ_SMS, need no approval card,
+ *   cap list outputs, return snippets only in listSms, and notify [onPhoneReadUsed] so SMS
+ *   bodies are never written into session notes or long-term memory.
+ * - Writes (sendTextMessage, deleteSms) ALWAYS require a non-null [PhoneActionGate]. Zero silent
+ *   sends, zero silent deletes, and zero unapproved composer launches.
+ * - Contacts lookup feeds the sendTextMessage approval card so the user sees resolved name +
+ *   normalized phone number + exact message body before approving.
  */
 class SmsTools(
     private val context: Context,
     private val turnGuard: TurnGuard? = null,
     private val onSources: (String) -> Unit = {},
     private val actionGate: PhoneActionGate? = null,
+    private val smsProvider: SmsProvider = AndroidSmsProvider(context),
+    private val contactsProvider: ContactsProvider = AndroidContactsProvider(context),
+    private val permissionChecker: PhonePermissionChecker = AndroidPhonePermissionChecker(context),
+    private val onPhoneReadUsed: () -> Unit = {},
+    private val onPermissionRequired: (List<String>) -> Unit = {},
     private val hasSendSmsPermOverride: (() -> Boolean)? = null,
     private val resolvePhoneOverride: ((String) -> String?)? = null,
     private val directSendExecutor: ((number: String, message: String) -> Unit)? = null,
@@ -36,116 +51,132 @@ class SmsTools(
 ) : ToolSet {
 
     private val tag = "SmsTools"
+    private val dateFormatter = DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.ENGLISH)
 
-    private fun hasReadSmsPermission(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
-
-    private fun hasSendSmsPermission(): Boolean =
-        hasSendSmsPermOverride?.invoke()
-            ?: (ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED)
-
-    private fun hasReadContactsPermission(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
-
-    @Tool(description = "Read recent text messages (SMS) from the phone's inbox or outbox, optionally filtered by contact name or phone number.")
-    fun readRecentMessages(
-        @ToolParam(description = "Contact name or phone number filter, or 'all' to read all recent messages") senderFilter: String
-    ): String {
-        val cleanFilter = if (senderFilter.trim().equals("all", ignoreCase = true)) "" else senderFilter.trim()
-        return readRecentMessages(10, cleanFilter)
+    private fun logError(msg: String, t: Throwable) {
+        try {
+            Log.e(tag, msg, t)
+        } catch (_: Throwable) {
+            // Unstubbed Log in pure JVM unit tests
+        }
     }
 
-    fun readRecentMessages(
-        count: Int,
-        senderFilter: String = ""
+    private fun hasReadSms(): Boolean = permissionChecker.hasReadSms()
+    private fun hasReadContacts(): Boolean = permissionChecker.hasReadContacts()
+    private fun hasSendSms(): Boolean = hasSendSmsPermOverride?.invoke() ?: permissionChecker.hasSendSms()
+
+    private fun missingPermissionResponse(vararg permissions: String): String {
+        val list = permissions.toList()
+        onPermissionRequired(list)
+        val joined = list.joinToString(", ")
+        return "PERMISSION_REQUIRED: $joined. Grant SMS/Contacts permission in Settings > Permissions & Defaults (or tap Grant) to use this action."
+    }
+
+    @Tool(description = "List recent SMS messages with short snippets only (capped at 20). Optionally filter by contact name, phone number, or 'all'. Read-only, no approval needed.")
+    fun listSms(
+        @ToolParam(description = "Maximum number of SMS messages to list, between 1 and 20") limit: Int,
+        @ToolParam(description = "Contact name or phone number filter, or 'all' for all recent messages") senderFilter: String
     ): String {
-        if (!hasReadSmsPermission()) {
-            return "Permission to read SMS is not granted. Please grant SMS permissions in Android Settings."
+        if (!hasReadSms()) {
+            return missingPermissionResponse(Manifest.permission.READ_SMS)
         }
-
         return try {
-            val limit = count.coerceIn(1, 20)
-            val projection = arrayOf(
-                Telephony.Sms._ID,
-                Telephony.Sms.ADDRESS,
-                Telephony.Sms.BODY,
-                Telephony.Sms.DATE,
-                Telephony.Sms.TYPE
-            )
-            val sortOrder = "${Telephony.Sms.DATE} DESC LIMIT $limit"
+            onPhoneReadUsed()
+            val capped = limit.coerceIn(1, PhonePrivacyPolicy.MAX_LIST_SMS)
+            val cleanFilter = if (senderFilter.trim().equals("all", ignoreCase = true)) "" else senderFilter.trim()
 
-            val selection: String?
-            val selectionArgs: Array<String>?
-            if (senderFilter.isNotBlank()) {
-                val resolvedNumbers = if (hasReadContactsPermission()) {
-                    resolveNumbersForContact(senderFilter.trim())
-                } else emptyList()
-
-                val numbersToMatch = (resolvedNumbers + senderFilter.trim()).distinct()
-                val placeholders = numbersToMatch.joinToString(",") { "?" }
-                selection = "${Telephony.Sms.ADDRESS} IN ($placeholders) OR ${Telephony.Sms.ADDRESS} LIKE ?"
-                selectionArgs = (numbersToMatch + "%${senderFilter.trim()}%").toTypedArray()
-            } else {
-                selection = null
-                selectionArgs = null
+            val resolvedAddresses = mutableListOf<String>()
+            if (cleanFilter.isNotBlank() && !PhoneNumberNormalizer.isLikelyPhoneNumber(cleanFilter)) {
+                if (!hasReadContacts()) {
+                    return missingPermissionResponse(Manifest.permission.READ_CONTACTS) +
+                        " (Needed to resolve contact name '$cleanFilter'; or pass a phone number directly.)"
+                }
+                val matches = contactsProvider.searchContacts(cleanFilter, 10)
+                for (c in matches) {
+                    c.phones.forEach { p ->
+                        resolvedAddresses.add(p.normalizedNumber)
+                        resolvedAddresses.add(p.number)
+                    }
+                }
+                if (resolvedAddresses.isEmpty()) {
+                    onSources("SMS: 0 listed")
+                    return "No contact found matching '$cleanFilter' to filter SMS messages."
+                }
+            } else if (cleanFilter.isNotBlank()) {
+                PhoneNumberNormalizer.normalize(cleanFilter)?.let { resolvedAddresses.add(it) }
+                resolvedAddresses.add(cleanFilter)
             }
 
-            val messages = mutableListOf<String>()
-            val formatter = DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.ENGLISH)
+            val records = smsProvider.listMessages(
+                limit = capped,
+                addresses = resolvedAddresses.distinct(),
+                rawFilter = cleanFilter
+            ).take(capped)
 
-            context.contentResolver.query(
-                Telephony.Sms.CONTENT_URI,
-                projection,
-                selection,
-                selectionArgs,
-                sortOrder
-            )?.use { cursor ->
-                val addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
-                val bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY)
-                val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
-                val typeIdx = cursor.getColumnIndex(Telephony.Sms.TYPE)
-
-                while (cursor.moveToNext()) {
-                    val address = cursor.getString(addrIdx) ?: "Unknown"
-                    val body = cursor.getString(bodyIdx) ?: ""
-                    val dateMillis = cursor.getLong(dateIdx)
-                    val type = cursor.getInt(typeIdx)
-
-                    val direction = when (type) {
-                        Telephony.Sms.MESSAGE_TYPE_INBOX -> "Incoming"
-                        Telephony.Sms.MESSAGE_TYPE_SENT -> "Sent"
-                        else -> "Message"
-                    }
-
-                    val contactName = if (hasReadContactsPermission()) {
-                        lookupContactName(address) ?: address
-                    } else address
-
-                    val dateStr = Instant.ofEpochMilli(dateMillis)
-                        .atZone(ZoneId.systemDefault())
-                        .format(formatter)
-
-                    messages.add("[$dateStr] $contactName ($direction): $body")
+            if (records.isEmpty()) {
+                onSources("SMS: 0 listed")
+                return if (cleanFilter.isNotBlank()) {
+                    "No SMS messages found matching '$cleanFilter'."
+                } else {
+                    "No recent SMS messages found."
                 }
             }
 
-            if (messages.isEmpty()) {
-                onSources("SMS: 0 messages found")
-                return if (senderFilter.isNotBlank()) "No messages found matching '$senderFilter'." else "No recent messages found."
-            }
-
-            onSources("SMS: ${messages.size} message(s) read")
-            messages.joinToString("\n---\n")
+            onSources("SMS: ${records.size} listed")
+            buildString {
+                append("Recent SMS (showing ${records.size}, snippets only — call readSms(messageId) for full body):\n")
+                for (msg in records) {
+                    val senderLabel = formatSenderLabel(msg.address, msg.normalizedAddress)
+                    val direction = if (msg.isIncoming) "Incoming" else "Sent"
+                    val dateStr = formatDate(msg.dateMillis)
+                    val snippet = PhonePrivacyPolicy.formatSmsSnippet(msg.body)
+                    append("- [SMS ID: ${msg.id}] [$dateStr] $senderLabel ($direction): $snippet\n")
+                }
+            }.trimEnd()
         } catch (t: Throwable) {
-            Log.e(tag, "readRecentMessages error", t)
-            "Could not read messages: ${t.message}"
+            logError("listSms error", t)
+            "Could not list SMS messages: ${t.message}"
         }
     }
 
-    @Tool(description = "Send a text message (SMS) to a contact name or phone number. Stages for explicit user approval when an approval gate is active; otherwise opens prefilled message in default SMS app.")
+    @Tool(description = "Read the full body of one SMS message by its numeric SMS ID (from listSms). Read-only, no approval needed.")
+    fun readSms(
+        @ToolParam(description = "The SMS message ID returned by listSms, e.g. '104'") messageId: String
+    ): String {
+        if (!hasReadSms()) {
+            return missingPermissionResponse(Manifest.permission.READ_SMS)
+        }
+        val cleanId = messageId.trim()
+        if (cleanId.isBlank()) return "SMS message ID cannot be empty."
+        return try {
+            onPhoneReadUsed()
+            val msg = smsProvider.getMessageById(cleanId)
+                ?: return "No SMS message found with ID '$cleanId'."
+            val senderLabel = formatSenderLabel(msg.address, msg.normalizedAddress)
+            val direction = if (msg.isIncoming) "Incoming" else "Sent"
+            val dateStr = formatDate(msg.dateMillis)
+            onSources("SMS: 1 read")
+            buildString {
+                append("SMS [ID: ${msg.id}]\n")
+                append("From/To: $senderLabel ($direction)\n")
+                append("Date: $dateStr\n")
+                append("Body:\n${msg.body}")
+            }
+        } catch (t: Throwable) {
+            logError("readSms error", t)
+            "Could not read SMS message: ${t.message}"
+        }
+    }
+
+    @Tool(description = "Read recent text message snippets (alias for listSms with limit 10). Read-only, no approval needed.")
+    fun readRecentMessages(
+        @ToolParam(description = "Contact name or phone number filter, or 'all' to read all recent messages") senderFilter: String
+    ): String = listSms(10, senderFilter)
+
+    @Tool(description = "Send a text message (SMS) to a contact name or phone number. Always stages an explicit approval card showing resolved name, normalized number, and exact body.")
     fun sendTextMessage(
         @ToolParam(description = "Contact name (e.g. 'Mom', 'Alice') or phone number (e.g. '+15551234567')") recipient: String,
-        @ToolParam(description = "The text message content to send") message: String
+        @ToolParam(description = "The exact text message body to send") message: String
     ): String {
         if (turnGuard?.isWebSearchTurn == true) {
             actionGate?.recordBlocked(
@@ -155,194 +186,268 @@ class SmsTools(
             )
             return "Refused: Web search was used in this turn. Sending text messages based on web content requires explicit user confirmation. Ask the user if they would like to send this message."
         }
-        if (recipient.isBlank()) return "Recipient cannot be empty."
-        if (message.isBlank()) return "Message text cannot be empty."
+        val cleanRecipient = recipient.trim()
+        val cleanBody = message.trim()
+        if (cleanRecipient.isBlank()) return "Recipient cannot be empty."
+        if (cleanBody.isBlank()) return "Message text cannot be empty."
+
+        val gate = actionGate
+            ?: return "Approval gate unavailable: cannot send SMS without explicit user approval."
 
         return try {
-            val targetNumber = resolvePhoneOverride?.invoke(recipient.trim())
-                ?: resolvePhoneNumber(recipient.trim())
-                ?: return "Could not find a phone number for '$recipient'. Please verify the contact name or provide the phone number directly."
-            val recipientLabel = if (recipient != targetNumber) "$recipient ($targetNumber)" else targetNumber
-            val canDirectSend = hasSendSmsPermission()
-
-            val sendAction: () -> String = {
-                if (canDirectSend && actionGate != null) {
-                    if (directSendExecutor != null) {
-                        directSendExecutor.invoke(targetNumber, message)
+            val resolved = resolveRecipientForSms(cleanRecipient)
+            when (resolved) {
+                is RecipientResolution.Error -> return resolved.message
+                is RecipientResolution.Resolved -> {
+                    val targetNumber = resolved.normalizedNumber
+                    val recipientLabel = if (!resolved.displayName.isNullOrBlank()) {
+                        "${resolved.displayName} ($targetNumber)"
                     } else {
-                        val smsManager: SmsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            context.getSystemService(SmsManager::class.java)
+                        targetNumber
+                    }
+
+                    val canDirectSend = hasSendSms()
+                    if (!canDirectSend) {
+                        onPermissionRequired(listOf(Manifest.permission.SEND_SMS))
+                    }
+
+                    val sendAction: () -> String = {
+                        if (canDirectSend) {
+                            if (directSendExecutor != null) {
+                                directSendExecutor.invoke(targetNumber, cleanBody)
+                            } else {
+                                smsProvider.sendSms(targetNumber, cleanBody)
+                            }
+                            onSources("SMS sent to $recipientLabel")
+                            "Text message successfully sent to $recipientLabel: \"$cleanBody\""
                         } else {
-                            @Suppress("DEPRECATION")
-                            SmsManager.getDefault()
-                        }
-                        val parts = smsManager.divideMessage(message)
-                        if (parts.size > 1) {
-                            smsManager.sendMultipartTextMessage(targetNumber, null, parts, null, null)
-                        } else {
-                            smsManager.sendTextMessage(targetNumber, null, message, null, null)
+                            if (composerLauncher != null) {
+                                composerLauncher.invoke(targetNumber, cleanBody)
+                            } else {
+                                smsProvider.openSmsDraft(targetNumber, cleanBody)
+                            }
+                            onSources("SMS draft opened for $recipientLabel")
+                            "Opened default SMS app prefilled for $recipientLabel (SEND_SMS permission not granted — tap Send in your SMS app to deliver)."
                         }
                     }
-                    onSources("SMS sent to $recipientLabel")
-                    "Text message successfully sent to $recipientLabel: \"$message\""
-                } else {
-                    if (composerLauncher != null) {
-                        composerLauncher.invoke(targetNumber, message)
-                    } else {
-                        val intent = Intent(Intent.ACTION_SENDTO).apply {
-                            data = Uri.parse("smsto:$targetNumber")
-                            putExtra("sms_body", message)
-                            putExtra(Intent.EXTRA_TEXT, message)
-                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                        }
-                        context.startActivity(intent)
-                    }
-                    onSources("SMS composer opened for $recipientLabel")
-                    "Opened default SMS app prefilled for $recipientLabel. Please tap Send to deliver."
-                }
-            }
 
-            if (actionGate != null) {
-                actionGate.requestApproval(
-                    kind = OutwardActionKind.SEND_SMS,
-                    title = if (canDirectSend) "Send SMS" else "Open SMS Draft",
-                    recipient = recipientLabel,
-                    content = message,
-                    irreversible = canDirectSend,
-                    irreversibilityLabel = if (canDirectSend) {
-                        "Irreversible — sends SMS immediately"
-                    } else {
-                        "Reversible — opens prefilled SMS draft"
-                    },
-                    execute = sendAction
-                )
-            } else {
-                // Without an explicit approval gate (e.g. main chat), NEVER silently send via SmsManager.
-                sendAction()
-            }
-        } catch (t: Throwable) {
-            Log.e(tag, "sendTextMessage error", t)
-            "Could not send message: ${t.message}"
-        }
-    }
-
-    @Tool(description = "Search the device contact book for names, phone numbers, and email addresses.")
-    fun searchContacts(
-        @ToolParam(description = "Name or partial name to search for, e.g. 'John'") query: String
-    ): String {
-        if (!hasReadContactsPermission()) {
-            return "Contact permission is not granted. Please enable Contacts permission in Android Settings."
-        }
-        if (query.isBlank()) return "Query cannot be empty."
-
-        return try {
-            val projection = arrayOf(
-                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                ContactsContract.CommonDataKinds.Phone.NUMBER,
-                ContactsContract.CommonDataKinds.Phone.TYPE
-            )
-            val selection = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?"
-            val selectionArgs = arrayOf("%${query.trim()}%")
-
-            val results = mutableListOf<String>()
-            context.contentResolver.query(
-                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                projection,
-                selection,
-                selectionArgs,
-                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
-            )?.use { cursor ->
-                val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-                val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                val typeIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.TYPE)
-
-                while (cursor.moveToNext() && results.size < 10) {
-                    val name = cursor.getString(nameIdx) ?: "Unknown"
-                    val number = cursor.getString(numIdx) ?: ""
-                    val type = cursor.getInt(typeIdx)
-                    val typeLabel = ContactsContract.CommonDataKinds.Phone.getTypeLabel(
-                        context.resources,
-                        type,
-                        "Phone"
+                    gate.requestApproval(
+                        kind = OutwardActionKind.SEND_SMS,
+                        title = if (canDirectSend) "Send SMS" else "Open SMS Draft",
+                        recipient = recipientLabel,
+                        content = cleanBody,
+                        irreversible = canDirectSend,
+                        irreversibilityLabel = if (canDirectSend) {
+                            "Irreversible — sends SMS immediately"
+                        } else {
+                            "Reversible — SEND_SMS permission not granted; opens prefilled SMS draft"
+                        },
+                        warning = if (canDirectSend) null else {
+                            "SEND_SMS permission is not granted. Approving opens your default SMS app with this draft — nothing is sent automatically."
+                        },
+                        execute = sendAction
                     )
-                    results.add("$name: $number ($typeLabel)")
                 }
             }
-
-            if (results.isEmpty()) {
-                onSources("Contacts: 0 found")
-                return "No contacts found matching '$query'."
-            }
-
-            onSources("Contacts: ${results.size} found")
-            results.joinToString("\n")
         } catch (t: Throwable) {
-            Log.e(tag, "searchContacts error", t)
-            "Could not search contacts: ${t.message}"
+            logError("sendTextMessage error", t)
+            "Could not prepare SMS: ${t.message}"
         }
     }
 
-    private fun resolvePhoneNumber(input: String): String? {
-        val clean = input.replace("[^0-9+]".toRegex(), "")
-        if (clean.length >= 7) return clean
-
-        if (!hasReadContactsPermission()) return null
-
-        val projection = arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER)
-        val selection = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?"
-        val selectionArgs = arrayOf("%$input%")
-
-        context.contentResolver.query(
-            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            projection,
-            selection,
-            selectionArgs,
-            null
-        )?.use { cursor ->
-            if (cursor.moveToNext()) {
-                val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                return cursor.getString(numIdx)
-            }
+    @Tool(description = "Delete an SMS message by ID or sender filter. Note: Android restricts SMS deletion to the default SMS app; when not default, this stages an approval card to open the SMS thread so the user can delete it there.")
+    fun deleteSms(
+        @ToolParam(description = "SMS message ID (from listSms) or contact name / phone number of the thread to open") messageIdOrFilter: String
+    ): String {
+        if (turnGuard?.isWebSearchTurn == true) {
+            actionGate?.recordBlocked(
+                OutwardActionKind.DELETE_SMS,
+                messageIdOrFilter.trim(),
+                "Blocked by TurnGuard (web search used in this turn)"
+            )
+            return "Refused: Web search was used in this turn. Deleting SMS messages based on web content requires explicit user confirmation."
         }
-        return null
-    }
+        val gate = actionGate
+            ?: return "Approval gate unavailable: cannot delete or open SMS for deletion without explicit user approval."
 
-    private fun resolveNumbersForContact(name: String): List<String> {
-        val numbers = mutableListOf<String>()
-        val projection = arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER)
-        val selection = "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?"
-        val selectionArgs = arrayOf("%$name%")
-
-        context.contentResolver.query(
-            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-            projection,
-            selection,
-            selectionArgs,
-            null
-        )?.use { cursor ->
-            val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-            while (cursor.moveToNext()) {
-                cursor.getString(numIdx)?.let { numbers.add(it) }
-            }
+        if (!hasReadSms()) {
+            return missingPermissionResponse(Manifest.permission.READ_SMS)
         }
-        return numbers
-    }
 
-    private fun lookupContactName(phoneNumber: String): String? {
-        val uri = Uri.withAppendedPath(
-            ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
-            Uri.encode(phoneNumber)
-        )
-        val projection = arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME)
+        val query = messageIdOrFilter.trim()
+        if (query.isBlank()) return "Specify the SMS message ID, contact name, or phone number."
+
         return try {
-            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
-                if (cursor.moveToNext()) {
-                    val idx = cursor.getColumnIndex(ContactsContract.PhoneLookup.DISPLAY_NAME)
-                    cursor.getString(idx)
-                } else null
+            val targetMessage = findTargetSms(query)
+            if (!permissionChecker.isDefaultSmsApp()) {
+                val targetNumber = targetMessage?.normalizedAddress
+                    ?: targetMessage?.address
+                    ?: (resolvePhoneOverride?.invoke(query)
+                        ?: PhoneNumberNormalizer.normalize(query)
+                        ?: if (hasReadContacts()) {
+                            contactsProvider.searchContacts(query, 2).singleOrNull()?.primaryPhone?.normalizedNumber
+                        } else null)
+                    ?: ""
+
+                val targetLabel = when {
+                    targetMessage != null -> formatSenderLabel(targetMessage.address, targetMessage.normalizedAddress)
+                    targetNumber.isNotBlank() -> formatSenderLabel(targetNumber, PhoneNumberNormalizer.normalize(targetNumber))
+                    else -> query
+                }
+
+                val targetDetail = if (targetMessage != null) {
+                    val snippet = PhonePrivacyPolicy.formatSmsSnippet(targetMessage.body)
+                    "Android only allows the default SMS app to delete text messages.\n" +
+                        "Approving opens this thread in your SMS app so you can delete it there.\n" +
+                        "Message [ID: ${targetMessage.id}] (${formatDate(targetMessage.dateMillis)}): $snippet"
+                } else {
+                    "Android only allows the default SMS app to delete text messages.\n" +
+                        "Approving opens the conversation for $targetLabel in your SMS app so you can delete it there."
+                }
+
+                val approvalMsg = gate.requestApproval(
+                    kind = OutwardActionKind.OPEN_SMS_THREAD,
+                    title = "Open SMS Thread to Delete",
+                    recipient = targetLabel,
+                    content = targetDetail,
+                    irreversible = false,
+                    irreversibilityLabel = "Reversible — opens your default SMS app (does not delete automatically)",
+                    warning = "Android restricts deleting SMS to the default SMS app. The Council cannot delete texts directly.",
+                    execute = {
+                        smsProvider.openSmsThread(targetNumber)
+                        onSources("Opened SMS thread for $targetLabel")
+                        "Opened the conversation with $targetLabel in your default SMS app so you can delete the message there."
+                    }
+                )
+                return "ANDROID_LIMITATION: Android restricts deleting SMS messages to the phone's default SMS app, so I cannot delete texts directly. $approvalMsg"
             }
-        } catch (_: Exception) {
-            null
+
+            // Default SMS app path (rare/testable): still requires explicit irreversible approval card
+            val msg = targetMessage
+                ?: return "No SMS message found matching '$query'."
+            val senderLabel = formatSenderLabel(msg.address, msg.normalizedAddress)
+            val dateStr = formatDate(msg.dateMillis)
+            gate.requestApproval(
+                kind = OutwardActionKind.DELETE_SMS,
+                title = "Delete SMS",
+                recipient = senderLabel,
+                content = "[$dateStr] ${msg.body}",
+                irreversible = true,
+                irreversibilityLabel = "Irreversible — permanently deletes this SMS message",
+                execute = {
+                    val ok = smsProvider.deleteSms(msg.id)
+                    if (ok) {
+                        onSources("SMS deleted: ID ${msg.id}")
+                        "Deleted SMS [ID: ${msg.id}] from $senderLabel."
+                    } else {
+                        "Could not delete SMS [ID: ${msg.id}]. Android may restrict SMS deletion to the default SMS app."
+                    }
+                }
+            )
+        } catch (t: Throwable) {
+            logError("deleteSms error", t)
+            "Could not prepare SMS deletion: ${t.message}"
+        }
+    }
+
+    private sealed class RecipientResolution {
+        data class Resolved(val displayName: String?, val normalizedNumber: String) : RecipientResolution()
+        data class Error(val message: String) : RecipientResolution()
+    }
+
+    private fun resolveRecipientForSms(rawRecipient: String): RecipientResolution {
+        // Explicit test override
+        resolvePhoneOverride?.let { override ->
+            val rawResolved = override.invoke(rawRecipient)
+                ?: return RecipientResolution.Error(
+                    "Could not find a phone number for '$rawRecipient'. Please verify the contact name or provide the phone number directly."
+                )
+            val norm = PhoneNumberNormalizer.normalize(rawResolved) ?: rawResolved
+            val display = if (rawRecipient != rawResolved && rawRecipient != norm) rawRecipient else null
+            return RecipientResolution.Resolved(display, norm)
+        }
+
+        // Direct phone number input
+        if (PhoneNumberNormalizer.isLikelyPhoneNumber(rawRecipient)) {
+            val normalized = PhoneNumberNormalizer.normalize(rawRecipient)
+                ?: return RecipientResolution.Error("Invalid phone number '$rawRecipient'.")
+            val contactName = if (hasReadContacts()) {
+                contactsProvider.findByNormalizedNumber(normalized).firstOrNull()?.displayName
+            } else null
+            return RecipientResolution.Resolved(contactName, normalized)
+        }
+
+        // Contact name input -> requires READ_CONTACTS
+        if (!hasReadContacts()) {
+            return RecipientResolution.Error(
+                missingPermissionResponse(Manifest.permission.READ_CONTACTS) +
+                    " (Needed to look up '$rawRecipient' in Contacts; or provide a phone number directly.)"
+            )
+        }
+
+        val exact = contactsProvider.findByExactName(rawRecipient)
+        val matches: List<ContactRecord> = if (exact.isNotEmpty()) {
+            exact
+        } else {
+            contactsProvider.searchContacts(rawRecipient, 10)
+        }
+
+        val withPhones = matches.filter { it.primaryPhone != null }
+        if (withPhones.isEmpty()) {
+            return RecipientResolution.Error(
+                "Could not find a contact with a phone number matching '$rawRecipient'. Please verify the name or provide the number directly."
+            )
+        }
+        if (withPhones.size > 1) {
+            val options = withPhones.joinToString("\n") { c ->
+                "- [ID: ${c.id}] ${c.displayName} (${c.primaryPhone!!.normalizedNumber}, ${c.primaryPhone!!.label})"
+            }
+            return RecipientResolution.Error(
+                "Multiple contacts match '$rawRecipient'. Ask the user which one to text:\n$options"
+            )
+        }
+
+        val contact = withPhones.first()
+        val phone = contact.primaryPhone!!
+        return RecipientResolution.Resolved(contact.displayName, phone.normalizedNumber)
+    }
+
+    private fun findTargetSms(query: String): SmsRecord? {
+        smsProvider.getMessageById(query)?.let { return it }
+        val addresses = mutableListOf<String>()
+        if (PhoneNumberNormalizer.isLikelyPhoneNumber(query)) {
+            PhoneNumberNormalizer.normalize(query)?.let { addresses.add(it) }
+            addresses.add(query)
+        } else if (hasReadContacts()) {
+            contactsProvider.searchContacts(query, 5).forEach { c ->
+                c.phones.forEach { p ->
+                    addresses.add(p.normalizedNumber)
+                    addresses.add(p.number)
+                }
+            }
+        }
+        return smsProvider.listMessages(limit = 1, addresses = addresses.distinct(), rawFilter = query)
+            .firstOrNull()
+    }
+
+    private fun formatSenderLabel(rawAddress: String, normalizedAddress: String?): String {
+        val norm = normalizedAddress ?: PhoneNumberNormalizer.normalize(rawAddress)
+        if (norm != null && hasReadContacts()) {
+            val contact = contactsProvider.findByNormalizedNumber(norm).firstOrNull()
+            if (contact != null) {
+                return "${contact.displayName} ($norm)"
+            }
+        }
+        return norm ?: rawAddress
+    }
+
+    private fun formatDate(dateMillis: Long): String {
+        return try {
+            Instant.ofEpochMilli(dateMillis)
+                .atZone(ZoneId.systemDefault())
+                .format(dateFormatter)
+        } catch (_: Throwable) {
+            dateMillis.toString()
         }
     }
 }

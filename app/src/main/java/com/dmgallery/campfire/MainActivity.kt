@@ -1697,6 +1697,83 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     var pendingClarifyRequest by mutableStateOf<ChatClarifyRequest?>(null)
     internal var nextSendFromClarifySheet: Boolean = false
     var pendingToolSuggestion by mutableStateOf<ToolSuggestion?>(null)
+    var pendingOutwardAction by mutableStateOf<com.dmgallery.campfire.assistant.PendingOutwardAction?>(null)
+    var pendingPhonePermissions by mutableStateOf<List<String>>(emptyList())
+    @Volatile internal var turnUsedPhoneReadTools: Boolean = false
+
+    val chatActionGate: com.dmgallery.campfire.assistant.PhoneActionGate by lazy {
+        com.dmgallery.campfire.assistant.PhoneActionGate(
+            context = getApplication<Application>(),
+            source = "chat",
+            onPendingAction = { action ->
+                scope.launch(Dispatchers.Main) {
+                    pendingOutwardAction = action
+                }
+            }
+        )
+    }
+
+    fun approvePendingOutwardAction(actionId: String) {
+        scope.launch(Dispatchers.IO) {
+            val result = chatActionGate.approve(actionId)
+            withContext(Dispatchers.Main) {
+                if (pendingOutwardAction?.id == actionId) {
+                    pendingOutwardAction = null
+                }
+                status = result
+                val chatId = currentChatId
+                if (chatId.isNotBlank() && result.isNotBlank()) {
+                    val now = System.currentTimeMillis()
+                    messages.add(ChatMessage(false, result, stats = "Approved action"))
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            messageDao.save(
+                                MessageEntity(
+                                    id = java.util.UUID.randomUUID().toString(),
+                                    chatId = chatId,
+                                    fromUser = false,
+                                    text = result,
+                                    stats = "Approved action",
+                                    createdAt = now
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun declinePendingOutwardAction(actionId: String) {
+        scope.launch(Dispatchers.IO) {
+            val result = chatActionGate.decline(actionId)
+            withContext(Dispatchers.Main) {
+                if (pendingOutwardAction?.id == actionId) {
+                    pendingOutwardAction = null
+                }
+                status = result
+                val chatId = currentChatId
+                if (chatId.isNotBlank() && result.isNotBlank()) {
+                    val now = System.currentTimeMillis()
+                    messages.add(ChatMessage(false, result, stats = "Declined action"))
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            messageDao.save(
+                                MessageEntity(
+                                    id = java.util.UUID.randomUUID().toString(),
+                                    chatId = chatId,
+                                    fromUser = false,
+                                    text = result,
+                                    stats = "Declined action",
+                                    createdAt = now
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // --- Deep Research (in-chat) ---
     var deepResearchArmed by mutableStateOf(false)
@@ -2738,13 +2815,21 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     java.time.format.DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy", java.util.Locale.ENGLISH)
                 )
             } catch (_: Throwable) { "" }
+            val phoneCaps = com.dmgallery.campfire.assistant.AndroidPhonePermissionChecker(
+                getApplication<Application>()
+            ).snapshot(
+                contactsToggleOn = selectedProfile?.contactsEnabled == true,
+                phoneToolsToggleOn = selectedProfile?.phoneToolsEnabled == true
+            )
             val toolPrompt = AssistantPromptAssembler.buildTurnToolsBlock(
                 todayStr = todayStr,
                 gatedTools = effectiveGatedTools,
                 includeClarifyHint = true,
                 hasSessionOverrides = sessionNotesOn && activeSessionNotes.contains("[OVERRIDE]", ignoreCase = true),
                 responseBudgetTokens = if (budgetMode == ResponseBudgetPolicy.BudgetMode.DEEP_RESEARCH_SYNTHESIS) requestedMaxTokens else 0,
-                budgetMode = budgetMode
+                budgetMode = budgetMode,
+                phoneCapabilities = phoneCaps,
+                contactsOrSmsIntent = ToolGate.hasContactsOrSmsIntent(lastTurnUserPrompt)
             )
             prompt += toolPrompt
             android.util.Log.d("Context", "Tool prompt: ~${toolPrompt.length / 4} tokens (${toolPrompt.length} chars)")
@@ -2983,17 +3068,21 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             }?.let { add(it) }
                         }
 
-                        if (GatedTool.CONTACTS in effectiveGatedTools) {
-                            safeTool { tool(SmsTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("sms", it) })) }?.let { add(it) }
-                            safeTool { tool(GmailTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("gmail", it) })) }?.let { add(it) }
-                        }
-
-                        if (GatedTool.PHONE in effectiveGatedTools) {
-                            safeTool { tool(CalendarTools(context = app, onSources = { recordToolSource("calendar", it) }, turnGuard = turnGuard)) }?.let { add(it) }
-                            safeTool { tool(AlarmTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("alarm", it) })) }?.let { add(it) }
-                            safeTool { tool(ReminderTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("reminder", it) })) }?.let { add(it) }
-                            safeTool { tool(SamsungNotesTools(context = app, turnGuard = turnGuard, onSources = { recordToolSource("notes", it) })) }?.let { add(it) }
-                        }
+                        addAll(
+                            com.dmgallery.campfire.assistant.PhoneToolsSpine.buildContactsAndPhoneToolProviders(
+                                context = app,
+                                gatedTools = effectiveGatedTools,
+                                turnGuard = turnGuard,
+                                actionGate = chatActionGate,
+                                onSources = { toolName, msg -> recordToolSource(toolName, msg) },
+                                onPhoneReadUsed = { turnUsedPhoneReadTools = true },
+                                onPermissionRequired = { perms ->
+                                    scope.launch(Dispatchers.Main) {
+                                        pendingPhonePermissions = (pendingPhonePermissions + perms).distinct()
+                                    }
+                                }
+                            )
+                        )
 
                         if (GatedTool.IMAGE_GEN in effectiveGatedTools) {
                             safeTool {
@@ -3444,8 +3533,12 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         it.data.contains(chatId)
             }
 
-            // Build multi-turn user context from the last few turns so projects/decisions that firm up across messages get caught
-            val recentWindow = recentMessages.filter { it.text.isNotBlank() }.takeLast(8)
+            // Build multi-turn user context from the last few turns so projects/decisions that firm up across messages get caught.
+            // Strip any prior assistant turns that read Contacts/SMS so phone PII never leaks into long-term memory.
+            val recentWindow = com.dmgallery.campfire.assistant.PhonePrivacyPolicy
+                .sanitizeMessagesForMemoryScribe(recentMessages)
+                .filter { it.text.isNotBlank() }
+                .takeLast(8)
             val multiTurnUserText = buildString {
                 val userTexts = recentWindow.filter { it.fromUser }.map { it.text.trim() }
                 if (userTexts.isNotEmpty()) {
@@ -4039,6 +4132,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             turnGuard.reset()
             turnModifiedNotes.clear()
             turnToolOutcomes.clear()
+            turnUsedPhoneReadTools = false
+            withContext(Dispatchers.Main) {
+                pendingPhonePermissions = emptyList()
+            }
             lastTurnActivityAtMs.set(System.currentTimeMillis())
             val activeProfile = activeChatProfileOverride ?: currentProfileId?.let { profileDao.getById(it) }
             val campaignIdNow = currentCampaignId
@@ -4803,6 +4900,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         )
                     var stats = "first text $first ms, total $total ms" +
                             (if (hitBudgetLimit) " • Reached response token budget" else "") +
+                            (if (turnUsedPhoneReadTools) "\n${com.dmgallery.campfire.assistant.PhonePrivacyPolicy.PHONE_READ_STATS_TAG}" else "") +
                             if (sourcesNote.isNotBlank()) "\n$sourcesNote" else ""
 
                     val parsedDM = DmReplyParser.parse(cleanReply)
@@ -4966,11 +5064,15 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     val captureAttachedPath = attachedPath
                     val captureIsNewChat = isNewChat
 
+                    val captureSuppressMemory = com.dmgallery.campfire.assistant.PhonePrivacyPolicy
+                        .shouldSuppressMemoryScribe(turnUsedPhoneReadTools)
+
                     // Release busy flag so the UI is responsive while title + scribe run sequentially on engineMutex
                     busy = false
 
-                    // Phase 3: Enqueue idle-only user-message-only Session Facts scribe (never blocks next send)
-                    if (captureCampaignId == null && activeProfile?.sessionNotesEnabled != false) {
+                    // Phase 3: Enqueue idle-only user-message-only Session Facts scribe (never blocks next send).
+                    // Privacy: never write session notes on turns that read Contacts/SMS data.
+                    if (captureCampaignId == null && activeProfile?.sessionNotesEnabled != false && !captureSuppressMemory) {
                         enqueueSessionFactsScribe(captureChatId, userMessageId, capturePromptText)
                     }
 
@@ -4987,7 +5089,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                 }
                             }
 
-                            if (captureCampaignId == null && activeProfile?.toolsEnabled != false && captureCleanReply.isNotBlank() && !captureCleanReply.contains("Reply cut short")) {
+                            if (captureCampaignId == null && activeProfile?.toolsEnabled != false && !captureSuppressMemory && captureCleanReply.isNotBlank() && !captureCleanReply.contains("Reply cut short")) {
                                 val chatHistoryForScribe = messageDao.observeForChat(captureChatId).first()
                                 val priorUserMsgs = chatHistoryForScribe
                                     .filter { it.fromUser && it.text.isNotBlank() && it.id != userMessageId }
@@ -6708,6 +6810,7 @@ class MainActivity : ComponentActivity() {
     private var pendingAgentScreen by mutableStateOf<AppScreen?>(null)
     private var pendingAgentBrief by mutableStateOf("")
     private var pendingRecordAudioRequest by mutableStateOf(false)
+    private var pendingPhonePermissionsRequest by mutableStateOf<Array<String>?>(null)
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
@@ -6735,6 +6838,12 @@ class MainActivity : ComponentActivity() {
             }
             AssistantMicPermission.ACTION_REQUEST_RECORD_AUDIO -> {
                 pendingRecordAudioRequest = true
+            }
+            com.dmgallery.campfire.assistant.PhonePermissions.ACTION_REQUEST_PHONE_PERMISSIONS -> {
+                val perms = intent.getStringArrayExtra(com.dmgallery.campfire.assistant.PhonePermissions.EXTRA_PERMISSIONS)
+                if (!perms.isNullOrEmpty()) {
+                    pendingPhonePermissionsRequest = perms
+                }
             }
         }
     }
@@ -6802,12 +6911,29 @@ class MainActivity : ComponentActivity() {
                     "Microphone permission required for voice input"
                 }
             }
+            val overlayPhonePermsLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestMultiplePermissions()
+            ) { results ->
+                val allGranted = results.isNotEmpty() && results.values.all { it }
+                vm.status = if (allGranted) {
+                    "Phone permissions granted"
+                } else {
+                    "Some phone permissions were not granted — check Settings > Permissions & Defaults"
+                }
+            }
             LaunchedEffect(pendingRecordAudioRequest) {
                 if (pendingRecordAudioRequest) {
                     pendingRecordAudioRequest = false
                     if (!AssistantMicPermission.hasRecordAudioPermission(this@MainActivity)) {
                         overlayRecordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     }
+                }
+            }
+            LaunchedEffect(pendingPhonePermissionsRequest) {
+                val toReq = pendingPhonePermissionsRequest
+                if (!toReq.isNullOrEmpty()) {
+                    pendingPhonePermissionsRequest = null
+                    overlayPhonePermsLauncher.launch(toReq)
                 }
             }
             CampfireTheme {
@@ -12176,6 +12302,45 @@ fun ActiveChatScreen(
                     }
 
                     if (!inExpandedConv && !isCampaignChat) {
+                        val chatPhonePermsLauncher = rememberLauncherForActivityResult(
+                            contract = ActivityResultContracts.RequestMultiplePermissions()
+                        ) { results ->
+                            vm.pendingPhonePermissions = emptyList()
+                            vm.status = if (results.isNotEmpty() && results.values.all { it }) {
+                                "Phone permissions granted"
+                            } else {
+                                "Permission not granted — open Settings > Permissions & Defaults to enable"
+                            }
+                        }
+
+                        if (vm.pendingPhonePermissions.isNotEmpty()) {
+                            com.dmgallery.campfire.assistant.PhonePermissionPromptCard(
+                                permissions = vm.pendingPhonePermissions,
+                                onGrant = {
+                                    chatPhonePermsLauncher.launch(vm.pendingPhonePermissions.toTypedArray())
+                                },
+                                onOpenSettings = {
+                                    vm.pendingPhonePermissions = emptyList()
+                                    runCatching {
+                                        ctx.startActivity(
+                                            com.dmgallery.campfire.assistant.PhonePermissions.buildAppSettingsIntent(ctx)
+                                        )
+                                    }
+                                },
+                                onDismiss = { vm.pendingPhonePermissions = emptyList() },
+                                modifier = Modifier.padding(bottom = 8.dp)
+                            )
+                        }
+
+                        vm.pendingOutwardAction?.let { pendingAct ->
+                            com.dmgallery.campfire.assistant.OutwardActionApprovalCard(
+                                action = pendingAct,
+                                onApprove = { vm.approvePendingOutwardAction(pendingAct.id) },
+                                onDecline = { vm.declinePendingOutwardAction(pendingAct.id) },
+                                modifier = Modifier.padding(bottom = 8.dp)
+                            )
+                        }
+
                         if (vm.voiceEngine.isSpeaking) {
                             Surface(
                                 onClick = { vm.stopSpeaking() },

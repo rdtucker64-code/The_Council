@@ -8,10 +8,17 @@ import java.util.UUID
 
 enum class OutwardActionKind(val displayName: String) {
     SEND_SMS("Send SMS"),
+    DELETE_SMS("Delete SMS"),
+    OPEN_SMS_THREAD("Open SMS Thread"),
+    ADD_CONTACT("Add Contact"),
+    EDIT_CONTACT("Edit Contact"),
+    DELETE_CONTACT("Delete Contact"),
     COMPOSE_EMAIL("Compose Email"),
     CALENDAR_ADD("Add Calendar Event"),
     CALENDAR_REMINDER("Add Reminder"),
+    CANCEL_REMINDER("Cancel Reminder"),
     SET_ALARM("Set Alarm"),
+    DISMISS_ALARM("Dismiss Alarm"),
     SET_TIMER("Set Timer"),
     SAVE_NOTE("Save Note")
 }
@@ -24,7 +31,11 @@ data class PendingOutwardAction(
     val content: String,
     val irreversible: Boolean,
     val irreversibilityLabel: String,
-    val execute: () -> String
+    val execute: () -> String,
+    val diffLines: List<String> = emptyList(),
+    val warning: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val expiresAtMs: Long = createdAtMs + PhoneActionGate.DEFAULT_PENDING_TTL_MS
 )
 
 data class ActionAuditEntry(
@@ -103,15 +114,76 @@ object PhoneActionAuditLog {
  */
 class PhoneActionGate(
     private val context: Context,
-    private val source: String = "overlay",
+    val source: String = "overlay",
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val ttlMs: Long = DEFAULT_PENDING_TTL_MS,
     private val onPendingAction: (PendingOutwardAction) -> Unit = {}
 ) {
+    companion object {
+        const val DEFAULT_PENDING_TTL_MS = 5 * 60_000L
+        private const val MAX_PROCESSED_IDS = 200
+    }
+
     private val pending = LinkedHashMap<String, PendingOutwardAction>()
+    private val processedIds = LinkedHashSet<String>()
     private val lock = Any()
 
-    fun pendingCount(): Int = synchronized(lock) { pending.size }
+    private fun recordProcessedLocked(actionId: String) {
+        processedIds.add(actionId)
+        while (processedIds.size > MAX_PROCESSED_IDS) {
+            val oldest = processedIds.firstOrNull() ?: break
+            processedIds.remove(oldest)
+        }
+    }
 
-    fun getPending(actionId: String): PendingOutwardAction? = synchronized(lock) { pending[actionId] }
+    private fun expireStaleLocked(nowMs: Long): List<PendingOutwardAction> {
+        val expired = mutableListOf<PendingOutwardAction>()
+        val it = pending.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (nowMs > entry.value.expiresAtMs) {
+                expired.add(entry.value)
+                recordProcessedLocked(entry.key)
+                it.remove()
+            }
+        }
+        return expired
+    }
+
+    private fun auditAction(action: PendingOutwardAction, outcome: String, nowMs: Long = clock()) {
+        PhoneActionAuditLog.append(
+            context,
+            ActionAuditEntry(
+                timestampMs = nowMs,
+                source = source,
+                kind = action.kind.name,
+                recipient = action.recipient,
+                summary = action.title + if (action.content.isNotBlank()) ": ${action.content.take(120)}" else "",
+                outcome = outcome
+            )
+        )
+    }
+
+    fun pendingCount(): Int {
+        val now = clock()
+        val expired = synchronized(lock) { expireStaleLocked(now) }
+        expired.forEach { auditAction(it, "expired", now) }
+        return synchronized(lock) { pending.size }
+    }
+
+    fun getPending(actionId: String): PendingOutwardAction? {
+        val now = clock()
+        val expired = synchronized(lock) { expireStaleLocked(now) }
+        expired.forEach { auditAction(it, "expired", now) }
+        return synchronized(lock) { pending[actionId] }
+    }
+
+    fun currentPending(): PendingOutwardAction? {
+        val now = clock()
+        val expired = synchronized(lock) { expireStaleLocked(now) }
+        expired.forEach { auditAction(it, "expired", now) }
+        return synchronized(lock) { pending.values.lastOrNull() }
+    }
 
     fun requestApproval(
         kind: OutwardActionKind,
@@ -120,8 +192,11 @@ class PhoneActionGate(
         content: String,
         irreversible: Boolean,
         irreversibilityLabel: String,
+        diffLines: List<String> = emptyList(),
+        warning: String? = null,
         execute: () -> String
     ): String {
+        val now = clock()
         val action = PendingOutwardAction(
             kind = kind,
             title = title,
@@ -129,10 +204,24 @@ class PhoneActionGate(
             content = content,
             irreversible = irreversible,
             irreversibilityLabel = irreversibilityLabel,
-            execute = execute
+            execute = execute,
+            diffLines = diffLines,
+            warning = warning?.takeIf { it.isNotBlank() },
+            createdAtMs = now,
+            expiresAtMs = now + ttlMs.coerceAtLeast(1L)
         )
+        val superseded = mutableListOf<Pair<PendingOutwardAction, String>>()
         synchronized(lock) {
+            for (old in pending.values) {
+                val reason = if (now > old.expiresAtMs) "expired" else "replaced"
+                superseded.add(old to reason)
+                recordProcessedLocked(old.id)
+            }
+            pending.clear()
             pending[action.id] = action
+        }
+        for ((old, reason) in superseded) {
+            auditAction(old, reason, now)
         }
         onPendingAction(action)
         val target = if (recipient.isNotBlank()) " for $recipient" else ""
@@ -140,41 +229,65 @@ class PhoneActionGate(
     }
 
     fun approve(actionId: String): String {
-        val action = synchronized(lock) { pending.remove(actionId) }
-            ?: return "No pending action found."
+        val now = clock()
+        var expiredAction: PendingOutwardAction? = null
+        var alreadyProcessed = false
+        val action = synchronized(lock) {
+            if (actionId in processedIds) {
+                alreadyProcessed = true
+                null
+            } else {
+                val removed = pending.remove(actionId)
+                if (removed == null) {
+                    null
+                } else {
+                    recordProcessedLocked(actionId)
+                    if (now > removed.expiresAtMs) {
+                        expiredAction = removed
+                        null
+                    } else {
+                        removed
+                    }
+                }
+            }
+        }
+        if (alreadyProcessed) {
+            return "Action already processed."
+        }
+        expiredAction?.let {
+            auditAction(it, "expired", now)
+            return "Approval expired. Please ask again if you still want to run this action."
+        }
+        val toRun = action ?: return "No pending action found."
         val result = try {
-            action.execute()
+            toRun.execute()
         } catch (t: Throwable) {
             AssistantErrorMapper.toUserSafeMessage(t, "Could not complete that action. Please try again.")
         }
-        PhoneActionAuditLog.append(
-            context,
-            ActionAuditEntry(
-                timestampMs = System.currentTimeMillis(),
-                source = source,
-                kind = action.kind.name,
-                recipient = action.recipient,
-                summary = action.title + if (action.content.isNotBlank()) ": ${action.content.take(120)}" else "",
-                outcome = "approved"
-            )
-        )
+        auditAction(toRun, "approved", now)
         return result
     }
 
     fun decline(actionId: String): String {
-        val action = synchronized(lock) { pending.remove(actionId) }
-            ?: return "No pending action found."
-        PhoneActionAuditLog.append(
-            context,
-            ActionAuditEntry(
-                timestampMs = System.currentTimeMillis(),
-                source = source,
-                kind = action.kind.name,
-                recipient = action.recipient,
-                summary = action.title + if (action.content.isNotBlank()) ": ${action.content.take(120)}" else "",
-                outcome = "declined"
-            )
-        )
+        val now = clock()
+        var alreadyProcessed = false
+        val action = synchronized(lock) {
+            if (actionId in processedIds) {
+                alreadyProcessed = true
+                null
+            } else {
+                val removed = pending.remove(actionId)
+                if (removed != null) {
+                    recordProcessedLocked(actionId)
+                }
+                removed
+            }
+        }
+        if (alreadyProcessed) {
+            return "Action already processed."
+        }
+        val declined = action ?: return "No pending action found."
+        auditAction(declined, "declined", now)
         return "Action cancelled by user."
     }
 
@@ -182,7 +295,7 @@ class PhoneActionGate(
         PhoneActionAuditLog.append(
             context,
             ActionAuditEntry(
-                timestampMs = System.currentTimeMillis(),
+                timestampMs = clock(),
                 source = source,
                 kind = kind.name,
                 recipient = recipient,

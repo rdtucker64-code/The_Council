@@ -139,7 +139,7 @@ class PhoneAgentSpineTest {
             val firstStaged = staged!!
             assertTrue("Direct SMS must be labelled irreversible", firstStaged.irreversible)
             assertTrue(firstStaged.irreversibilityLabel.contains("Irreversible", ignoreCase = true))
-            assertEquals("Mom (5551234567)", firstStaged.recipient)
+            assertEquals("Mom (+15551234567)", firstStaged.recipient)
             assertEquals("Running 10 minutes late", firstStaged.content)
 
             // Decline path
@@ -184,7 +184,7 @@ class PhoneAgentSpineTest {
             val smsTools = SmsTools(
                 context = ctx,
                 turnGuard = TurnGuard(),
-                actionGate = null, // e.g. main chat
+                actionGate = null, // defensive test: missing gate must never bypass approval
                 hasSendSmsPermOverride = { true }, // even when SEND_SMS is granted
                 resolvePhoneOverride = { "5559876543" },
                 directSendExecutor = { _, _ -> directSentCount++ },
@@ -193,8 +193,8 @@ class PhoneAgentSpineTest {
 
             val res = smsTools.sendTextMessage("Bob", "See you at 7")
             assertEquals("Without approval gate, direct SmsManager send must NEVER run", 0, directSentCount)
-            assertEquals("Without approval gate, SMS composer fallback must open", 1, composerOpenedCount)
-            assertTrue(res.contains("Opened default SMS app"))
+            assertEquals("Without approval gate, SMS composer must NEVER launch unapproved", 0, composerOpenedCount)
+            assertTrue(res.startsWith("Approval gate unavailable:"))
         } finally {
             dir.deleteRecursively()
         }
