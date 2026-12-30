@@ -189,7 +189,7 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
         BriefFeedEntity::class,
         BriefEntity::class
     ],
-    version = 37
+    version = 38
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao

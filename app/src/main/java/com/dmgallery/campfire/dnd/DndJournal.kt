@@ -58,7 +58,11 @@ data class NpcJournalItem(
     val links: List<NpcLink>,
     val personality: String = "",
     val motivation: String = "",
-    val learnedNotes: List<String> = emptyList()
+    val learnedNotes: List<String> = emptyList(),
+    val voice: String = "",
+    val shopName: String = "",
+    val shopWares: List<String> = emptyList(),
+    val isRival: Boolean = false
 )
 
 data class PlaceJournalItem(
@@ -66,7 +70,9 @@ data class PlaceJournalItem(
     val name: String,
     val description: String,
     val peopleLastSeen: List<String>,
-    val lockedReason: String = ""
+    val lockedReason: String = "",
+    val settlementAttitudeWord: String = "",
+    val shopSummaries: List<String> = emptyList()
 )
 
 data class UnattachedClueJournalItem(

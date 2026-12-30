@@ -3,22 +3,32 @@ package com.dmgallery.campfire.dnd
 import com.dmgallery.campfire.*
 
 /**
- * Deterministic, Room-grounded commerce & transfer resolver.
+ * Deterministic, Room-grounded commerce & transfer resolver (Phase A + Phase B).
  *
  * Rules:
  * - Questions and negotiation talk ("how much", "better deal", "would you take", "?") NEVER mutate state.
  * - Only explicit buy, sell, pay, or give actions resolve and commit atomically through [StoryRepository].
- * - Sell price formula (deterministic, never model-invented):
- *   1. Match item against present shop catalogs or standard DndRulesEngine catalogs (case-insensitive):
- *      `floor(catalogCostGp * 0.5).coerceAtLeast(1)`.
+ * - Buy price uses faction-adjusted [EffectiveShopItem.effectiveBuyPrice] anchored to base catalog cost.
+ * - Sell price formula (deterministic, never model-invented, never inflated by faction buy multiplier):
+ *   1. Match item against present shop base catalogs or standard DndRulesEngine catalogs (case-insensitive):
+ *      `floor(baseCostGp * 0.5).coerceAtLeast(1)`.
  *   2. If unlisted in any catalog: flat deterministic baseline of `1` unit of currency.
+ * - Conversation commerce binds strictly to `scopedMerchantNpcId` when inside NPC conversation,
+ *   handles quantities (`1..20` and number words), and resolves shorthand ("I'll take 1") only when
+ *   unambiguously anchored to a single catalog item or a single recently discussed catalog item.
  */
 object CommerceActionResolver {
 
     data class CommerceAttemptResult(
         val handled: Boolean,
         val resolved: TradeResolutionResult? = null,
-        val outcomeForNarrator: String = ""
+        val outcomeForNarrator: String = "",
+        val semanticActionKey: String = ""
+    )
+
+    private val WORD_NUMBERS = mapOf(
+        "a" to 1, "an" to 1, "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5,
+        "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10
     )
 
     private val NEGOTIATION_OR_QUESTION_REGEX = Regex(
@@ -31,12 +41,17 @@ object CommerceActionResolver {
     )
 
     private val EXPLICIT_BUY_REGEX = Regex(
-        "^(?:i\\s+(?:want\\s+to\\s+|will\\s+|'ll\\s+)?|please\\s+)?(?:buy|purchase)\\s+(?:a\\s+|an\\s+|the\\s+|some\\s+)?(.+)$",
+        "^(?:i\\s+(?:want\\s+to\\s+|will\\s+|'ll\\s+)?|please\\s+)?(?:buy|purchase|get\\s+me|give\\s+me)\\s+(.+)$",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val SHORTHAND_TAKE_REGEX = Regex(
+        "^(?:i'?ll\\s+|i\\s+will\\s+)?take\\s+(\\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an)(?:\\s+(?:of\\s+(?:those|them|that)|(.+)))?$",
         RegexOption.IGNORE_CASE
     )
 
     private val EXPLICIT_SELL_REGEX = Regex(
-        "^(?:i\\s+(?:want\\s+to\\s+|will\\s+|'ll\\s+)?|please\\s+)?sell\\s+(?:my\\s+|a\\s+|an\\s+|the\\s+)?(.+)$",
+        "^(?:i\\s+(?:want\\s+to\\s+|will\\s+|'ll\\s+)?|please\\s+)?sell\\s+(?:my\\s+)?(.+)$",
         RegexOption.IGNORE_CASE
     )
 
@@ -50,10 +65,27 @@ object CommerceActionResolver {
         RegexOption.IGNORE_CASE
     )
 
+    private val LEADING_QTY_REGEX = Regex(
+        "^(\\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an|the|some)\\s+(?:x\\s+)?(.+)$",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun parseQuantityAndItem(raw: String): Pair<Int, String> {
+        val cleaned = raw.trim()
+        val m = LEADING_QTY_REGEX.find(cleaned) ?: return 1 to cleaned
+        val token = m.groupValues[1].lowercase()
+        val rest = m.groupValues[2].trim()
+        if (rest.isBlank()) return 1 to cleaned
+        val qty = token.toIntOrNull()?.coerceIn(1, 20)
+            ?: WORD_NUMBERS[token]
+            ?: 1
+        return qty to rest
+    }
+
     /**
-     * Exact deterministic sell price formula:
-     * `floor(catalogCostGp * 0.5).coerceAtLeast(1)` if matched in present shop catalogs or
-     * built-in DndRulesEngine catalogs; otherwise flat `1` unit of currency (never model-invented).
+     * Exact deterministic sell price formula (anchored strictly to base catalog cost, never faction buy multiplier):
+     * `floor(baseCatalogCostGp * 0.5).coerceAtLeast(1)` if matched in present shop base catalogs or
+     * built-in DndRulesEngine catalogs; otherwise flat `1` unit of currency.
      */
     fun computeDeterministicSellPrice(
         itemName: String,
@@ -72,7 +104,7 @@ object CommerceActionResolver {
                 target.contains(n) || n.contains(target)
             }
         return if (matched != null && matched.costGp > 0) {
-            (matched.costGp / 2).coerceAtLeast(1)
+            ConsequenceEngine.deterministicSellPrice(matched.costGp)
         } else {
             1
         }
@@ -85,77 +117,162 @@ object CommerceActionResolver {
         repo: StoryRepository,
         campaignId: String,
         playerInput: String,
-        snapshot: DmStateSnapshot
+        snapshot: DmStateSnapshot,
+        scopedMerchantNpcId: String? = null,
+        recentConversationLines: List<String> = emptyList()
     ): CommerceAttemptResult {
         val trimmed = playerInput.trim().trimEnd('.', '!')
         if (trimmed.isBlank()) return CommerceAttemptResult(handled = false)
-        // Condition 4: Questions and negotiation talk NEVER mutate state.
-        if (isNegotiationOrQuestion(trimmed)) return CommerceAttemptResult(handled = false)
+        // Questions, hypotheticals, negations, and negotiation talk NEVER mutate state.
+        if (isNegotiationOrQuestion(trimmed) || ConsequenceEngine.isHypotheticalOrNegated(trimmed)) {
+            return CommerceAttemptResult(handled = false)
+        }
 
-        // 1. Explicit BUY / PURCHASE
-        val buyMatch = EXPLICIT_BUY_REGEX.find(trimmed)
-        if (buyMatch != null) {
-            val rawTarget = buyMatch.groupValues[1]
-                .replace(Regex("\\s+(?:for\\s+\\d+.*|from\\s+.+)$", RegexOption.IGNORE_CASE), "")
-                .trim()
-            if (rawTarget.isBlank()) return CommerceAttemptResult(handled = false)
+        val scopedShops = if (!scopedMerchantNpcId.isNullOrBlank()) {
+            snapshot.presentShops.filter { it.keeperNpcId == scopedMerchantNpcId }
+        } else {
+            snapshot.presentShops
+        }
+        val scopedNpc = scopedMerchantNpcId?.let { id -> snapshot.presentNpcs.firstOrNull { it.id == id } }
 
-            val allMerchantItems = snapshot.presentShops.flatMap { shop ->
-                shop.catalog.map { item -> shop to item }
+        // Helper to resolve a purchase against scopedShops
+        suspend fun executeBuy(quantity: Int, rawItemTarget: String): CommerceAttemptResult {
+            val allMerchantItems = scopedShops.flatMap { shop ->
+                shop.effectiveCatalog.map { item -> shop to item }
             }
             if (allMerchantItems.isEmpty()) {
-                val msg = "No merchant here has wares for sale; nothing bought and currency is unchanged."
+                val who = scopedNpc?.displayName?.takeIf { it.isNotBlank() } ?: "No merchant here"
+                val msg = if (scopedNpc != null) {
+                    "$who has no wares for sale; nothing bought and currency is unchanged."
+                } else {
+                    "No merchant here has wares for sale; nothing bought and currency is unchanged."
+                }
                 return CommerceAttemptResult(
                     handled = true,
                     resolved = TradeResolutionResult(false, msg, failureReason = "NO_SHOP"),
-                    outcomeForNarrator = "$msg Do NOT invent a shop, item, or price."
+                    outcomeForNarrator = "$msg State plainly in character that you have nothing to sell; do NOT invent a shop, item, or price."
                 )
             }
-            val matchedEntry = allMerchantItems.firstOrNull { (_, item) ->
-                item.name.equals(rawTarget, ignoreCase = true)
-            } ?: allMerchantItems.firstOrNull { (_, item) ->
-                val itemLow = item.name.lowercase()
-                val reqLow = rawTarget.lowercase()
-                itemLow.contains(reqLow) || reqLow.contains(itemLow)
+            if (scopedShops.all { it.serviceRefused }) {
+                val keeper = scopedShops.first().keeperName.ifBlank { scopedNpc?.displayName ?: "The merchant" }
+                val msg = "$keeper refuses to do business with you; nothing bought and currency is unchanged."
+                return CommerceAttemptResult(
+                    handled = true,
+                    resolved = TradeResolutionResult(false, msg, failureReason = "SERVICE_REFUSED"),
+                    outcomeForNarrator = msg
+                )
             }
-            if (matchedEntry == null) {
-                val available = allMerchantItems.take(5).joinToString(", ") { (_, item) ->
-                    "${item.name} (${item.costGp} ${snapshot.currencyPlural})"
+            val openMerchantItems = scopedShops.filter { !it.serviceRefused }.flatMap { shop ->
+                shop.effectiveCatalog.map { item -> shop to item }
+            }
+            val matchedEntry = if (rawItemTarget.isBlank()) {
+                // Shorthand ("I'll take 1"): resolve ONLY if unambiguously 1 item in catalog or 1 item mentioned in last 2 turns
+                when {
+                    openMerchantItems.size == 1 -> openMerchantItems.first()
+                    else -> {
+                        val recentText = recentConversationLines.takeLast(4).joinToString(" ").lowercase()
+                        val discussed = openMerchantItems.filter { (_, item) ->
+                            recentText.contains(item.name.lowercase())
+                        }
+                        if (discussed.size == 1) discussed.first() else null
+                    }
                 }
-                val msg = "No merchant here sells \"$rawTarget\" (available here: $available); nothing bought and currency is unchanged."
+            } else {
+                openMerchantItems.firstOrNull { (_, item) ->
+                    item.name.equals(rawItemTarget, ignoreCase = true)
+                } ?: openMerchantItems.firstOrNull { (_, item) ->
+                    val itemLow = item.name.lowercase()
+                    val reqLow = rawItemTarget.lowercase()
+                    itemLow.contains(reqLow) || reqLow.contains(itemLow)
+                }
+            }
+
+            if (matchedEntry == null) {
+                val available = openMerchantItems.take(5).joinToString(", ") { (_, item) ->
+                    "${item.name} (${item.effectiveBuyPrice} ${snapshot.currencyPlural})"
+                }
+                val msg = if (rawItemTarget.isBlank()) {
+                    "Clarify which item you want to buy (available here: $available); nothing bought and currency is unchanged."
+                } else {
+                    "No merchant here sells \"$rawItemTarget\" (available here: $available); nothing bought and currency is unchanged."
+                }
                 return CommerceAttemptResult(
                     handled = true,
                     resolved = TradeResolutionResult(false, msg, failureReason = "ITEM_NOT_SOLD"),
-                    outcomeForNarrator = "$msg Do NOT invent \"$rawTarget\" or quote a price for it."
+                    outcomeForNarrator = "$msg Do NOT invent items or quote prices outside the committed catalog."
                 )
             }
             val (shop, shopItem) = matchedEntry
             val res = repo.resolveTradePurchase(
                 campaignId = campaignId,
                 itemName = shopItem.name,
-                quantity = 1,
-                unitPrice = shopItem.costGp,
+                quantity = quantity,
+                unitPrice = shopItem.effectiveBuyPrice,
                 merchantName = shop.keeperName.ifBlank { shop.displayName },
-                locationId = snapshot.locationId
+                locationId = snapshot.locationId,
+                merchantNpcId = shop.keeperNpcId
             )
             return CommerceAttemptResult(
                 handled = true,
                 resolved = res,
-                outcomeForNarrator = res.summary
+                outcomeForNarrator = res.summary,
+                semanticActionKey = if (res.success) "buy:${shopItem.name.lowercase()}" else ""
             )
+        }
+
+        // 0. Shorthand "I'll take 1" / "I'll take two healing potions" (never hijack quest acceptance like "I'll take the job")
+        val shorthandMatch = SHORTHAND_TAKE_REGEX.find(trimmed)
+        if (shorthandMatch != null) {
+            val qtyToken = shorthandMatch.groupValues[1].lowercase()
+            val itemPart = shorthandMatch.groupValues[2]
+                .replace(Regex("\\s+(?:for\\s+\\d+.*|from\\s+.+)$", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val isQuestWord = Regex("\\b(job|quest|contract|offer|mission|task|bounty|work)\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(itemPart)
+            if (!isQuestWord && (scopedMerchantNpcId != null || scopedShops.isNotEmpty())) {
+                val qty = qtyToken.toIntOrNull()?.coerceIn(1, 20) ?: WORD_NUMBERS[qtyToken] ?: 1
+                return executeBuy(qty, itemPart)
+            }
+        }
+
+        // 1. Explicit BUY / PURCHASE
+        val buyMatch = EXPLICIT_BUY_REGEX.find(trimmed)
+        if (buyMatch != null) {
+            val rawPayload = buyMatch.groupValues[1]
+                .replace(Regex("\\s+(?:for\\s+\\d+.*|from\\s+.+)$", RegexOption.IGNORE_CASE), "")
+                .trim()
+            if (rawPayload.isBlank()) return CommerceAttemptResult(handled = false)
+            val (qty, rawTarget) = parseQuantityAndItem(rawPayload)
+            if (rawTarget.isBlank()) return CommerceAttemptResult(handled = false)
+            return executeBuy(qty, rawTarget)
         }
 
         // 2. Explicit SELL
         val sellMatch = EXPLICIT_SELL_REGEX.find(trimmed)
         if (sellMatch != null) {
-            val rawTarget = sellMatch.groupValues[1]
+            val rawPayload = sellMatch.groupValues[1]
                 .replace(Regex("\\s+(?:for\\s+\\d+.*|to\\s+.+)$", RegexOption.IGNORE_CASE), "")
                 .trim()
+            if (rawPayload.isBlank()) return CommerceAttemptResult(handled = false)
+            val (qty, rawTarget) = parseQuantityAndItem(rawPayload)
             if (rawTarget.isBlank()) return CommerceAttemptResult(handled = false)
 
-            val buyerShop = snapshot.presentShops.firstOrNull()
+            val buyerShop = scopedShops.firstOrNull { !it.serviceRefused }
+            if (scopedShops.isNotEmpty() && buyerShop == null) {
+                val keeper = scopedShops.first().keeperName.ifBlank { scopedNpc?.displayName ?: "The merchant" }
+                val msg = "$keeper refuses to buy from you; inventory and currency are unchanged."
+                return CommerceAttemptResult(
+                    handled = true,
+                    resolved = TradeResolutionResult(false, msg, failureReason = "SERVICE_REFUSED"),
+                    outcomeForNarrator = msg
+                )
+            }
             if (buyerShop == null) {
-                val msg = "There is no merchant here buying goods; inventory and currency are unchanged."
+                val msg = if (scopedNpc != null) {
+                    "${scopedNpc.displayName} is not a merchant and is not buying goods; inventory and currency are unchanged."
+                } else {
+                    "There is no merchant here buying goods; inventory and currency are unchanged."
+                }
                 return CommerceAttemptResult(
                     handled = true,
                     resolved = TradeResolutionResult(false, msg, failureReason = "NO_MERCHANT"),
@@ -175,19 +292,21 @@ object CommerceActionResolver {
                     outcomeForNarrator = msg
                 )
             }
-            val sellPrice = computeDeterministicSellPrice(owned.name, snapshot.presentShops)
+            val sellPrice = computeDeterministicSellPrice(owned.name, scopedShops)
             val res = repo.resolveTradeSale(
                 campaignId = campaignId,
                 itemName = owned.name,
-                quantity = 1,
+                quantity = qty,
                 unitPrice = sellPrice,
                 merchantName = buyerShop.keeperName.ifBlank { buyerShop.displayName },
-                locationId = snapshot.locationId
+                locationId = snapshot.locationId,
+                merchantNpcId = buyerShop.keeperNpcId
             )
             return CommerceAttemptResult(
                 handled = true,
                 resolved = res,
-                outcomeForNarrator = res.summary
+                outcomeForNarrator = res.summary,
+                semanticActionKey = if (res.success) "sell:${owned.name.lowercase()}" else ""
             )
         }
 
@@ -205,7 +324,9 @@ object CommerceActionResolver {
                 unitText.contains(snapshot.currencyPlural.lowercase())
             if (amount > 0 && validCurrencyUnit) {
                 val targetHint = listOf(leadingTarget, trailingTarget).firstOrNull { it.isNotBlank() }.orEmpty()
-                val matchedNpc = if (targetHint.isNotBlank()) {
+                val matchedNpc = if (!scopedMerchantNpcId.isNullOrBlank()) {
+                    scopedNpc
+                } else if (targetHint.isNotBlank()) {
                     snapshot.presentNpcs.firstOrNull { npc ->
                         targetHint.contains(npc.displayName, ignoreCase = true) ||
                             npc.displayName.split(" ").any { part ->
@@ -234,7 +355,8 @@ object CommerceActionResolver {
                 return CommerceAttemptResult(
                     handled = true,
                     resolved = res,
-                    outcomeForNarrator = res.summary
+                    outcomeForNarrator = res.summary,
+                    semanticActionKey = if (res.success) "pay:${matchedNpc.id}" else ""
                 )
             }
         }
@@ -244,18 +366,21 @@ object CommerceActionResolver {
         if (giveMatch != null) {
             val rawItem = giveMatch.groupValues[1].trim()
             val rawRecipient = giveMatch.groupValues[2].trim()
-            // Skip numeric currency phrases already handled above
             if (Regex("^\\d+\\b").containsMatchIn(rawItem)) return CommerceAttemptResult(handled = false)
             val owned = snapshot.inventory.firstOrNull {
                 it.name.equals(rawItem, ignoreCase = true) ||
                     it.name.contains(rawItem, ignoreCase = true) ||
                     rawItem.contains(it.name, ignoreCase = true)
             }
-            val matchedNpc = snapshot.presentNpcs.firstOrNull { npc ->
-                rawRecipient.contains(npc.displayName, ignoreCase = true) ||
-                    npc.displayName.split(" ").any { part ->
-                        part.length >= 3 && rawRecipient.contains(part, ignoreCase = true)
-                    }
+            val matchedNpc = if (!scopedMerchantNpcId.isNullOrBlank()) {
+                scopedNpc
+            } else {
+                snapshot.presentNpcs.firstOrNull { npc ->
+                    rawRecipient.contains(npc.displayName, ignoreCase = true) ||
+                        npc.displayName.split(" ").any { part ->
+                            part.length >= 3 && rawRecipient.contains(part, ignoreCase = true)
+                        }
+                }
             }
             if (matchedNpc == null) {
                 val msg = "\"$rawRecipient\" is not present here; inventory is unchanged."
@@ -284,7 +409,8 @@ object CommerceActionResolver {
             return CommerceAttemptResult(
                 handled = true,
                 resolved = res,
-                outcomeForNarrator = res.summary
+                outcomeForNarrator = res.summary,
+                semanticActionKey = if (res.success) "give:${matchedNpc.id}:${owned.name.lowercase()}" else ""
             )
         }
 

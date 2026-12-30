@@ -28,7 +28,8 @@ data class Enemy(
     val rangedRangeSpaces: Int = 0,
     val speedSpaces: Int = 6,
     val bonusActionName: String = "",
-    val passivePerception: Int = 10
+    val passivePerception: Int = 10,
+    val sourceNpcId: String = ""
 ) {
     val isDown: Boolean get() = hp <= 0
     val isBloodied: Boolean get() = hp > 0 && hp <= hpMax / 2
@@ -59,6 +60,7 @@ data class Enemy(
         put("speedSpaces", speedSpaces)
         put("bonusActionName", bonusActionName)
         put("passivePerception", passivePerception)
+        if (sourceNpcId.isNotBlank()) put("sourceNpcId", sourceNpcId)
     }
 
     companion object {
@@ -99,7 +101,8 @@ data class Enemy(
                 rangedRangeSpaces = o.optInt("rangedRangeSpaces", tpl.rangedRangeSpaces),
                 speedSpaces = o.optInt("speedSpaces", tpl.speedSpaces),
                 bonusActionName = o.optString("bonusActionName", tpl.bonusActionName),
-                passivePerception = o.optInt("passivePerception", tpl.passivePerception)
+                passivePerception = o.optInt("passivePerception", tpl.passivePerception),
+                sourceNpcId = o.optString("sourceNpcId", "")
             )
         }
     }
@@ -167,7 +170,8 @@ data class CombatState(
     val playerX: Int = BattleMap.DEFAULT_PLAYER_X,
     val playerY: Int = BattleMap.DEFAULT_PLAYER_Y,
     val grid: BattleGrid = BattleGrid(),
-    val playerElevatedObjectId: String = ""
+    val playerElevatedObjectId: String = "",
+    val encounterId: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("active", active)
@@ -180,6 +184,7 @@ data class CombatState(
         put("playerY", playerY)
         put("grid", grid.toJson())
         if (playerElevatedObjectId.isNotBlank()) put("playerElevatedObjectId", playerElevatedObjectId)
+        if (encounterId.isNotBlank()) put("encounterId", encounterId)
     }
 
     companion object {
@@ -204,7 +209,8 @@ data class CombatState(
                 playerX = o.optInt("playerX", BattleMap.DEFAULT_PLAYER_X).coerceIn(0, g.width - 1),
                 playerY = o.optInt("playerY", BattleMap.DEFAULT_PLAYER_Y).coerceIn(0, g.height - 1),
                 grid = g,
-                playerElevatedObjectId = o.optString("playerElevatedObjectId", "")
+                playerElevatedObjectId = o.optString("playerElevatedObjectId", ""),
+                encounterId = o.optString("encounterId", "")
             )
         }
     }
@@ -468,7 +474,9 @@ object CombatEngine {
         initialPlayerY: Int? = null,
         initialPlayerElevatedObjectId: String = "",
         knownNpcPositions: Map<String, GridPos> = emptyMap(),
-        isReinforcements: Boolean = false
+        isReinforcements: Boolean = false,
+        encounterId: String = "",
+        enemyNpcIdByName: Map<String, String> = emptyMap()
     ): CombatState {
         val isAlreadyActive = currentState.active
         // Labeled-reinforcements ruling: unlabeled repeat [ENCOUNTER: ...] while combat is active
@@ -539,6 +547,11 @@ object CombatEngine {
                     BattleMap.pickSpawnPosition(battleGrid, spawnIdx, occupiedPositions)
                 }
                 occupiedPositions.add(spawnPos)
+                val mappedNpcId = if (i == 1) {
+                    enemyNpcIdByName.entries.firstOrNull { (name, _) ->
+                        name.equals(baseName, ignoreCase = true) || name.equals(label, ignoreCase = true)
+                    }?.value.orEmpty()
+                } else ""
                 val newEnemy = Enemy(
                     id = java.util.UUID.randomUUID().toString(),
                     baseName = baseName,
@@ -558,7 +571,8 @@ object CombatEngine {
                     rangedDamageExpr = stats.rangedDamageExpr,
                     rangedRangeSpaces = stats.rangedRangeSpaces,
                     speedSpaces = stats.speedSpaces,
-                    bonusActionName = stats.bonusActionName
+                    bonusActionName = stats.bonusActionName,
+                    sourceNpcId = mappedNpcId
                 )
                 newEnemies.add(newEnemy)
             }
@@ -576,6 +590,7 @@ object CombatEngine {
             val pTotalInit = pInitRoll + playerDexMod
             val turnOrder = computeTurnOrder(pTotalInit, playerDexMod, allEnemies)
             val playerIdx = turnOrder.indexOf("player").let { if (it >= 0) it else 0 }
+            val resolvedEncounterId = encounterId.ifBlank { "enc_${java.util.UUID.randomUUID().toString().take(8)}" }
             return CombatState(
                 active = true,
                 round = 1,
@@ -586,7 +601,8 @@ object CombatEngine {
                 playerX = playerX,
                 playerY = playerY,
                 grid = battleGrid,
-                playerElevatedObjectId = playerElevatedId
+                playerElevatedObjectId = playerElevatedId,
+                encounterId = resolvedEncounterId
             )
         }
     }

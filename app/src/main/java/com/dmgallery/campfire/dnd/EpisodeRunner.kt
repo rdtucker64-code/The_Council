@@ -1499,11 +1499,22 @@ object EpisodeRunner {
                     it.id == entityId || it.rosterId.equals(slotId, ignoreCase = true)
                 }
                 val changed = mutableSetOf<String>()
-                if (npc != null) {
-                    val nextAtt = (npc.attitude + effect.amount).coerceIn(-10, 10)
-                    if (nextAtt != npc.attitude) {
-                        dao.saveNpc(npc.copy(attitude = nextAtt))
-                        if (slotId.isNotBlank()) changed.add("npc_attitude:${slotId.lowercase()}")
+                if (npc != null && effect.amount != 0) {
+                    val prevAtt = npc.attitude
+                    repo.recordConsequenceEvent(
+                        campaignId = campaignId,
+                        spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                            type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.SOCIAL_SHIFT,
+                            summary = "${npc.name}'s attitude shifted (${if (effect.amount > 0) "+${effect.amount}" else "${effect.amount}"}).",
+                            targetNpcId = npc.id,
+                            explicitTargetAttitudeDelta = effect.amount,
+                            allowWitnesses = false,
+                            countAsFriction = effect.amount <= -2
+                        )
+                    )
+                    val afterAtt = dao.getNpcs(campaignId).firstOrNull { it.id == npc.id }?.attitude ?: prevAtt
+                    if (afterAtt != prevAtt && slotId.isNotBlank()) {
+                        changed.add("npc_attitude:${slotId.lowercase()}")
                     }
                 }
                 return EffectApplyOutcome(rt, curSheet, changedKeys = changed)

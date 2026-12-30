@@ -20,7 +20,10 @@ data class TurnResult(
     val npcInitiatedDebugPrompt: String = "",
     val combatEnemyCount: Int = 1,
     val combatExtraEnemies: List<Pair<String, Int>> = emptyList(),
-    val episodeMessages: List<String> = emptyList()
+    val episodeMessages: List<String> = emptyList(),
+    val encounterId: String = "",
+    val encounterTargetNpcIds: Map<String, String> = emptyMap(),
+    val worldBulletins: List<String> = emptyList()
 )
 
 class TurnEngine(
@@ -409,19 +412,25 @@ class TurnEngine(
         )
         if (epActionResult != null) return epActionResult
 
-        val convFastResult = tryHandleConversationFastPath(
-            campaignId = campaignId,
-            actionText = actionText,
-            lowerAction = lowerAction,
-            forceConversationNpc = routed.forceConversationNpc,
-            npcSpokeLastTurn = npcSpokeLastTurn,
-            classified = classified,
-            convState = convState,
-            presentNpcs = presentNpcs,
-            sheet = sheet,
-            llmGenerate = llmGenerate,
-            llmSummarize = llmSummarize
-        )
+        val bypassConvForDmQuestRoute = convState.mode != ChatInteractionMode.CONVERSATION &&
+            QuestOfferRouter.detectIntent(actionText) != QuestOfferRouter.IntentKind.NONE
+        val convFastResult = if (bypassConvForDmQuestRoute) {
+            null
+        } else {
+            tryHandleConversationFastPath(
+                campaignId = campaignId,
+                actionText = actionText,
+                lowerAction = lowerAction,
+                forceConversationNpc = routed.forceConversationNpc,
+                npcSpokeLastTurn = npcSpokeLastTurn,
+                classified = classified,
+                convState = convState,
+                presentNpcs = presentNpcs,
+                sheet = sheet,
+                llmGenerate = llmGenerate,
+                llmSummarize = llmSummarize
+            )
+        }
         if (convFastResult != null) return convFastResult
 
         var activeConvNpcId: String? = null
@@ -479,29 +488,27 @@ class TurnEngine(
 
         var activeSheet = sheet
         val commerceTransfers = mutableListOf<String>()
-        val commerceAttempt = tryResolveCommerceTurn(dao, campaignId, actionText, classified, sheet)
+        val preAction = tryResolvePreRollActions(dao, campaignId, actionText, classified, sheet)
 
         val effectiveRollSkill: String? = when {
-            commerceAttempt.handled -> null
+            preAction.handled -> null
             classified.requiresRoll && classified.skill != null -> classified.skill
             matchedTriggerRecord != null && !matchedTriggerRecord.plainSight ->
                 matchedTriggerRecord.triggerSkill.ifBlank { "Investigation" }
             else -> null
         }
 
-        if (commerceAttempt.handled) {
-            outcomeText = commerceAttempt.outcomeForNarrator
-            commerceAttempt.resolved?.let { resolved ->
-                if (resolved.success) {
-                    isSuccess = true
-                    resolved.updatedSheet?.let { activeSheet = it }
-                    commerceTransfers.addAll(resolved.transfers)
-                }
-            }
+        if (preAction.handled) {
+            outcomeText = preAction.outcomeForNarrator
+            if (preAction.succeeded) isSuccess = true
+            preAction.updatedSheet?.let { activeSheet = it }
+            commerceTransfers.addAll(preAction.transfers)
         } else if (effectiveRollSkill != null) {
             val res = RollEngine.modifierFor(sheet, effectiveRollSkill)
             val targetNpc = metNpcIdForBeat?.let { id -> presentNpcs.firstOrNull { it.id == id } } ?: presentNpcs.firstOrNull()
-            val baseRollMode = if (effectiveRollSkill.equals("Persuasion", ignoreCase = true) && NestedArcEngine.hasPersuasionAdvantage(targetNpc)) {
+            val baseRollMode = if (effectiveRollSkill.equals("Persuasion", ignoreCase = true) &&
+                (NestedArcEngine.hasPersuasionAdvantage(targetNpc) || preAction.alliedPersuasionAdvantage)
+            ) {
                 RollMode.ADVANTAGE
             } else {
                 RollMode.NORMAL
@@ -577,12 +584,14 @@ class TurnEngine(
             val travelRes = TieredMapEngine.travelToLocation(storyRepository, campaignId, classified.targetId, activeSkin)
             if (!travelRes.moved) {
                 val destName = destLoc?.name ?: travelRes.toName.ifBlank { "there" }
-                val blockedText = "You can't reach $destName right now — the way is blocked."
+                val blockedText = travelRes.message.ifBlank { "You can't reach $destName right now — the way is blocked." }
+                val borderAmbush = travelRes.roadEncounter.triggered
                 return TurnResult(
                     narrationText = blockedText,
                     rollCardStats = "",
-                    combatTriggered = false,
-                    encounterEnemyRole = null,
+                    combatTriggered = borderAmbush,
+                    encounterEnemyRole = if (borderAmbush) travelRes.roadEncounter.enemyName else null,
+                    combatEnemyCount = if (borderAmbush) travelRes.roadEncounter.enemyCount.coerceAtLeast(1) else 1,
                     revealedClue = null,
                     activeConversationNpcName = null,
                     speakerName = null,
@@ -865,11 +874,11 @@ class TurnEngine(
             crawlStatusLine = crawlStatusLine,
             recentWorldFacts = recentWorldFacts,
             mergedRecentExchange = mergedRecentExchange,
-            includeLocationScenery = justMoved || mergedRecentExchange.isBlank(),
+            includeLocationScenery = justMoved || (preAction.epochTurnCountBefore == 0 && mergedRecentExchange.isBlank()),
             transfersThisTurn = transfersThisTurn,
             pacingNudge = pacingNudge,
             activeConvNpcName = activeConvNpcName,
-            locationLayoutNotes = if (justMoved || mergedRecentExchange.isBlank() || isLookingAround || actionLooksLikeSearch) locLayoutNotes else "",
+            locationLayoutNotes = if (justMoved || (preAction.epochTurnCountBefore == 0 && mergedRecentExchange.isBlank()) || isLookingAround || actionLooksLikeSearch) locLayoutNotes else "",
             locationEventTexts = locationEventTexts,
             visibleCluesAndItems = visibleCluesAndItems
         )
@@ -899,7 +908,10 @@ class TurnEngine(
             turnsInLoc = turnsInLoc,
             transfersThisTurn = transfersThisTurn,
             beatOutcomeStatusEmpty = beatOutcome.statusMessages.isEmpty(),
-            worldClockEvent = hookOutcome.worldClockEvent,
+            worldClockEvent = listOfNotNull(
+                preAction.worldBulletins.takeIf { it.isNotEmpty() }?.joinToString(" "),
+                hookOutcome.worldClockEvent?.takeIf { it.isNotBlank() }
+            ).joinToString(" ").takeIf { it.isNotBlank() },
             activeSkin = activeSkin,
             roster = roster,
             sheet = activeSheet,
@@ -908,23 +920,228 @@ class TurnEngine(
             visibleCluesAndItems = visibleCluesAndItems,
             locationEventTexts = locationEventTexts,
             activeConvNpcName = activeConvNpcName,
+            preAction = preAction,
+            effectiveRollSkill = effectiveRollSkill,
+            rollSucceeded = isSuccess,
             llmGenerate = llmGenerate
         )
     }
 
-    private suspend fun tryResolveCommerceTurn(
+    private data class PreRollActionOutcome(
+        val handled: Boolean = false,
+        val succeeded: Boolean = false,
+        val outcomeForNarrator: String = "",
+        val guaranteedQuestPitch: String = "",
+        val guaranteedQuestTitle: String = "",
+        val updatedSheet: CharacterSheet? = null,
+        val transfers: List<String> = emptyList(),
+        val semanticActionKey: String = "",
+        val alliedPersuasionAdvantage: Boolean = false,
+        val epochTurnCountBefore: Int = 0,
+        val worldBulletins: List<String> = emptyList()
+    )
+
+    private suspend fun tryResolvePreRollActions(
         dao: StoryRepository,
         campaignId: String,
         actionText: String,
         classified: ClassifiedAction,
         sheet: CharacterSheet?
-    ): CommerceActionResolver.CommerceAttemptResult {
-        if (classified.isAttackIntent || classified.isMovementIntent) {
-            return CommerceActionResolver.CommerceAttemptResult(handled = false)
+    ): PreRollActionOutcome {
+        dao.clearLastTurnLedgerNpcIds(campaignId)
+        val drainedBulletins = mutableListOf<String>()
+        var epochTurns = 0
+        dao.updateStateFlags(campaignId, createIfMissing = false) { latest, fl ->
+            drainedBulletins.addAll(NestedFlagsCodec.drainPendingWorldBulletins(fl))
+            epochTurns = NestedFlagsCodec.getEpochTurnCount(fl)
+            latest
         }
         val currentSheet = sheet ?: dao.getCharacterSheet(campaignId)
         val preSnapshot = dao.buildDmStateSnapshot(campaignId, sheetOverride = currentSheet)
-        return CommerceActionResolver.tryResolve(dao, campaignId, actionText, preSnapshot)
+        val alliedPersuasion = FactionStandingPolicy.grantsAlliedShelterAndAid(preSnapshot.controllingFactionStanding)
+
+        if (classified.isAttackIntent || classified.isMovementIntent) {
+            return PreRollActionOutcome(
+                alliedPersuasionAdvantage = alliedPersuasion,
+                epochTurnCountBefore = epochTurns,
+                worldBulletins = drainedBulletins
+            )
+        }
+
+        val questRoute = QuestOfferRouter.route(dao, campaignId, actionText, scopedNpcId = null)
+        if (questRoute.handled) {
+            return PreRollActionOutcome(
+                handled = true,
+                succeeded = questRoute.promotedLeadToOffered || questRoute.accepted || questRoute.declined,
+                outcomeForNarrator = questRoute.outcomeForNarrator,
+                guaranteedQuestPitch = questRoute.guaranteedPitchLine,
+                guaranteedQuestTitle = questRoute.quest?.title.orEmpty(),
+                semanticActionKey = questRoute.semanticActionKey,
+                alliedPersuasionAdvantage = alliedPersuasion,
+                epochTurnCountBefore = epochTurns,
+                worldBulletins = drainedBulletins
+            )
+        }
+
+        val commerce = CommerceActionResolver.tryResolve(dao, campaignId, actionText, preSnapshot)
+        if (commerce.handled) {
+            return PreRollActionOutcome(
+                handled = true,
+                succeeded = commerce.resolved?.success == true,
+                outcomeForNarrator = commerce.outcomeForNarrator,
+                updatedSheet = commerce.resolved?.updatedSheet,
+                transfers = commerce.resolved?.transfers.orEmpty(),
+                semanticActionKey = commerce.semanticActionKey,
+                alliedPersuasionAdvantage = alliedPersuasion,
+                epochTurnCountBefore = epochTurns,
+                worldBulletins = drainedBulletins
+            )
+        }
+
+        return PreRollActionOutcome(
+            alliedPersuasionAdvantage = alliedPersuasion,
+            epochTurnCountBefore = epochTurns,
+            worldBulletins = drainedBulletins
+        )
+    }
+
+    private data class TurnConsequenceWireResult(
+        val reactionText: String = "",
+        val encounterId: String = "",
+        val encounterTargetNpcIds: Map<String, String> = emptyMap(),
+        val interveneCombatTriggered: Boolean = false,
+        val interveneEnemyName: String? = null
+    )
+
+    private suspend fun recordTurnConsequencesAndAdvanceEpoch(
+        dao: StoryRepository,
+        state: StoryStateEntity,
+        campaignId: String,
+        locId: String,
+        actionText: String,
+        presentNpcs: List<NpcEntity>,
+        classified: ClassifiedAction,
+        justMoved: Boolean,
+        effectiveRollSkill: String?,
+        rollSucceeded: Boolean,
+        preAction: PreRollActionOutcome,
+        pois: List<String>
+    ): TurnConsequenceWireResult {
+        var reactionText = ""
+        var encounterId = ""
+        val targetMap = LinkedHashMap<String, String>()
+        var interveneCombat = false
+        var interveneEnemy: String? = null
+
+        val isHypothetical = ConsequenceEngine.isHypotheticalOrNegated(actionText)
+        val matchedPresentNpc = presentNpcs.firstOrNull { npc ->
+            actionText.contains(npc.name, ignoreCase = true) ||
+                npc.name.split(" ").any { part -> part.length >= 3 && actionText.contains(part, ignoreCase = true) }
+        } ?: presentNpcs.firstOrNull()
+
+        if (classified.isAttackIntent && !isHypothetical) {
+            val targetNpc = matchedPresentNpc
+            val facStanding = targetNpc?.factionId?.takeIf { it.isNotBlank() }?.let { fid ->
+                dao.getFactions(campaignId).firstOrNull { it.id == fid }?.standing
+            }
+            val classification = ConsequenceEngine.classifyAttackTarget(
+                targetNpc = targetNpc,
+                targetFactionStanding = facStanding,
+                enemyInitiatedFirst = false,
+                isAmbushOrRoadEncounter = false
+            )
+            encounterId = "enc_${state.day}_${state.minuteOfDay}_${targetNpc?.id ?: "foe"}"
+            if (targetNpc != null) {
+                targetMap[targetNpc.name] = targetNpc.id
+            }
+            val evType = if (classification == ConsequenceEngine.TargetClassification.INNOCENT) {
+                ConsequenceEngine.ConsequenceEventType.ATTACK_INNOCENT
+            } else {
+                ConsequenceEngine.ConsequenceEventType.ATTACK_HOSTILE
+            }
+            val res = dao.recordConsequenceEvent(
+                campaignId = campaignId,
+                spec = ConsequenceEngine.ConsequenceSpec(
+                    type = evType,
+                    summary = "You attacked ${targetNpc?.name ?: "a foe"}.",
+                    targetNpcId = targetNpc?.id.orEmpty(),
+                    locationId = locId,
+                    idempotencyKey = "attack_$encounterId"
+                )
+            )
+            reactionText = res.formatReactionsForNarrator()
+            val intervener = res.immediateReactions.firstOrNull { it.kind == ConsequenceEngine.ImmediateReactionKind.INTERVENE }
+            if (intervener != null) {
+                interveneCombat = true
+                interveneEnemy = intervener.npcName
+                targetMap[intervener.npcName] = intervener.npcId
+            }
+        } else if (!isHypothetical && effectiveRollSkill != null) {
+            val sk = effectiveRollSkill.lowercase()
+            if (!rollSucceeded && (sk.contains("sleight") || sk.contains("thieves") || (sk.contains("stealth") && Regex("\\b(steal|pickpocket|pilfer|swipe|rob)\\b", RegexOption.IGNORE_CASE).containsMatchIn(actionText)))) {
+                val res = dao.recordConsequenceEvent(
+                    campaignId = campaignId,
+                    spec = ConsequenceEngine.ConsequenceSpec(
+                        type = ConsequenceEngine.ConsequenceEventType.THEFT,
+                        summary = "You were caught attempting theft${matchedPresentNpc?.let { " from ${it.name}" }.orEmpty()}.",
+                        targetNpcId = matchedPresentNpc?.id.orEmpty(),
+                        locationId = locId
+                    )
+                )
+                reactionText = res.formatReactionsForNarrator()
+                val intervener = res.immediateReactions.firstOrNull { it.kind == ConsequenceEngine.ImmediateReactionKind.INTERVENE }
+                if (intervener != null) {
+                    interveneCombat = true
+                    interveneEnemy = intervener.npcName
+                    targetMap[intervener.npcName] = intervener.npcId
+                }
+            } else if (sk.contains("intimidation") && matchedPresentNpc != null) {
+                val res = dao.recordConsequenceEvent(
+                    campaignId = campaignId,
+                    spec = ConsequenceEngine.ConsequenceSpec(
+                        type = ConsequenceEngine.ConsequenceEventType.THREAT_OR_INTIMIDATION,
+                        summary = "You intimidated ${matchedPresentNpc.name}.",
+                        targetNpcId = matchedPresentNpc.id,
+                        locationId = locId
+                    )
+                )
+                reactionText = res.formatReactionsForNarrator()
+            }
+        }
+
+        val semanticKey = preAction.semanticActionKey.ifBlank {
+            val lowAct = actionText.lowercase()
+            when {
+                matchedPresentNpc != null && Regex("\\b(browse|shop|wares|buy)\\b").containsMatchIn(lowAct) ->
+                    "browse_shop:${matchedPresentNpc.id.lowercase()}"
+                matchedPresentNpc != null && Regex("\\b(speak|talk|ask|greet|chat)\\b").containsMatchIn(lowAct) ->
+                    "speak:${matchedPresentNpc.id.lowercase()}"
+                else -> {
+                    val matchedPoi = pois.firstOrNull { poi -> poi.isNotBlank() && lowAct.contains(poi.lowercase()) }
+                    if (matchedPoi != null) "inspect:${matchedPoi.lowercase()}" else ""
+                }
+            }
+        }
+        dao.updateStateFlags(campaignId, createIfMissing = false) { latest, fl ->
+            val curEpoch = NestedFlagsCodec.getSceneEpoch(fl)
+            if (justMoved) {
+                NestedFlagsCodec.setEpochTurnCount(fl, 1)
+            } else {
+                NestedFlagsCodec.setEpochTurnCount(fl, NestedFlagsCodec.getEpochTurnCount(fl) + 1)
+            }
+            if (semanticKey.isNotBlank()) {
+                NestedFlagsCodec.addRecentTakenAction(fl, semanticKey, curEpoch)
+            }
+            latest
+        }
+
+        return TurnConsequenceWireResult(
+            reactionText = reactionText,
+            encounterId = encounterId,
+            encounterTargetNpcIds = targetMap,
+            interveneCombatTriggered = interveneCombat,
+            interveneEnemyName = interveneEnemy
+        )
     }
 
     private suspend fun finalizeNarrationAndResult(
@@ -961,8 +1178,35 @@ class TurnEngine(
         visibleCluesAndItems: List<String>,
         locationEventTexts: List<String>,
         activeConvNpcName: String?,
+        preAction: PreRollActionOutcome = PreRollActionOutcome(),
+        effectiveRollSkill: String? = null,
+        rollSucceeded: Boolean = false,
         llmGenerate: suspend (systemPrompt: String, userPrompt: String) -> String
     ): TurnResult {
+        val locPoisForSemanticKey = locations.firstOrNull { it.id == locId }?.pointsOfInterest
+            ?.let { raw ->
+                val trimmed = raw.trim()
+                if (trimmed.startsWith("[")) parsePoisClean(trimmed)
+                else trimmed.split(",", ";", "|").map { it.trim() }.filter { it.isNotBlank() }
+            }.orEmpty()
+        val consequenceWire = recordTurnConsequencesAndAdvanceEpoch(
+            dao = dao,
+            state = state,
+            campaignId = campaignId,
+            locId = locId,
+            actionText = actionText,
+            presentNpcs = presentNpcs,
+            classified = classified,
+            justMoved = justMoved,
+            effectiveRollSkill = effectiveRollSkill,
+            rollSucceeded = rollSucceeded,
+            preAction = preAction,
+            pois = locPoisForSemanticKey.ifEmpty { beat.pointsOfInterest }
+        )
+        val combinedOutcome = listOf(outcomeText, consequenceWire.reactionText)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+
         val lastSeenEventCountForLoc = flagsMutable.optInt("lastSeenEventCount_${locId}", -1)
         val hasNewEventsSinceLastVisit = lastSeenEventCountForLoc >= 0 && locationEventTexts.size > lastSeenEventCountForLoc
         run {
@@ -978,7 +1222,11 @@ class TurnEngine(
             includeExitsAndPois = false,
             includeMerchantCatalog = true
         )
-        val beatWithState = beat.copy(dmStateBlock = dmStateBlock)
+        val beatWithState = beat.copy(
+            dmStateBlock = dmStateBlock,
+            mechanicalOutcome = combinedOutcome,
+            worldClockEvent = worldClockEvent ?: beat.worldClockEvent
+        )
 
         val isRepeatQuietTravel = justMoved &&
             destWasVisitedBeforeMove &&
@@ -1046,11 +1294,23 @@ class TurnEngine(
             cleanedText
         }
 
-        val effectiveCombatTriggered = classified.isAttackIntent || roadCombatTriggered
+        val sanitizedWithPitch = if (preAction.guaranteedQuestPitch.isNotBlank() &&
+            (preAction.guaranteedQuestTitle.isBlank() || !sanitizedNarrative.contains(preAction.guaranteedQuestTitle, ignoreCase = true))
+        ) {
+            "${sanitizedNarrative.trimEnd()}\n\n${preAction.guaranteedQuestPitch}"
+        } else {
+            sanitizedNarrative
+        }
+
+        val effectiveCombatTriggered = classified.isAttackIntent || roadCombatTriggered || consequenceWire.interveneCombatTriggered
         val encounterEnemyRole = when {
             roadCombatTriggered -> roadEncounterEnemy ?: activeSkin.defaultMinionName()
+            consequenceWire.interveneCombatTriggered && !classified.isAttackIntent ->
+                consequenceWire.interveneEnemyName ?: activeSkin.defaultMinionName()
             classified.isAttackIntent -> {
-                val matchedNpc = presentNpcs.firstOrNull()
+                val matchedNpc = presentNpcs.firstOrNull { npc ->
+                    actionText.contains(npc.name, ignoreCase = true)
+                } ?: presentNpcs.firstOrNull()
                 if (matchedNpc != null) {
                     CampaignAliasResolver.resolveEnemyRole(matchedNpc.name) ?: matchedNpc.name
                 } else {
@@ -1078,9 +1338,9 @@ class TurnEngine(
         } else NpcInitOutcome(activeConvNpcName, ChatInteractionMode.NARRATION, null, null, "")
 
         val finalNarrative = if (!effectiveCombatTriggered && initOut.mode == ChatInteractionMode.NARRATION) {
-            TurnOptionGenerator.appendStateGroundedOptions(sanitizedNarrative, stateSnapshot)
+            TurnOptionGenerator.appendStateGroundedOptions(sanitizedWithPitch, stateSnapshot)
         } else {
-            TurnOptionGenerator.stripLlmNumberedChoices(sanitizedNarrative)
+            TurnOptionGenerator.stripLlmNumberedChoices(sanitizedWithPitch)
         }
 
         return TurnResult(
@@ -1097,7 +1357,10 @@ class TurnEngine(
             debugPrompt = fullDebugPrompt,
             npcInitiatedDebugPrompt = initOut.debugPrompt,
             combatEnemyCount = 1,
-            combatExtraEnemies = emptyList()
+            combatExtraEnemies = emptyList(),
+            encounterId = consequenceWire.encounterId,
+            encounterTargetNpcIds = consequenceWire.encounterTargetNpcIds,
+            worldBulletins = preAction.worldBulletins
         )
     }
 

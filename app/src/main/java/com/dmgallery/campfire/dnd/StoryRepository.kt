@@ -2,6 +2,8 @@ package com.dmgallery.campfire
 
 import androidx.room3.immediateTransaction
 import androidx.room3.useWriterConnection
+import com.dmgallery.campfire.dnd.ConsequenceEngine
+import com.dmgallery.campfire.dnd.FactionStandingPolicy
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -54,7 +56,9 @@ data class TimeAdvanceResult(
     val counterNotes: List<String> = emptyList(),
     val spawnedEnemyRole: String? = null,
     val spawnedEnemyCount: Int = 0,
-    val phaseDescriptor: String = WorldClockEngine.phaseDescriptor(newMinute)
+    val phaseDescriptor: String = WorldClockEngine.phaseDescriptor(newMinute),
+    val ecologyNotes: List<String> = emptyList(),
+    val rivalEventsFired: List<String> = emptyList()
 )
 
 data class QuestTriggerOutcome(
@@ -98,13 +102,27 @@ data class DmStateExit(
     val isPreviousLocation: Boolean = false
 )
 
+data class EffectiveShopItem(
+    val name: String,
+    val baseCostGp: Int,
+    val effectiveBuyPrice: Int,
+    val category: String = "General",
+    val description: String = ""
+)
+
 data class DmStateShop(
     val shopId: String,
     val displayName: String,
     val type: String,
     val keeperNpcId: String,
     val keeperName: String,
-    val catalog: List<ShopItem>
+    val catalog: List<ShopItem>,
+    val controllingFactionId: String = "",
+    val controllingFactionStanding: Int = 0,
+    val serviceRefused: Boolean = false,
+    val effectiveCatalog: List<EffectiveShopItem> = catalog.map {
+        EffectiveShopItem(it.name, it.costGp, it.costGp, it.category, it.description)
+    }
 )
 
 data class DmStateNpc(
@@ -116,7 +134,14 @@ data class DmStateNpc(
     val publicWant: String = "",
     val shopName: String = "",
     val shopCatalog: List<ShopItem> = emptyList(),
-    val hasQuestLead: Boolean = false
+    val hasQuestLead: Boolean = false,
+    val personality: String = "",
+    val voice: String = "",
+    val isRival: Boolean = false,
+    val refusesService: Boolean = false,
+    val effectiveShopCatalog: List<EffectiveShopItem> = shopCatalog.map {
+        EffectiveShopItem(it.name, it.costGp, it.costGp, it.category, it.description)
+    }
 )
 
 data class DmStateFaction(
@@ -148,7 +173,19 @@ data class DmStateSnapshot(
     val currencyPlural: String = "gold coins",
     val factions: List<DmStateFaction> = emptyList(),
     val recentConsequenceEvents: List<String> = emptyList(),
-    val relevantWorldFacts: List<String> = emptyList()
+    val relevantWorldFacts: List<String> = emptyList(),
+    val settlementId: String = "",
+    val settlementName: String = "",
+    val settlementAttitude: Int = 0,
+    val settlementAttitudeWord: String = "neutral",
+    val controllingFactionId: String = "",
+    val controllingFactionStanding: Int = 0,
+    val sceneEpoch: Int = 0,
+    val epochTurnCount: Int = 0,
+    val recentTakenActions: Set<String> = emptySet(),
+    val questDeclinedUntilDay: Map<String, Int> = emptyMap(),
+    val offeredQuestsHere: List<Pair<String, String>> = emptyList(),
+    val lastCommittedOutcome: String = ""
 )
 
 data class TradeResolutionResult(
@@ -795,6 +832,7 @@ class StoryRepository(
                 if (current.currentLocationId.isNotBlank()) {
                     flagsObj.put("previousLocationId", current.currentLocationId)
                 }
+                NestedFlagsCodec.bumpSceneEpoch(flagsObj)
                 current.copy(currentLocationId = targetLoc)
             } else current
             val next = if (transform != null) transform(base, flagsObj) else base
@@ -910,24 +948,659 @@ class StoryRepository(
             )
             storyDao.saveQuest(updated)
             val st = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
+            val flagsObj = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
+            NestedFlagsCodec.setQuestDeclinedUntilDay(flagsObj, updated.id, 0)
             val giverName = updated.giverNpcId.takeIf { it.isNotBlank() }?.let { gid ->
                 storyDao.getNpcs(campaignId).firstOrNull { it.id == gid }?.name
             }.orEmpty()
             val bySuffix = if (giverName.isNotBlank()) " by $giverName" else " ($source)"
+            val summary = "Quest offered$bySuffix: ${updated.title} [${updated.id}]"
+            NestedFlagsCodec.setLastCommittedOutcome(flagsObj, summary)
+            storyDao.saveState(st.copy(flags = flagsObj.toString()))
             storyDao.saveEvent(
                 StoryEventEntity(
                     id = "ev_qoffer_${UUID.randomUUID().toString().take(8)}",
                     campaignId = campaignId,
                     day = st.day,
                     minute = st.minuteOfDay,
-                    type = "QUEST_OFFERED",
-                    payload = "Quest offered$bySuffix: ${updated.title} [${updated.id}]",
-                    source = "APP"
+                    type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.QUEST_OFFERED.name,
+                    payload = summary,
+                    source = "APP",
+                    actorId = updated.giverNpcId.ifBlank { source },
+                    targetId = updated.id,
+                    locationId = st.currentLocationId,
+                    magnitude = 1,
+                    permanent = false
                 )
             )
             result = updated
         }
         return result
+    }
+
+    suspend fun acceptOfferedQuest(
+        campaignId: String,
+        questId: String
+    ): QuestEntity? {
+        var result: QuestEntity? = null
+        runAtomicTransaction(campaignId) {
+            val existing = storyDao.getQuests(campaignId).firstOrNull { it.id == questId } ?: return@runAtomicTransaction
+            if (!existing.status.equals("OFFERED", ignoreCase = true)) {
+                result = if (existing.status.equals("ACTIVE", ignoreCase = true)) existing else null
+                return@runAtomicTransaction
+            }
+            val activated = existing.copy(status = "ACTIVE")
+            storyDao.saveQuest(activated)
+            val steps = storyDao.getQuestSteps(campaignId)
+                .filter { it.questId == activated.id && it.idx >= 0 }
+                .sortedBy { it.idx }
+            val firstPending = steps.firstOrNull { it.status.equals("PENDING", ignoreCase = true) }
+            if (firstPending != null && steps.none { it.status.equals("ACTIVE", ignoreCase = true) }) {
+                storyDao.saveQuestStep(firstPending.copy(status = "ACTIVE"))
+            }
+            val st = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
+            recordConsequenceUnlocked(
+                campaignId = campaignId,
+                spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                    type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.QUEST_ACCEPTED,
+                    summary = "Accepted quest: ${activated.title} [${activated.id}]",
+                    targetNpcId = activated.giverNpcId,
+                    locationId = st.currentLocationId,
+                    idempotencyKey = "qaccept_${activated.id}_d${st.day}",
+                    allowWitnesses = false,
+                    countAsFriction = false
+                )
+            )
+            result = activated
+        }
+        return result
+    }
+
+    suspend fun declineOfferedQuest(
+        campaignId: String,
+        questId: String
+    ): QuestEntity? {
+        var result: QuestEntity? = null
+        runAtomicTransaction(campaignId) {
+            val existing = storyDao.getQuests(campaignId).firstOrNull { it.id == questId } ?: return@runAtomicTransaction
+            if (!existing.status.equals("OFFERED", ignoreCase = true)) return@runAtomicTransaction
+            val demoted = existing.copy(status = "LEAD")
+            storyDao.saveQuest(demoted)
+            val st = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
+            val flagsObj = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
+            NestedFlagsCodec.setQuestDeclinedUntilDay(
+                flagsObj,
+                demoted.id,
+                st.day + com.dmgallery.campfire.dnd.ConsequenceEngine.QUEST_DECLINE_COOLDOWN_DAYS
+            )
+            storyDao.saveState(st.copy(flags = flagsObj.toString()))
+            recordConsequenceUnlocked(
+                campaignId = campaignId,
+                spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                    type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.QUEST_DECLINED,
+                    summary = "Declined quest offer: ${demoted.title} [${demoted.id}]",
+                    targetNpcId = demoted.giverNpcId,
+                    locationId = st.currentLocationId,
+                    allowWitnesses = false,
+                    countAsFriction = false
+                )
+            )
+            result = demoted
+        }
+        return result
+    }
+
+    suspend fun recordQuestOutcome(
+        campaignId: String,
+        quest: QuestEntity,
+        completed: Boolean
+    ): com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceRecordResult {
+        val giver = quest.giverNpcId.takeIf { it.isNotBlank() }?.let { gid ->
+            storyDao.getNpcs(campaignId).firstOrNull { it.id == gid }
+        }
+        val st = storyDao.getState(campaignId)
+        val locId = quest.targetLocationId.ifBlank { st?.currentLocationId.orEmpty() }
+        return recordConsequenceEvent(
+            campaignId = campaignId,
+            spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                type = if (completed) {
+                    com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.QUEST_COMPLETED
+                } else {
+                    com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.QUEST_FAILED
+                },
+                summary = if (completed) "Completed quest: ${quest.title}." else "Failed quest: ${quest.title}.",
+                targetNpcId = giver?.id.orEmpty(),
+                targetFactionId = giver?.factionId.orEmpty(),
+                locationId = locId,
+                idempotencyKey = "quest_${if (completed) "done" else "fail"}_${quest.id}",
+                allowWitnesses = false,
+                countAsFriction = !completed
+            )
+        )
+    }
+
+    suspend fun clearLastTurnLedgerNpcIds(campaignId: String) {
+        updateStateFlags(campaignId, createIfMissing = false) { latest, flagsObj ->
+            NestedFlagsCodec.setLastTurnLedgerNpcIds(flagsObj, emptySet())
+            latest
+        }
+    }
+
+    /**
+     * Single atomic door for all consequential world events, attitude/standing/settlement mutations,
+     * faction threshold enforcement, rival promotion/scheduling, and immediate reaction state effects.
+     */
+    suspend fun recordConsequenceEvent(
+        campaignId: String,
+        spec: com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec
+    ): com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceRecordResult {
+        var out = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceRecordResult(recorded = false)
+        runAtomicTransaction(campaignId) {
+            out = recordConsequenceUnlocked(campaignId, spec)
+        }
+        return out
+    }
+
+    private suspend fun recordConsequenceUnlocked(
+        campaignId: String,
+        spec: ConsequenceEngine.ConsequenceSpec
+    ): ConsequenceEngine.ConsequenceRecordResult {
+        val st = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId)
+        val flagsObj = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
+        val existingEvents = storyDao.getEvents(campaignId)
+
+        val eventId = if (spec.idempotencyKey.isNotBlank()) {
+            "cons_${campaignId}_${spec.idempotencyKey}"
+        } else {
+            "ev_${spec.type.name.lowercase()}_${UUID.randomUUID().toString().take(8)}"
+        }
+        val duplicate = existingEvents.firstOrNull { it.id == eventId }
+        if (duplicate != null) {
+            return ConsequenceEngine.ConsequenceRecordResult(
+                recorded = false,
+                deduplicated = true,
+                event = duplicate,
+                appliedDeltas = ConsequenceEngine.AppliedDeltas.fromJsonString(duplicate.appliedDeltasJson)
+            )
+        }
+
+        val effectiveLocId = spec.locationId.ifBlank { st.currentLocationId }
+        val allNpcs = storyDao.getNpcs(campaignId).toMutableList()
+        val allFactions = storyDao.getFactions(campaignId).toMutableList()
+        val allSettlements = settlementDao?.getAllForCampaign(campaignId)?.toMutableList() ?: mutableListOf()
+        val allShops = shopDao?.getAllForCampaign(campaignId).orEmpty()
+        val merchantNpcIds = allShops.mapNotNull { it.shopkeeperNpcId.takeIf { id -> id.isNotBlank() } }.toSet()
+
+        val targetNpcIdx = if (spec.targetNpcId.isNotBlank()) {
+            allNpcs.indexOfFirst { it.id == spec.targetNpcId }
+        } else -1
+        val targetNpc = if (targetNpcIdx >= 0) allNpcs[targetNpcIdx] else null
+
+        val witnessNpcs: List<NpcEntity> = if (!spec.allowWitnesses) {
+            emptyList()
+        } else if (spec.explicitWitnessIds != null) {
+            val wSet = spec.explicitWitnessIds.toSet()
+            allNpcs.filter { it.id in wSet && it.id != targetNpc?.id && it.isPresentAndTalkable() }
+        } else if (effectiveLocId.isNotBlank()) {
+            allNpcs.filter { npc ->
+                npc.id != targetNpc?.id &&
+                    npc.isPresentAndTalkable() &&
+                    (npc.lastSeenLocationId == effectiveLocId || (npc.lastSeenLocationId.isBlank() && npc.homeLocationId == effectiveLocId)) &&
+                    NpcGossipEngine.isAwakeAndListening(flagsObj, npc, st.minuteOfDay)
+            }
+        } else {
+            emptyList()
+        }
+
+        val localSettlementIdx = when {
+            spec.targetSettlementId.isNotBlank() -> allSettlements.indexOfFirst { it.id == spec.targetSettlementId }
+            effectiveLocId.isNotBlank() -> allSettlements.indexOfFirst { it.locationId == effectiveLocId }
+            else -> -1
+        }
+        val localSettlement = if (localSettlementIdx >= 0) allSettlements[localSettlementIdx] else null
+
+        val targetShopSettlement = targetNpc?.let { tn ->
+            val shop = allShops.firstOrNull { it.shopkeeperNpcId == tn.id }
+            shop?.settlementId?.takeIf { it.isNotBlank() }?.let { sid -> allSettlements.firstOrNull { it.id == sid } }
+        }
+
+        val resolvedFactionId = listOf(
+            spec.targetFactionId,
+            targetNpc?.factionId.orEmpty(),
+            targetShopSettlement?.controllingFactionId.orEmpty(),
+            localSettlement?.controllingFactionId.orEmpty()
+        ).firstOrNull { it.isNotBlank() }.orEmpty()
+        val factionIdx = if (resolvedFactionId.isNotBlank()) {
+            allFactions.indexOfFirst { it.id == resolvedFactionId }
+        } else -1
+
+        val priorAttackOnEncounter = if (spec.type == ConsequenceEngine.ConsequenceEventType.KILL_INNOCENT && spec.idempotencyKey.startsWith("kill_")) {
+            val encSuffix = spec.idempotencyKey.removePrefix("kill_")
+            existingEvents.firstOrNull { it.id == "cons_${campaignId}_attack_$encSuffix" }
+        } else null
+        val priorAttackApplied = priorAttackOnEncounter?.let { ConsequenceEngine.AppliedDeltas.fromJsonString(it.appliedDeltasJson) }
+
+        val base = ConsequenceEngine.baseDeltasFor(spec.type)
+        val rawTargetDelta = spec.explicitTargetAttitudeDelta ?: base.targetNpcDelta
+        val rawWitnessDelta = base.witnessNpcDelta
+        val rawFactionDelta = spec.explicitFactionDelta ?: base.factionDelta
+        val rawSettlementDelta = spec.explicitSettlementDelta ?: base.settlementDelta
+
+        val npcApplied = LinkedHashMap<String, Int>()
+        val factionApplied = LinkedHashMap<String, Int>()
+        val settlementApplied = LinkedHashMap<String, Int>()
+        val touchedNpcIds = NestedFlagsCodec.getLastTurnLedgerNpcIds(flagsObj).toMutableSet()
+        val worldFactsAdded = mutableListOf<String>()
+
+        var updatedTargetNpc: NpcEntity? = targetNpc
+        if (targetNpc != null) {
+            var effectiveDelta = rawTargetDelta
+            if (effectiveDelta > 0 && ConsequenceEngine.isRepeatableGiftType(spec.type)) {
+                val cap = NestedFlagsCodec.getRepGiftCap(flagsObj, targetNpc.id)
+                val todayUsed = if (cap.lastDay == st.day) cap.dayGain else 0
+                val dayRemaining = (ConsequenceEngine.REPEATABLE_GIFT_DAILY_CAP - todayUsed).coerceAtLeast(0)
+                val lifeRemaining = (ConsequenceEngine.REPEATABLE_GIFT_LIFETIME_CAP - cap.lifetimeGain).coerceAtLeast(0)
+                effectiveDelta = minOf(effectiveDelta, dayRemaining, lifeRemaining)
+                if (effectiveDelta > 0) {
+                    NestedFlagsCodec.setRepGiftCap(
+                        flagsObj,
+                        targetNpc.id,
+                        NestedFlagsCodec.RepGiftCapRecord(
+                            lastDay = st.day,
+                            dayGain = todayUsed + effectiveDelta,
+                            lifetimeGain = cap.lifetimeGain + effectiveDelta
+                        )
+                    )
+                }
+            }
+            val nextAtt = if (spec.type == ConsequenceEngine.ConsequenceEventType.KILL_INNOCENT) {
+                ConsequenceEngine.ATTITUDE_MIN
+            } else {
+                (targetNpc.attitude + effectiveDelta).coerceIn(ConsequenceEngine.ATTITUDE_MIN, ConsequenceEngine.ATTITUDE_MAX)
+            }
+            val appliedDelta = nextAtt - targetNpc.attitude
+            val nextStatus = if (spec.type == ConsequenceEngine.ConsequenceEventType.KILL_INNOCENT) "DEAD" else targetNpc.status
+            val nextNpc = targetNpc.copy(attitude = nextAtt, status = nextStatus)
+            if (nextNpc != targetNpc) {
+                storyDao.saveNpc(nextNpc)
+                allNpcs[targetNpcIdx] = nextNpc
+                updatedTargetNpc = nextNpc
+            }
+            if (appliedDelta != 0) {
+                npcApplied[targetNpc.id] = appliedDelta
+                touchedNpcIds.add(targetNpc.id)
+            }
+        }
+
+        val updatedWitnesses = mutableListOf<NpcEntity>()
+        for (w in witnessNpcs) {
+            val wIdx = allNpcs.indexOfFirst { it.id == w.id }
+            if (wIdx < 0) continue
+            val currentW = allNpcs[wIdx]
+            var delta = rawWitnessDelta
+            if (priorAttackApplied != null && delta < 0) {
+                val alreadyApplied = priorAttackApplied.npcDeltas[w.id] ?: 0
+                delta = (delta - alreadyApplied).coerceAtMost(0)
+            }
+            val nextAtt = (currentW.attitude + delta).coerceIn(ConsequenceEngine.ATTITUDE_MIN, ConsequenceEngine.ATTITUDE_MAX)
+            val appliedDelta = nextAtt - currentW.attitude
+            val nextW = if (appliedDelta != 0) currentW.copy(attitude = nextAtt) else currentW
+            if (nextW != currentW) {
+                storyDao.saveNpc(nextW)
+                allNpcs[wIdx] = nextW
+                npcApplied[w.id] = appliedDelta
+                touchedNpcIds.add(w.id)
+            }
+            updatedWitnesses.add(nextW)
+        }
+
+        val withdrawnQuests = mutableListOf<String>()
+        val restoredQuests = mutableListOf<String>()
+        if (factionIdx >= 0 && rawFactionDelta != 0) {
+            val fac = allFactions[factionIdx]
+            var delta = rawFactionDelta
+            if (priorAttackApplied != null && delta < 0) {
+                val alreadyApplied = priorAttackApplied.factionDeltas[fac.id] ?: 0
+                delta = (delta - alreadyApplied).coerceAtMost(0)
+            }
+            val nextStanding = (fac.standing + delta).coerceIn(ConsequenceEngine.STANDING_MIN, ConsequenceEngine.STANDING_MAX)
+            val appliedFacDelta = nextStanding - fac.standing
+            if (appliedFacDelta != 0) {
+                val nextFac = fac.copy(standing = nextStanding)
+                storyDao.saveFaction(nextFac)
+                allFactions[factionIdx] = nextFac
+                factionApplied[fac.id] = appliedFacDelta
+
+                val facNpcIds = allNpcs.filter { it.factionId == fac.id }.map { it.id }.toSet()
+                val facLocIds = allSettlements.filter { it.controllingFactionId == fac.id }
+                    .mapNotNull { it.locationId.takeIf { id -> id.isNotBlank() } }.toSet()
+                val questsNow = storyDao.getQuests(campaignId)
+                if (nextStanding <= ConsequenceEngine.FACTION_HOSTILE_THRESHOLD) {
+                    for (q in questsNow) {
+                        val belongsToFac = (q.giverNpcId in facNpcIds) || (q.targetLocationId.isNotBlank() && q.targetLocationId in facLocIds)
+                        if (belongsToFac && (q.status.equals("LEAD", ignoreCase = true) || q.status.equals("OFFERED", ignoreCase = true))) {
+                            storyDao.saveQuest(q.copy(status = "WITHDRAWN"))
+                            withdrawnQuests.add(q.title)
+                        }
+                    }
+                } else if (nextStanding >= ConsequenceEngine.FACTION_WITHDRAWN_RECOVERY_THRESHOLD) {
+                    for (q in questsNow) {
+                        val belongsToFac = (q.giverNpcId in facNpcIds) || (q.targetLocationId.isNotBlank() && q.targetLocationId in facLocIds)
+                        if (belongsToFac && q.status.equals("WITHDRAWN", ignoreCase = true)) {
+                            storyDao.saveQuest(q.copy(status = "LEAD"))
+                            restoredQuests.add(q.title)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (localSettlementIdx >= 0 && rawSettlementDelta != 0) {
+            val settle = allSettlements[localSettlementIdx]
+            var delta = rawSettlementDelta
+            if (priorAttackApplied != null && delta < 0) {
+                val alreadyApplied = priorAttackApplied.settlementDeltas[settle.id] ?: 0
+                delta = (delta - alreadyApplied).coerceAtMost(0)
+            }
+            val nextSettleAtt = (settle.attitude + delta).coerceIn(ConsequenceEngine.SETTLEMENT_ATTITUDE_MIN, ConsequenceEngine.SETTLEMENT_ATTITUDE_MAX)
+            val appliedSettleDelta = nextSettleAtt - settle.attitude
+            if (appliedSettleDelta != 0) {
+                val nextSettle = settle.copy(attitude = nextSettleAtt)
+                settlementDao?.save(nextSettle)
+                allSettlements[localSettlementIdx] = nextSettle
+                settlementApplied[settle.id] = appliedSettleDelta
+            }
+        }
+        if (spec.type == ConsequenceEngine.ConsequenceEventType.SAVE_SETTLEMENT ||
+            spec.type == ConsequenceEngine.ConsequenceEventType.HARM_SETTLEMENT ||
+            (spec.type == ConsequenceEngine.ConsequenceEventType.KILL_INNOCENT && localSettlement != null)
+        ) {
+            val settleName = localSettlement?.name.orEmpty().ifBlank {
+                storyDao.getLocations(campaignId).firstOrNull { it.id == effectiveLocId }?.name.orEmpty()
+            }
+            val fact = if (settleName.isNotBlank()) "[Day ${st.day}] ${spec.summary.trim()} ($settleName)" else "[Day ${st.day}] ${spec.summary.trim()}"
+            NestedFlagsCodec.addWorldFact(flagsObj, fact)
+            worldFactsAdded.add(fact)
+        }
+
+        var newlyPromotedRival: ConsequenceEngine.RivalRecord? = null
+        val frictionPts = when {
+            !spec.countAsFriction -> 0
+            base.frictionPoints > 0 -> base.frictionPoints
+            spec.type == ConsequenceEngine.ConsequenceEventType.SOCIAL_SHIFT && rawTargetDelta <= -2 -> 1
+            else -> 0
+        }
+        if (frictionPts > 0) {
+            val rivals = NestedFlagsCodec.getRivals(flagsObj)
+            val frictionCandidates = buildList {
+                if (updatedTargetNpc != null && updatedTargetNpc.status.equals("ALIVE", ignoreCase = true)) {
+                    add(updatedTargetNpc)
+                }
+                if (spec.type == ConsequenceEngine.ConsequenceEventType.KILL_INNOCENT) {
+                    updatedWitnesses.filter { it.status.equals("ALIVE", ignoreCase = true) }.forEach { add(it) }
+                }
+            }.distinctBy { it.id }
+
+            for (cand in frictionCandidates) {
+                val rIdx = rivals.indexOfFirst { it.npcId == cand.id }
+                val existingRival = if (rIdx >= 0) rivals[rIdx] else ConsequenceEngine.RivalRecord(
+                    npcId = cand.id,
+                    npcName = cand.name,
+                    factionId = cand.factionId
+                )
+                if (existingRival.resolved) continue
+                val nextEvents = if (eventId in existingRival.distinctEventIds) {
+                    existingRival.distinctEventIds
+                } else {
+                    existingRival.distinctEventIds + eventId
+                }
+                val addedPts = if (eventId in existingRival.distinctEventIds) 0 else frictionPts
+                var nextRec = existingRival.copy(
+                    npcName = cand.name,
+                    factionId = cand.factionId.ifBlank { existingRival.factionId },
+                    frictionScore = existingRival.frictionScore + addedPts,
+                    distinctEventIds = nextEvents
+                )
+                val eligibleToPromote = !nextRec.promoted &&
+                    nextRec.distinctEventIds.size >= ConsequenceEngine.RIVAL_PROMOTION_DISTINCT_EVENTS &&
+                    nextRec.frictionScore >= ConsequenceEngine.RIVAL_PROMOTION_MIN_FRICTION &&
+                    cand.attitude <= ConsequenceEngine.RIVAL_PROMOTION_MAX_ATTITUDE &&
+                    cand.status.equals("ALIVE", ignoreCase = true)
+                if (eligibleToPromote) {
+                    val schedId = "rival_act_${cand.id}_1"
+                    val triggerAbs = WorldClockEngine.absoluteMinute(st.day + 2, 600)
+                    val schedEvt = ScheduledWorldEvent(
+                        id = schedId,
+                        title = "${cand.name} moves against you",
+                        description = "${cand.name} has sworn to settle the score and sends trouble your way.",
+                        triggerAbsoluteMinute = triggerAbs,
+                        interrupts = false,
+                        effects = listOf(
+                            WorldEffectSpec(
+                                kind = WorldEffectKind.REVEAL_FACT,
+                                target = cand.id,
+                                value = "[Day ${st.day + 2}] Your rival ${cand.name} strikes back against your reputation."
+                            )
+                        )
+                    )
+                    val schedList = WorldClockEngine.getScheduledEvents(flagsObj)
+                    schedList.removeAll { it.id == schedId }
+                    schedList.add(schedEvt)
+                    WorldClockEngine.setScheduledEvents(flagsObj, schedList.sortedBy { it.triggerAbsoluteMinute })
+
+                    nextRec = nextRec.copy(
+                        promoted = true,
+                        promotedDay = st.day,
+                        escalationStage = 1,
+                        scheduledEventId = schedId
+                    )
+                    newlyPromotedRival = nextRec
+                    val rivalFact = "[Day ${st.day}] ${cand.name} has become your rival after repeated clashes."
+                    NestedFlagsCodec.addWorldFact(flagsObj, rivalFact)
+                    worldFactsAdded.add(rivalFact)
+                    storyDao.saveEvent(
+                        StoryEventEntity(
+                            id = "ev_rival_prom_${cand.id}_${st.day}",
+                            campaignId = campaignId,
+                            day = st.day,
+                            minute = st.minuteOfDay,
+                            type = ConsequenceEngine.ConsequenceEventType.RIVAL_PROMOTED.name,
+                            payload = "${cand.name} became your rival after repeated hostilities.",
+                            source = "APP",
+                            actorId = "PLAYER",
+                            targetId = cand.id,
+                            locationId = effectiveLocId,
+                            magnitude = 3,
+                            permanent = true
+                        )
+                    )
+                }
+                if (rIdx >= 0) rivals[rIdx] = nextRec else rivals.add(nextRec)
+            }
+            NestedFlagsCodec.setRivals(flagsObj, rivals)
+        }
+
+        val reactions = ConsequenceEngine.selectImmediateReactions(
+            eventType = spec.type,
+            targetNpc = updatedTargetNpc,
+            witnesses = updatedWitnesses,
+            merchantNpcIds = merchantNpcIds,
+            inSettlement = localSettlement != null
+        )
+        val allEdges = if (reactions.any { it.kind == ConsequenceEngine.ImmediateReactionKind.FLEE }) {
+            storyDao.getEdges(campaignId)
+        } else emptyList()
+        var guardsScheduledThisEvent = false
+        for (react in reactions) {
+            when (react.kind) {
+                ConsequenceEngine.ImmediateReactionKind.FLEE -> {
+                    val adjEdge = allEdges.firstOrNull { !it.locked && !it.hidden && (it.fromId == effectiveLocId || it.toId == effectiveLocId) }
+                    val fleeDest = adjEdge?.let { if (it.fromId == effectiveLocId) it.toId else it.fromId }.orEmpty()
+                    val rIdx = allNpcs.indexOfFirst { it.id == react.npcId }
+                    if (rIdx >= 0) {
+                        val fleeing = allNpcs[rIdx]
+                        if (fleeDest.isNotBlank()) {
+                            val movedNpc = fleeing.copy(lastSeenLocationId = fleeDest)
+                            storyDao.saveNpc(movedNpc)
+                            allNpcs[rIdx] = movedNpc
+                        }
+                        NestedFlagsCodec.setNpcAvoidingUntilDay(flagsObj, fleeing.id, st.day + 2)
+                    }
+                }
+                ConsequenceEngine.ImmediateReactionKind.CALL_GUARDS -> {
+                    if (!guardsScheduledThisEvent && effectiveLocId.isNotBlank()) {
+                        guardsScheduledThisEvent = true
+                        val curHeat = NestedFlagsCodec.getLocationHeat(flagsObj, effectiveLocId)
+                        NestedFlagsCodec.setLocationHeat(flagsObj, effectiveLocId, curHeat + 1)
+                        val triggerAbs = WorldClockEngine.absoluteMinute(st.day, st.minuteOfDay) + 10
+                        val guardEvtId = "guard_resp_${effectiveLocId}_${st.day}_${st.minuteOfDay}"
+                        val guardEvt = ScheduledWorldEvent(
+                            id = guardEvtId,
+                            title = "Local guards respond to the alarm",
+                            description = "Local guards arrive to confront you over the disturbance.",
+                            triggerAbsoluteMinute = triggerAbs,
+                            interrupts = true,
+                            effects = listOf(
+                                WorldEffectSpec(
+                                    kind = WorldEffectKind.SPAWN_ENCOUNTER,
+                                    target = "Guard",
+                                    amount = 1
+                                )
+                            )
+                        )
+                        val schedList = WorldClockEngine.getScheduledEvents(flagsObj)
+                        schedList.removeAll { it.id == guardEvtId }
+                        schedList.add(guardEvt)
+                        WorldClockEngine.setScheduledEvents(flagsObj, schedList.sortedBy { it.triggerAbsoluteMinute })
+                    }
+                }
+                ConsequenceEngine.ImmediateReactionKind.REFUSE_SERVICE -> {
+                    NestedFlagsCodec.addServiceRefusal(flagsObj, react.npcId)
+                }
+                else -> Unit
+            }
+        }
+
+        val applied = ConsequenceEngine.AppliedDeltas(
+            npcDeltas = npcApplied,
+            factionDeltas = factionApplied,
+            settlementDeltas = settlementApplied
+        )
+        val witnessJson = JSONArray(updatedWitnesses.map { it.id }).toString()
+        val eventEntity = StoryEventEntity(
+            id = eventId,
+            campaignId = campaignId,
+            day = st.day,
+            minute = st.minuteOfDay,
+            type = spec.type.name,
+            payload = spec.summary.trim(),
+            source = spec.source,
+            applied = true,
+            actorId = spec.actorId,
+            targetId = spec.targetNpcId.ifBlank { resolvedFactionId }.ifBlank { localSettlement?.id.orEmpty() },
+            witnessIdsJson = witnessJson,
+            locationId = effectiveLocId,
+            magnitude = spec.magnitude.coerceIn(1, 3),
+            permanent = spec.permanent || spec.magnitude >= 3,
+            decayed = false,
+            appliedDeltasJson = applied.toJsonString()
+        )
+        storyDao.saveEvent(eventEntity)
+
+        NestedFlagsCodec.setLastTurnLedgerNpcIds(flagsObj, touchedNpcIds)
+        if (spec.summary.isNotBlank()) {
+            NestedFlagsCodec.setLastCommittedOutcome(flagsObj, spec.summary)
+        }
+        storyDao.saveState(st.copy(flags = flagsObj.toString()))
+
+        return ConsequenceEngine.ConsequenceRecordResult(
+            recorded = true,
+            event = eventEntity,
+            appliedDeltas = applied,
+            immediateReactions = reactions,
+            newlyPromotedRival = newlyPromotedRival,
+            withdrawnQuestTitles = withdrawnQuests,
+            restoredQuestTitles = restoredQuests,
+            worldFactsAdded = worldFactsAdded
+        )
+    }
+
+    /**
+     * Daily non-permanent consequence decay (invoked by [WorldEcologyEngine.tickUpToDay]):
+     * - Magnitude 1 events decay after 3 days; Magnitude 2 after 7 days; Magnitude 3 / permanent NEVER decay.
+     * - Reverses ONLY actual negative NPC deltas recorded in `appliedDeltasJson`.
+     * - At most +1 attitude recovery per NPC per daily tick, never crossing 0.
+     * - Active promoted rivals never relax via decay.
+     * - Faction standing and settlement attitude NEVER decay.
+     */
+    suspend fun applyEventDecayForDay(campaignId: String, currentDay: Int): Int {
+        var decayedEventsCount = 0
+        runAtomicTransaction(campaignId) {
+            val st = storyDao.getState(campaignId) ?: return@runAtomicTransaction
+            val flagsObj = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
+            val activeRivalIds = NestedFlagsCodec.getRivals(flagsObj)
+                .filter { it.promoted && !it.resolved }
+                .map { it.npcId }
+                .toSet()
+
+            val allEvents = storyDao.getEvents(campaignId)
+            val eligible = allEvents.filter { ConsequenceEngine.isEligibleForDecay(it, currentDay) }
+            if (eligible.isEmpty()) return@runAtomicTransaction
+
+            val npcs = storyDao.getNpcs(campaignId).toMutableList()
+            val decayedNpcThisTick = mutableSetOf<String>()
+
+            for (ev in eligible) {
+                val applied = ConsequenceEngine.AppliedDeltas.fromJsonString(ev.appliedDeltasJson)
+                val negEntries = applied.npcDeltas.filterValues { it < 0 }
+                if (negEntries.isEmpty()) {
+                    storyDao.saveEvent(ev.copy(decayed = true))
+                    decayedEventsCount++
+                    continue
+                }
+                val nextReversed = applied.reversedNpcDeltas.toMutableMap()
+                var anyPendingNonRival = false
+
+                for ((npcId, negDelta) in negEntries) {
+                    val alreadyRev = nextReversed[npcId] ?: 0
+                    val remaining = negDelta + alreadyRev
+                    if (remaining >= 0) continue
+                    if (npcId in activeRivalIds) continue
+
+                    val nIdx = npcs.indexOfFirst { it.id == npcId }
+                    if (nIdx < 0) continue
+                    val npc = npcs[nIdx]
+                    if (!npc.status.equals("ALIVE", ignoreCase = true)) continue
+
+                    if (npcId !in decayedNpcThisTick && npc.attitude < 0) {
+                        val nextAtt = (npc.attitude + 1).coerceAtMost(0)
+                        if (nextAtt != npc.attitude) {
+                            val updatedNpc = npc.copy(attitude = nextAtt)
+                            storyDao.saveNpc(updatedNpc)
+                            npcs[nIdx] = updatedNpc
+                        }
+                        decayedNpcThisTick.add(npcId)
+                        nextReversed[npcId] = alreadyRev + 1
+                        if (negDelta + alreadyRev + 1 < 0 && nextAtt < 0) {
+                            anyPendingNonRival = true
+                        }
+                    } else if (npc.attitude < 0) {
+                        anyPendingNonRival = true
+                    }
+                }
+
+                val updatedApplied = applied.copy(reversedNpcDeltas = nextReversed)
+                val markFullyDecayed = !anyPendingNonRival
+                storyDao.saveEvent(
+                    ev.copy(
+                        decayed = markFullyDecayed,
+                        appliedDeltasJson = updatedApplied.toJsonString()
+                    )
+                )
+                if (markFullyDecayed) decayedEventsCount++
+            }
+        }
+        return decayedEventsCount
     }
 
     /**
@@ -1090,7 +1763,8 @@ class StoryRepository(
         quantity: Int = 1,
         unitPrice: Int,
         merchantName: String = "",
-        locationId: String = ""
+        locationId: String = "",
+        merchantNpcId: String = ""
     ): TradeResolutionResult {
         val qty = quantity.coerceAtLeast(1)
         val price = unitPrice.coerceAtLeast(0)
@@ -1120,15 +1794,15 @@ class StoryRepository(
             val fromPart = if (merchantName.isNotBlank()) " from $merchantName" else ""
             val qtyPart = if (qty > 1) "${qty}x " else ""
             val summary = "Bought $qtyPart${itemName.trim()}$fromPart for $totalCost $currLabel."
-            storyDao.saveEvent(
-                StoryEventEntity(
-                    id = "ev_buy_${UUID.randomUUID().toString().take(8)}",
-                    campaignId = campaignId,
-                    day = st.day,
-                    minute = st.minuteOfDay,
-                    type = "TRADE_BUY",
-                    payload = summary,
-                    source = "APP"
+            recordConsequenceUnlocked(
+                campaignId = campaignId,
+                spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                    type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.TRADE_BUY,
+                    summary = summary,
+                    targetNpcId = merchantNpcId,
+                    locationId = locationId.ifBlank { st.currentLocationId },
+                    allowWitnesses = false,
+                    countAsFriction = false
                 )
             )
             outcome = TradeResolutionResult(
@@ -1148,7 +1822,8 @@ class StoryRepository(
         quantity: Int = 1,
         unitPrice: Int,
         merchantName: String = "",
-        locationId: String = ""
+        locationId: String = "",
+        merchantNpcId: String = ""
     ): TradeResolutionResult {
         val qty = quantity.coerceAtLeast(1)
         val price = unitPrice.coerceAtLeast(1)
@@ -1182,15 +1857,15 @@ class StoryRepository(
             val toPart = if (merchantName.isNotBlank()) " to $merchantName" else ""
             val qtyPart = if (qty > 1) "${qty}x " else ""
             val summary = "Sold $qtyPart${owned.name}$toPart for $totalEarned $currLabel."
-            storyDao.saveEvent(
-                StoryEventEntity(
-                    id = "ev_sell_${UUID.randomUUID().toString().take(8)}",
-                    campaignId = campaignId,
-                    day = st.day,
-                    minute = st.minuteOfDay,
-                    type = "TRADE_SELL",
-                    payload = summary,
-                    source = "APP"
+            recordConsequenceUnlocked(
+                campaignId = campaignId,
+                spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                    type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.TRADE_SELL,
+                    summary = summary,
+                    targetNpcId = merchantNpcId,
+                    locationId = locationId.ifBlank { st.currentLocationId },
+                    allowWitnesses = false,
+                    countAsFriction = false
                 )
             )
             outcome = TradeResolutionResult(
@@ -1259,15 +1934,15 @@ class StoryRepository(
             val toPart = if (resolvedRecipientName.isNotBlank()) " to $resolvedRecipientName" else ""
             val reasonPart = if (reason.isNotBlank()) " ($reason)" else ""
             val summary = "Paid $payAmt $currLabel$toPart$reasonPart."
-            storyDao.saveEvent(
-                StoryEventEntity(
-                    id = "ev_pay_${UUID.randomUUID().toString().take(8)}",
-                    campaignId = campaignId,
-                    day = st.day,
-                    minute = st.minuteOfDay,
-                    type = "PAYMENT",
-                    payload = summary,
-                    source = "APP"
+            recordConsequenceUnlocked(
+                campaignId = campaignId,
+                spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                    type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.PAYMENT,
+                    summary = summary,
+                    targetNpcId = recipientNpcId,
+                    locationId = effectiveLocId,
+                    allowWitnesses = false,
+                    countAsFriction = false
                 )
             )
             outcome = TradeResolutionResult(
@@ -1334,15 +2009,15 @@ class StoryRepository(
             val toPart = if (resolvedRecipientName.isNotBlank()) " to $resolvedRecipientName" else ""
             val qtyPart = if (qty > 1) "${qty}x " else ""
             val summary = "Gave $qtyPart${owned.name}$toPart."
-            storyDao.saveEvent(
-                StoryEventEntity(
-                    id = "ev_give_${UUID.randomUUID().toString().take(8)}",
-                    campaignId = campaignId,
-                    day = st.day,
-                    minute = st.minuteOfDay,
-                    type = "ITEM_GIVEN",
-                    payload = summary,
-                    source = "APP"
+            recordConsequenceUnlocked(
+                campaignId = campaignId,
+                spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                    type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.ITEM_GIVEN,
+                    summary = summary,
+                    targetNpcId = recipientNpcId,
+                    locationId = effectiveLocId,
+                    allowWitnesses = false,
+                    countAsFriction = false
                 )
             )
             outcome = TradeResolutionResult(
@@ -1365,6 +2040,29 @@ class StoryRepository(
         val low = text.lowercase()
         return listOf("hidden", "secret", "cover", "spy", "traitor", "disguise", "cultist", "saboteur", "killer")
             .any { low.contains(it) }
+    }
+
+    /**
+     * Single shared secret-masking resolver for NPC personality & voice, used identically by
+     * [buildDmStateSnapshot] and [getJournalPeople] so narration personality always matches the journal
+     * without leaking unexposed secrets.
+     */
+    internal fun resolveSafeNpcPersonalityAndVoice(
+        npc: NpcEntity,
+        profile: NpcCharacterProfile?,
+        foundClueTexts: List<String>
+    ): Pair<String, String> {
+        val exposed = foundClueTexts.any { it.contains(npc.name, ignoreCase = true) }
+        fun mask(raw: String, fallback: String): String {
+            val clean = raw.trim()
+            if (clean.isBlank()) return ""
+            return if (!exposed && isSecretRoleText(clean)) fallback else clean
+        }
+        val safePersonality = profile?.publicPersonality?.trim()?.takeIf { it.isNotBlank() }
+            ?: mask(npc.personality, "Guarded and reserved.")
+        val safeVoice = profile?.voice?.trim()?.takeIf { it.isNotBlank() }
+            ?: safePersonality
+        return safePersonality to safeVoice
     }
 
     /**
@@ -1420,33 +2118,65 @@ class StoryRepository(
         val allQuests = storyDao.getQuests(campaignId)
         val allSteps = storyDao.getQuestSteps(campaignId)
         val npcs = storyDao.getNpcs(campaignId)
-        val allShops = shopDao?.getAllForCampaign(campaignId).orEmpty()
-        val settlementsHere = settlementDao?.getAllForCampaign(campaignId).orEmpty()
+        val allFactions = storyDao.getFactions(campaignId)
+        val factionsById = allFactions.associateBy { it.id }
+        val allSettlements = settlementDao?.getAllForCampaign(campaignId).orEmpty()
+        val localSettlement = allSettlements.firstOrNull { curLocId.isNotBlank() && it.locationId == curLocId }
+        val settlementsHere = allSettlements
             .filter { curLocId.isNotBlank() && it.locationId == curLocId }
-            .map { it.id }
-            .toSet()
+            .associateBy { it.id }
+        val allShops = shopDao?.getAllForCampaign(campaignId).orEmpty()
         val shopsAtLoc = allShops.filter { s ->
             curLocId.isNotBlank() && (s.locationId == curLocId || s.settlementId in settlementsHere)
         }
         val npcsById = npcs.associateBy { it.id }
+        val serviceRefusals = NestedFlagsCodec.getServiceRefusals(flagsObj)
+        val activeRivalIds = NestedFlagsCodec.getRivals(flagsObj)
+            .filter { it.promoted && !it.resolved }
+            .map { it.npcId }
+            .toSet()
+
         val presentShops = shopsAtLoc.map { s ->
             val keeper = s.shopkeeperNpcId.takeIf { it.isNotBlank() }?.let { npcsById[it] }
+            val shopSettlement = settlementsHere[s.settlementId] ?: localSettlement
+            val facId = keeper?.factionId?.takeIf { it.isNotBlank() }
+                ?: shopSettlement?.controllingFactionId.orEmpty()
+            val facStanding = factionsById[facId]?.standing ?: 0
+            val refused = (keeper?.id in serviceRefusals) ||
+                com.dmgallery.campfire.dnd.FactionStandingPolicy.isServiceRefused(facStanding)
+            val baseCatalog = ShopItem.fromJson(s.inventoryJson)
+            val effCatalog = baseCatalog.map { item ->
+                EffectiveShopItem(
+                    name = item.name,
+                    baseCostGp = item.costGp,
+                    effectiveBuyPrice = com.dmgallery.campfire.dnd.ConsequenceEngine.effectiveBuyPrice(item.costGp, facStanding),
+                    category = item.category,
+                    description = item.description
+                )
+            }
             DmStateShop(
                 shopId = s.id,
                 displayName = s.name,
                 type = s.type,
                 keeperNpcId = keeper?.id ?: s.shopkeeperNpcId,
                 keeperName = keeper?.name?.takeIf { it.isNotBlank() } ?: s.shopkeeperName,
-                catalog = ShopItem.fromJson(s.inventoryJson)
+                catalog = baseCatalog,
+                controllingFactionId = facId,
+                controllingFactionStanding = facStanding,
+                serviceRefused = refused,
+                effectiveCatalog = effCatalog
             )
         }
         val shopByKeeperId = presentShops.filter { it.keeperNpcId.isNotBlank() }.associateBy { it.keeperNpcId }
 
         val seasons = NestedFlagsCodec.getFactionSeasons(flagsObj)
+        val declinedUntilDay = NestedFlagsCodec.getQuestDeclinedUntilDay(flagsObj)
         val leadNpcIds = buildSet {
-            allQuests.filter {
-                (it.status.equals("LEAD", ignoreCase = true) || it.status.equals("OFFERED", ignoreCase = true)) &&
-                    it.giverNpcId.isNotBlank()
+            allQuests.filter { q ->
+                val coolUntil = declinedUntilDay[q.id] ?: 0
+                val isLeadAvailable = q.status.equals("LEAD", ignoreCase = true) && state.day >= coolUntil
+                val isOffered = q.status.equals("OFFERED", ignoreCase = true)
+                (isLeadAvailable || isOffered) && q.giverNpcId.isNotBlank()
             }.forEach { add(it.giverNpcId) }
             seasons.filter { it.status == SeasonStatus.ACTIVE && it.activeEpisodeId.isBlank() && it.leadNpcId.isNotBlank() }
                 .forEach { add(it.leadNpcId) }
@@ -1458,6 +2188,8 @@ class StoryRepository(
                     (it.lastSeenLocationId == curLocId || (it.lastSeenLocationId.isBlank() && it.homeLocationId == curLocId))
             }
         } else emptyList()
+        val presentNpcIds = presentNpcEntities.map { it.id }.toSet()
+        val foundClueTexts = storyDao.getClues(campaignId).filter { it.found }.map { "${it.title} ${it.text}" }
 
         val presentNpcs = presentNpcEntities.map { npc ->
             val profile = NestedFlagsCodec.getNpcProfile(flagsObj, npc.id)
@@ -1470,6 +2202,11 @@ class StoryRepository(
                 ?: profile?.wantsAndFears?.takeIf { it.isNotBlank() }
                 ?: shop?.let { "Sell wares at ${it.displayName}" }
                 ?: ""
+            val (safePersonality, safeVoice) = resolveSafeNpcPersonalityAndVoice(npc, profile, foundClueTexts)
+            val facStanding = factionsById[npc.factionId]?.standing ?: (localSettlement?.controllingFactionId?.let { factionsById[it]?.standing } ?: 0)
+            val refusesService = (npc.id in serviceRefusals) ||
+                (shop?.serviceRefused == true) ||
+                com.dmgallery.campfire.dnd.FactionStandingPolicy.isServiceRefused(facStanding)
             DmStateNpc(
                 id = npc.id,
                 displayName = NpcConversationEngine.publicDisplayName(npc),
@@ -1479,7 +2216,12 @@ class StoryRepository(
                 publicWant = publicWant,
                 shopName = shop?.displayName.orEmpty(),
                 shopCatalog = shop?.catalog.orEmpty(),
-                hasQuestLead = npc.id in leadNpcIds
+                hasQuestLead = npc.id in leadNpcIds,
+                personality = safePersonality,
+                voice = safeVoice,
+                isRival = npc.id in activeRivalIds,
+                refusesService = refusesService,
+                effectiveShopCatalog = shop?.effectiveCatalog.orEmpty()
             )
         }
 
@@ -1493,15 +2235,19 @@ class StoryRepository(
             step?.playerText?.ifBlank { PlayerSafeView.sanitizeObjective(step.text, curLoc?.name.orEmpty()) }.orEmpty()
         }.orEmpty()
 
-        val offeredQuestTitles = allQuests
-            .filter { it.status.equals("OFFERED", ignoreCase = true) }
+        val offeredQuests = allQuests.filter { it.status.equals("OFFERED", ignoreCase = true) }
+        val offeredQuestTitles = offeredQuests
             .map { it.title.trim() }
             .filter { it.isNotBlank() }
+        val offeredQuestsHere = offeredQuests
+            .filter { it.giverNpcId in presentNpcIds || (curLocId.isNotBlank() && it.targetLocationId == curLocId) }
+            .map { it.id to it.title.trim() }
+            .filter { it.second.isNotBlank() }
 
         val sheet = sheetOverride ?: getCharacterSheet(campaignId)
         val skin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
 
-        val factions = storyDao.getFactions(campaignId).take(5).map { f ->
+        val factions = allFactions.take(5).map { f ->
             val matchedSeason = seasons.firstOrNull { it.factionId.equals(f.id, ignoreCase = true) }
             val goalSummary = listOfNotNull(
                 f.goals.trim().takeIf { it.isNotBlank() },
@@ -1516,9 +2262,8 @@ class StoryRepository(
         }
 
         val recentEvents = LinkedHashSet<String>()
-        storyDao.getEvents(campaignId)
-            .filter { it.applied && it.payload.isNotBlank() }
-            .takeLast(4)
+        com.dmgallery.campfire.dnd.ConsequenceEngine
+            .filterEventsForDmState(storyDao.getEvents(campaignId), limit = 5)
             .forEach { ev -> recentEvents.add(ev.payload.trim()) }
         if (curLocId.isNotBlank()) {
             storyDao.getLocationEvents(campaignId, curLocId)
@@ -1530,6 +2275,12 @@ class StoryRepository(
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .takeLast(4)
+
+        val curEpoch = NestedFlagsCodec.getSceneEpoch(flagsObj)
+        val curEpochTurns = NestedFlagsCodec.getEpochTurnCount(flagsObj)
+        val recentActions = NestedFlagsCodec.getRecentTakenActions(flagsObj, curEpoch)
+        val controllingFacId = localSettlement?.controllingFactionId.orEmpty()
+        val controllingFacStanding = factionsById[controllingFacId]?.standing ?: 0
 
         return DmStateSnapshot(
             campaignId = campaignId,
@@ -1553,7 +2304,19 @@ class StoryRepository(
             currencyPlural = skin.currencyPlural.ifBlank { "gold coins" },
             factions = factions,
             recentConsequenceEvents = recentEvents.toList().takeLast(5),
-            relevantWorldFacts = worldFacts
+            relevantWorldFacts = worldFacts,
+            settlementId = localSettlement?.id.orEmpty(),
+            settlementName = localSettlement?.name.orEmpty(),
+            settlementAttitude = localSettlement?.attitude ?: 0,
+            settlementAttitudeWord = com.dmgallery.campfire.dnd.ConsequenceEngine.settlementAttitudeLabel(localSettlement?.attitude ?: 0),
+            controllingFactionId = controllingFacId,
+            controllingFactionStanding = controllingFacStanding,
+            sceneEpoch = curEpoch,
+            epochTurnCount = curEpochTurns,
+            recentTakenActions = recentActions,
+            questDeclinedUntilDay = declinedUntilDay,
+            offeredQuestsHere = offeredQuestsHere,
+            lastCommittedOutcome = NestedFlagsCodec.getLastCommittedOutcome(flagsObj)
         )
     }
 
@@ -1567,16 +2330,30 @@ class StoryRepository(
     ): String = buildString {
         appendLine("STATE (authoritative — narrate ONLY from this):")
         val regionSuffix = if (snapshot.locationRegion.isNotBlank()) " (${snapshot.locationRegion})" else ""
-        appendLine("Location: ${snapshot.locationName}$regionSuffix")
+        val settleSuffix = if (snapshot.settlementName.isNotBlank()) {
+            " [settlement mood: ${snapshot.settlementAttitudeWord}]"
+        } else ""
+        appendLine("Location: ${snapshot.locationName}$regionSuffix$settleSuffix")
         val npcLine = if (snapshot.presentNpcs.isEmpty()) {
             "none"
         } else {
             snapshot.presentNpcs.joinToString("; ") { npc ->
                 val parts = mutableListOf("${npc.role}, ${npc.attitudeWord}")
+                if (npc.isRival) parts.add("RIVAL")
+                if (npc.personality.isNotBlank()) parts.add("personality: ${npc.personality.take(65)}")
+                if (npc.voice.isNotBlank() && !npc.voice.equals(npc.personality, ignoreCase = true)) {
+                    parts.add("voice: ${npc.voice.take(55)}")
+                }
                 if (npc.publicWant.isNotBlank()) parts.add("wants: ${npc.publicWant}")
-                if (includeMerchantCatalog && npc.shopCatalog.isNotEmpty()) {
-                    val wares = npc.shopCatalog.take(4).joinToString(", ") { "${it.name} (${it.costGp} ${snapshot.currencyPlural})" }
-                    parts.add("sells: $wares")
+                if (includeMerchantCatalog && npc.effectiveShopCatalog.isNotEmpty()) {
+                    if (npc.refusesService) {
+                        parts.add("refuses service")
+                    } else {
+                        val wares = npc.effectiveShopCatalog.take(4).joinToString(", ") {
+                            "${it.name} (${it.effectiveBuyPrice} ${snapshot.currencyPlural})"
+                        }
+                        parts.add("sells: $wares")
+                    }
                 }
                 "${npc.displayName} (${parts.joinToString("; ")})"
             }
@@ -1604,8 +2381,9 @@ class StoryRepository(
         appendLine("Currency: ${snapshot.currencyAmount} $currLabel")
         if (snapshot.factions.isNotEmpty()) {
             val facLine = snapshot.factions.joinToString("; ") { f ->
+                val tier = com.dmgallery.campfire.dnd.FactionStandingPolicy.tierFor(f.standing).label
                 val goalBit = if (f.goalSummary.isNotBlank()) " — ${f.goalSummary.take(65)}" else ""
-                "${f.name} (standing ${f.standing})$goalBit"
+                "${f.name} (standing ${f.standing}) [$tier]$goalBit"
             }
             appendLine("Factions: $facLine")
         }
@@ -2427,7 +3205,7 @@ class StoryRepository(
 
     suspend fun getJournalQuests(campaignId: String): List<QuestJournalItem> {
         val state = storyDao.getState(campaignId) ?: return emptyList()
-        val quests = storyDao.getQuests(campaignId).filter { it.status != "HIDDEN" }
+        val quests = storyDao.getQuests(campaignId).filter { it.status != "HIDDEN" && !it.status.equals("WITHDRAWN", ignoreCase = true) }
         if (quests.isEmpty()) return emptyList()
 
         val stepsByQuest = storyDao.getQuestSteps(campaignId).groupBy { it.questId }
@@ -2565,21 +3343,25 @@ class StoryRepository(
         val locsById = storyDao.getLocations(campaignId).associateBy { it.id }
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val foundClueTexts = storyDao.getClues(campaignId).filter { it.found }.map { "${it.title} ${it.text}" }
-        val secretMarkers = listOf("hidden", "secret", "cover", "spy", "traitor", "disguise", "cultist")
-
-        fun maskIfSecret(text: String, npcName: String, fallbackLabel: String): String {
-            if (text.isBlank()) return ""
-            val lower = text.lowercase()
-            val exposed = foundClueTexts.any { it.contains(npcName, ignoreCase = true) }
-            return if (!exposed && secretMarkers.any { lower.contains(it) }) fallbackLabel else text
-        }
+        val factionsById = storyDao.getFactions(campaignId).associateBy { it.id }
+        val settlementsById = settlementDao?.getAllForCampaign(campaignId).orEmpty().associateBy { it.id }
+        val shopsByKeeperId = shopDao?.getAllForCampaign(campaignId).orEmpty()
+            .filter { it.shopkeeperNpcId.isNotBlank() }
+            .associateBy { it.shopkeeperNpcId }
+        val skin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+        val currencyPlural = skin.currencyPlural.ifBlank { "gold coins" }
+        val activeRivalIds = NestedFlagsCodec.getRivals(flagsObj)
+            .filter { it.promoted && !it.resolved }
+            .map { it.npcId }
+            .toSet()
+        val serviceRefusals = NestedFlagsCodec.getServiceRefusals(flagsObj)
 
         return npcs.map { npc ->
-            val rawRole = npc.role.trim()
-            val rawPersonality = npc.personality.trim()
-
-            val role = maskIfSecret(rawRole, npc.name, "Local acquaintance")
-            val personality = maskIfSecret(rawPersonality, npc.name, "Guarded and reserved.")
+            val profile = NestedFlagsCodec.getNpcProfile(flagsObj, npc.id)
+            val exposed = foundClueTexts.any { it.contains(npc.name, ignoreCase = true) }
+            val role = profile?.publicRole?.trim()?.takeIf { it.isNotBlank() }
+                ?: if (!exposed && isSecretRoleText(npc.role)) "Local acquaintance" else npc.role.trim()
+            val (personality, voice) = resolveSafeNpcPersonalityAndVoice(npc, profile, foundClueTexts)
             // Gate canonical Motivation out of the Player Journal on initial meet; only surface what was learned in play.
             val motivation = ""
             val lastSeen = locsById[npc.lastSeenLocationId]?.name
@@ -2596,6 +3378,22 @@ class StoryRepository(
             val lastInteraction = revealedFactText
                 ?: if (npc.metState == "MET") "Known" else "Heard of"
 
+            val shop = shopsByKeeperId[npc.id]
+            val shopFacId = npc.factionId.ifBlank { shop?.settlementId?.let { settlementsById[it]?.controllingFactionId }.orEmpty() }
+            val shopFacStanding = factionsById[shopFacId]?.standing ?: 0
+            val refused = (npc.id in serviceRefusals) ||
+                com.dmgallery.campfire.dnd.FactionStandingPolicy.isServiceRefused(shopFacStanding)
+            val shopWares = if (shop != null) {
+                if (refused) {
+                    listOf("Refuses service")
+                } else {
+                    ShopItem.fromJson(shop.inventoryJson).map { item ->
+                        val price = com.dmgallery.campfire.dnd.ConsequenceEngine.effectiveBuyPrice(item.costGp, shopFacStanding)
+                        "${item.name} — $price $currencyPlural"
+                    }
+                }
+            } else emptyList()
+
             NpcJournalItem(
                 id = npc.id,
                 name = npc.name,
@@ -2607,7 +3405,11 @@ class StoryRepository(
                 links = emptyList(),
                 personality = personality,
                 motivation = motivation,
-                learnedNotes = learnedNotes
+                learnedNotes = learnedNotes,
+                voice = voice,
+                shopName = shop?.name.orEmpty(),
+                shopWares = shopWares,
+                isRival = npc.id in activeRivalIds
             )
         }.sortedBy { it.name }
     }
@@ -2618,19 +3420,46 @@ class StoryRepository(
         if (visitedLocs.isEmpty()) return emptyList()
         val npcs = storyDao.getNpcs(campaignId).filter { it.metState == "MET" }
         val allEdges = storyDao.getEdges(campaignId)
+        val settlementsByLoc = settlementDao?.getAllForCampaign(campaignId).orEmpty()
+            .filter { it.locationId.isNotBlank() }
+            .associateBy { it.locationId }
+        val allShops = shopDao?.getAllForCampaign(campaignId).orEmpty()
+        val factionsById = storyDao.getFactions(campaignId).associateBy { it.id }
+        val skin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+        val currencyPlural = skin.currencyPlural.ifBlank { "gold coins" }
 
         return visitedLocs.map { loc ->
             val peopleHere = npcs.filter { it.lastSeenLocationId == loc.id }.map { it.name }
             val incomingEdges = allEdges.filter { it.toId == loc.id }
-            val lockMsg = if (incomingEdges.isNotEmpty() && incomingEdges.all { it.locked }) {
-                "Access is currently locked."
-            } else ""
+            val settle = settlementsByLoc[loc.id]
+            val facStanding = settle?.controllingFactionId?.let { factionsById[it]?.standing } ?: 0
+            val hostileBlocked = settle != null && com.dmgallery.campfire.dnd.FactionStandingPolicy.isEntryBlocked(facStanding)
+            val lockMsg = when {
+                hostileBlocked -> "Hostile faction bars entry."
+                incomingEdges.isNotEmpty() && incomingEdges.all { it.locked } -> "Access is currently locked."
+                else -> ""
+            }
+            val settleMood = settle?.let {
+                com.dmgallery.campfire.dnd.ConsequenceEngine.settlementAttitudeLabel(it.attitude)
+            }.orEmpty()
+            val locShops = allShops.filter { s ->
+                s.locationId == loc.id || (settle != null && s.settlementId == settle.id)
+            }
+            val shopSummaries = locShops.map { s ->
+                val wares = ShopItem.fromJson(s.inventoryJson).take(4).joinToString(", ") { item ->
+                    val price = com.dmgallery.campfire.dnd.ConsequenceEngine.effectiveBuyPrice(item.costGp, facStanding)
+                    "${item.name} ($price $currencyPlural)"
+                }
+                if (wares.isNotBlank()) "${s.name}: $wares" else s.name
+            }
             PlaceJournalItem(
                 id = loc.id,
                 name = loc.name,
                 description = loc.baseDescription.ifBlank { loc.region },
                 peopleLastSeen = peopleHere,
-                lockedReason = lockMsg
+                lockedReason = lockMsg,
+                settlementAttitudeWord = settleMood,
+                shopSummaries = shopSummaries
             )
         }
     }
@@ -2872,9 +3701,27 @@ class StoryRepository(
                         }
                     }
                 }
+                WorldEffectKind.DELTA_NPC_ATTITUDE -> {
+                    val targetNpc = storyDao.getNpcs(campaignId).firstOrNull {
+                        it.id == eff.target || it.rosterId.equals(eff.target, ignoreCase = true) ||
+                            it.name.equals(eff.target, ignoreCase = true)
+                    }
+                    if (targetNpc != null && eff.amount != 0) {
+                        recordConsequenceEvent(
+                            campaignId = campaignId,
+                            spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                                type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.SOCIAL_SHIFT,
+                                summary = "${targetNpc.name}'s attitude shifted (${if (eff.amount > 0) "+${eff.amount}" else "${eff.amount}"}).",
+                                targetNpcId = targetNpc.id,
+                                explicitTargetAttitudeDelta = eff.amount.coerceIn(-3, 3),
+                                allowWitnesses = false,
+                                countAsFriction = eff.amount <= -2
+                            )
+                        )
+                    }
+                }
                 WorldEffectKind.END_EPISODE,
                 WorldEffectKind.SET_NPC_STATE,
-                WorldEffectKind.DELTA_NPC_ATTITUDE,
                 WorldEffectKind.GIVE_ITEM,
                 WorldEffectKind.SPEND_ITEM,
                 WorldEffectKind.DELTA_GOLD,
@@ -2996,15 +3843,25 @@ class StoryRepository(
 
         // Check scheduled events in chronological order
         val flagsSnapshot = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        val isClosedCircleNow = EpisodeRunner.isClosedCircleActive(flagsSnapshot)
+        val allNpcsPre = storyDao.getNpcs(campaignId).associateBy { it.id }
+        val rivalsPre = NestedFlagsCodec.getRivals(flagsSnapshot)
         val dueEvents = if (requestedDelta > 0) {
             WorldClockEngine.getScheduledEvents(flagsSnapshot)
                 .filter { !it.fired && it.triggerAbsoluteMinute in (startAbs + 1)..requestedEndAbs }
                 .sortedBy { it.triggerAbsoluteMinute }
         } else emptyList()
 
-        // Optional danger-based encounter interruption during rest/wait
+        // Optional danger-based encounter interruption during rest/wait (suppressed in Allied settlements!)
+        val localSettlementHere = settlementDao?.getAllForCampaign(campaignId).orEmpty()
+            .firstOrNull { it.locationId == state.currentLocationId && state.currentLocationId.isNotBlank() }
+        val localFacStandingHere = localSettlementHere?.controllingFactionId?.takeIf { it.isNotBlank() }?.let { fid ->
+            storyDao.getFactions(campaignId).firstOrNull { it.id == fid }?.standing
+        } ?: 0
+        val hasAlliedShelter = com.dmgallery.campfire.dnd.FactionStandingPolicy.grantsAlliedShelterAndAid(localFacStandingHere)
+
         var dangerInterruptAbs: Int? = null
-        if (allowInterruptions && checkDangerEncounter && requestedDelta >= 15) {
+        if (allowInterruptions && checkDangerEncounter && requestedDelta >= 15 && !hasAlliedShelter) {
             val curLoc = storyDao.getLocations(campaignId).firstOrNull { it.id == state.currentLocationId }
             val danger = curLoc?.dangerLevel ?: 0
             val offset = WorldClockEngine.rollDangerInterruptionMinute(danger, requestedDelta, random)
@@ -3018,13 +3875,41 @@ class StoryRepository(
         var interruptedEvent: ScheduledWorldEvent? = null
         var interruptionMsg = ""
         val firedEvents = mutableListOf<ScheduledWorldEvent>()
+        val cancelledEventIds = mutableSetOf<String>()
+        val rescheduledRivalEvents = mutableMapOf<String, Int>()
+        val firedRivalSummaries = mutableListOf<String>()
         val triggeredEffects = mutableListOf<WorldEffectSpec>()
         var spawnedEnemyRole: String? = null
         var spawnedEnemyCount = 0
+        var rivalFiredCount = 0
 
         for (evt in dueEvents) {
             if (dangerInterruptAbs != null && dangerInterruptAbs < evt.triggerAbsoluteMinute) {
                 break
+            }
+            if (evt.id.startsWith("rival_act_")) {
+                val (evtDay, _) = WorldClockEngine.dayAndMinuteFromAbsolute(evt.triggerAbsoluteMinute)
+                val rivalRec = rivalsPre.firstOrNull { it.scheduledEventId == evt.id }
+                    ?: rivalsPre.firstOrNull { evt.id.startsWith("rival_act_${it.npcId}_") }
+                val rivalNpc = rivalRec?.let { allNpcsPre[it.npcId] }
+                val shouldCancel = rivalRec == null || rivalRec.resolved || rivalNpc == null ||
+                    !rivalNpc.status.equals("ALIVE", ignoreCase = true) || rivalNpc.attitude >= 0
+                if (shouldCancel) {
+                    cancelledEventIds.add(evt.id)
+                    continue
+                }
+                val inCooldown = rivalRec.lastActionDay > 0 &&
+                    (evtDay - rivalRec.lastActionDay) < com.dmgallery.campfire.dnd.ConsequenceEngine.RIVAL_ACTION_COOLDOWN_DAYS
+                if (isClosedCircleNow || inCooldown || rivalFiredCount >= 1) {
+                    val deferDay = maxOf(
+                        WorldClockEngine.dayAndMinuteFromAbsolute(requestedEndAbs).first + 1,
+                        rivalRec.lastActionDay + com.dmgallery.campfire.dnd.ConsequenceEngine.RIVAL_ACTION_COOLDOWN_DAYS
+                    )
+                    rescheduledRivalEvents[evt.id] = WorldClockEngine.absoluteMinute(deferDay, 600)
+                    continue
+                }
+                rivalFiredCount++
+                firedRivalSummaries.add(evt.description.ifBlank { evt.title })
             }
             firedEvents.add(evt)
             triggeredEffects.addAll(evt.effects)
@@ -3051,15 +3936,63 @@ class StoryRepository(
         val dayDelta = (newDay - state.day).coerceAtLeast(0)
         val finalLocationId = if (interrupted) state.currentLocationId else newLocationId
 
-        // Persist clock, mark fired events, and tick WorldCounterState atomically inside per-campaign Mutex
+        // Persist clock, mark fired/cancelled/rescheduled events, bump sceneEpoch on move, and tick WorldCounterState atomically
         val counterNotes = mutableListOf<String>()
         var updatedState = updateStateFlags(campaignId, createIfMissing = true) { latest, flagsObj ->
-            if (firedEvents.isNotEmpty()) {
+            if (firedEvents.isNotEmpty() || cancelledEventIds.isNotEmpty() || rescheduledRivalEvents.isNotEmpty()) {
                 val firedIds = firedEvents.map { it.id }.toSet()
-                val curEvents = WorldClockEngine.getScheduledEvents(flagsObj).map { e ->
-                    if (e.id in firedIds) e.copy(fired = true) else e
+                val curEvents = WorldClockEngine.getScheduledEvents(flagsObj).mapNotNull { e ->
+                    when {
+                        e.id in cancelledEventIds -> null
+                        e.id in firedIds -> e.copy(fired = true)
+                        rescheduledRivalEvents.containsKey(e.id) -> e.copy(triggerAbsoluteMinute = rescheduledRivalEvents[e.id]!!)
+                        else -> e
+                    }
+                }.toMutableList()
+
+                if (firedRivalSummaries.isNotEmpty() || cancelledEventIds.isNotEmpty()) {
+                    val rivalsNow = NestedFlagsCodec.getRivals(flagsObj).map { r ->
+                        when {
+                            r.scheduledEventId in cancelledEventIds -> r.copy(resolved = true, scheduledEventId = "")
+                            r.scheduledEventId in firedIds -> {
+                                val nextStage = r.escalationStage + 1
+                                val nextSchedId = "rival_act_${r.npcId}_$nextStage"
+                                val nextTrigger = WorldClockEngine.absoluteMinute(
+                                    newDay + com.dmgallery.campfire.dnd.ConsequenceEngine.RIVAL_ACTION_COOLDOWN_DAYS,
+                                    600
+                                )
+                                curEvents.removeAll { it.id == nextSchedId }
+                                curEvents.add(
+                                    ScheduledWorldEvent(
+                                        id = nextSchedId,
+                                        title = "${r.npcName} escalates the feud",
+                                        description = "${r.npcName} tightens pressure against you across the region.",
+                                        triggerAbsoluteMinute = nextTrigger,
+                                        interrupts = false,
+                                        effects = listOf(
+                                            WorldEffectSpec(
+                                                kind = WorldEffectKind.REVEAL_FACT,
+                                                target = r.npcId,
+                                                value = "[Day ${newDay + com.dmgallery.campfire.dnd.ConsequenceEngine.RIVAL_ACTION_COOLDOWN_DAYS}] Rival ${r.npcName} continues working against you."
+                                            )
+                                        )
+                                    )
+                                )
+                                r.copy(
+                                    lastActionDay = newDay,
+                                    escalationStage = nextStage,
+                                    scheduledEventId = nextSchedId
+                                )
+                            }
+                            else -> r
+                        }
+                    }
+                    NestedFlagsCodec.setRivals(flagsObj, rivalsNow)
                 }
-                WorldClockEngine.setScheduledEvents(flagsObj, curEvents)
+                for (rMsg in firedRivalSummaries) {
+                    NestedFlagsCodec.addPendingWorldBulletin(flagsObj, rMsg)
+                }
+                WorldClockEngine.setScheduledEvents(flagsObj, curEvents.sortedBy { it.triggerAbsoluteMinute })
             }
             if (deltaMinutes > 0) {
                 val curCounters = WorldClockEngine.getWorldCounters(flagsObj)
@@ -3069,8 +4002,32 @@ class StoryRepository(
                     WorldClockEngine.setWorldCounters(flagsObj, nextCounters)
                 }
             }
+            if (finalLocationId.isNotBlank() && finalLocationId != latest.currentLocationId) {
+                if (latest.currentLocationId.isNotBlank()) {
+                    flagsObj.put("previousLocationId", latest.currentLocationId)
+                }
+                NestedFlagsCodec.bumpSceneEpoch(flagsObj)
+            }
             latest.copy(day = newDay, minuteOfDay = newMinute, currentLocationId = finalLocationId)
         } ?: state.copy(day = newDay, minuteOfDay = newMinute, currentLocationId = finalLocationId)
+
+        // Record committed RIVAL_ACTION ledger events for any rival events that fired
+        for (evt in firedEvents.filter { it.id.startsWith("rival_act_") }) {
+            val rivalTargetId = evt.effects.firstOrNull()?.target.orEmpty()
+            recordConsequenceEvent(
+                campaignId = campaignId,
+                spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                    type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.RIVAL_ACTION,
+                    summary = evt.description.ifBlank { evt.title },
+                    actorId = rivalTargetId.ifBlank { "RIVAL" },
+                    targetNpcId = "",
+                    locationId = finalLocationId,
+                    idempotencyKey = "rival_fire_${evt.id}_d$newDay",
+                    allowWitnesses = false,
+                    countAsFriction = false
+                )
+            )
+        }
 
         // Notify episode runner if this time advance moved the player to a new location (outside lock)
         if (finalLocationId.isNotBlank() && finalLocationId != state.currentLocationId) {
@@ -3152,9 +4109,15 @@ class StoryRepository(
             updatedState = storyDao.getState(campaignId) ?: updatedState
         }
 
-        // Fire WorldEcologyEngine (season interlude deadlines + legacy ArcMetaSpec clocks once per day; pauses in CLOSED_CIRCLE)
-        if (dayDelta > 0) {
+        // Fire WorldEcologyEngine (season interlude deadlines + legacy ArcMetaSpec clocks + decay once per day; pauses in CLOSED_CIRCLE)
+        val ecologyNotes = if (dayDelta > 0) {
             WorldEcologyEngine.tickUpToDay(this, campaignId, newDay)
+        } else emptyList()
+        if (ecologyNotes.isNotEmpty()) {
+            updateStateFlags(campaignId, createIfMissing = false) { latest, flagsObj ->
+                ecologyNotes.forEach { NestedFlagsCodec.addPendingWorldBulletin(flagsObj, it) }
+                latest
+            }
         }
         checkQuestDeadlines(campaignId)
 
@@ -3178,7 +4141,9 @@ class StoryRepository(
             counterNotes = counterNotes,
             spawnedEnemyRole = spawnedEnemyRole,
             spawnedEnemyCount = spawnedEnemyCount,
-            phaseDescriptor = WorldClockEngine.phaseDescriptor(newMinute)
+            phaseDescriptor = WorldClockEngine.phaseDescriptor(newMinute),
+            ecologyNotes = ecologyNotes,
+            rivalEventsFired = firedRivalSummaries
         )
         // Deterministic NPC gossip propagation on positive time advance (runs in BOTH open world and CLOSED_CIRCLE)
         if (deltaMinutes > 0) {
@@ -3496,6 +4461,7 @@ class StoryRepository(
                         totalGold += q.rewardGold
                         jsonArrayToStrings(q.rewardItems).forEach { grantedItems.add(ItemEntry(it, 1)) }
                     }
+                    recordQuestOutcome(campaignId, q, completed = true)
                 }
             }
         }
@@ -3594,6 +4560,7 @@ class StoryRepository(
                 val failed = q.copy(status = "FAILED")
                 storyDao.saveQuest(failed)
                 expired.add(failed)
+                recordQuestOutcome(campaignId, failed, completed = false)
                 DndLogger.logTag(
                     "QUEST_STEP_DONE",
                     "campaign='$campaignId' quest='${q.rosterId}' (${q.title}) FAILED due to expired deadline (day=${state.day}, min=${state.minuteOfDay}, clock=${state.clockValue})"
@@ -4091,19 +5058,37 @@ class StoryRepository(
                             continue
                         }
                         var updatedNpc = npc
+                        val statusStr = noteObj.optString("status").trim().uppercase()
+                        if (statusStr in setOf("ALIVE", "DEAD", "MISSING", "DETAINED")) {
+                            updatedNpc = updatedNpc.copy(status = statusStr)
+                        }
+                        if (updatedNpc != npc) {
+                            storyDao.saveNpc(updatedNpc)
+                        }
                         if (noteObj.has("attitude")) {
                             val rawDelta = noteObj.optInt("attitude", 0)
                             if (rawDelta < -3 || rawDelta > 3) {
                                 reject("Rejected out-of-bounds attitude change ($rawDelta) for NPC '${npc.rosterId}' (${npc.name}); clamped to -3..3")
                             }
                             val clampedDelta = rawDelta.coerceIn(-3, 3)
-                            updatedNpc = updatedNpc.copy(attitude = (updatedNpc.attitude + clampedDelta).coerceIn(-10, 10))
+                            val stFlagsNow = runCatching { JSONObject(storyDao.getState(campaignId)?.flags.orEmpty()) }.getOrDefault(JSONObject())
+                            val ledgerTouched = NestedFlagsCodec.getLastTurnLedgerNpcIds(stFlagsNow)
+                            if (clampedDelta != 0 && npc.id !in ledgerTouched) {
+                                recordConsequenceEvent(
+                                    campaignId = campaignId,
+                                    spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                                        type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.SOCIAL_SHIFT,
+                                        summary = "${npc.name}'s attitude shifted (${if (clampedDelta > 0) "+$clampedDelta" else "$clampedDelta"}).",
+                                        targetNpcId = npc.id,
+                                        explicitTargetAttitudeDelta = clampedDelta,
+                                        source = "SCRIBE",
+                                        allowWitnesses = false,
+                                        countAsFriction = clampedDelta <= -2
+                                    )
+                                )
+                                updatedNpc = storyDao.getNpcs(campaignId).firstOrNull { it.id == npc.id } ?: updatedNpc
+                            }
                         }
-                        val statusStr = noteObj.optString("status").trim().uppercase()
-                        if (statusStr in setOf("ALIVE", "DEAD", "MISSING", "DETAINED")) {
-                            updatedNpc = updatedNpc.copy(status = statusStr)
-                        }
-                        storyDao.saveNpc(updatedNpc)
                         val idx = npcs.indexOfFirst { it.id == updatedNpc.id }
                         if (idx >= 0) npcs[idx] = updatedNpc
                         appliedCount++
@@ -4265,8 +5250,20 @@ class StoryRepository(
         val npcs = storyDao.getNpcs(campaignId)
         val npc = npcs.firstOrNull { it.name.equals(npcName, ignoreCase = true) } ?: return null
         val oldAtt = npc.attitude
-        val newAtt = (oldAtt + attitudeDelta).coerceIn(-10, 10)
-        storyDao.saveNpc(npc.copy(attitude = newAtt))
+        if (attitudeDelta != 0) {
+            recordConsequenceEvent(
+                campaignId = campaignId,
+                spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                    type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.SOCIAL_SHIFT,
+                    summary = "${npc.name}'s attitude shifted (${if (attitudeDelta > 0) "+$attitudeDelta" else "$attitudeDelta"}).",
+                    targetNpcId = npc.id,
+                    explicitTargetAttitudeDelta = attitudeDelta,
+                    allowWitnesses = false,
+                    countAsFriction = attitudeDelta <= -2
+                )
+            )
+        }
+        val newAtt = storyDao.getNpcs(campaignId).firstOrNull { it.id == npc.id }?.attitude ?: oldAtt
         return oldAtt to newAtt
     }
 
@@ -4293,7 +5290,7 @@ class StoryRepository(
                 is String -> NoteFormat.attitudeScore(attRaw)
                 else -> npc.attitude
             }.coerceIn(-10, 10)
-            if (att != npc.attitude) updated = updated.copy(attitude = att)
+            val attDelta = att - npc.attitude
             val statusRaw = data.fields["Status"]?.toString()?.trim()?.lowercase().orEmpty()
             val status = when {
                 statusRaw.contains("dead") || statusRaw.contains("killed") || statusRaw.contains("deceased") -> "DEAD"
@@ -4309,6 +5306,20 @@ class StoryRepository(
             if (updated != npc) {
                 storyDao.saveNpc(updated)
                 DndLogger.logTag("STORY_SYNC", "campaign='$campaignId' manual note edit applied to npc='${npc.name}'")
+            }
+            if (attDelta != 0) {
+                recordConsequenceEvent(
+                    campaignId = campaignId,
+                    spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                        type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.SOCIAL_SHIFT,
+                        summary = "Manual journal update adjusted ${npc.name}'s attitude.",
+                        targetNpcId = npc.id,
+                        explicitTargetAttitudeDelta = attDelta,
+                        source = "USER",
+                        allowWitnesses = false,
+                        countAsFriction = false
+                    )
+                )
             }
         }
 

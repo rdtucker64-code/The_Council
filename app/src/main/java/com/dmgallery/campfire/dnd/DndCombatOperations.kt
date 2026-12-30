@@ -1094,6 +1094,49 @@ suspend fun ChatViewModel.sendCombatTurn(
                 if (nextLvl != null) pendingLevelUp = nextLvl
 
                 val combatLocId = storyRepository.getState(cid)?.currentLocationId.orEmpty()
+                val encId = roundRes.updatedCombatState.encounterId.ifBlank { combatState.encounterId }
+                    .ifBlank { "combat_${System.currentTimeMillis()}" }
+                // Explicit Enemy.sourceNpcId mapping -> consequence ledger (never fuzzy-match random monster names)
+                val linkedFoes = enemiesInFight.filter { it.sourceNpcId.isNotBlank() }
+                if (linkedFoes.isNotEmpty()) {
+                    val allNpcsNow = storyRepository.getNpcs(cid)
+                    val allFactionsNow = storyRepository.getFactions(cid).associateBy { it.id }
+                    for (enemy in linkedFoes) {
+                        val npc = allNpcsNow.firstOrNull { it.id == enemy.sourceNpcId } ?: continue
+                        val facStanding = npc.factionId.takeIf { it.isNotBlank() }?.let { allFactionsNow[it]?.standing }
+                        val targetClass = com.dmgallery.campfire.dnd.ConsequenceEngine.classifyAttackTarget(
+                            targetNpc = npc,
+                            targetFactionStanding = facStanding,
+                            enemyInitiatedFirst = false,
+                            isAmbushOrRoadEncounter = false
+                        )
+                        if (enemy.isDown && roundRes.victory && targetClass == com.dmgallery.campfire.dnd.ConsequenceEngine.TargetClassification.INNOCENT) {
+                            val keySuffix = if (linkedFoes.size == 1) encId else "${encId}_${npc.id}"
+                            storyRepository.recordConsequenceEvent(
+                                campaignId = cid,
+                                spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                                    type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.KILL_INNOCENT,
+                                    summary = "You killed ${npc.name} in combat.",
+                                    targetNpcId = npc.id,
+                                    locationId = combatLocId,
+                                    idempotencyKey = "kill_$keySuffix"
+                                )
+                            )
+                        } else if (!enemy.isDown && targetClass == com.dmgallery.campfire.dnd.ConsequenceEngine.TargetClassification.INNOCENT) {
+                            val keySuffix = if (linkedFoes.size == 1) encId else "${encId}_${npc.id}"
+                            storyRepository.recordConsequenceEvent(
+                                campaignId = cid,
+                                spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                                    type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.ATTACK_INNOCENT,
+                                    summary = "You fought ${npc.name} in combat.",
+                                    targetNpcId = npc.id,
+                                    locationId = combatLocId,
+                                    idempotencyKey = "attack_$keySuffix"
+                                )
+                            )
+                        }
+                    }
+                }
                 if (combatLocId.isNotBlank()) {
                     val combatOutcomeLabel = when {
                         roundRes.victory -> "won a fight"

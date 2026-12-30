@@ -441,7 +441,9 @@ fun ChatViewModel.beginOrUpdateCombatOnActiveMap(
     namedNpcList: List<String>,
     sceneLocation: String,
     sceneDescription: String,
-    isReinforcements: Boolean = false
+    isReinforcements: Boolean = false,
+    encounterId: String = "",
+    enemyNpcIdByName: Map<String, String> = emptyMap()
 ) {
     val wasActive = combatState.active
     if (!wasActive) {
@@ -452,8 +454,12 @@ fun ChatViewModel.beginOrUpdateCombatOnActiveMap(
 
     val room = activeRoomMap
     val knownPositions = LinkedHashMap<String, GridPos>()
+    val mergedNpcIds = LinkedHashMap<String, String>(enemyNpcIdByName)
     room?.npcs?.forEach { token ->
         knownPositions[token.name.lowercase()] = GridPos(token.x, token.y)
+        if (token.npcId.isNotBlank() && mergedNpcIds.keys.none { it.equals(token.name, ignoreCase = true) }) {
+            mergedNpcIds[token.name] = token.npcId
+        }
     }
 
     combatState = CombatEngine.startOrUpdateCombat(
@@ -470,7 +476,9 @@ fun ChatViewModel.beginOrUpdateCombatOnActiveMap(
         initialPlayerY = room?.playerY,
         initialPlayerElevatedObjectId = room?.playerElevatedObjectId.orEmpty(),
         knownNpcPositions = knownPositions,
-        isReinforcements = isReinforcements
+        isReinforcements = isReinforcements,
+        encounterId = encounterId,
+        enemyNpcIdByName = mergedNpcIds
     )
     if (!wasActive && combatState.active && sheet != null) {
         val opened = CombatTurns.openCombat(combatState, turnState, sheet!!)

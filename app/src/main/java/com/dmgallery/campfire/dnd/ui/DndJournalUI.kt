@@ -641,7 +641,16 @@ fun JournalPeopleTab(npcs: List<NpcJournalItem>) {
                         }
 
                         if (npc.role.isNotBlank()) {
-                            Text(npc.role, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                            val rivalSuffix = if (npc.isRival) " • Rival" else ""
+                            Text("${npc.role}$rivalSuffix", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                        }
+
+                        if (npc.shopName.isNotBlank() && npc.shopWares.isNotEmpty()) {
+                            Text(
+                                "${npc.shopName}: ${npc.shopWares.take(3).joinToString(", ")}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
                         }
 
                         if (npc.lastInteraction.isNotBlank()) {
@@ -699,8 +708,15 @@ fun JournalPeopleTab(npcs: List<NpcJournalItem>) {
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (npc.role.isNotBlank()) Text("Role: ${npc.role}", fontWeight = FontWeight.Bold)
+                    if (npc.isRival) Text("Status: Active Rival", fontWeight = FontWeight.Bold, color = Color(0xFFC62828))
                     Text("Attitude: ${npc.attitudeWord.replaceFirstChar { it.uppercase() }}", fontWeight = FontWeight.Bold)
                     if (npc.personality.isNotBlank()) Text("Personality: ${npc.personality}")
+                    if (npc.shopName.isNotBlank() && npc.shopWares.isNotEmpty()) {
+                        Text("${npc.shopName} Wares:", fontWeight = FontWeight.Bold)
+                        npc.shopWares.forEach { ware ->
+                            Text("• $ware")
+                        }
+                    }
                     if (npc.motivation.isNotBlank()) Text("Motivation: ${npc.motivation}")
                     if (npc.lastSeenLocation.isNotBlank()) Text("Last seen at: ${npc.lastSeenLocation}")
                     Text("Recent activity: ${npc.lastInteraction}")

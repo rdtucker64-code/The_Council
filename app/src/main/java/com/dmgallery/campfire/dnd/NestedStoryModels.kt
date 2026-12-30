@@ -1282,6 +1282,218 @@ object NestedFlagsCodec {
         if (arr == null || arr.length() == 0) flagsObj.remove("worldPursuers")
         else flagsObj.put("worldPursuers", arr)
     }
+
+    // ── Phase B: Consequence Engine, Rivals, Scene Epoch & Cooldowns ─────────
+
+    fun getRivals(flagsObj: JSONObject): MutableList<com.dmgallery.campfire.dnd.ConsequenceEngine.RivalRecord> {
+        val arr = flagsObj.optJSONArray("rivals") ?: return mutableListOf()
+        return (0 until arr.length()).mapNotNull { i ->
+            com.dmgallery.campfire.dnd.ConsequenceEngine.RivalRecord.fromJson(arr.optJSONObject(i))
+        }.toMutableList()
+    }
+
+    fun setRivals(flagsObj: JSONObject, rivals: List<com.dmgallery.campfire.dnd.ConsequenceEngine.RivalRecord>) {
+        if (rivals.isEmpty()) flagsObj.remove("rivals")
+        else flagsObj.put("rivals", JSONArray(rivals.map { it.toJson() }))
+    }
+
+    fun getSceneEpoch(flagsObj: JSONObject): Int = flagsObj.optInt("sceneEpoch", 0).coerceAtLeast(0)
+
+    fun setSceneEpoch(flagsObj: JSONObject, epoch: Int) {
+        flagsObj.put("sceneEpoch", epoch.coerceAtLeast(0))
+    }
+
+    fun bumpSceneEpoch(flagsObj: JSONObject): Int {
+        val next = getSceneEpoch(flagsObj) + 1
+        flagsObj.put("sceneEpoch", next)
+        flagsObj.put("epochTurnCount", 0)
+        flagsObj.remove("recentTakenActions")
+        return next
+    }
+
+    fun getEpochTurnCount(flagsObj: JSONObject): Int = flagsObj.optInt("epochTurnCount", 0).coerceAtLeast(0)
+
+    fun setEpochTurnCount(flagsObj: JSONObject, count: Int) {
+        flagsObj.put("epochTurnCount", count.coerceAtLeast(0))
+    }
+
+    fun getRecentTakenActions(flagsObj: JSONObject, currentEpoch: Int = getSceneEpoch(flagsObj)): Set<String> {
+        val arr = flagsObj.optJSONArray("recentTakenActions") ?: return emptySet()
+        val prefix = "$currentEpoch|"
+        return buildSet {
+            for (i in 0 until arr.length()) {
+                val raw = arr.optString(i).trim()
+                if (raw.startsWith(prefix)) {
+                    val key = raw.removePrefix(prefix).trim()
+                    if (key.isNotBlank()) add(key)
+                }
+            }
+        }
+    }
+
+    fun addRecentTakenAction(flagsObj: JSONObject, actionKey: String, currentEpoch: Int = getSceneEpoch(flagsObj)) {
+        val clean = actionKey.trim().lowercase()
+        if (clean.isBlank()) return
+        val prefix = "$currentEpoch|"
+        val existing = getRecentTakenActions(flagsObj, currentEpoch).toMutableList()
+        if (clean !in existing) existing.add(clean)
+        val trimmed = existing.takeLast(12).map { "$prefix$it" }
+        flagsObj.put("recentTakenActions", JSONArray(trimmed))
+    }
+
+    fun getLastCommittedOutcome(flagsObj: JSONObject): String =
+        flagsObj.optString("lastCommittedOutcome").trim()
+
+    fun setLastCommittedOutcome(flagsObj: JSONObject, summary: String) {
+        val clean = summary.trim().take(240)
+        if (clean.isBlank()) flagsObj.remove("lastCommittedOutcome")
+        else flagsObj.put("lastCommittedOutcome", clean)
+    }
+
+    fun getPendingWorldBulletins(flagsObj: JSONObject): MutableList<String> {
+        val arr = flagsObj.optJSONArray("pendingWorldBulletins") ?: return mutableListOf()
+        return (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }.toMutableList()
+    }
+
+    fun addPendingWorldBulletin(flagsObj: JSONObject, bulletin: String) {
+        val clean = bulletin.trim()
+        if (clean.isBlank()) return
+        val list = getPendingWorldBulletins(flagsObj)
+        if (list.none { it.equals(clean, ignoreCase = true) }) {
+            list.add(clean)
+            flagsObj.put("pendingWorldBulletins", JSONArray(list.takeLast(10)))
+        }
+    }
+
+    fun drainPendingWorldBulletins(flagsObj: JSONObject): List<String> {
+        val list = getPendingWorldBulletins(flagsObj)
+        flagsObj.remove("pendingWorldBulletins")
+        return list
+    }
+
+    data class RepGiftCapRecord(
+        val lastDay: Int = 0,
+        val dayGain: Int = 0,
+        val lifetimeGain: Int = 0
+    )
+
+    fun getRepGiftCap(flagsObj: JSONObject, npcId: String): RepGiftCapRecord {
+        val root = flagsObj.optJSONObject("repGiftCaps") ?: return RepGiftCapRecord()
+        val obj = root.optJSONObject(npcId) ?: return RepGiftCapRecord()
+        return RepGiftCapRecord(
+            lastDay = obj.optInt("lastDay", 0),
+            dayGain = obj.optInt("dayGain", 0),
+            lifetimeGain = obj.optInt("lifetimeGain", 0)
+        )
+    }
+
+    fun setRepGiftCap(flagsObj: JSONObject, npcId: String, record: RepGiftCapRecord) {
+        if (npcId.isBlank()) return
+        val root = flagsObj.optJSONObject("repGiftCaps") ?: JSONObject()
+        val obj = JSONObject().apply {
+            put("lastDay", record.lastDay)
+            put("dayGain", record.dayGain)
+            put("lifetimeGain", record.lifetimeGain)
+        }
+        root.put(npcId, obj)
+        flagsObj.put("repGiftCaps", root)
+    }
+
+    fun getServiceRefusals(flagsObj: JSONObject): MutableSet<String> {
+        val arr = flagsObj.optJSONArray("serviceRefusals") ?: return mutableSetOf()
+        return (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }.toMutableSet()
+    }
+
+    fun addServiceRefusal(flagsObj: JSONObject, npcId: String) {
+        val clean = npcId.trim()
+        if (clean.isBlank()) return
+        val set = getServiceRefusals(flagsObj)
+        set.add(clean)
+        flagsObj.put("serviceRefusals", JSONArray(set.toList()))
+    }
+
+    fun removeServiceRefusal(flagsObj: JSONObject, npcId: String) {
+        val set = getServiceRefusals(flagsObj)
+        if (set.remove(npcId.trim())) {
+            if (set.isEmpty()) flagsObj.remove("serviceRefusals")
+            else flagsObj.put("serviceRefusals", JSONArray(set.toList()))
+        }
+    }
+
+    fun getFactionAmbushCooldowns(flagsObj: JSONObject): MutableMap<String, Int> {
+        val obj = flagsObj.optJSONObject("factionAmbushCooldowns") ?: return mutableMapOf()
+        val out = LinkedHashMap<String, Int>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = obj.optInt(k, 0)
+            if (k.isNotBlank() && v > 0) out[k] = v
+        }
+        return out
+    }
+
+    fun setFactionAmbushCooldown(flagsObj: JSONObject, factionId: String, untilDay: Int) {
+        if (factionId.isBlank()) return
+        val obj = flagsObj.optJSONObject("factionAmbushCooldowns") ?: JSONObject()
+        obj.put(factionId, untilDay.coerceAtLeast(0))
+        flagsObj.put("factionAmbushCooldowns", obj)
+    }
+
+    fun getQuestDeclinedUntilDay(flagsObj: JSONObject): MutableMap<String, Int> {
+        val obj = flagsObj.optJSONObject("questDeclinedUntilDay") ?: return mutableMapOf()
+        val out = LinkedHashMap<String, Int>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = obj.optInt(k, 0)
+            if (k.isNotBlank() && v > 0) out[k] = v
+        }
+        return out
+    }
+
+    fun setQuestDeclinedUntilDay(flagsObj: JSONObject, questId: String, untilDay: Int) {
+        if (questId.isBlank()) return
+        val obj = flagsObj.optJSONObject("questDeclinedUntilDay") ?: JSONObject()
+        if (untilDay <= 0) obj.remove(questId) else obj.put(questId, untilDay)
+        if (obj.length() == 0) flagsObj.remove("questDeclinedUntilDay")
+        else flagsObj.put("questDeclinedUntilDay", obj)
+    }
+
+    fun getLocationHeat(flagsObj: JSONObject, locationId: String): Int {
+        val obj = flagsObj.optJSONObject("locationHeat") ?: return 0
+        return obj.optInt(locationId, 0).coerceAtLeast(0)
+    }
+
+    fun setLocationHeat(flagsObj: JSONObject, locationId: String, heat: Int) {
+        if (locationId.isBlank()) return
+        val obj = flagsObj.optJSONObject("locationHeat") ?: JSONObject()
+        if (heat <= 0) obj.remove(locationId) else obj.put(locationId, heat.coerceAtMost(5))
+        if (obj.length() == 0) flagsObj.remove("locationHeat")
+        else flagsObj.put("locationHeat", obj)
+    }
+
+    fun getNpcAvoidingUntilDay(flagsObj: JSONObject, npcId: String): Int {
+        val obj = flagsObj.optJSONObject("npcAvoidingUntilDay") ?: return 0
+        return obj.optInt(npcId, 0).coerceAtLeast(0)
+    }
+
+    fun setNpcAvoidingUntilDay(flagsObj: JSONObject, npcId: String, untilDay: Int) {
+        if (npcId.isBlank()) return
+        val obj = flagsObj.optJSONObject("npcAvoidingUntilDay") ?: JSONObject()
+        if (untilDay <= 0) obj.remove(npcId) else obj.put(npcId, untilDay)
+        if (obj.length() == 0) flagsObj.remove("npcAvoidingUntilDay")
+        else flagsObj.put("npcAvoidingUntilDay", obj)
+    }
+
+    fun getLastTurnLedgerNpcIds(flagsObj: JSONObject): Set<String> {
+        val arr = flagsObj.optJSONArray("lastTurnLedgerNpcIds") ?: return emptySet()
+        return (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }.toSet()
+    }
+
+    fun setLastTurnLedgerNpcIds(flagsObj: JSONObject, npcIds: Set<String>) {
+        if (npcIds.isEmpty()) flagsObj.remove("lastTurnLedgerNpcIds")
+        else flagsObj.put("lastTurnLedgerNpcIds", JSONArray(npcIds.toList()))
+    }
 }
 
 data class OneShotResult(
@@ -1366,7 +1578,13 @@ data class ConversationModeState(
     val coveredTopics: List<String> = emptyList(),
     val responsePairsCount: Int = 0,
     val tempAttitudeDelta: Int = 0,
-    val tempMoodNote: String = ""
+    val tempMoodNote: String = "",
+    val startedEventCount: Int = 0,
+    val startedAtDay: Int = 0,
+    val startedAtMinute: Int = 0,
+    val startedLastEventId: String = "",
+    val startedLocationId: String = "",
+    val startedPresentNpcIds: Set<String> = emptySet()
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("mode", mode.name)
@@ -1387,6 +1605,12 @@ data class ConversationModeState(
         if (responsePairsCount != 0) put("responsePairsCount", responsePairsCount)
         if (tempAttitudeDelta != 0) put("tempAttitudeDelta", tempAttitudeDelta)
         if (tempMoodNote.isNotBlank()) put("tempMoodNote", tempMoodNote)
+        if (startedEventCount > 0) put("startedEventCount", startedEventCount)
+        if (startedAtDay > 0) put("startedAtDay", startedAtDay)
+        if (startedAtMinute > 0) put("startedAtMinute", startedAtMinute)
+        if (startedLastEventId.isNotBlank()) put("startedLastEventId", startedLastEventId)
+        if (startedLocationId.isNotBlank()) put("startedLocationId", startedLocationId)
+        if (startedPresentNpcIds.isNotEmpty()) put("startedPresentNpcIds", JSONArray(startedPresentNpcIds.toList()))
     }
 
     companion object {
@@ -1406,6 +1630,8 @@ data class ConversationModeState(
             }
             val cArr = o.optJSONArray("coveredTopics") ?: JSONArray()
             val covered = (0 until cArr.length()).mapNotNull { cArr.optString(it).takeIf { s -> s.isNotBlank() } }
+            val pArr = o.optJSONArray("startedPresentNpcIds") ?: JSONArray()
+            val startedPresent = (0 until pArr.length()).mapNotNull { pArr.optString(it).takeIf { s -> s.isNotBlank() } }.toSet()
             return ConversationModeState(
                 mode = ChatInteractionMode.parse(o.optString("mode")),
                 activeNpcId = npcId,
@@ -1418,7 +1644,13 @@ data class ConversationModeState(
                 coveredTopics = covered,
                 responsePairsCount = o.optInt("responsePairsCount", 0),
                 tempAttitudeDelta = o.optInt("tempAttitudeDelta", 0),
-                tempMoodNote = o.optString("tempMoodNote").trim()
+                tempMoodNote = o.optString("tempMoodNote").trim(),
+                startedEventCount = o.optInt("startedEventCount", 0),
+                startedAtDay = o.optInt("startedAtDay", 0),
+                startedAtMinute = o.optInt("startedAtMinute", 0),
+                startedLastEventId = o.optString("startedLastEventId").trim(),
+                startedLocationId = o.optString("startedLocationId").trim(),
+                startedPresentNpcIds = startedPresent
             )
         }
     }

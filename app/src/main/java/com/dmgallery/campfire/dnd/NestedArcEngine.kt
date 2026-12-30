@@ -185,7 +185,20 @@ object NestedArcEngine {
                                     approach = AcquireApproach.PERSUADED
                                     grantItem = true
                                     if (targetNpc != null) {
-                                        dao.saveNpc(targetNpc.copy(attitude = (targetNpc.attitude + 2).coerceIn(-10, 10), metState = "MET"))
+                                        if (targetNpc.metState != "MET") {
+                                            dao.saveNpc(targetNpc.copy(metState = "MET"))
+                                        }
+                                        repo.recordConsequenceEvent(
+                                            campaignId = campaignId,
+                                            spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                                                type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.SOCIAL_SHIFT,
+                                                summary = "Persuaded ${targetNpc.name} to cooperate.",
+                                                targetNpcId = targetNpc.id,
+                                                explicitTargetAttitudeDelta = 2,
+                                                allowWitnesses = false,
+                                                countAsFriction = false
+                                            )
+                                        )
                                         if (arcMeta.factionOrFaithName.isNotBlank()) {
                                             repo.recordRelation(campaignId, targetNpc.name, "betrayed", arcMeta.factionOrFaithName, secret = true)
                                         }
@@ -678,8 +691,28 @@ object NestedArcEngine {
             val faction = factions.firstOrNull { it.name.equals(mutation.factionName, ignoreCase = true) }
             if (faction != null) {
                 val newInfluence = FactionInfluenceTier.shift(faction.influence, mutation.factionInfluenceDelta)
-                val newStanding = (faction.standing + mutation.factionStandingDelta).coerceIn(-10, 10)
-                dao.saveFaction(faction.copy(influence = newInfluence, standing = newStanding))
+                if (newInfluence != faction.influence) {
+                    dao.saveFaction(faction.copy(influence = newInfluence))
+                }
+                if (mutation.factionStandingDelta != 0) {
+                    repo.recordConsequenceEvent(
+                        campaignId = campaignId,
+                        spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                            type = if (mutation.factionStandingDelta > 0) {
+                                com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.HELP_NPC
+                            } else {
+                                com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.HARM_SETTLEMENT
+                            },
+                            summary = "${faction.name} standing shifted (${if (mutation.factionStandingDelta > 0) "+${mutation.factionStandingDelta}" else "${mutation.factionStandingDelta}"}).",
+                            targetFactionId = faction.id,
+                            explicitTargetAttitudeDelta = 0,
+                            explicitFactionDelta = mutation.factionStandingDelta,
+                            explicitSettlementDelta = 0,
+                            allowWitnesses = false,
+                            countAsFriction = false
+                        )
+                    )
+                }
             }
         }
 
@@ -709,21 +742,24 @@ object NestedArcEngine {
             }
         }
 
+        val refreshedState = dao.getState(campaignId) ?: state
+        val refreshedFlags = runCatching { JSONObject(refreshedState.flags) }.getOrDefault(flagsObj)
+
         val factText = mutation.worldFactText.trim().let { raw ->
-            if (raw.isBlank()) "" else if (raw.startsWith("[Day ")) raw else "[Day ${state.day}] $raw"
+            if (raw.isBlank()) "" else if (raw.startsWith("[Day ")) raw else "[Day ${refreshedState.day}] $raw"
         }
         if (factText.isNotBlank()) {
-            val facts = NestedFlagsCodec.getWorldFacts(flagsObj)
+            val facts = NestedFlagsCodec.getWorldFacts(refreshedFlags)
             if (facts.none { it.equals(factText, ignoreCase = true) }) {
                 facts.add(factText)
-                NestedFlagsCodec.setWorldFacts(flagsObj, facts.takeLast(NestedFlagsCodec.MAX_WORLD_FACTS))
+                NestedFlagsCodec.setWorldFacts(refreshedFlags, facts.takeLast(NestedFlagsCodec.MAX_WORLD_FACTS))
             }
             dao.saveEvent(
                 StoryEventEntity(
                     id = UUID.randomUUID().toString(),
                     campaignId = campaignId,
-                    day = state.day,
-                    minute = state.minuteOfDay,
+                    day = refreshedState.day,
+                    minute = refreshedState.minuteOfDay,
                     type = "WORLD_FACT",
                     payload = factText,
                     source = "APP",
@@ -748,19 +784,19 @@ object NestedArcEngine {
                     )
                 )
                 NestedFlagsCodec.putArcMeta(
-                    flagsObj,
+                    refreshedFlags,
                     ArcMetaSpec(
                         questId = newQuestId,
                         arcTier = "OPEN_WORLD_HOOK",
                         discoveryState = ArcDiscoveryState.RUMORED,
                         rumorText = mutation.followUpHookSummary.ifBlank { mutation.followUpHookTitle },
-                        deadlineDay = state.day + 5
+                        deadlineDay = refreshedState.day + 5
                     )
                 )
             }
         }
 
-        repo.saveStateLocked(campaignId, state.copy(flags = flagsObj.toString()))
+        repo.saveStateLocked(campaignId, refreshedState.copy(flags = refreshedFlags.toString()))
         factText
     }
 

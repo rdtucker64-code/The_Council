@@ -34,6 +34,9 @@ object WorldEcologyEngine {
 
         val notes = mutableListOf<String>()
         for (day in (startFromDay + 1)..newDay) {
+            // 0. Decay non-permanent minor consequence events (at most +1 per NPC per daily tick)
+            repo.applyEventDecayForDay(campaignId, day)
+
             // 1. Tick legacy ArcMetaSpec background clocks exactly once per crossed day
             val legacyNotes = NestedArcEngine.tickBackgroundArcClocks(repo, campaignId, day)
             notes.addAll(legacyNotes)

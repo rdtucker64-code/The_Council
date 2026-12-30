@@ -20,7 +20,8 @@ data class SettlementEntity(
     val controllingFaction: String,
     val description: String,
     val locationId: String = "",
-    val controllingFactionId: String = ""
+    val controllingFactionId: String = "",
+    val attitude: Int = 0
 )
 
 @Dao

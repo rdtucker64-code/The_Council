@@ -486,7 +486,10 @@ data class NpcConversationCard(
     val relevantTopicMemories: List<String> = emptyList(),
     val settingContext: String = "",
     val questContext: String = "",
-    val hasUnofferedLead: Boolean = false
+    val hasUnofferedLead: Boolean = false,
+    val waresLine: String = "",
+    val settlementMoodLine: String = "",
+    val knownRecentEvents: List<String> = emptyList()
 )
 
 data class ConversationEnterResult(
@@ -1084,17 +1087,70 @@ object NpcConversationEngine {
             catalog = worldCatalog
         )
 
+        // Strict committed wares (invented-pelt regression guard)
+        val allSettlements = repo.getSettlements(campaignId)
+        val settlementHere = allSettlements.firstOrNull { locId.isNotBlank() && it.locationId == locId }
+        val npcShop = repo.getShopsForCampaign(campaignId).firstOrNull { it.shopkeeperNpcId == npc.id }
+        val shopSkin = repo.loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+        val shopCurrencyPlural = shopSkin.currencyPlural.ifBlank { "gold coins" }
+        val serviceRefusals = NestedFlagsCodec.getServiceRefusals(flagsObj)
+        val shopFactionsById = allFactions.associateBy { it.id }
+        val shopFacId = npc.factionId.ifBlank {
+            npcShop?.settlementId?.let { sid -> allSettlements.firstOrNull { it.id == sid }?.controllingFactionId }.orEmpty()
+        }.ifBlank { settlementHere?.controllingFactionId.orEmpty() }
+        val shopFacStanding = shopFactionsById[shopFacId]?.standing ?: 0
+        val refusesService = (npc.id in serviceRefusals) ||
+            com.dmgallery.campfire.dnd.FactionStandingPolicy.isServiceRefused(shopFacStanding)
+        val shopCatalog = npcShop?.let { ShopItem.fromJson(it.inventoryJson) }.orEmpty()
+        val waresLine = when {
+            shopCatalog.isEmpty() ->
+                "YOUR WARES & PRICES: None — nothing to sell."
+            refusesService ->
+                "YOUR WARES & PRICES: You refuse to sell anything to this traveler right now."
+            else -> {
+                val itemsStr = shopCatalog.joinToString(", ") { item ->
+                    val effPrice = com.dmgallery.campfire.dnd.ConsequenceEngine.effectiveBuyPrice(item.costGp, shopFacStanding)
+                    "${item.name} ($effPrice $shopCurrencyPlural)"
+                }
+                "YOUR WARES & PRICES (sell ONLY these): $itemsStr."
+            }
+        }
+
+        val settlementMoodLine = settlementHere?.let { settle ->
+            val mood = com.dmgallery.campfire.dnd.ConsequenceEngine.settlementAttitudeLabel(settle.attitude)
+            "Settlement (${settle.name}) attitude toward traveler: $mood (${settle.attitude})."
+        }.orEmpty()
+
+        // Knowledge-scoped consequence memory (witnessed, target, public settlement milestone, or gossiped ONLY)
+        val settlementLocIds = settlementHere?.let { s ->
+            allSettlements.filter { it.id == s.id && it.locationId.isNotBlank() }.map { it.locationId }.toSet()
+        } ?: emptySet()
+        val gossipedIds = NpcGossipEngine.getWorldSecrets(flagsObj)
+            .filter { npc.id in it.knownByNpcIds }
+            .mapNotNull { it.id.takeIf { id -> id.isNotBlank() } }
+            .toSet()
+        val knownRecentEvents = com.dmgallery.campfire.dnd.ConsequenceEngine.filterEventsKnownToNpc(
+            events = dao.getEvents(campaignId),
+            npcId = npc.id,
+            npcLocationId = locId,
+            settlementLocationIds = settlementLocIds,
+            gossipedEventIds = gossipedIds
+        ).takeLast(4).map { it.payload.trim() }
+
+        val foundClueTexts = foundClues.map { "${it.title} ${it.text}" }
+        val (consistentPersonality, consistentVoice) = repo.resolveSafeNpcPersonalityAndVoice(npc, profile, foundClueTexts)
+
         return NpcConversationCard(
             npcId = npc.id,
             name = npc.name,
             oneLineDescription = safeRole,
-            personality = safePersonality,
+            personality = consistentPersonality.ifBlank { safePersonality },
             want = safeWant,
             knows = facts,
             itemsOnCard = itemsToOffer,
             relationshipScore = npc.attitude,
             wantsAndFears = safeWant,
-            voice = profile?.voice.orEmpty(),
+            voice = consistentVoice.ifBlank { profile?.voice.orEmpty() },
             sampleLines = profile?.sampleLines.orEmpty(),
             currentMood = storedMood.ifBlank { profile?.defaultMood.orEmpty() },
             activeTurnReaction = activeTurnReaction,
@@ -1105,7 +1161,10 @@ object NpcConversationEngine {
             relevantTopicMemories = relevantTopicMemories,
             settingContext = settingContextLine,
             questContext = questContextParts.joinToString(" | "),
-            hasUnofferedLead = hasUnofferedLead
+            hasUnofferedLead = hasUnofferedLead,
+            waresLine = waresLine,
+            settlementMoodLine = settlementMoodLine,
+            knownRecentEvents = knownRecentEvents
         )
     }
 
@@ -1224,8 +1283,9 @@ object NpcConversationEngine {
             Step(Int.MAX_VALUE, 2, true, Int.MAX_VALUE),
             Step(8, 2, true, 6),
             Step(6, 1, true, 4),
-            Step(4, 1, false, 3),
-            Step(3, 1, false, 2)
+            Step(4, 1, true, 3),
+            Step(3, 1, true, 2),
+            Step(3, 0, false, 2)
         )
         var last = ""
         for (s in steps) {
@@ -1263,17 +1323,22 @@ object NpcConversationEngine {
         }
         val settingLine = if (card.settingContext.isNotBlank()) "Setting: ${card.settingContext}\n" else ""
         val questLine = if (card.questContext.isNotBlank()) "Your job/quest context: ${card.questContext}\n" else ""
+        val waresBlock = if (card.waresLine.isNotBlank()) "${card.waresLine}\n" else ""
+        val settleBlock = if (card.settlementMoodLine.isNotBlank()) "${card.settlementMoodLine}\n" else ""
+        val memoryEventsBlock = if (card.knownRecentEvents.isNotEmpty()) {
+            "RECENT EVENTS YOU KNOW OF: ${card.knownRecentEvents.joinToString(" | ")}\n"
+        } else ""
         val questRule = if (card.hasUnofferedLead) {
             " When asked about work, jobs, trouble, or how to help, pitch your unoffered job clearly with task and pay; never end the conversation or add [[END]] while you still have an unoffered job lead."
         } else ""
         return """You are ${card.name}, ${card.oneLineDescription}.
-$settingLine$speakingWithBlock
+$settingLine$settleBlock$speakingWithBlock
 Wants & fears: $wantsLine.
-$questLine
+$questLine$waresBlock$memoryEventsBlock
 DISTINCT VOICE (stay in it and sound like no one else): $voiceLine.$samplesLine
 Present in this room: $presentHere
 Knows: $knowsList$itemsLine
-Rules: Reply only with the words ${card.name} says aloud, in first person, 2-4 short spoken sentences. Plain text only — no markdown, no stage directions, no narration, no labels, no lists. Never repeat or summarize their words, never mention titles or credentials, and never ask what kind of information they want. When MUST DELIVER is shown, state that fact, job offer, or item handoff plainly.$questRule If Knows has nothing on the topic, react in-world with a short refusal, doubt, or concrete concern of your own. Only the people listed as present are in the room. Add [[END]] only when saying goodbye or reacting to severe hostility, after your first reply."""
+Rules: Reply only with the words ${card.name} says aloud, in first person, 2-4 short spoken sentences. Plain text only — no markdown, no stage directions, no narration, no labels, no lists. Never repeat or summarize their words, never mention titles or credentials, and never ask what kind of information they want. Never invent wares, items, or prices outside YOUR WARES & PRICES. When MUST DELIVER is shown, state that fact, job offer, or item handoff plainly.$questRule If Knows has nothing on the topic, react in-world with a short refusal, doubt, or concrete concern of your own. Only the people listed as present are in the room. Add [[END]] only when saying goodbye or reacting to severe hostility, after your first reply."""
     }
 
     /**
@@ -1453,6 +1518,12 @@ PLAYER: $playerMessage"""
         val actuallyWoken = !isCompanion &&
             (wokenFromSleep || com.dmgallery.campfire.dnd.NpcRoutineEngine.isNpcCurrentlySleeping(flagsObj, npc, state.minuteOfDay))
 
+        val existingEventsNow = dao.getEvents(campaignId)
+        val presentIdsAtStart = dao.getNpcs(campaignId).filter {
+            it.isPresentAndTalkable() &&
+                (it.lastSeenLocationId.ifBlank { it.homeLocationId }) == state.currentLocationId
+        }.map { it.id }.toSet()
+
         var convState = ConversationModeState(
             mode = ChatInteractionMode.CONVERSATION,
             activeNpcId = npc.id,
@@ -1463,7 +1534,13 @@ PLAYER: $playerMessage"""
             lastConversationSummary = "",
             responsePairsCount = 0,
             tempAttitudeDelta = if (actuallyWoken) -1 else 0,
-            tempMoodNote = if (actuallyWoken) "groggy and annoyed" else ""
+            tempMoodNote = if (actuallyWoken) "groggy and annoyed" else "",
+            startedEventCount = existingEventsNow.size,
+            startedAtDay = state.day,
+            startedAtMinute = state.minuteOfDay,
+            startedLastEventId = existingEventsNow.lastOrNull()?.id.orEmpty(),
+            startedLocationId = state.currentLocationId,
+            startedPresentNpcIds = presentIdsAtStart
         )
 
         var openingLine: String? = null
@@ -1669,9 +1746,50 @@ PLAYER: $playerMessage"""
 
         // Rapport progression, stateful reaction rules, disclosure/bluff check, refusal cooldown, & crew badge bonus
         var effectiveNpc = npc
+        var workingSheet = sheet
         var activeTurnReaction = ""
         var claimCheckLine = ""
         val curTurn = state.minuteOfDay
+
+        // Folded Phase A fixes: in-conversation quest offer/accept/decline routing + atomic commerce bound to active NPC
+        var guaranteedQuestPitch = ""
+        var commerceHandledThisTurn = false
+        if (!pureApproach) {
+            val questRoute = com.dmgallery.campfire.dnd.QuestOfferRouter.route(
+                repo = repo,
+                campaignId = campaignId,
+                playerInput = playerInput,
+                scopedNpcId = npc.id
+            )
+            if (questRoute.handled) {
+                if (questRoute.outcomeForNarrator.isNotBlank()) {
+                    activeTurnReaction = if (activeTurnReaction.isBlank()) questRoute.outcomeForNarrator
+                    else "$activeTurnReaction ${questRoute.outcomeForNarrator}"
+                }
+                if (questRoute.guaranteedPitchLine.isNotBlank()) {
+                    guaranteedQuestPitch = questRoute.guaranteedPitchLine
+                }
+            }
+            if (!questRoute.handled) {
+                val convSnapshot = repo.buildDmStateSnapshot(campaignId, sheetOverride = workingSheet)
+                val commerceAttempt = com.dmgallery.campfire.dnd.CommerceActionResolver.tryResolve(
+                    repo = repo,
+                    campaignId = campaignId,
+                    playerInput = playerInput,
+                    snapshot = convSnapshot,
+                    scopedMerchantNpcId = npc.id,
+                    recentConversationLines = convState.transcript
+                )
+                if (commerceAttempt.handled) {
+                    commerceHandledThisTurn = true
+                    commerceAttempt.resolved?.updatedSheet?.let { workingSheet = it }
+                    if (commerceAttempt.outcomeForNarrator.isNotBlank()) {
+                        activeTurnReaction = if (activeTurnReaction.isBlank()) commerceAttempt.outcomeForNarrator
+                        else "$activeTurnReaction ${commerceAttempt.outcomeForNarrator}"
+                    }
+                }
+            }
+        }
         val allCluesNow = dao.getClues(campaignId)
         val claimEval = if (!pureApproach) {
             PlayerInputRouter.evaluateClueClaims(playerInput, allCluesNow)
@@ -1840,11 +1958,19 @@ PLAYER: $playerMessage"""
             }
 
             if (attDelta != 0) {
-                val nextAtt = (npc.attitude + attDelta).coerceIn(-3, 3)
-                if (nextAtt != npc.attitude) {
-                    effectiveNpc = npc.copy(attitude = nextAtt)
-                    dao.saveNpc(effectiveNpc)
-                }
+                val clamped = attDelta.coerceIn(-3, 3)
+                repo.recordConsequenceEvent(
+                    campaignId = campaignId,
+                    spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                        type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.SOCIAL_SHIFT,
+                        summary = "Conversation with ${npc.name} shifted their attitude (${if (clamped > 0) "+$clamped" else "$clamped"}).",
+                        targetNpcId = npc.id,
+                        explicitTargetAttitudeDelta = clamped,
+                        allowWitnesses = false,
+                        countAsFriction = clamped <= -2
+                    )
+                )
+                effectiveNpc = dao.getNpcs(campaignId).firstOrNull { it.id == npc.id } ?: npc
             }
 
             val updatedConvSnapshot = NestedFlagsCodec.getConversationState(flagsObj)
@@ -1966,7 +2092,7 @@ PLAYER: $playerMessage"""
             npc = cardNpc,
             locId = state.currentLocationId,
             locPois = pois,
-            sheet = sheet,
+            sheet = workingSheet,
             playerMessage = if (pureApproach) "" else playerInput,
             revealedFactIds = convState.revealedFacts,
             activeTurnReaction = mergedTurnReaction,
@@ -1977,7 +2103,7 @@ PLAYER: $playerMessage"""
         // Action intents inside conversation: trade / give / hand / use (Item 4)
         val tradeGiveRegex = Regex("\\b(trade|give|hand(?:\\s+over)?|offer|swap|slip|pass)\\b", RegexOption.IGNORE_CASE)
         val nonConvPhysicalRegex = Regex("\\b(search\\s+(?:the\\s+)?(?:room|office|desk|cabin|deck|area|around)|pry\\s+open|pick\\s+(?:the\\s+)?lock|climb\\s+(?:up|down|to)|crack\\s+(?:the\\s+)?(?:safe|dial|vault))\\b", RegexOption.IGNORE_CASE)
-        if (!pureApproach && nonConvPhysicalRegex.containsMatchIn(playerInput) && !tradeGiveRegex.containsMatchIn(playerInput)) {
+        if (!pureApproach && !commerceHandledThisTurn && nonConvPhysicalRegex.containsMatchIn(playerInput) && !tradeGiveRegex.containsMatchIn(playerInput)) {
             val msg = "You can't do that mid-conversation with ${effectiveNpc.name} — step away or leave the conversation first."
             return ConversationTurnResult(
                 replyText = msg,
@@ -1991,7 +2117,7 @@ PLAYER: $playerMessage"""
         var tradedGivenItemName: String? = null
         var tradedFact: NpcFact? = null
         var tradeActionNote = ""
-        if (!pureApproach && tradeGiveRegex.containsMatchIn(playerInput)) {
+        if (!pureApproach && !commerceHandledThisTurn && tradeGiveRegex.containsMatchIn(playerInput)) {
             val curSheet = repo.getCharacterSheet(campaignId) ?: sheet
             val lowerMsg = playerInput.lowercase()
             val offeredItem = curSheet?.inventory?.firstOrNull { inv ->
@@ -2059,14 +2185,18 @@ PLAYER: $playerMessage"""
             "\\b(what'?s\\s+the\\s+plan|what\\s+is\\s+the\\s+plan|the\\s+plan\\s+again|remind\\s+me\\s+(?:of\\s+)?the\\s+plan|briefing|our\\s+plan|what\\s+are\\s+we\\s+doing|what'?s\\s+next|next\\s+step|mission\\s+brief)\\b",
             RegexOption.IGNORE_CASE
         ).containsMatchIn(playerInput)
-        val mustDeliverLines = eligibleNewFacts.map { fact ->
-            val items = fact.allItemsToHandOver()
-            if (items.isNotEmpty()) {
-                "${fact.text.trimEnd('.')} (Explicitly hand over ${items.joinToString(" and ")} and explain why.)"
-            } else {
-                fact.text.trimEnd('.')
+        val mustDeliverLines = buildList {
+            if (guaranteedQuestPitch.isNotBlank()) add(guaranteedQuestPitch)
+            eligibleNewFacts.forEach { fact ->
+                val items = fact.allItemsToHandOver()
+                if (items.isNotEmpty()) {
+                    add("${fact.text.trimEnd('.')} (Explicitly hand over ${items.joinToString(" and ")} and explain why.)")
+                } else {
+                    add(fact.text.trimEnd('.'))
+                }
             }
-        } + if (isBriefingAsk && briefingFact != null) listOf(briefingFact.text) else emptyList()
+            if (isBriefingAsk && briefingFact != null) add(briefingFact.text)
+        }
 
         val sysPrompt = buildConversationSystemPrompt(card)
         val turnPrompt = buildConversationTurnPrompt(
@@ -2633,19 +2763,59 @@ PLAYER: $playerMessage"""
         val convState = NestedFlagsCodec.getConversationState(flagsObj)
         val npcName = convState.activeNpcName ?: "the character"
 
-        val summary = if (convState.transcript.isEmpty()) {
-            "You spoke briefly with $npcName."
-        } else if (llmSummarize != null) {
-            val sys = "Summarize this short RPG dialogue in ONE plain sentence (max 25 words) for the Dungeon Master. Write in second person ('you'/'your'). Output the sentence alone."
-            val user = "NPC: $npcName\nTRANSCRIPT:\n${convState.transcript.takeLast(8).joinToString("\n")}"
-            runCatching {
-                BeatTextCleaner.clean(llmSummarize(sys, user))
-                    .replace(Regex("\\b(allows|lets|gives|tells|shows|hands|warns|asks)\\s+them\\b", RegexOption.IGNORE_CASE), "$1 you")
-                    .replace(Regex("\\bthe\\s+player\\b", RegexOption.IGNORE_CASE), "you")
-            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "You finished talking with $npcName."
-        } else {
-            "You finished talking with $npcName."
+        // Collect strictly committed events after bounded watermark (startedLastEventId / startedEventCount)
+        val allEvents = dao.getEvents(campaignId)
+        val postWatermarkEvents = run {
+            val anchorIdx = if (convState.startedLastEventId.isNotBlank()) {
+                allEvents.indexOfLast { it.id == convState.startedLastEventId }
+            } else -1
+            val slice = when {
+                anchorIdx >= 0 -> allEvents.drop(anchorIdx + 1)
+                convState.startedEventCount in 0..allEvents.size -> allEvents.drop(convState.startedEventCount)
+                else -> allEvents.filter {
+                    it.day > convState.startedAtDay ||
+                        (it.day == convState.startedAtDay && it.minute >= convState.startedAtMinute)
+                }
+            }
+            com.dmgallery.campfire.dnd.ConsequenceEngine.filterEventsForDmState(slice, limit = 6)
         }
+
+        val transferEventTypes = setOf("TRADE_BUY", "TRADE_SELL", "PAYMENT", "ITEM_GIVEN")
+        val hasCommittedTransfer = postWatermarkEvents.any { it.type in transferEventTypes }
+        val transferClaimRegex = Regex(
+            "\\b(bought|purchased|sold|paid|handed\\s+over|gave\\s+you|received\\s+\\d+|exchanged\\s+.*?(?:gold|coin|credit|pelt|item))\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        val summary = when {
+            postWatermarkEvents.isNotEmpty() -> {
+                val committedPart = postWatermarkEvents.joinToString("; ") { it.payload.trim().trimEnd('.') }
+                "You spoke with $npcName. $committedPart."
+            }
+            convState.transcript.isEmpty() -> "You spoke briefly with $npcName."
+            llmSummarize != null -> {
+                val sys = "Summarize this short RPG dialogue in ONE plain sentence (max 25 words) for the Dungeon Master. Write in second person ('you'/'your'). NEVER claim any item, trade, or currency changed hands. Output the sentence alone."
+                val user = "NPC: $npcName\nTRANSCRIPT:\n${convState.transcript.takeLast(8).joinToString("\n")}"
+                val candidate = runCatching {
+                    BeatTextCleaner.clean(llmSummarize(sys, user))
+                        .replace(Regex("\\b(allows|lets|gives|tells|shows|hands|warns|asks)\\s+them\\b", RegexOption.IGNORE_CASE), "$1 you")
+                        .replace(Regex("\\bthe\\s+player\\b", RegexOption.IGNORE_CASE), "you")
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+                if (candidate != null && (hasCommittedTransfer || !transferClaimRegex.containsMatchIn(candidate))) {
+                    candidate
+                } else {
+                    "You spoke with $npcName; no items or currency changed hands."
+                }
+            }
+            else -> "You finished talking with $npcName."
+        }
+
+        val presentIdsNow = dao.getNpcs(campaignId).filter {
+            it.isPresentAndTalkable() &&
+                (it.lastSeenLocationId.ifBlank { it.homeLocationId }) == state.currentLocationId
+        }.map { it.id }.toSet()
+        val sceneChangedDuringConv = (convState.startedLocationId.isNotBlank() && state.currentLocationId != convState.startedLocationId) ||
+            (convState.startedPresentNpcIds.isNotEmpty() && presentIdsNow != convState.startedPresentNpcIds)
 
         val resetState = ConversationModeState(
             mode = ChatInteractionMode.NARRATION,
@@ -2658,6 +2828,10 @@ PLAYER: $playerMessage"""
         )
         repo.updateStateFlags(campaignId, createIfMissing = false) { stNow, flNow ->
             NestedFlagsCodec.setConversationState(flNow, resetState)
+            // Guardrail: exitConversation does NOT bump sceneEpoch unless location or present NPCs changed
+            if (sceneChangedDuringConv) {
+                NestedFlagsCodec.bumpSceneEpoch(flNow)
+            }
             stNow
         }
         return summary

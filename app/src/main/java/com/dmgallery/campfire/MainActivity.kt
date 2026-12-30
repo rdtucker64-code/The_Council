@@ -4278,7 +4278,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                 npcStatsMap = npcStatsWithOneShot,
                                 namedNpcList = allNotes.map { it.title },
                                 sceneLocation = sceneInfo.first,
-                                sceneDescription = sceneInfo.second
+                                sceneDescription = sceneInfo.second,
+                                encounterId = turnResult.encounterId,
+                                enemyNpcIdByName = turnResult.encounterTargetNpcIds
                             )
                         }
                         if (!combatState.active) {

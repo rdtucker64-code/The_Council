@@ -212,7 +212,15 @@ data class StoryEventEntity(
     val type: String,
     val payload: String,
     val source: String, // APP, SCRIBE, USER
-    val applied: Boolean = true
+    val applied: Boolean = true,
+    val actorId: String = "",
+    val targetId: String = "",
+    val witnessIdsJson: String = "[]",
+    val locationId: String = "",
+    val magnitude: Int = 1,
+    val permanent: Boolean = false,
+    val decayed: Boolean = false,
+    val appliedDeltasJson: String = "{}"
 )
 
 @Dao

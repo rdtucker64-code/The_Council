@@ -755,6 +755,62 @@ object TieredMapEngine {
             )
         val travelMinutes = path.totalMinutes
 
+        // Hostile faction territory enforcement:
+        // Block ENTRY ONLY into hostile-controlled settlements (standing <= -4).
+        // NEVER trap the player inside: leaving a hostile settlement is always allowed!
+        val flagsBefore = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+        val isClosedCircle = EpisodeRunner.isClosedCircleActive(flagsBefore)
+        val allSettlements = repo.getSettlements(campaignId)
+        val allFactions = repo.getFactions(campaignId).associateBy { it.id }
+        val fromSettlement = fromLoc?.let { fl -> allSettlements.firstOrNull { it.locationId == fl.id } }
+        val toSettlement = allSettlements.firstOrNull { it.locationId == toLoc.id }
+        val toFaction = toSettlement?.controllingFactionId?.takeIf { it.isNotBlank() }?.let { allFactions[it] }
+        val alreadyInsideSameHostileTerritory = fromSettlement != null &&
+            toSettlement != null &&
+            fromSettlement.controllingFactionId.isNotBlank() &&
+            fromSettlement.controllingFactionId == toSettlement.controllingFactionId
+
+        if (toFaction != null &&
+            com.dmgallery.campfire.dnd.FactionStandingPolicy.isEntryBlocked(toFaction.standing) &&
+            !alreadyInsideSameHostileTerritory
+        ) {
+            val cooldowns = NestedFlagsCodec.getFactionAmbushCooldowns(flagsBefore)
+            val coolUntil = cooldowns[toFaction.id] ?: 0
+            val triggerBorderAmbush = !isClosedCircle && state.day >= coolUntil
+            val borderEnc = if (triggerBorderAmbush) {
+                repo.updateStateFlags(campaignId, createIfMissing = false) { latest, fl ->
+                    NestedFlagsCodec.setFactionAmbushCooldown(
+                        fl,
+                        toFaction.id,
+                        latest.day + com.dmgallery.campfire.dnd.ConsequenceEngine.FACTION_AMBUSH_COOLDOWN_DAYS
+                    )
+                    latest
+                }
+                val enemyName = skin.defaultMinionName()
+                RoadEncounterResult(
+                    triggered = true,
+                    enemyName = enemyName,
+                    enemyCount = 2,
+                    description = "${toFaction.name} guards bar the gates of ${toLoc.name} and move in to confront you (2 x $enemyName)!"
+                )
+            } else {
+                RoadEncounterResult(triggered = false)
+            }
+            val blockedMsg = if (borderEnc.triggered) {
+                "${toFaction.name} bars you from entering ${toLoc.name}. ${borderEnc.description}"
+            } else {
+                "${toFaction.name} bars you from entering ${toLoc.name} (hostile standing)."
+            }
+            return TravelOutcome(
+                moved = false,
+                fromName = fromLoc?.name.orEmpty(),
+                toName = toLoc.name,
+                travelMinutes = 0,
+                roadEncounter = borderEnc,
+                message = blockedMsg
+            )
+        }
+
         // Mark destination visited & move currentLocationId
         dao.saveLocation(toLoc.copy(visited = true, firstVisitedDay = if (toLoc.firstVisitedDay == 0) state.day else toLoc.firstVisitedDay))
         val hasDirectEdge = fromLoc != null && edges.any { it.fromId == fromLoc.id && it.toId == toLoc.id && !it.locked && !it.hidden }
@@ -766,10 +822,45 @@ object TieredMapEngine {
         }
 
         val flagsNow = runCatching { JSONObject(dao.getState(campaignId)?.flags.orEmpty()) }.getOrDefault(JSONObject())
-        val roadEnc = if (EpisodeRunner.isClosedCircleActive(flagsNow)) {
+        val stateAfter = dao.getState(campaignId) ?: state
+        var roadEnc = if (EpisodeRunner.isClosedCircleActive(flagsNow)) {
             RoadEncounterResult(triggered = false)
         } else {
             rollRoadEncounter(fromLoc, toLoc, travelMinutes, skin, random)
+        }
+        // Overland/border ambush when traveling adjacent to a hostile faction's territory (respecting 2-day cooldown)
+        if (!roadEnc.triggered && !EpisodeRunner.isClosedCircleActive(flagsNow)) {
+            val adjLocIds = buildSet {
+                add(toLoc.id)
+                if (fromLoc != null) add(fromLoc.id)
+                edges.filter { !it.hidden && (it.fromId == toLoc.id || it.toId == toLoc.id) }
+                    .forEach { add(it.fromId); add(it.toId) }
+            }
+            val hostileAdjFaction = allSettlements
+                .filter { it.locationId in adjLocIds && it.controllingFactionId.isNotBlank() }
+                .mapNotNull { allFactions[it.controllingFactionId] }
+                .firstOrNull { com.dmgallery.campfire.dnd.FactionStandingPolicy.isEntryBlocked(it.standing) }
+            if (hostileAdjFaction != null) {
+                val cooldownsNow = NestedFlagsCodec.getFactionAmbushCooldowns(flagsNow)
+                val coolUntil = cooldownsNow[hostileAdjFaction.id] ?: 0
+                if (stateAfter.day >= coolUntil && random.nextInt(100) < 35) {
+                    repo.updateStateFlags(campaignId, createIfMissing = false) { latest, fl ->
+                        NestedFlagsCodec.setFactionAmbushCooldown(
+                            fl,
+                            hostileAdjFaction.id,
+                            latest.day + com.dmgallery.campfire.dnd.ConsequenceEngine.FACTION_AMBUSH_COOLDOWN_DAYS
+                        )
+                        latest
+                    }
+                    val enemyName = skin.defaultMinionName()
+                    roadEnc = RoadEncounterResult(
+                        triggered = true,
+                        enemyName = enemyName,
+                        enemyCount = 2,
+                        description = "A ${hostileAdjFaction.name} ambush strikes along the route near ${toLoc.name} (2 x $enemyName)!"
+                    )
+                }
+            }
         }
         val msg = if (roadEnc.triggered) {
             "Traveled ${travelMinutes}m toward ${toLoc.name}. ${roadEnc.description}"

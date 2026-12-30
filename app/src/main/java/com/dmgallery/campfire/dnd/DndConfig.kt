@@ -176,8 +176,8 @@ SAVES: STR save, DEX save, CON save, INT save, WIS save, CHA save.
 HOW TO NARRATE:
 - Narrate strictly from the provided STATE block, SCENE CARD, and APP OUTCOME. NEVER invent load-bearing items, quests, quest offers, NPCs, or prices that are not in STATE.
 - Trade, buy, sell, pay, and item transfers are resolved in code by the app; narrate only committed outcomes shown in APP OUTCOME / TRANSFERS and never claim currency or inventory changed unless TRANSFERS says so.
-- Write 3 to 5 concise sentences (1 to 2 short paragraphs, about 100 to 130 words). First show the result of the player's action, then move the scene forward with a vivid sensory detail, a brief NPC reaction or line of dialogue, or a hook grounded in STATE.
-- Ground the scene in concrete, lively details and let present NPCs talk like real people, each with their own voice and attitude.
+- Write 3 to 5 concise sentences (1 to 2 short paragraphs, about 100 to 130 words). Advance directly from the player's action and APP OUTCOME — never re-open or re-introduce the same scene.
+- Ground the scene in concrete, lively details and let present NPCs speak and react ambiently matching their STATE personality, voice, and attitude (never flatten a lively character into generic neutrality).
 $safePlaceLine
 - Plain prose only: never use markdown formatting such as **bold**, *italics*, # headings, or backticks.
 - Do not invent numbered choice menus; the app generates state-grounded choices separately and the player always has free-text input.

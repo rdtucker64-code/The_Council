@@ -698,10 +698,20 @@ object SeasonEngine {
                 if (!deal.exposed) {
                     val fac = factionsById[deal.factionId]
                     if (fac != null) {
-                        val nextStanding = (fac.standing + BetrayalEngine.BETRAYAL_STANDING_PENALTY).coerceIn(-10, 10)
-                        val updatedFac = fac.copy(standing = nextStanding)
-                        dao.saveFaction(updatedFac)
-                        factionsById[deal.factionId] = updatedFac
+                        repo.recordConsequenceEvent(
+                            campaignId = campaignId,
+                            spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                                type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.BETRAYAL,
+                                summary = "${fac.name} uncovered your double-dealing.",
+                                targetFactionId = fac.id,
+                                explicitFactionDelta = BetrayalEngine.BETRAYAL_STANDING_PENALTY,
+                                idempotencyKey = "betrayal_${season.seasonId}_${deal.dealId}",
+                                allowWitnesses = false
+                            )
+                        )
+                        dao.getFactions(campaignId).firstOrNull { it.id == deal.factionId }?.let {
+                            factionsById[deal.factionId] = it
+                        }
                     }
                 }
                 deal.copy(exposed = true, completed = true)

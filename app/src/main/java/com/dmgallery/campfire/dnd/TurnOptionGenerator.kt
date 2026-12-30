@@ -6,9 +6,11 @@ import com.dmgallery.campfire.*
  * Generates 0 to 3 strictly Room-STATE-grounded, direction-aware numbered options —
  * or omits options entirely when no grounded choices apply. Free text input is always available.
  *
- * Guarantees:
+ * Guarantees (Phase A + Phase B):
  * - Never invents items, prices, NPCs, or exits outside [DmStateSnapshot].
  * - Never suggests entering/going to the current location.
+ * - Excludes just-taken semantic actions (`snapshot.recentTakenActions`) in the current `sceneEpoch`.
+ * - Surfaces Accept / Decline options when `OFFERED` quests are present at the current location.
  * - Direction-aware: ranks forward/unvisited exits ahead of the location the player just left;
  *   if only the previous location is reachable, explicitly labels it "Return to <PrevName>".
  */
@@ -19,7 +21,6 @@ object TurnOptionGenerator {
     fun stripLlmNumberedChoices(text: String): String {
         val lines = text.lines()
         var cutIdx = lines.size
-        // Trim any trailing block of numbered choices (2+ consecutive numbered lines at the tail)
         var i = lines.lastIndex
         var trailingCount = 0
         while (i >= 0) {
@@ -48,31 +49,57 @@ object TurnOptionGenerator {
         if (maxOptions <= 0) return emptyList()
         val options = mutableListOf<String>()
         val usedNpcIds = mutableSetOf<String>()
+        val taken = snapshot.recentTakenActions
 
-        // 1. Present NPC with an unoffered/offered quest lead first
-        val leadNpc = snapshot.presentNpcs.firstOrNull { it.hasQuestLead }
+        // 0. If an OFFERED quest is on the table here, prioritize Accept / Decline choices!
+        val firstOffered = snapshot.offeredQuestsHere.firstOrNull { (qid, _) ->
+            "accept_quest:${qid.lowercase()}" !in taken && "decline_quest:${qid.lowercase()}" !in taken
+        }
+        if (firstOffered != null) {
+            val (_, title) = firstOffered
+            if (options.size < maxOptions) options.add("Accept $title.")
+            if (options.size < maxOptions) options.add("Decline $title.")
+        }
+
+        // 1. Present NPC with an unoffered quest lead (exclude just-asked NPCs in this epoch)
+        val leadNpc = snapshot.presentNpcs.firstOrNull { npc ->
+            npc.hasQuestLead &&
+                "ask_work:${npc.id.lowercase()}" !in taken &&
+                firstOffered == null
+        }
         if (leadNpc != null && options.size < maxOptions) {
             options.add("Ask ${leadNpc.displayName} about available work.")
             usedNpcIds.add(leadNpc.id)
         }
 
-        // 2. Present shopkeeper NPC (grounded in committed shop)
-        val shopNpc = snapshot.presentNpcs.firstOrNull { it.shopName.isNotBlank() && it.id !in usedNpcIds }
+        // 2. Present shopkeeper NPC (grounded in committed shop, not refusing service, not just browsed)
+        val shopNpc = snapshot.presentNpcs.firstOrNull { npc ->
+            npc.shopName.isNotBlank() &&
+                !npc.refusesService &&
+                npc.id !in usedNpcIds &&
+                "browse_shop:${npc.id.lowercase()}" !in taken
+        }
         if (shopNpc != null && options.size < maxOptions) {
             options.add("Browse ${shopNpc.shopName} with ${shopNpc.displayName}.")
             usedNpcIds.add(shopNpc.id)
         }
 
-        // 3. Another present NPC to speak with
-        val otherNpc = snapshot.presentNpcs.firstOrNull { it.id !in usedNpcIds }
+        // 3. Another present NPC to speak with (exclude already-spoken NPC in this epoch)
+        val otherNpc = snapshot.presentNpcs.firstOrNull { npc ->
+            npc.id !in usedNpcIds &&
+                "speak:${npc.id.lowercase()}" !in taken &&
+                "ask_work:${npc.id.lowercase()}" !in taken
+        }
         if (otherNpc != null && options.size < maxOptions) {
             options.add("Speak with ${otherNpc.displayName}.")
             usedNpcIds.add(otherNpc.id)
         }
 
-        // 4. Current-location concrete POI (only if present in Room state)
+        // 4. Current-location concrete POI (exclude just-inspected POIs in this epoch)
         val firstPoi = snapshot.pois.firstOrNull { poi ->
-            poi.isNotBlank() && !poi.equals(snapshot.locationName, ignoreCase = true)
+            poi.isNotBlank() &&
+                !poi.equals(snapshot.locationName, ignoreCase = true) &&
+                "inspect:${poi.lowercase()}" !in taken
         }
         if (firstPoi != null && options.size < maxOptions) {
             options.add("Inspect $firstPoi.")
@@ -86,14 +113,13 @@ object TurnOptionGenerator {
         }
         val forwardExits = openExits
             .filter { !it.isPreviousLocation }
-            .sortedBy { it.visited } // unvisited forward exits first
+            .sortedBy { it.visited }
         val backExit = openExits.firstOrNull { it.isPreviousLocation }
 
         for (ex in forwardExits) {
             if (options.size >= maxOptions) break
             options.add("Head toward ${ex.name}.")
         }
-        // Only offer returning to previousLocationId if we have room AND either no forward exits exist or fewer than 2 options exist
         if (backExit != null && options.size < maxOptions && (forwardExits.isEmpty() || options.size < 2)) {
             options.add("Return to ${backExit.name}.")
         }

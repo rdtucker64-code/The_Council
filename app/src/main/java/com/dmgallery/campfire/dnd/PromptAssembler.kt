@@ -68,6 +68,11 @@ Never invent items, quests, or prices outside STATE.$canonLine"""
         ) {
             "\nAPP OUTCOME: $cleanOutcome"
         } else ""
+        val sceneContinuityLine = if (!beat.includeLocationScenery) {
+            "\nCONTINUING SCENE: Advance directly from PLAYER ACTION and APP OUTCOME; do NOT re-open or re-introduce the room. Let present NPCs speak and act matching their STATE personality, voice, and attitude."
+        } else {
+            "\nNPC VOICE: Let present NPCs speak and act matching their STATE personality, voice, and attitude."
+        }
         val transfersLine = if (beat.transfersThisTurn.isNotEmpty()) {
             "\nTRANSFERS: ${beat.transfersThisTurn.joinToString(", ")}"
         } else ""
@@ -105,7 +110,7 @@ Never invent items, quests, or prices outside STATE.$canonLine"""
 $arcLine$crawlLine$questLine$evidenceLine$foundCluesLine$lockoutLine$factsLine$timeLine$moodLine$locHeader$layoutLine$locEventsLine$visibleRecordsLine$poiLine
 Present: $presentLine$recentLine
 
-PLAYER ACTION: ${beat.playerAction}$outcomeLine$transfersLine$revealLine$nudgeLine$allyBellLine$clockLine"""
+PLAYER ACTION: ${beat.playerAction}$outcomeLine$transfersLine$revealLine$nudgeLine$allyBellLine$clockLine$sceneContinuityLine"""
         }
 
         val maxBudget = 650

@@ -183,8 +183,19 @@ suspend fun ChatViewModel.applyRollMechanics(
 
         if (targetNpc != null) {
             val oldScore = targetNpc.attitude
-            val newScore = (oldScore + consequence.attitudeDelta).coerceIn(-10, 10)
-            storyRepository.saveNpc(targetNpc.copy(attitude = newScore))
+            storyRepository.recordConsequenceEvent(
+                campaignId = campaignId,
+                spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                    type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.SOCIAL_SHIFT,
+                    summary = "${targetNpc.name}'s attitude shifted after a roll (${if (consequence.attitudeDelta > 0) "+${consequence.attitudeDelta}" else "${consequence.attitudeDelta}"}).",
+                    targetNpcId = targetNpc.id,
+                    locationId = curLocId,
+                    explicitTargetAttitudeDelta = consequence.attitudeDelta,
+                    allowWitnesses = false,
+                    countAsFriction = consequence.attitudeDelta <= -2
+                )
+            )
+            val newScore = storyRepository.getNpcs(campaignId).firstOrNull { it.id == targetNpc.id }?.attitude ?: oldScore
             summary.add("${targetNpc.name} Attitude ${NoteFormat.attitudeText(oldScore)} -> ${NoteFormat.attitudeText(newScore)}")
         }
     }
