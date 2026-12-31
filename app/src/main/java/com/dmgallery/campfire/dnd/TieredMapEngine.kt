@@ -820,6 +820,15 @@ object TieredMapEngine {
             repo.movePlayerTo(campaignId, toLoc.id)
             repo.advanceTime(campaignId, "travel", minutesOverride = travelMinutes)
         }
+        // Promote visibly present NPCs (never hidden/secret/detained/dead/off-screen; preserve masked mystery intros until spoken to)
+        repo.promoteVisiblyPresentNpcsAtLocation(campaignId, toLoc.id, skipMaskedStrangerArchetypes = true)
+        // Idempotently ensure a merchant + catalog if arriving at a trade-capable settlement/trading post
+        com.dmgallery.campfire.dnd.DndTownService.ensureMerchantForLocationIfTradeCapable(
+            campaignId = campaignId,
+            location = toLoc,
+            storyRepository = repo,
+            skin = skin
+        )
 
         val flagsNow = runCatching { JSONObject(dao.getState(campaignId)?.flags.orEmpty()) }.getOrDefault(JSONObject())
         val stateAfter = dao.getState(campaignId) ?: state

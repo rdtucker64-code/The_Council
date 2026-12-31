@@ -557,7 +557,14 @@ object NpcConversationEngine {
             roleLower.contains("smith") -> "a soot-stained smith"
             roleLower.contains("guard") || roleLower.contains("watch") -> "a town guard"
             roleLower.contains("mayor") -> "a stern official"
-            else -> "a local stranger"
+            npc.role.isNotBlank() &&
+                !roleLower.contains("secret") &&
+                !roleLower.contains("killer") &&
+                !roleLower.contains("murderer") &&
+                !roleLower.contains("culprit") &&
+                !roleLower.contains("villain") -> npc.role.trim()
+            npc.name.isNotBlank() -> npc.name.trim()
+            else -> "a local resident"
         }
     }
 
@@ -701,6 +708,11 @@ object NpcConversationEngine {
             return null
         }
 
+        // Never swallow bare option numbers, travel, merchant searches, quest/commerce/combat/world actions into NPC dialog
+        if (com.dmgallery.campfire.dnd.InputRouteClassifier.blocksImplicitNpcTalk(trimmed, presentNpcs)) {
+            return null
+        }
+
         if (PLAYER_START_REGEX.containsMatchIn(lower)) {
             return matchNpcByNameOrRole(lower, presentNpcs)
         }
@@ -708,7 +720,7 @@ object NpcConversationEngine {
         // Implicit conversation continuation:
         // Ignore environment/meta queries and physical/movement/search/combat/idle actions.
         val isEnvMetaQuery = Regex("\\b(what\\s+do\\s+i\\s+see|where\\s+am\\s+i|what\\s+is\\s+here|where\\s+can\\s+i\\s+go|what\\s+are\\s+my\\s+options)\\b").containsMatchIn(lower)
-        val isPhysicalAction = Regex("\\b(search|inspect|examine|check|look|investigate|pry|open|crack|climb|steal|pick|go\\s+to|go\\s+find|go\\s+look|go\\s+see|go\\s+out|go\\s+inside|head\\s+to|head\\s+out|head\\s+for|walk\\s+to|walk\\s+inside|travel|move\\s+to|return\\s+to|leave|exit|depart|step\\s+out|step\\s+inside|walk\\s+out|attack|hit|strike|fight|accuse|confront|wait|linger|sit|stand|order|drink|eat|sleep|rest|watch|read|study|flash|use|sabotage|fortify|light|bar|cut|drive|seize|slay)\\b").containsMatchIn(lower)
+        val isPhysicalAction = Regex("\\b(search|inspect|examine|check|look|investigate|pry|open|crack|climb|steal|pick|go\\s+to|go\\s+toward|go\\s+towards|go\\s+find|go\\s+look|go\\s+see|go\\s+out|go\\s+inside|head\\s+to|head\\s+toward|head\\s+towards|head\\s+out|head\\s+for|walk\\s+to|walk\\s+toward|walk\\s+towards|walk\\s+inside|travel|move\\s+to|move\\s+toward|move\\s+towards|return\\s+to|leave|exit|depart|step\\s+out|step\\s+inside|walk\\s+out|attack|hit|strike|fight|punch|kick|shoot|accuse|confront|wait|linger|sit|stand|order|drink|eat|sleep|rest|watch|read|study|flash|use|sabotage|fortify|light|bar|cut|drive|seize|slay|accept|decline|buy|sell|pay)\\b").containsMatchIn(lower)
         if (isEnvMetaQuery || isPhysicalAction) return null
 
         val dialogueLike = trimmed.contains('?') || trimmed.contains('"') || IMPLICIT_DIALOGUE_REGEX.containsMatchIn(lower)
@@ -1578,6 +1590,7 @@ PLAYER: $playerMessage"""
 
         repo.updateStateFlags(campaignId, createIfMissing = false) { stNow, flNow ->
             NestedFlagsCodec.setConversationState(flNow, convState)
+            NestedFlagsCodec.clearLastGeneratedOptions(flNow)
             stNow
         }
         if (npc.metState != "MET") {
@@ -1753,14 +1766,25 @@ PLAYER: $playerMessage"""
 
         // Folded Phase A fixes: in-conversation quest offer/accept/decline routing + atomic commerce bound to active NPC
         var guaranteedQuestPitch = ""
+        var questConfirmationBadge = ""
         var commerceHandledThisTurn = false
         if (!pureApproach) {
             val questRoute = com.dmgallery.campfire.dnd.QuestOfferRouter.route(
                 repo = repo,
                 campaignId = campaignId,
                 playerInput = playerInput,
-                scopedNpcId = npc.id
+                scopedNpcId = npc.id,
+                recentTranscript = convState.transcript
             )
+            if (questRoute.handled && questRoute.ambiguousCandidates.isNotEmpty()) {
+                return ConversationTurnResult(
+                    speakerName = npc.name,
+                    replyText = questRoute.outcomeForNarrator,
+                    endedConversation = false,
+                    activeConversationNpcName = npc.name,
+                    debugPrompt = "=== QUEST DISAMBIGUATION (0 LLM CALLS) ===\nCandidates: ${questRoute.ambiguousCandidates.joinToString(", ")}"
+                )
+            }
             if (questRoute.handled) {
                 if (questRoute.outcomeForNarrator.isNotBlank()) {
                     activeTurnReaction = if (activeTurnReaction.isBlank()) questRoute.outcomeForNarrator
@@ -1768,6 +1792,9 @@ PLAYER: $playerMessage"""
                 }
                 if (questRoute.guaranteedPitchLine.isNotBlank()) {
                     guaranteedQuestPitch = questRoute.guaranteedPitchLine
+                }
+                if (questRoute.confirmationBadge.isNotBlank()) {
+                    questConfirmationBadge = questRoute.confirmationBadge
                 }
             }
             if (!questRoute.handled) {
@@ -2468,6 +2495,7 @@ PLAYER: $playerMessage"""
         } else 0
 
         val updateSuffix = buildList {
+            if (questConfirmationBadge.isNotBlank()) add(questConfirmationBadge)
             if (transferUpdates.isNotEmpty()) add("[${transferUpdates.joinToString("; ")}]")
             questUpdates.forEach { add("[Quest Log updated: $it]") }
             journalUpdates.forEach { add("[Journal updated: $it]") }
@@ -2761,7 +2789,20 @@ PLAYER: $playerMessage"""
         val state = dao.getState(campaignId) ?: return ""
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val convState = NestedFlagsCodec.getConversationState(flagsObj)
-        val npcName = convState.activeNpcName ?: "the character"
+        val liveNpc = convState.activeNpcId?.let { id ->
+            dao.getNpcs(campaignId).firstOrNull { it.id == id }
+        }
+        val npcName = liveNpc?.name?.takeIf { it.isNotBlank() }
+            ?: convState.activeNpcName?.takeIf { it.isNotBlank() }
+            ?: "the contact"
+        val isKnownNpc = liveNpc != null && (
+            liveNpc.metState.equals("MET", ignoreCase = true) ||
+                liveNpc.metState.equals("HEARD_OF", ignoreCase = true)
+            )
+        val safeRoleHint = liveNpc?.role?.trim()?.takeIf {
+            it.isNotBlank() && !it.contains("secret", ignoreCase = true) && !it.contains("hidden", ignoreCase = true)
+        }.orEmpty()
+        val attitudeLabel = liveNpc?.let { NoteFormat.attitudeLabel(it.attitude) }.orEmpty()
 
         // Collect strictly committed events after bounded watermark (startedLastEventId / startedEventCount)
         val allEvents = dao.getEvents(campaignId)
@@ -2781,11 +2822,25 @@ PLAYER: $playerMessage"""
         }
 
         val transferEventTypes = setOf("TRADE_BUY", "TRADE_SELL", "PAYMENT", "ITEM_GIVEN")
+        val agreementEventTypes = setOf("QUEST_ACCEPTED", "QUEST_OFFERED", "QUEST_COMPLETED")
         val hasCommittedTransfer = postWatermarkEvents.any { it.type in transferEventTypes }
+        val hasCommittedAgreement = postWatermarkEvents.any { it.type in agreementEventTypes }
+
         val transferClaimRegex = Regex(
             "\\b(bought|purchased|sold|paid|handed\\s+over|gave\\s+you|received\\s+\\d+|exchanged\\s+.*?(?:gold|coin|credit|pelt|item))\\b",
             RegexOption.IGNORE_CASE
         )
+        val agreementClaimRegex = Regex(
+            "\\b(agreed\\s+to|accepted(?:\\s+(?:the|a|his|her|their))?|took\\s+(?:on\\s+)?(?:the\\s+)?(?:job|bounty|quest|contract|offer|mission)|" +
+                "committed\\s+to|struck\\s+a\\s+deal|sealed\\s+the\\s+deal|promised\\s+to|hired\\s+you|signed\\s+on\\s+for|bounty\\s+agreement)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        val mysteriousLabelRegex = Regex(
+            "\\b(mysterious\\s+(?:npc|stranger|figure|person|character|contact)|the\\s+stranger|an?\\s+unknown\\s+(?:npc|stranger|figure|character)|the\\s+character)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        val honestNoMutationFallback = "You spoke with $npcName; no deals, quests, or trades were finalized."
 
         val summary = when {
             postWatermarkEvents.isNotEmpty() -> {
@@ -2794,20 +2849,36 @@ PLAYER: $playerMessage"""
             }
             convState.transcript.isEmpty() -> "You spoke briefly with $npcName."
             llmSummarize != null -> {
-                val sys = "Summarize this short RPG dialogue in ONE plain sentence (max 25 words) for the Dungeon Master. Write in second person ('you'/'your'). NEVER claim any item, trade, or currency changed hands. Output the sentence alone."
-                val user = "NPC: $npcName\nTRANSCRIPT:\n${convState.transcript.takeLast(8).joinToString("\n")}"
+                val identityInfo = buildString {
+                    append(npcName)
+                    if (safeRoleHint.isNotBlank()) append(" ($safeRoleHint")
+                    if (attitudeLabel.isNotBlank()) {
+                        append(if (safeRoleHint.isNotBlank()) ", attitude: $attitudeLabel)" else " (attitude: $attitudeLabel)")
+                    } else if (safeRoleHint.isNotBlank()) {
+                        append(")")
+                    }
+                }
+                val sys = "Summarize this short RPG dialogue in ONE plain sentence (max 25 words) for the Dungeon Master. " +
+                    "Write in second person ('you'/'your'). Always refer to the NPC by their known name ($npcName). " +
+                    "NEVER call them 'the mysterious NPC', 'the stranger', or 'the character'. " +
+                    "COMMITTED OUTCOMES: NONE. NEVER claim any quest/bounty was agreed or accepted, and NEVER claim any item or currency changed hands. " +
+                    "Output the sentence alone."
+                val user = "KNOWN NPC: $identityInfo\nCOMMITTED OUTCOMES: NONE\nTRANSCRIPT:\n${convState.transcript.takeLast(8).joinToString("\n")}"
                 val candidate = runCatching {
                     BeatTextCleaner.clean(llmSummarize(sys, user))
                         .replace(Regex("\\b(allows|lets|gives|tells|shows|hands|warns|asks)\\s+them\\b", RegexOption.IGNORE_CASE), "$1 you")
                         .replace(Regex("\\bthe\\s+player\\b", RegexOption.IGNORE_CASE), "you")
                 }.getOrNull()?.takeIf { it.isNotBlank() }
-                if (candidate != null && (hasCommittedTransfer || !transferClaimRegex.containsMatchIn(candidate))) {
+                val claimsUncommittedTransfer = candidate != null && !hasCommittedTransfer && transferClaimRegex.containsMatchIn(candidate)
+                val claimsUncommittedAgreement = candidate != null && !hasCommittedAgreement && agreementClaimRegex.containsMatchIn(candidate)
+                val usesMysteriousLabel = candidate != null && (mysteriousLabelRegex.containsMatchIn(candidate) || (isKnownNpc && !candidate.contains(npcName, ignoreCase = true)))
+                if (candidate != null && !claimsUncommittedTransfer && !claimsUncommittedAgreement && !usesMysteriousLabel) {
                     candidate
                 } else {
-                    "You spoke with $npcName; no items or currency changed hands."
+                    honestNoMutationFallback
                 }
             }
-            else -> "You finished talking with $npcName."
+            else -> honestNoMutationFallback
         }
 
         val presentIdsNow = dao.getNpcs(campaignId).filter {
@@ -2828,6 +2899,7 @@ PLAYER: $playerMessage"""
         )
         repo.updateStateFlags(campaignId, createIfMissing = false) { stNow, flNow ->
             NestedFlagsCodec.setConversationState(flNow, resetState)
+            NestedFlagsCodec.clearLastGeneratedOptions(flNow)
             // Guardrail: exitConversation does NOT bump sceneEpoch unless location or present NPCs changed
             if (sceneChangedDuringConv) {
                 NestedFlagsCodec.bumpSceneEpoch(flNow)

@@ -34,7 +34,8 @@ object QuestOfferRouter {
         val ambiguousCandidates: List<String> = emptyList(),
         val outcomeForNarrator: String = "",
         val guaranteedPitchLine: String = "",
-        val semanticActionKey: String = ""
+        val semanticActionKey: String = "",
+        val confirmationBadge: String = ""
     )
 
     private val ASK_WORK_REGEX = Regex(
@@ -49,14 +50,19 @@ object QuestOfferRouter {
     )
 
     private val ACCEPT_OFFER_REGEX = Regex(
-        "^(?:i\\s+)?(?:accept|take|agree\\s+to|sign\\s+on\\s+for|i'?ll\\s+take|i'?ll\\s+do|count\\s+me\\s+in\\s+for)\\b|" +
-            "\\b(accept\\s+(?:the\\s+)?(?:quest|job|offer|contract|task|mission)|i'?ll\\s+take\\s+the\\s+(?:job|contract|offer|quest)|count\\s+me\\s+in)\\b",
+        "^(?:(?:yes|yeah|yep|sure|alright|all\\s+right|fine|ok|okay)[,!.\\s]+)?(?:i\\s+)?(?:accept|take\\s+(?:it|the\\s+(?:job|quest|offer|contract|bounty|task|mission))|agree(?:\\s+to)?|sign\\s+(?:on|me\\s+up)(?:\\s+for)?|i'?ll\\s+(?:take|do)\\s+(?:it|the\\s+(?:job|quest|offer|contract|bounty|task|mission))|count\\s+me\\s+in|i'?m\\s+in|deal\\b|agreed\\b)\\b|" +
+            "\\b(accept\\s+(?:the\\s+)?(?:quest|job|offer|contract|bounty|task|mission)|i'?ll\\s+take\\s+the\\s+(?:job|contract|offer|quest|bounty)|count\\s+me\\s+in)\\b",
         RegexOption.IGNORE_CASE
     )
 
     private val DECLINE_OFFER_REGEX = Regex(
-        "^(?:i\\s+)?(?:decline|refuse|turn\\s+down|pass\\s+on|reject)\\b|" +
-            "\\b(decline\\s+(?:the\\s+)?(?:quest|job|offer|contract|task|mission)|turn\\s+down\\s+(?:the\\s+)?(?:job|offer|quest)|not\\s+interested\\s+in\\s+(?:the\\s+)?(?:job|offer|quest))\\b",
+        "^(?:(?:no|nah|nope)[,!.\\s]+)?(?:i\\s+)?(?:decline|refuse|turn\\s+down|pass\\s+on|reject|i'?ll\\s+pass)\\b|" +
+            "\\b(decline\\s+(?:the\\s+)?(?:quest|job|offer|contract|bounty|task|mission)|turn\\s+down\\s+(?:the\\s+)?(?:job|offer|quest|bounty)|not\\s+interested\\s+in\\s+(?:the\\s+)?(?:job|offer|quest|bounty))\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val TRANSCRIPT_OFFER_DISCUSSION_REGEX = Regex(
+        "\\b(job|work|contract|bounty|quest|offer|task|mission|errand|favor|hire|pay|reward|need\\s+(?:someone|help|a\\s+hand)|looking\\s+for\\s+someone)\\b",
         RegexOption.IGNORE_CASE
     )
 
@@ -71,14 +77,16 @@ object QuestOfferRouter {
             if (!negatedAsk) return IntentKind.ASK_WORK
         }
         // Accept / decline must NOT trigger on questions/hypotheticals ("would you accept?", "what if I decline?")
-        if (trimmed.contains("?") || Regex("\\b(what\\s+if|would\\s+you|should\\s+i)\\b", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)) {
+        if (trimmed.contains("?") || Regex("\\b(what\\s+if|would\\s+you|should\\s+i|could\\s+i|might\\s+i|maybe\\s+i)\\b", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)) {
             return IntentKind.NONE
         }
-        if (DECLINE_OFFER_REGEX.containsMatchIn(trimmed)) {
+        val negatedDecline = Regex("\\b(don'?t|do\\s+not|won'?t|will\\s+not)\\s+(?:decline|refuse|turn\\s+down|reject)\\b", RegexOption.IGNORE_CASE)
+            .containsMatchIn(trimmed)
+        if (!negatedDecline && DECLINE_OFFER_REGEX.containsMatchIn(trimmed)) {
             return IntentKind.DECLINE_OFFER
         }
         if (ACCEPT_OFFER_REGEX.containsMatchIn(trimmed)) {
-            val negatedAccept = Regex("\\b(don'?t|do\\s+not|won'?t|refuse\\s+to|not\\s+going\\s+to)\\s+(?:accept|take|agree)\\b", RegexOption.IGNORE_CASE)
+            val negatedAccept = Regex("\\b(don'?t|do\\s+not|won'?t|will\\s+not|refuse\\s+to|not\\s+going\\s+to|never|can'?t|cannot)\\s+(?:accept|take|agree|do|sign)\\b", RegexOption.IGNORE_CASE)
                 .containsMatchIn(trimmed)
             if (!negatedAccept) return IntentKind.ACCEPT_OFFER
         }
@@ -104,7 +112,8 @@ object QuestOfferRouter {
         repo: StoryRepository,
         campaignId: String,
         playerInput: String,
-        scopedNpcId: String? = null
+        scopedNpcId: String? = null,
+        recentTranscript: List<String> = emptyList()
     ): RouteOutcome {
         val intent = detectIntent(playerInput)
         if (intent == IntentKind.NONE) return RouteOutcome(handled = false)
@@ -250,9 +259,11 @@ object QuestOfferRouter {
 
             IntentKind.ACCEPT_OFFER -> {
                 val offered = allQuests.filter { it.status.equals("OFFERED", ignoreCase = true) }
-                if (offered.isEmpty()) return RouteOutcome(handled = false)
                 val scopedOffered = if (!scopedNpcId.isNullOrBlank()) {
-                    offered.filter { it.giverNpcId == scopedNpcId }
+                    offered.filter {
+                        it.giverNpcId == scopedNpcId ||
+                            (it.giverNpcId.isBlank() && presentNpcs.size == 1 && (it.targetLocationId == curLocId || it.targetLocationId.isBlank()))
+                    }
                 } else {
                     val byTitle = offered.filter { questMentionedInText(it, playerInput) }
                     val byGiverHere = offered.filter { it.giverNpcId in presentById || it.targetLocationId == curLocId }
@@ -263,6 +274,62 @@ object QuestOfferRouter {
                         else -> emptyList()
                     }
                 }
+
+                // Amendment 3: in-dialog LEAD -> OFFERED -> ACTIVE ONLY when:
+                // - single eligible lead from that scoped NPC
+                // - explicit job/offer discussion in recentTranscript (NPC spoke about a job/offer/quest)
+                // - no question/negation/hypothetical (already enforced by detectIntent)
+                if (scopedOffered.isEmpty() && !scopedNpcId.isNullOrBlank()) {
+                    val giver = presentById[scopedNpcId]
+                    if (giver != null) {
+                        val eligibleLeads = allQuests.filter { q ->
+                            q.status.equals("LEAD", ignoreCase = true) &&
+                                (q.giverNpcId == scopedNpcId ||
+                                    (q.giverNpcId.isBlank() && presentNpcs.size == 1 && (q.targetLocationId == curLocId || q.targetLocationId.isBlank()))) &&
+                                (state.day >= (declinedCooldowns[q.id] ?: 0) || questMentionedInText(q, playerInput))
+                        }
+                        val npcLines = recentTranscript.filter { line ->
+                            !line.startsWith("Player:", ignoreCase = true) && !line.startsWith("You:", ignoreCase = true)
+                        }
+                        val transcriptHasOfferDiscussion = npcLines.any { line ->
+                            TRANSCRIPT_OFFER_DISCUSSION_REGEX.containsMatchIn(line) ||
+                                eligibleLeads.any { q -> questMentionedInText(q, line) }
+                        }
+                        if (eligibleLeads.size > 1 && eligibleLeads.none { questMentionedInText(it, playerInput) }) {
+                            val titles = eligibleLeads.map { it.title }
+                            return RouteOutcome(
+                                handled = true,
+                                intent = IntentKind.ACCEPT_OFFER,
+                                ambiguousCandidates = titles,
+                                outcomeForNarrator = "${giver.name} has multiple leads (${titles.joinToString(", ")}); name which one you accept."
+                            )
+                        }
+                        if (eligibleLeads.size == 1 && transcriptHasOfferDiscussion) {
+                            val leadQuest = eligibleLeads.single()
+                            repo.markQuestOffered(
+                                campaignId = campaignId,
+                                questId = leadQuest.id,
+                                offeredByNpcId = giver.id,
+                                source = "NPC_CONVERSATION"
+                            )
+                            val acceptedQuest = repo.acceptOfferedQuest(campaignId, leadQuest.id)
+                                ?: return RouteOutcome(handled = false)
+                            return RouteOutcome(
+                                handled = true,
+                                intent = IntentKind.ACCEPT_OFFER,
+                                quest = acceptedQuest,
+                                giverNpc = giver,
+                                promotedLeadToOffered = true,
+                                accepted = true,
+                                outcomeForNarrator = "Accepted quest '${acceptedQuest.title}'. It is now active in your journal.",
+                                semanticActionKey = "accept_quest:${acceptedQuest.id}",
+                                confirmationBadge = "[Quest Accepted: ${acceptedQuest.title} — Active in Journal]"
+                            )
+                        }
+                    }
+                    return RouteOutcome(handled = false)
+                }
+
                 if (scopedOffered.isEmpty()) return RouteOutcome(handled = false)
                 if (scopedOffered.size > 1 && scopedOffered.none { questMentionedInText(it, playerInput) }) {
                     val titles = scopedOffered.map { it.title }
@@ -283,7 +350,8 @@ object QuestOfferRouter {
                     giverNpc = giver,
                     accepted = true,
                     outcomeForNarrator = "Accepted quest '${acceptedQuest.title}'. It is now active in your journal.",
-                    semanticActionKey = "accept_quest:${acceptedQuest.id}"
+                    semanticActionKey = "accept_quest:${acceptedQuest.id}",
+                    confirmationBadge = "[Quest Accepted: ${acceptedQuest.title} — Active in Journal]"
                 )
             }
 
@@ -291,7 +359,10 @@ object QuestOfferRouter {
                 val offered = allQuests.filter { it.status.equals("OFFERED", ignoreCase = true) }
                 if (offered.isEmpty()) return RouteOutcome(handled = false)
                 val scopedOffered = if (!scopedNpcId.isNullOrBlank()) {
-                    offered.filter { it.giverNpcId == scopedNpcId }
+                    offered.filter {
+                        it.giverNpcId == scopedNpcId ||
+                            (it.giverNpcId.isBlank() && presentNpcs.size == 1 && (it.targetLocationId == curLocId || it.targetLocationId.isBlank()))
+                    }
                 } else {
                     val byTitle = offered.filter { questMentionedInText(it, playerInput) }
                     val byGiverHere = offered.filter { it.giverNpcId in presentById || it.targetLocationId == curLocId }
@@ -303,6 +374,15 @@ object QuestOfferRouter {
                     }
                 }
                 if (scopedOffered.isEmpty()) return RouteOutcome(handled = false)
+                if (scopedOffered.size > 1 && scopedOffered.none { questMentionedInText(it, playerInput) }) {
+                    val titles = scopedOffered.map { it.title }
+                    return RouteOutcome(
+                        handled = true,
+                        intent = IntentKind.DECLINE_OFFER,
+                        ambiguousCandidates = titles,
+                        outcomeForNarrator = "You have multiple offered jobs (${titles.joinToString(", ")}); name which one you decline."
+                    )
+                }
                 val targetQuest = scopedOffered.firstOrNull { questMentionedInText(it, playerInput) } ?: scopedOffered.first()
                 val giver = allNpcs.firstOrNull { it.id == targetQuest.giverNpcId }
                 val declinedQuest = repo.declineOfferedQuest(campaignId, targetQuest.id) ?: return RouteOutcome(handled = false)
@@ -313,7 +393,8 @@ object QuestOfferRouter {
                     giverNpc = giver,
                     declined = true,
                     outcomeForNarrator = "Declined '${declinedQuest.title}'. ${giver?.name ?: "The giver"} sets the offer aside for now.",
-                    semanticActionKey = "decline_quest:${declinedQuest.id}"
+                    semanticActionKey = "decline_quest:${declinedQuest.id}",
+                    confirmationBadge = "[Quest Declined: ${declinedQuest.title}]"
                 )
             }
 

@@ -170,6 +170,21 @@ suspend fun ChatViewModel.applyRollMechanics(
     if (sheetModified && currentSheet != null) {
         sheet = currentSheet
         storyRepository.saveCharacterSheet(campaignId, currentSheet)
+        if (consequence.hpDelta != 0 && campaignId.isNotBlank()) {
+            val stNow = storyRepository.getState(campaignId)
+            storyRepository.saveEvent(
+                StoryEventEntity(
+                    id = "hp_${UUID.randomUUID().toString().take(8)}",
+                    campaignId = campaignId,
+                    day = stNow?.day ?: 1,
+                    minute = stNow?.minuteOfDay ?: 480,
+                    type = "HP_CHANGED",
+                    payload = "Roll consequence (${consequence.label}): HP ${if (consequence.hpDelta > 0) "+${consequence.hpDelta}" else "${consequence.hpDelta}"} -> ${currentSheet.hp}/${currentSheet.hpMax}.",
+                    source = "APP",
+                    applied = true
+                )
+            )
+        }
     }
 
     if (consequence.attitudeDelta != 0) {
@@ -299,12 +314,24 @@ suspend fun ChatViewModel.resolveCampaignRollMessage(
         }
     }
 
-    val consequence = RollConsequenceMenu.pick(
+    val rawConsequence = RollConsequenceMenu.pick(
         genre = archetype,
         tier = tier,
         skill = rollResult.resolved.label,
         minionNameOverride = CampaignAliasResolver.defaultMinionName()
     )
+    // Reconcile NEAR_MISS: never apply HP loss on a plain miss; if NEAR_MISS has no partial-success
+    // objective achieved, drop HP damage so total miss + HP cost can never happen.
+    val consequence = if (tier == RollOutcomeTier.NEAR_MISS && rawConsequence != null && rawConsequence.hpDelta < 0 && revealedClue == null && isInvestigative) {
+        rawConsequence.copy(
+            hpDelta = 0,
+            label = "Time passes",
+            narrative = "The attempt takes longer than expected and costs valuable time.",
+            timeAdvance = "later"
+        )
+    } else {
+        rawConsequence
+    }
     val (mechSummary, waveNote) = applyRollMechanics(
         campaignId = campaignId,
         kbId = kbId,

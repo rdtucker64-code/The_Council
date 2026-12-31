@@ -20,6 +20,105 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Pure JVM-testable state guard for hold-to-speak SpeechRecognizer sessions.
+ * Prevents the async hot-mic race where releasing before onReadyForSpeech() left
+ * the mic open and dumped ambient room/TV audio into the composer.
+ */
+class VoiceCaptureSessionGuard {
+    private val counter = AtomicLong(0L)
+    @Volatile
+    private var activeToken: Long = 0L
+    @Volatile
+    private var readyToken: Long = 0L
+    @Volatile
+    private var stopRequestedForToken: Long = 0L
+
+    val isRequested: Boolean
+        get() = activeToken != 0L && stopRequestedForToken != activeToken
+
+    val isReady: Boolean
+        get() = activeToken != 0L && readyToken == activeToken
+
+    val isActive: Boolean
+        get() = activeToken != 0L
+
+    @Synchronized
+    fun beginSession(): Long {
+        val token = counter.incrementAndGet()
+        activeToken = token
+        readyToken = 0L
+        stopRequestedForToken = 0L
+        return token
+    }
+
+    /**
+     * Called when SpeechRecognizer fires onReadyForSpeech().
+     * Returns false if this session was already cancelled or released before ready,
+     * signaling the caller to immediately destroy the recognizer.
+     */
+    @Synchronized
+    fun onReady(token: Long): Boolean {
+        if (token != activeToken || stopRequestedForToken == token) {
+            return false
+        }
+        readyToken = token
+        return true
+    }
+
+    /**
+     * Called when the user releases the hold-to-speak button.
+     * Returns true ONLY if onReadyForSpeech() already fired (so SpeechRecognizer.stopListening()
+     * should finalize speech); returns false if released before ready (caller MUST cancel/destroy
+     * immediately so the mic never opens hot after release).
+     */
+    @Synchronized
+    fun requestStop(): Boolean {
+        val cur = activeToken
+        if (cur == 0L) return false
+        stopRequestedForToken = cur
+        return if (readyToken == cur) {
+            true
+        } else {
+            activeToken = 0L
+            readyToken = 0L
+            false
+        }
+    }
+
+    @Synchronized
+    fun cancel() {
+        counter.incrementAndGet()
+        activeToken = 0L
+        readyToken = 0L
+        stopRequestedForToken = 0L
+    }
+
+    @Synchronized
+    fun isActiveToken(token: Long): Boolean = token != 0L && token == activeToken
+
+    @Synchronized
+    fun consumeResult(token: Long): Boolean {
+        if (token == 0L || token != activeToken || readyToken != token) {
+            return false
+        }
+        activeToken = 0L
+        readyToken = 0L
+        stopRequestedForToken = 0L
+        return true
+    }
+
+    @Synchronized
+    fun onTerminal(token: Long): Boolean {
+        if (token == 0L || token != activeToken) return false
+        activeToken = 0L
+        readyToken = 0L
+        stopRequestedForToken = 0L
+        return true
+    }
+}
 
 class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitListener {
 
@@ -43,6 +142,11 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
         private set
     var isListening by mutableStateOf(false)
         private set
+    var listeningRequested by mutableStateOf(false)
+        private set
+    val isCaptureActive: Boolean
+        get() = listeningRequested || isListening
+    internal val captureGuard = VoiceCaptureSessionGuard()
     var speechError by mutableStateOf<String?>(null)
         private set
     var installedDeviceVoices by mutableStateOf<List<Voice>>(emptyList())
@@ -334,10 +438,17 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
 
         cancelListening()
         speechError = null
+        val sessionToken = captureGuard.beginSession()
+        listeningRequested = true
 
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
+                    if (!captureGuard.onReady(sessionToken)) {
+                        // Released or cancelled before mic opened — kill immediately so mic never stays hot
+                        cancelListening()
+                        return
+                    }
                     isListening = true
                 }
 
@@ -346,11 +457,18 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
                 override fun onBufferReceived(buffer: ByteArray?) {}
 
                 override fun onEndOfSpeech() {
-                    isListening = false
+                    if (captureGuard.isActiveToken(sessionToken)) {
+                        isListening = false
+                    }
                 }
 
                 override fun onError(error: Int) {
+                    val wasActive = captureGuard.onTerminal(sessionToken)
+                    if (!wasActive) {
+                        return
+                    }
                     isListening = false
+                    listeningRequested = false
                     val errorMsg = when (error) {
                         SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
                         SpeechRecognizer.ERROR_CLIENT -> "Client error"
@@ -370,11 +488,15 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
                 }
 
                 override fun onResults(results: Bundle?) {
+                    val accepted = captureGuard.consumeResult(sessionToken)
                     isListening = false
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val text = matches?.firstOrNull()?.trim().orEmpty()
-                    if (text.isNotBlank()) {
-                        onResult(text)
+                    listeningRequested = false
+                    if (accepted) {
+                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val text = matches?.firstOrNull()?.trim().orEmpty()
+                        if (text.isNotBlank()) {
+                            onResult(text)
+                        }
                     }
                     try { speechRecognizer?.destroy() } catch (_: Exception) {}
                     speechRecognizer = null
@@ -398,12 +520,20 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
         try {
             speechRecognizer?.startListening(intent)
         } catch (e: Exception) {
+            captureGuard.cancel()
             isListening = false
+            listeningRequested = false
             onError("Could not start speech recognition: ${e.message}")
         }
     }
 
     fun stopListening() {
+        listeningRequested = false
+        val shouldStopGracefully = captureGuard.requestStop()
+        if (!shouldStopGracefully) {
+            cancelListening()
+            return
+        }
         try {
             speechRecognizer?.stopListening()
         } catch (_: Exception) {}
@@ -411,12 +541,14 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
     }
 
     fun cancelListening() {
+        captureGuard.cancel()
         try {
             speechRecognizer?.cancel()
             speechRecognizer?.destroy()
         } catch (_: Exception) {}
         speechRecognizer = null
         isListening = false
+        listeningRequested = false
     }
 
     fun release() {

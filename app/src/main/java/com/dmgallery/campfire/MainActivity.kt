@@ -1106,12 +1106,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val trimmed = playerText.trim()
         if (trimmed.isBlank() || conversationBusy) return
 
-        // If the player types a movement command while in the expanded conversation card, exit conversation and move cleanly.
-        val isMoveCommandInConv = rollResolution == null && Regex(
-            "^\\s*(?:i\\s+)?(?:go\\s+to|head\\s+(?:to|back\\s+to|for)|walk\\s+(?:to|back\\s+to|into)|move\\s+to|travel\\s+to|return\\s+to|enter\\s+the)\\b",
-            RegexOption.IGNORE_CASE
-        ).containsMatchIn(trimmed)
-        if (isMoveCommandInConv) {
+        // If the player types an explicit travel or combat action while in the expanded conversation card,
+        // exit conversation cleanly and route through the DM/combat pipeline instead of delivering it as speech.
+        val isExitToActionInConv = rollResolution == null && (
+            com.dmgallery.campfire.dnd.InputRouteClassifier.isExplicitTravelCommand(trimmed) ||
+                (!com.dmgallery.campfire.dnd.InputRouteClassifier.isNegated(trimmed) && AttackDetector.isAttackIntent(trimmed))
+            )
+        if (isExitToActionInConv) {
             conversationBusy = true
             scope.launch {
                 try {
@@ -1119,6 +1120,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     activeConversationNpcName = null
                     conversationCardExpanded = false
                     conversationBubbles.clear()
+                    if (dndOverlay is DndOverlay.Dialogue) {
+                        dndOverlay = if (combatState.active) DndOverlay.Combat else DndOverlay.None
+                    }
                 } finally {
                     conversationBusy = false
                 }
@@ -4101,18 +4105,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         // Immediately cancel any running idle scribe so sending the next message is never blocked
         cancelScribeForSend()
 
-        if (currentCampaignId != null && AttackDetector.isAttackIntent(promptText) && combatState.active) {
-            val livingEnemies = combatState.enemies.filter { !it.isDown }
-            val matchedNpcName = AttackDetector.findTargetNpcName(promptText, livingEnemies.map { it.label }.joinToString(", "), livingEnemies.map { it.baseName })
-            val targetId = livingEnemies.firstOrNull { it.label.equals(matchedNpcName, ignoreCase = true) || it.baseName.equals(matchedNpcName, ignoreCase = true) }?.id
-                ?: livingEnemies.firstOrNull()?.id
-
-            if (targetId != null) {
-                val chosenAttack = sheet?.attacks?.firstOrNull { promptText.contains(it.name, ignoreCase = true) }
-                    ?: sheet?.attacks?.firstOrNull()
-                performCombatTurn(chosenAttack, targetId, RollMode.NORMAL)
-                return
-            }
+        if (currentCampaignId != null && combatState.active && performCombatTextAction(promptText)) {
+            return
         }
 
         val userMessageId = java.util.UUID.randomUUID().toString()
@@ -4370,15 +4364,50 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                 add(enemyName to turnResult.combatEnemyCount.coerceAtLeast(1))
                                 addAll(turnResult.combatExtraEnemies.filter { it.second > 0 })
                             }
+                            val mergedTargetNpcIds = LinkedHashMap<String, String>(turnResult.encounterTargetNpcIds)
+                            presentSceneNpcs.forEach { (npcId, npcName) ->
+                                if (npcId.isNotBlank() && mergedTargetNpcIds.keys.none { it.equals(npcName, ignoreCase = true) }) {
+                                    mergedTargetNpcIds[npcName] = npcId
+                                }
+                            }
                             beginOrUpdateCombatOnActiveMap(
                                 encounterPairs = encounterPairs,
                                 npcStatsMap = npcStatsWithOneShot,
-                                namedNpcList = allNotes.map { it.title },
+                                namedNpcList = (allNotes.map { it.title } + presentSceneNpcs.map { it.second } + mergedTargetNpcIds.keys).distinct(),
                                 sceneLocation = sceneInfo.first,
                                 sceneDescription = sceneInfo.second,
                                 encounterId = turnResult.encounterId,
-                                enemyNpcIdByName = turnResult.encounterTargetNpcIds
+                                enemyNpcIdByName = mergedTargetNpcIds,
+                                preferAdjacentForFirstEnemy = turnResult.openingAttackIsMelee
                             )
+                            // Amendment 1: if combat started from an explicit narration attack, resolve that opening attack
+                            // using strict CombatWeaponResolver (unarmed wording never falls back to equipped ranged weapon).
+                            val openingInput = turnResult.openingAttackInput
+                            val liveSheetForOpening = sheet
+                            if (!openingInput.isNullOrBlank() && combatState.active && liveSheetForOpening != null && liveSheetForOpening.hp > 0) {
+                                val firstTarget = combatState.enemies.firstOrNull { !it.isDown }
+                                if (firstTarget != null) {
+                                    val distNow = BattleMap.chebyshevDistance(combatState.playerX, combatState.playerY, firstTarget.x, firstTarget.y)
+                                    val weaponRes = com.dmgallery.campfire.dnd.CombatWeaponResolver.resolve(openingInput, liveSheetForOpening, distNow)
+                                    if (weaponRes.attack != null && DndRules.canUseWeaponAtDistance(weaponRes.attack.name, distNow)) {
+                                        val openAtk = CombatTurns.playerAttack(
+                                            combat = combatState,
+                                            turn = turnState,
+                                            sheet = liveSheetForOpening,
+                                            attack = weaponRes.attack,
+                                            targetId = firstTarget.id,
+                                            mode = RollMode.NORMAL
+                                        )
+                                        if (openAtk.ok) {
+                                            combatState = if (openAtk.combatOver) CombatState.EMPTY else openAtk.combat
+                                            turnState = openAtk.turn
+                                            sheet = openAtk.sheet
+                                            storyRepository.saveCharacterSheet(campaignIdNow, openAtk.sheet)
+                                            saveCombatAndTurnState(campaignIdNow)
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if (!combatState.active) {
                             if (walkableExplorationEnabled) {
@@ -12541,20 +12570,32 @@ fun ActiveChatScreen(
                             }
                         }
 
+                        DisposableEffect(isCampaignChat, ctx) {
+                            val owner = ctx as? androidx.lifecycle.LifecycleOwner
+                            val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+                                if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE ||
+                                    event == androidx.lifecycle.Lifecycle.Event.ON_STOP
+                                ) {
+                                    vm.voiceEngine.cancelListening()
+                                }
+                            }
+                            owner?.lifecycle?.addObserver(observer)
+                            onDispose {
+                                owner?.lifecycle?.removeObserver(observer)
+                                if (isCampaignChat) {
+                                    vm.voiceEngine.cancelListening()
+                                }
+                            }
+                        }
+
                         val recordAudioLauncher = rememberLauncherForActivityResult(
                             contract = ActivityResultContracts.RequestPermission()
                         ) { isGranted ->
                             if (isGranted) {
                                 chatMicPermissionDenied = false
                                 if (isCampaignChat) {
-                                    vm.voiceEngine.startListening(
-                                        onResult = { spokenText ->
-                                            input = if (input.isBlank()) spokenText else "$input $spokenText"
-                                        },
-                                        onError = { err ->
-                                            vm.status = err
-                                        }
-                                    )
+                                    // Never auto-start listening on permission grant without an active hold
+                                    vm.status = "Microphone ready — hold the mic button to speak."
                                 } else {
                                     assistantVoiceLoop.clearError()
                                     assistantVoiceLoop.startListening(
@@ -12638,44 +12679,27 @@ fun ActiveChatScreen(
                                 focusRequester = focusRequester
                             )
                         } else {
-                            // Campaign (D&D) composer preserved untouched
+                            // Campaign (D&D) composer: dedicated hold-to-speak Mic button (never raw text-field long-press)
+                            // Never auto-sends; release before mic-ready cancels cleanly so ambient audio cannot enter composer.
+                            val campaignMicActive = vm.voiceEngine.isCaptureActive
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                val fieldModifier = Modifier
-                                    .weight(1f)
-                                    .focusRequester(focusRequester)
-                                    .pointerInput(Unit) {
-                                        awaitEachGesture {
-                                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                                            val longPressTimeout = viewConfiguration.longPressTimeoutMillis
-                                            val upOrCancel = withTimeoutOrNull(longPressTimeout) {
-                                                waitForUpOrCancellation(pass = PointerEventPass.Initial)
-                                            }
-                                            if (upOrCancel == null) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                startSttListening()
-                                                waitForUpOrCancellation(pass = PointerEventPass.Initial)
-                                                if (vm.voiceEngine.isListening) {
-                                                    vm.voiceEngine.stopListening()
-                                                }
-                                            }
-                                        }
-                                    }
-
                                 OutlinedTextField(
                                     value = input,
                                     onValueChange = { input = it },
-                                    modifier = fieldModifier,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .focusRequester(focusRequester),
                                     enabled = vm.ready && !vm.busy,
                                     placeholder = {
                                         Text(
-                                            if (vm.voiceEngine.isListening) "🎙️ Listening... Release to finish"
-                                            else "Type a message... (Hold to speak)"
+                                            if (campaignMicActive) "🎙️ Listening... Release mic to finish"
+                                            else "Type your action..."
                                         )
                                     },
-                                    leadingIcon = if (vm.voiceEngine.isListening) {
+                                    leadingIcon = if (campaignMicActive) {
                                         {
                                             Icon(
                                                 imageVector = Icons.Default.Mic,
@@ -12698,7 +12722,42 @@ fun ActiveChatScreen(
                                     shape = RoundedCornerShape(24.dp)
                                 )
 
-                                Spacer(Modifier.width(8.dp))
+                                Spacer(Modifier.width(6.dp))
+
+                                // Dedicated Hold-to-Speak Mic button (strictly hold-gated; never auto-sends)
+                                Surface(
+                                    modifier = Modifier
+                                        .size(46.dp)
+                                        .pointerInput(vm.ready, vm.busy) {
+                                            awaitEachGesture {
+                                                awaitFirstDown(requireUnconsumed = false)
+                                                if (!vm.ready || vm.busy) return@awaitEachGesture
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                startSttListening()
+                                                val up = waitForUpOrCancellation()
+                                                if (up == null) {
+                                                    vm.voiceEngine.cancelListening()
+                                                } else {
+                                                    vm.voiceEngine.stopListening()
+                                                }
+                                            }
+                                        },
+                                    shape = CircleShape,
+                                    color = if (campaignMicActive) MaterialTheme.colorScheme.errorContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant,
+                                    contentColor = if (campaignMicActive) MaterialTheme.colorScheme.onErrorContainer
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.Mic,
+                                            contentDescription = "Hold to speak",
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+
+                                Spacer(Modifier.width(6.dp))
 
                                 if (vm.busy) {
                                     FloatingActionButton(

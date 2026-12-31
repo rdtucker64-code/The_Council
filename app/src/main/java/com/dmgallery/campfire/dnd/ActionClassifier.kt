@@ -14,7 +14,8 @@ data class ClassifiedAction(
     val isAttackIntent: Boolean,
     val isMovementIntent: Boolean,
     val targetId: String?,
-    val unresolvedMovementTarget: String? = null
+    val unresolvedMovementTarget: String? = null,
+    val isMerchantSearch: Boolean = false
 )
 
 class ActionClassifier(
@@ -27,7 +28,7 @@ class ActionClassifier(
         )
 
         private val DIRECT_TRAVEL_VERB_REGEX = Regex(
-            "^\\s*(?:(?:i|we)(?:'m|'ll|'d|\\s+am|\\s+will|\\s+would|\\s+want\\s+to|\\s+need\\s+to|\\s+decide\\s+to|\\s+am\\s+going\\s+to|\\s+going\\s+to)?\\s+)?(?:(?:turn\\s+and|stand\\s+up\\s+and|excuse\\s+myself\\s+and)\\s+)?(?:leave|exit|depart|go\\s+to\\s+find|go\\s+find|go\\s+look\\s+for|go\\s+see|go\\s+back\\s+to|go\\s+to|go\\s+inside|go\\s+outside|go\\s+out|head\\s+back\\s+to|head\\s+over\\s+to|head\\s+to|head\\s+out|head\\s+for|walk\\s+over\\s+to|walk\\s+to|walk\\s+out|walk\\s+inside|walk\\s+outside|travel\\s+to|move\\s+to|return\\s+to|step\\s+out|step\\s+outside|step\\s+inside|enter)\\b",
+            "^\\s*(?:(?:i|we)(?:'m|'ll|'d|\\s+am|\\s+will|\\s+would|\\s+want\\s+to|\\s+need\\s+to|\\s+decide\\s+to|\\s+am\\s+going\\s+to|\\s+going\\s+to)?\\s+)?(?:(?:turn\\s+and|stand\\s+up\\s+and|excuse\\s+myself\\s+and|leave\\s+[a-z][a-z\\s'-]{1,30}\\s+and)\\s+)?(?:leave|exit|depart|go\\s+to\\s+find|go\\s+find|go\\s+look\\s+for|go\\s+see|go\\s+back\\s+to|go\\s+toward|go\\s+towards|go\\s+to|go\\s+inside|go\\s+outside|go\\s+out|head\\s+back\\s+to|head\\s+over\\s+to|head\\s+toward|head\\s+towards|head\\s+to|head\\s+out|head\\s+for|walk\\s+over\\s+to|walk\\s+toward|walk\\s+towards|walk\\s+to|walk\\s+out|walk\\s+inside|walk\\s+outside|travel\\s+toward|travel\\s+towards|travel\\s+to|move\\s+toward|move\\s+towards|move\\s+to|return\\s+to|step\\s+out|step\\s+outside|step\\s+inside|enter)\\b",
             RegexOption.IGNORE_CASE
         )
 
@@ -47,7 +48,7 @@ class ActionClassifier(
         )
 
         private val EXTRACT_TRAVEL_TARGET_REGEX = Regex(
-            "\\b(?:go\\s+back\\s+to|go\\s+to|head\\s+back\\s+to|head\\s+over\\s+to|head\\s+to|head\\s+for|walk\\s+over\\s+to|walk\\s+to|travel\\s+to|move\\s+to|return\\s+to|enter)\\s+(.+)$",
+            "\\b(?:go\\s+back\\s+to|go\\s+towards?|go\\s+to|head\\s+back\\s+to|head\\s+over\\s+to|head\\s+towards?|head\\s+to|head\\s+for|walk\\s+over\\s+to|walk\\s+towards?|walk\\s+to|travel\\s+towards?|travel\\s+to|move\\s+towards?|move\\s+to|return\\s+to|enter)\\s+(.+)$",
             RegexOption.IGNORE_CASE
         )
 
@@ -254,6 +255,20 @@ class ActionClassifier(
                     isMovementIntent = true,
                     targetId = adjacentExit?.first,
                     unresolvedMovementTarget = if (adjacentExit == null) "" else null
+                )
+            }
+
+            // 2c-bis. Merchant / shop discovery ("look for a merchant", "find a shop") must never become an unresolved movement refusal
+            if (com.dmgallery.campfire.dnd.InputRouteClassifier.isMerchantSearchCommand(cleanInput)) {
+                return ClassifiedAction(
+                    requiresRoll = false,
+                    skill = null,
+                    difficulty = Difficulty.EASY,
+                    isAttackIntent = false,
+                    isMovementIntent = false,
+                    targetId = null,
+                    unresolvedMovementTarget = null,
+                    isMerchantSearch = true
                 )
             }
 

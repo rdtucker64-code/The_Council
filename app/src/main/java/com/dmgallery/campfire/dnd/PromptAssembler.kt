@@ -22,9 +22,9 @@ object PromptAssembler {
         val settingTerms = if (sampleEnemy.isNotBlank()) "$currency, $sampleEnemy." else "$currency."
         val canonLine = if (canonHint.isNotBlank()) "\nWORLD CANON (honor tone, themes, and lore): $canonHint" else ""
         return """Second-person RPG narrator ("you"/"your"). Tone: $toneDetail. Terms: $settingTerms
-Write 3-5 concise sentences, plain prose (no markdown). On room entry, describe scene; on action, state attempt and result.
+Write 3-5 concise sentences (no markdown). On room entry describe scene; on action state attempt and result.
 Ground every detail in STATE/SCENE CARD/APP OUTCOME; changes via TRANSFERS only; quote Time.
-Never invent items, quests, or prices outside STATE.$canonLine"""
+Never invent items, quests, or prices outside STATE, or rename/invent NPCs.$canonLine"""
     }
 
     fun buildNarratorTurnPrompt(beat: Beat): String {

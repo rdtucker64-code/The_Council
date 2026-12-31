@@ -680,6 +680,7 @@ fun ChatViewModel.saveCombatAndTurnState(campaignId: String) {
             if (curCombat.active) {
                 flagsObj.put("combatState", curCombat.toJson())
                 flagsObj.put("turnState", curTurn.toJson())
+                NestedFlagsCodec.clearLastGeneratedOptions(flagsObj)
             } else {
                 flagsObj.remove("combatState")
                 flagsObj.remove("turnState")
@@ -780,6 +781,103 @@ fun ChatViewModel.retryCombatSnapshot() {
     }
 }
 
+fun ChatViewModel.performCombatTextAction(promptText: String): Boolean {
+    if (busy || !combatState.active) return false
+    val currentSheet = sheet ?: return false
+    val parsed = com.dmgallery.campfire.dnd.CombatTextActionParser.parse(promptText, combatState)
+    if (!parsed.isHandledInCombat) return false
+
+    val cid = currentCampaignId
+    val target = combatState.enemies.firstOrNull { it.id == parsed.targetEnemyId && !it.isDown }
+        ?: combatState.enemies.firstOrNull { !it.isDown }
+        ?: return false
+
+    // 1. Movement step (pure movement or first half of combined move+attack)
+    var moveNote = ""
+    if (parsed.moveDirection != null) {
+        val dest = when (parsed.moveDirection) {
+            com.dmgallery.campfire.dnd.CombatMoveDirection.CLOSER ->
+                com.dmgallery.campfire.dnd.CombatTextActionParser.pickStepTowardTarget(combatState, turnState, target)
+            com.dmgallery.campfire.dnd.CombatMoveDirection.AWAY ->
+                com.dmgallery.campfire.dnd.CombatTextActionParser.pickStepAwayFromEnemies(combatState, turnState)
+        }
+        val scaleFt = combatState.grid.feetPerSquare
+        val distBefore = BattleMap.chebyshevDistance(combatState.playerX, combatState.playerY, target.x, target.y)
+        if (dest != null) {
+            val moveOutcome = CombatTurns.movePlayer(combatState, turnState, currentSheet, dest.first, dest.second)
+            if (moveOutcome.ok) {
+                combatState = moveOutcome.combat
+                turnState = moveOutcome.turn
+                sheet = moveOutcome.sheet
+                emitMapMoveAnimations(moveOutcome.moveAnimations)
+                syncRoomMapFromCombatState(moveOutcome.combat)
+                if (cid != null) {
+                    scope.launch { storyRepository.saveCharacterSheet(cid, moveOutcome.sheet) }
+                    saveCombatAndTurnState(cid)
+                }
+                val distAfter = BattleMap.chebyshevDistance(moveOutcome.combat.playerX, moveOutcome.combat.playerY, target.x, target.y)
+                val movedFt = kotlin.math.abs(distBefore - distAfter) * scaleFt
+                val remMoveFt = moveOutcome.turn.economy.movementLeft * scaleFt
+                val distText = if (distAfter <= 1) "adjacent ($scaleFt ft)" else "${distAfter * scaleFt} ft away"
+                moveNote = if (parsed.moveDirection == com.dmgallery.campfire.dnd.CombatMoveDirection.CLOSER) {
+                    "You close $movedFt ft toward ${target.label} (now $distText; $remMoveFt ft movement left)."
+                } else {
+                    "You step back from ${target.label} (now $distText; $remMoveFt ft movement left)."
+                }
+            } else {
+                moveNote = moveOutcome.message
+            }
+        } else {
+            moveNote = when {
+                parsed.moveDirection == com.dmgallery.campfire.dnd.CombatMoveDirection.CLOSER && distBefore <= 1 ->
+                    "You are already adjacent to ${target.label} ($scaleFt ft)."
+                turnState.economy.movementLeft <= 0 ->
+                    "You have no movement left this turn (currently ${distBefore * scaleFt} ft from ${target.label})."
+                else ->
+                    "No clear path to move ${if (parsed.moveDirection == com.dmgallery.campfire.dnd.CombatMoveDirection.CLOSER) "closer to" else "away from"} ${target.label}."
+            }
+        }
+
+        if (!parsed.hasAttack) {
+            messages.add(ChatMessage(true, promptText))
+            messages.add(ChatMessage(false, moveNote))
+            turnMessage = moveNote
+            return true
+        }
+    }
+
+    // 2. Attack step (standalone attack or second half of combined move+attack)
+    val liveSheet = sheet ?: currentSheet
+    val liveTarget = combatState.enemies.firstOrNull { it.id == target.id && !it.isDown }
+        ?: combatState.enemies.firstOrNull { !it.isDown }
+        ?: return true
+    val distNow = BattleMap.chebyshevDistance(combatState.playerX, combatState.playerY, liveTarget.x, liveTarget.y)
+    val weaponRes = com.dmgallery.campfire.dnd.CombatWeaponResolver.resolve(promptText, liveSheet, distNow)
+    if (weaponRes.attack == null) {
+        val msg = listOf(moveNote, weaponRes.errorMessage).filter { it.isNotBlank() }.joinToString(" ")
+        messages.add(ChatMessage(true, promptText))
+        messages.add(ChatMessage(false, "⚠️ $msg"))
+        turnMessage = msg
+        return true
+    }
+
+    if (!DndRules.canUseWeaponAtDistance(weaponRes.attack.name, distNow)) {
+        val scaleFt = combatState.grid.feetPerSquare
+        val rangeMsg = "${liveTarget.label} is ${distNow * scaleFt} ft away — ${weaponRes.attack.name} cannot reach from here."
+        val msg = listOf(moveNote, rangeMsg).filter { it.isNotBlank() }.joinToString(" ")
+        messages.add(ChatMessage(true, promptText))
+        messages.add(ChatMessage(false, "⚠️ $msg"))
+        turnMessage = msg
+        return true
+    }
+
+    if (moveNote.isNotBlank()) {
+        turnMessage = moveNote
+    }
+    performCombatTurn(weaponRes.attack, liveTarget.id, RollMode.NORMAL)
+    return true
+}
+
 fun ChatViewModel.performCombatTurn(
     playerAttack: Attack?,
     targetEnemyId: String?,
@@ -799,6 +897,9 @@ fun ChatViewModel.performCombatTurn(
                 combatState = opened.combat
                 turnState = opened.turn
                 sheet = opened.sheet
+                if (opened.sheet != currentSheet) {
+                    currentCampaignId?.let { storyRepository.saveCharacterSheet(it, opened.sheet) }
+                }
             }
 
             val curCombat = combatState

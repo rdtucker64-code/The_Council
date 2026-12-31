@@ -443,7 +443,8 @@ fun ChatViewModel.beginOrUpdateCombatOnActiveMap(
     sceneDescription: String,
     isReinforcements: Boolean = false,
     encounterId: String = "",
-    enemyNpcIdByName: Map<String, String> = emptyMap()
+    enemyNpcIdByName: Map<String, String> = emptyMap(),
+    preferAdjacentForFirstEnemy: Boolean = false
 ) {
     val wasActive = combatState.active
     if (!wasActive) {
@@ -455,6 +456,12 @@ fun ChatViewModel.beginOrUpdateCombatOnActiveMap(
     val room = activeRoomMap
     val knownPositions = LinkedHashMap<String, GridPos>()
     val mergedNpcIds = LinkedHashMap<String, String>(enemyNpcIdByName)
+    // Populate from presentSceneNpcs so Enemy.sourceNpcId maps cleanly even while walkable maps are frozen
+    presentSceneNpcs.forEach { (npcId, npcName) ->
+        if (npcId.isNotBlank() && mergedNpcIds.keys.none { it.equals(npcName, ignoreCase = true) }) {
+            mergedNpcIds[npcName] = npcId
+        }
+    }
     room?.npcs?.forEach { token ->
         knownPositions[token.name.lowercase()] = GridPos(token.x, token.y)
         if (token.npcId.isNotBlank() && mergedNpcIds.keys.none { it.equals(token.name, ignoreCase = true) }) {
@@ -478,14 +485,29 @@ fun ChatViewModel.beginOrUpdateCombatOnActiveMap(
         knownNpcPositions = knownPositions,
         isReinforcements = isReinforcements,
         encounterId = encounterId,
-        enemyNpcIdByName = mergedNpcIds
+        enemyNpcIdByName = mergedNpcIds,
+        preferAdjacentForFirstEnemy = preferAdjacentForFirstEnemy
     )
     if (!wasActive && combatState.active && sheet != null) {
-        val opened = CombatTurns.openCombat(combatState, turnState, sheet!!)
+        val prevSheet = sheet!!
+        val opened = CombatTurns.openCombat(combatState, turnState, prevSheet)
         combatState = opened.combat
         turnState = opened.turn
         sheet = opened.sheet
         emitMapMoveAnimations(opened.moveAnimations)
+        // Always persist opening-round HP/condition changes atomically to Room so HP never reverts on next turn
+        if (opened.sheet != prevSheet) {
+            val cidNow = currentCampaignId
+            if (cidNow != null) {
+                scope.launch {
+                    storyRepository.saveCharacterSheet(cidNow, opened.sheet)
+                }
+            }
+            val hpDiff = opened.sheet.hp - prevSheet.hp
+            if (hpDiff < 0) {
+                turnMessage = "Enemy acts first! You took ${-hpDiff} damage (${opened.sheet.hp}/${opened.sheet.hpMax} HP)."
+            }
+        }
     }
     if (combatState.active) {
         syncRoomMapFromCombatState(combatState)

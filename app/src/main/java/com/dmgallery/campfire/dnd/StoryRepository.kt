@@ -1603,6 +1603,159 @@ class StoryRepository(
         return decayedEventsCount
     }
 
+    fun isHiddenOrSecretSceneNpc(npc: NpcEntity): Boolean {
+        val st = npc.status.trim().uppercase()
+        if (st == "DEAD" || st == "DETAINED" || st == "MISSING" || st == "FLED" || st == "HIDDEN" || st == "UNCONSCIOUS") {
+            return true
+        }
+        val met = npc.metState.trim().uppercase()
+        if (met == "HIDDEN") return true
+        val roleLow = npc.role.lowercase()
+        val isPhysicallyConcealed = roleLow.contains("off-screen") ||
+            roleLow.contains("offscreen") ||
+            roleLow.contains("in hiding") ||
+            roleLow.contains("concealed") ||
+            roleLow.contains("unseen") ||
+            roleLow.contains("hidden spy") ||
+            roleLow.contains("secret agent") ||
+            roleLow.contains("secret informant") ||
+            roleLow.contains("undercover")
+        if (met == "UNKNOWN" && isPhysicallyConcealed) return true
+        return false
+    }
+
+    private fun isMaskedStrangerArchetype(npc: NpcEntity): Boolean {
+        val roleLow = npc.role.lowercase()
+        val nameLow = npc.name.lowercase()
+        return roleLow.contains("innkeeper") ||
+            roleLow.contains("barkeep") ||
+            roleLow.contains("tavern") ||
+            roleLow.contains("cultist") ||
+            roleLow.contains("hidden") ||
+            roleLow.contains("spy") ||
+            nameLow.startsWith("brother ")
+    }
+
+    fun isVisiblyPresentAt(npc: NpcEntity, locationId: String): Boolean {
+        if (locationId.isBlank()) return false
+        if (isHiddenOrSecretSceneNpc(npc)) return false
+        val npcLoc = npc.lastSeenLocationId.ifBlank { npc.homeLocationId }
+        return npcLoc == locationId
+    }
+
+    /**
+     * Promotes visibly present ALIVE, non-hidden/non-secret NPCs at [locationId] from UNKNOWN -> MET
+     * so narration, combat, Journal People, and STATE share one committed identity.
+     * Hidden, secret, detained, dead, and off-screen NPCs are never promoted.
+     */
+    suspend fun promoteVisiblyPresentNpcsAtLocation(
+        campaignId: String,
+        locationId: String,
+        skipMaskedStrangerArchetypes: Boolean = false
+    ): Int {
+        if (locationId.isBlank()) return 0
+        var promoted = 0
+        runAtomicTransaction(campaignId) {
+            val st = storyDao.getState(campaignId)
+            val curDay = st?.day ?: 1
+            val npcs = storyDao.getNpcs(campaignId)
+            for (npc in npcs) {
+                if (!isVisiblyPresentAt(npc, locationId)) continue
+                if (skipMaskedStrangerArchetypes && isMaskedStrangerArchetype(npc)) continue
+                if (!npc.metState.equals("MET", ignoreCase = true)) {
+                    storyDao.saveNpc(
+                        npc.copy(
+                            metState = "MET",
+                            lastSeenLocationId = locationId,
+                            lastSeenDay = curDay
+                        )
+                    )
+                    promoted++
+                }
+            }
+        }
+        return promoted
+    }
+
+    /**
+     * Idempotently commits a named scene/encounter NPC into Room so combat, dialog, witnesses,
+     * Journal People, and STATE reference one canonical NpcEntity.
+     * Deduplicates by stable [sourceKey] (stored in `kbEntryId` as `src:<key>`), then by
+     * exact normalized name at the location or campaign-wide alive NPC; repeated triggers never clone.
+     */
+    suspend fun ensureCommittedSceneNpc(
+        campaignId: String,
+        name: String,
+        role: String = "Local contact",
+        locationId: String = "",
+        factionId: String = "",
+        sourceKey: String = "",
+        defaultAttitude: Int = 0
+    ): NpcEntity {
+        val cleanName = name.trim().ifBlank { "Local Contact" }
+        val normalizedKey = sourceKey.trim().lowercase().replace(Regex("[^a-z0-9_:-]+"), "_")
+        val sourceTag = if (normalizedKey.isNotBlank()) "src:$normalizedKey" else ""
+        lateinit var result: NpcEntity
+        runAtomicTransaction(campaignId) {
+            val st = storyDao.getState(campaignId)
+            val effectiveLocId = locationId.ifBlank { st?.currentLocationId.orEmpty() }
+            val curDay = st?.day ?: 1
+            val allNpcs = storyDao.getNpcs(campaignId)
+
+            val existing = (if (sourceTag.isNotBlank()) {
+                allNpcs.firstOrNull { it.kbEntryId.equals(sourceTag, ignoreCase = true) }
+            } else null)
+                ?: allNpcs.firstOrNull {
+                    it.name.equals(cleanName, ignoreCase = true) &&
+                        !it.status.equals("DEAD", ignoreCase = true) &&
+                        (effectiveLocId.isBlank() ||
+                            it.lastSeenLocationId == effectiveLocId ||
+                            (it.lastSeenLocationId.isBlank() && it.homeLocationId == effectiveLocId))
+                }
+                ?: allNpcs.firstOrNull {
+                    it.name.equals(cleanName, ignoreCase = true) && !it.status.equals("DEAD", ignoreCase = true)
+                }
+
+            if (existing != null) {
+                val updated = existing.copy(
+                    metState = if (isHiddenOrSecretSceneNpc(existing)) existing.metState else "MET",
+                    lastSeenLocationId = effectiveLocId.ifBlank { existing.lastSeenLocationId },
+                    lastSeenDay = curDay,
+                    factionId = existing.factionId.ifBlank { factionId }
+                )
+                if (updated != existing) {
+                    storyDao.saveNpc(updated)
+                }
+                result = updated
+            } else {
+                val nextRoster = nextRosterId("N", allNpcs.map { it.rosterId })
+                val stableId = if (normalizedKey.isNotBlank()) {
+                    "${campaignId}_scene_$normalizedKey"
+                } else {
+                    "${campaignId}_$nextRoster"
+                }
+                val created = NpcEntity(
+                    id = stableId,
+                    campaignId = campaignId,
+                    rosterId = nextRoster,
+                    name = cleanName,
+                    kbEntryId = sourceTag,
+                    factionId = factionId,
+                    homeLocationId = effectiveLocId,
+                    lastSeenLocationId = effectiveLocId,
+                    lastSeenDay = curDay,
+                    metState = "MET",
+                    attitude = defaultAttitude.coerceIn(-10, 10),
+                    status = "ALIVE",
+                    role = role.trim().ifBlank { "Local contact" }
+                )
+                storyDao.saveNpc(created)
+                result = created
+            }
+        }
+        return result
+    }
+
     /**
      * Commits opening scene state into Room BEFORE opening narration is generated:
      * starting location (visited), starting present NPCs (MET + public want), hero sheet
@@ -1614,6 +1767,7 @@ class StoryRepository(
         preferredPresentNpcNames: List<String> = emptyList(),
         allowActiveQuest: Boolean = false
     ): DmStateSnapshot {
+        var openingLocForMerchant: LocationEntity? = null
         runAtomicTransaction(campaignId) {
             val st = storyDao.getState(campaignId) ?: StoryStateEntity(campaignId = campaignId, schemaVersion = 3)
             val flagsObj = runCatching { JSONObject(st.flags) }.getOrDefault(JSONObject())
@@ -1627,6 +1781,7 @@ class StoryRepository(
             } ?: locs.firstOrNull { it.id == st.currentLocationId }
                 ?: locs.firstOrNull()
 
+            openingLocForMerchant = chosenLoc
             var updatedState = st
             if (chosenLoc != null) {
                 if (!chosenLoc.visited) {
@@ -1648,7 +1803,8 @@ class StoryRepository(
                     val clean = nameHint.trim()
                     if (clean.isBlank() || clean.equals("Player", ignoreCase = true)) continue
                     val matched = allNpcs.firstOrNull {
-                        it.name.equals(clean, ignoreCase = true) || it.name.startsWith(clean, ignoreCase = true)
+                        !isHiddenOrSecretSceneNpc(it) &&
+                            (it.name.equals(clean, ignoreCase = true) || it.name.startsWith(clean, ignoreCase = true))
                     }
                     if (matched != null && presentCandidates.none { it.id == matched.id }) {
                         presentCandidates.add(matched)
@@ -1657,9 +1813,7 @@ class StoryRepository(
             }
             if (chosenLoc != null) {
                 for (npc in allNpcs) {
-                    val locMatch = npc.lastSeenLocationId == chosenLoc.id ||
-                        (npc.lastSeenLocationId.isBlank() && npc.homeLocationId == chosenLoc.id)
-                    if (locMatch && npc.isPresentAndTalkable() && presentCandidates.none { it.id == npc.id }) {
+                    if (isVisiblyPresentAt(npc, chosenLoc.id) && presentCandidates.none { it.id == npc.id }) {
                         presentCandidates.add(npc)
                     }
                 }
@@ -1716,7 +1870,30 @@ class StoryRepository(
             flagsObj.put("phantomOfferedCleanupV1", true)
             storyDao.saveState(updatedState.copy(flags = flagsObj.toString(), schemaVersion = maxOf(updatedState.schemaVersion, 3)))
         }
-        return buildDmStateSnapshot(campaignId)
+        // Idempotently ensure a merchant + catalog exists when the opening location is a trade-capable settlement/trading post
+        openingLocForMerchant?.let { loc ->
+            val skin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin() ?: CampaignSkin.defaultFantasy()
+            com.dmgallery.campfire.dnd.DndTownService.ensureMerchantForLocationIfTradeCapable(
+                campaignId = campaignId,
+                location = loc,
+                storyRepository = this,
+                skin = skin
+            )
+        }
+        val snapshot = buildDmStateSnapshot(campaignId)
+        val openingOptions = com.dmgallery.campfire.dnd.TurnOptionGenerator.generate(snapshot)
+        if (openingOptions.isNotEmpty() && snapshot.locationId.isNotBlank()) {
+            updateStateFlags(campaignId, createIfMissing = false) { latest, fl ->
+                NestedFlagsCodec.setLastGeneratedOptions(
+                    fl,
+                    NestedFlagsCodec.getSceneEpoch(fl),
+                    snapshot.locationId,
+                    openingOptions
+                )
+                latest
+            }
+        }
+        return snapshot
     }
 
     /**
@@ -2183,10 +2360,7 @@ class StoryRepository(
         }
 
         val presentNpcEntities = if (curLocId.isNotBlank()) {
-            npcs.filter {
-                it.isPresentAndTalkable() &&
-                    (it.lastSeenLocationId == curLocId || (it.lastSeenLocationId.isBlank() && it.homeLocationId == curLocId))
-            }
+            npcs.filter { isVisiblyPresentAt(it, curLocId) }
         } else emptyList()
         val presentNpcIds = presentNpcEntities.map { it.id }.toSet()
         val foundClueTexts = storyDao.getClues(campaignId).filter { it.found }.map { "${it.title} ${it.text}" }
@@ -3337,7 +3511,10 @@ class StoryRepository(
 
     suspend fun getJournalPeople(campaignId: String): List<NpcJournalItem> {
         val state = storyDao.getState(campaignId) ?: return emptyList()
-        val npcs = storyDao.getNpcs(campaignId).filter { it.metState == "MET" || it.metState == "HEARD_OF" }
+        val npcs = storyDao.getNpcs(campaignId).filter {
+            (it.metState == "MET" || it.metState == "HEARD_OF") &&
+                !it.status.equals("HIDDEN", ignoreCase = true)
+        }
         if (npcs.isEmpty()) return emptyList()
 
         val locsById = storyDao.getLocations(campaignId).associateBy { it.id }

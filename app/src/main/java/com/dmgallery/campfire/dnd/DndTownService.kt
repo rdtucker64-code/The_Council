@@ -103,6 +103,111 @@ object DndTownService {
         return out.take(3)
     }
 
+    private val TRADE_LOCATION_KEYWORDS = Regex(
+        "\\b(town|city|village|settlement|outpost|port|harbor|harbour|station|trading\\s+post|trade\\s+post|" +
+            "market|marketplace|bazaar|exchange|plaza|square|docks?|pier|wharf|landing|anchorage|" +
+            "tavern|inn|saloon|cantina|pub|hub|colony|fort|citadel|bastion|quarter|district|barge|depot|lode|haven|crossing|waystation)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val NON_TRADE_LOCATION_KEYWORDS = Regex(
+        "\\b(ruins?|cave|cavern|crypt|tomb|lair|swamp|marsh|wilderness|dungeon|sewer|abyss|chasm|crater|wreck|derelict|wasteland|barrens|jungle|depths|nest)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isTradeCapableLocation(
+        location: LocationEntity,
+        settlements: List<SettlementEntity>
+    ): Boolean {
+        if (settlements.any { it.locationId == location.id }) return true
+        val combined = "${location.name} ${location.layoutType} ${location.region} ${location.baseDescription}".trim()
+        if (combined.isBlank()) return false
+        if (NON_TRADE_LOCATION_KEYWORDS.containsMatchIn(location.name) ||
+            NON_TRADE_LOCATION_KEYWORDS.containsMatchIn(location.layoutType)
+        ) {
+            return false
+        }
+        return TRADE_LOCATION_KEYWORDS.containsMatchIn(combined)
+    }
+
+    /**
+     * Idempotently ensures at least one committed merchant shop + catalog exists at [location]
+     * if [location] is a trade-capable settlement/trading post (and reuses any existing shop at
+     * [location.id] without duplicating shops or keepers on repeated calls or existing saves).
+     */
+    suspend fun ensureMerchantForLocationIfTradeCapable(
+        campaignId: String,
+        location: LocationEntity,
+        storyRepository: StoryRepository,
+        skin: CampaignSkin
+    ): List<ShopEntity> {
+        val allShops = storyRepository.getShopsForCampaign(campaignId)
+        val allSettlements = storyRepository.getSettlements(campaignId)
+        val localSettlementIds = allSettlements.filter { it.locationId == location.id }.map { it.id }.toSet()
+        val existingHere = allShops.filter { it.locationId == location.id || it.settlementId in localSettlementIds }
+        if (existingHere.isNotEmpty()) {
+            // Ensure linked shopkeepers are MET and stationed here (no duplicates)
+            val npcsById = storyRepository.getNpcs(campaignId).associateBy { it.id }
+            for (shop in existingHere) {
+                if (shop.locationId.isBlank()) {
+                    storyRepository.saveShop(shop.copy(locationId = location.id))
+                }
+                val keeper = shop.shopkeeperNpcId.takeIf { it.isNotBlank() }?.let { npcsById[it] }
+                if (keeper != null && keeper.status.equals("ALIVE", ignoreCase = true) &&
+                    (!keeper.metState.equals("MET", ignoreCase = true) || keeper.lastSeenLocationId.isBlank())
+                ) {
+                    storyRepository.saveNpc(
+                        keeper.copy(
+                            metState = "MET",
+                            lastSeenLocationId = keeper.lastSeenLocationId.ifBlank { location.id }
+                        )
+                    )
+                }
+            }
+            return existingHere
+        }
+        if (!isTradeCapableLocation(location, allSettlements)) {
+            return emptyList()
+        }
+        val settlement = resolveOrCreateSettlement(campaignId, location.name, storyRepository, skin)
+        return ensureShopsForSettlement(
+            campaignId = campaignId,
+            settlement = settlement,
+            storyRepository = storyRepository,
+            skin = skin,
+            llmCall = null
+        )
+    }
+
+    suspend fun findNearestTradeLocationName(
+        campaignId: String,
+        currentLocationId: String,
+        storyRepository: StoryRepository
+    ): String? {
+        val locs = storyRepository.getLocations(campaignId)
+        val locById = locs.associateBy { it.id }
+        val shops = storyRepository.getShopsForCampaign(campaignId)
+        val settlements = storyRepository.getSettlements(campaignId)
+        val edges = storyRepository.getEdges(campaignId)
+
+        val tradeLocIds = buildSet {
+            shops.map { it.locationId }.filter { it.isNotBlank() }.forEach { add(it) }
+            settlements.map { it.locationId }.filter { it.isNotBlank() }.forEach { add(it) }
+            locs.filter { it.id != currentLocationId && isTradeCapableLocation(it, settlements) }.forEach { add(it.id) }
+        } - currentLocationId
+        if (tradeLocIds.isEmpty()) return null
+
+        // Prefer directly connected trade location first
+        val adjacentIds = edges
+            .filter { !it.hidden && (it.fromId == currentLocationId || it.toId == currentLocationId) }
+            .map { if (it.fromId == currentLocationId) it.toId else it.fromId }
+        adjacentIds.firstOrNull { it in tradeLocIds }?.let { return locById[it]?.name }
+
+        // Next prefer any location with an existing committed shop
+        shops.firstOrNull { it.locationId in tradeLocIds }?.let { return locById[it.locationId]?.name }
+        return tradeLocIds.firstNotNullOfOrNull { locById[it]?.name }
+    }
+
     suspend fun ensureShopsForSettlement(
         campaignId: String,
         settlement: SettlementEntity,
@@ -110,8 +215,8 @@ object DndTownService {
         skin: CampaignSkin,
         llmCall: (suspend (systemPrompt: String, userPrompt: String) -> String)? = null
     ): List<ShopEntity> {
-        val existing = storyRepository.getShopsForSettlement(settlement.id)
-        if (existing.isNotEmpty()) return existing
+        val existingBySettlement = storyRepository.getShopsForSettlement(settlement.id)
+        if (existingBySettlement.isNotEmpty()) return existingBySettlement
 
         val locs = storyRepository.getLocations(campaignId)
         val linkedLoc = settlement.locationId.takeIf { it.isNotBlank() }?.let { lid -> locs.firstOrNull { it.id == lid } }

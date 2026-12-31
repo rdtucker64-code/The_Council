@@ -476,7 +476,8 @@ object CombatEngine {
         knownNpcPositions: Map<String, GridPos> = emptyMap(),
         isReinforcements: Boolean = false,
         encounterId: String = "",
-        enemyNpcIdByName: Map<String, String> = emptyMap()
+        enemyNpcIdByName: Map<String, String> = emptyMap(),
+        preferAdjacentForFirstEnemy: Boolean = false
     ): CombatState {
         val isAlreadyActive = currentState.active
         // Labeled-reinforcements ruling: unlabeled repeat [ENCOUNTER: ...] while combat is active
@@ -543,6 +544,13 @@ object CombatEngine {
                     battleGrid.tileAt(knownRoomPos.x, knownRoomPos.y).passable
                 ) {
                     knownRoomPos
+                } else if (preferAdjacentForFirstEnemy && i == 1 && existingEnemies.isEmpty() && newEnemies.isEmpty()) {
+                    BattleMap.pickSpawnPosition(
+                        battleGrid,
+                        spawnIdx,
+                        occupiedPositions,
+                        preferAdjacentTo = GridPos(playerX, playerY)
+                    )
                 } else {
                     BattleMap.pickSpawnPosition(battleGrid, spawnIdx, occupiedPositions)
                 }

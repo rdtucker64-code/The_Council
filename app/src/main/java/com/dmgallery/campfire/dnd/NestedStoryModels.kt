@@ -1308,7 +1308,53 @@ object NestedFlagsCodec {
         flagsObj.put("sceneEpoch", next)
         flagsObj.put("epochTurnCount", 0)
         flagsObj.remove("recentTakenActions")
+        clearLastGeneratedOptions(flagsObj)
         return next
+    }
+
+    data class StoredGeneratedOptions(
+        val epoch: Int = 0,
+        val locationId: String = "",
+        val options: List<String> = emptyList()
+    )
+
+    fun getLastGeneratedOptions(flagsObj: JSONObject): StoredGeneratedOptions? {
+        val obj = flagsObj.optJSONObject("lastGeneratedOptions") ?: return null
+        val arr = obj.optJSONArray("options") ?: return null
+        val opts = (0 until arr.length())
+            .mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotBlank() } }
+            .take(3)
+        if (opts.isEmpty()) return null
+        return StoredGeneratedOptions(
+            epoch = obj.optInt("epoch", -1),
+            locationId = obj.optString("locationId", "").trim(),
+            options = opts
+        )
+    }
+
+    fun setLastGeneratedOptions(
+        flagsObj: JSONObject,
+        epoch: Int,
+        locationId: String,
+        options: List<String>
+    ) {
+        val clean = options.map { it.trim() }.filter { it.isNotBlank() }.take(3)
+        if (clean.isEmpty()) {
+            clearLastGeneratedOptions(flagsObj)
+            return
+        }
+        flagsObj.put(
+            "lastGeneratedOptions",
+            JSONObject().apply {
+                put("epoch", epoch.coerceAtLeast(0))
+                put("locationId", locationId.trim())
+                put("options", JSONArray(clean))
+            }
+        )
+    }
+
+    fun clearLastGeneratedOptions(flagsObj: JSONObject) {
+        flagsObj.remove("lastGeneratedOptions")
     }
 
     fun getEpochTurnCount(flagsObj: JSONObject): Int = flagsObj.optInt("epochTurnCount", 0).coerceAtLeast(0)
