@@ -32,6 +32,7 @@ class KbTools(
     private val onSources: (String, List<String>) -> Unit = { _, _ -> },
     val allowWrites: Boolean = true,
     private val isWebSearchTurn: () -> Boolean = { false },
+    private val isPhoneReadTurn: () -> Boolean = { false },
     val isPlayProfile: Boolean = false,
     private val onNoteModified: (String) -> Unit = {},
     private val currentChatId: String = "",
@@ -125,9 +126,8 @@ class KbTools(
         }
     }
 
-    @Tool(description = "Search the user's saved reference notes by keyword. Leave query empty to list recent notes.")
     fun kbSearch(
-        @ToolParam(description = "1 to 4 keywords, for example 'truck' or 'to do'. Empty to list recent notes.") query: String
+        query: String
     ): String {
         Log.d("KbTool", "kbSearch called: query=$query kb=$kbId")
         return runBlocking(Dispatchers.IO) {
@@ -170,9 +170,8 @@ class KbTools(
         }
     }
 
-    @Tool(description = "List saved notes in a category with previews. Use to check existing to-dos, projects, vehicles, tools, etc.")
     fun kbList(
-        @ToolParam(description = "Category: User Info, User Projects, User Vehicles, User Home, User Tools, User Preferences, Chess, To Do, People, Decisions") category: String
+        category: String
     ): String {
         Log.d("KbTool", "kbList called: category=$category kb=$kbId")
         return runBlocking(Dispatchers.IO) {
@@ -199,9 +198,8 @@ class KbTools(
         }
     }
 
-    @Tool(description = "Read one saved note in full, by its number from the most recent search or list results.")
     fun kbRead(
-        @ToolParam(description = "The note number from the search or list results, for example 1") number: Int
+        number: Int
     ): String {
         val entry = lastResults.getOrNull(number - 1)
             ?: return "No note with that number. Run kbSearch or kbList first."
@@ -211,9 +209,8 @@ class KbTools(
         return "=== ${entry.title} [${entry.topic}] (updated $date) ===\n${entry.content}"
     }
 
-    @Tool(description = "Read a saved note in full by its title. Use when the user asks about a specific project, goal, or topic.")
     fun kbReadNote(
-        @ToolParam(description = "Exact or partial title of the note to read, for example 'Project Campfire' or 'User Info'") title: String
+        title: String
     ): String {
         val clean = title.trim()
         if (clean.isBlank()) return "Note title cannot be blank."
@@ -245,6 +242,8 @@ class KbTools(
         @ToolParam(description = "Full note content formatted in Markdown (using headings ##, bullet points -, checklists - [ ], etc.)") content: String
     ): String {
         if (!allowWrites) return "Note creation is disabled in this profile."
+        if (isWebSearchTurn()) return "Refused: cannot modify saved notes on a turn that retrieved external web content."
+        if (isPhoneReadTurn()) return "Refused: cannot modify saved notes on a turn that read contacts or SMS."
         val cleanTitle = title.trim()
         if (cleanTitle.isBlank()) return "A title is required to save a note."
         val cleanCategory = KbUtils.mapCategory(category)
@@ -313,6 +312,8 @@ class KbTools(
         @ToolParam(description = "Bullet lines or details to add to that section") contentToAppendOrUpdate: String
     ): String {
         if (!allowWrites) return "Note editing is disabled in this profile."
+        if (isWebSearchTurn()) return "Refused: cannot modify saved notes on a turn that retrieved external web content."
+        if (isPhoneReadTurn()) return "Refused: cannot modify saved notes on a turn that read contacts or SMS."
         val cleanTitle = title.trim()
         if (cleanTitle.isBlank()) return "A title is required to edit a note."
         Log.d("KbTool", "kbEditNote: title=$cleanTitle section=$section kb=$kbId")
@@ -373,6 +374,8 @@ class KbTools(
         @ToolParam(description = "Optional category (leave empty to keep current category)") category: String
     ): String {
         if (!allowWrites) return "Note renaming is disabled in this profile."
+        if (isWebSearchTurn()) return "Refused: cannot modify saved notes on a turn that retrieved external web content."
+        if (isPhoneReadTurn()) return "Refused: cannot modify saved notes on a turn that read contacts or SMS."
         val cleanCurrent = currentTitle.trim()
         val cleanNew = newTitle.trim()
         if (cleanCurrent.isBlank() || cleanNew.isBlank()) return "Both currentTitle and newTitle are required."

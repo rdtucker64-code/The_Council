@@ -52,7 +52,11 @@ object ChatReplyGuard {
         Regex("""\bcould(?:n't|\s+not)\s+(?:run|execute|use|call)\s+(?:that|this|the)\s+tool\b""", RegexOption.IGNORE_CASE),
         Regex("""\bcan\s+i\s+help\s+you\s+with\s+this\s+using\b""", RegexOption.IGNORE_CASE),
         Regex("""\bwould\s+you\s+like\s+me\s+to\s+(?:look\s+up|search|check|use)\b""", RegexOption.IGNORE_CASE),
-        Regex("""\bi(?:'m|\s+am)\s+sorry[,.]?\s+i(?:'m|\s+am)\s+(?:having|unable|not\s+able)\b""", RegexOption.IGNORE_CASE)
+        Regex("""\bi(?:'m|\s+am)\s+sorry[,.]?\s+i(?:'m|\s+am)\s+(?:having|unable|not\s+able)\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bno\s+access\s+to\s+(?:a\s+|the\s+)?(?:web\s*search|search(?:\s+tool)?|internet|live\s+web)\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bdon'?t\s+have\s+(?:access\s+to\s+)?(?:a\s+|the\s+)?(?:web\s*search|search\s+tool|internet\s+access|live\s+web)\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bcannot\s+(?:access|search)\s+the\s+(?:web|internet)\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bcan'?t\s+(?:access|search)\s+the\s+(?:web|internet)\b""", RegexOption.IGNORE_CASE)
     )
 
     fun classifyToolResult(toolName: String, result: String): ToolOutcome {
@@ -65,7 +69,11 @@ object ChatReplyGuard {
             lower.startsWith("permission_required:") ||
             lower.startsWith("android_limitation:") ||
             lower.startsWith("approval gate unavailable:") ||
-            lower.startsWith("duplicate phone number:")
+            lower.startsWith("duplicate phone number:") ||
+            lower.startsWith("search · ") ||
+            lower.startsWith("search: disabled") ||
+            lower.startsWith("<<<reference_data>>>") ||
+            lower.contains("no matching results were found across available sources")
         ) {
             return ToolOutcome(toolName, ToolCallStatus.OK, trimmed.take(400))
         }

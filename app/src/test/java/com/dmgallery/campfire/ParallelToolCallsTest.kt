@@ -57,8 +57,7 @@ class ParallelToolCallsTest {
             "check my notes for the barn roof and research current price of metal roofing",
             fullProfile
         )
-        assertTrue("Expected KB_READ", GatedTool.KB_READ in kbPlusSearch)
-        assertTrue("Expected SEARCH", GatedTool.SEARCH in kbPlusSearch)
+        assertTrue("Expected unified SEARCH (covers KB + external sources)", GatedTool.SEARCH in kbPlusSearch)
 
         val docsPlusSearch = ToolGate.selectTools(
             "compare this attached spec sheet vs the latest model specs",
@@ -117,35 +116,6 @@ class ParallelToolCallsTest {
             toolsWereAttached = true
         )
         assertTrue("Batch where all tools failed must retry", allFailed.shouldRetry)
-    }
-
-    @Test
-    fun unifiedSearchMultiSearchRunsConcurrentlyAndLabelsSections() {
-        val callCount = AtomicInteger(0)
-        val seenQueries = Collections.synchronizedList(mutableListOf<String>())
-        val tool = object : UnifiedSearchTool(ContextWrapper(null), null, null) {
-            override fun isOnline(): Boolean = true
-            override fun executeSearch(query: String, scope: String): String {
-                callCount.incrementAndGet()
-                seenQueries.add(query)
-                Thread.sleep(150L)
-                return "result for $query"
-            }
-        }
-
-        val start = System.currentTimeMillis()
-        val output = tool.multiSearch(
-            listOf("alpha query", "  ALPHA QUERY  ", "beta query", "gamma query", "delta query", "fifth ignored")
-        )
-        val elapsed = System.currentTimeMillis() - start
-
-        assertEquals("Duplicates removed and capped at 4", 4, callCount.get())
-        assertTrue("Expected 4x150ms searches to run concurrently (<420ms), took ${elapsed}ms", elapsed < 420L)
-        assertTrue(output.contains("=== Query: alpha query ===\nresult for alpha query"))
-        assertTrue(output.contains("=== Query: beta query ===\nresult for beta query"))
-        assertTrue(output.contains("=== Query: gamma query ===\nresult for gamma query"))
-        assertTrue(output.contains("=== Query: delta query ===\nresult for delta query"))
-        assertFalse(output.contains("fifth ignored"))
     }
 
     @Test

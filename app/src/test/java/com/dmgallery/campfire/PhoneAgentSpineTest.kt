@@ -304,4 +304,83 @@ class PhoneAgentSpineTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun overlayExposesSingleSearchToolAndForceRoutesExplicitWebsearch() {
+        val (ctx, dir, _) = tempContext()
+        try {
+            val full = generalProfile(phoneEnabled = true, contactsEnabled = true, searchEnabled = true)
+            val router = com.dmgallery.campfire.search.UnifiedSearchRouter(
+                kbProvider = object : com.dmgallery.campfire.search.SearchProvider {
+                    override val sourceName = "KB"
+                    override val timeoutMs = 1000L
+                    override fun search(query: String, excludeNoteIds: Set<String>) =
+                        com.dmgallery.campfire.search.ProviderOutcome.Empty("KB")
+                },
+                webProvider = object : com.dmgallery.campfire.search.SearchProvider {
+                    override val sourceName = "Web"
+                    override val timeoutMs = 1000L
+                    override fun search(query: String, excludeNoteIds: Set<String>) =
+                        com.dmgallery.campfire.search.ProviderOutcome.Hits(
+                            "Web",
+                            listOf(
+                                com.dmgallery.campfire.search.SearchCandidate(
+                                    com.dmgallery.campfire.search.SearchSourceKind.WEB,
+                                    "[Web: ford.com]",
+                                    "Maverick Towing",
+                                    "2024 Ford Maverick towing capacity is 4,000 lbs with 4K Tow Package.",
+                                    url = "https://www.ford.com/maverick"
+                                )
+                            ),
+                            "page"
+                        )
+                },
+                kiwixProvider = object : com.dmgallery.campfire.search.SearchProvider {
+                    override val sourceName = "Kiwix"
+                    override val timeoutMs = 1000L
+                    override fun search(query: String, excludeNoteIds: Set<String>) =
+                        com.dmgallery.campfire.search.ProviderOutcome.Empty("Kiwix")
+                },
+                ircProvider = object : com.dmgallery.campfire.search.SearchProvider {
+                    override val sourceName = "IRC"
+                    override val timeoutMs = 1000L
+                    override fun search(query: String, excludeNoteIds: Set<String>) =
+                        com.dmgallery.campfire.search.ProviderOutcome.Empty("IRC")
+                },
+                wifiChecker = object : com.dmgallery.campfire.search.WifiConnectivityChecker {
+                    override fun isWifiConnected() = true
+                },
+                zimGate = java.util.concurrent.locks.ReentrantLock()
+            )
+
+            // 1. Implicit factual question exposes single search(query) tool on overlay
+            val implicitPlan = OverlayAgentController.planTurn("what is the boiling point of antifreeze?", full)
+            assertTrue(GatedTool.SEARCH in implicitPlan.gatedTools)
+            val toolSets = OverlayAgentController.buildToolSets(
+                context = ctx,
+                plan = implicitPlan,
+                actionGate = PhoneActionGate(ctx),
+                searchRouter = router
+            )
+            val toolNames = toolSets.flatMap { ts ->
+                ts.javaClass.declaredMethods
+                    .filter { it.isAnnotationPresent(com.google.ai.edge.litertlm.Tool::class.java) }
+                    .map { it.name }
+            }
+            assertEquals(listOf("search"), toolNames)
+
+            // 2. Explicit "do a websearch" force-routes pre-turn and detaches SEARCH (one injection per turn)
+            val explicitPlan = OverlayAgentController.planTurn(
+                userMessage = "do a websearch for 2024 Ford Maverick towing capacity",
+                profile = full,
+                searchRouter = router
+            )
+            assertTrue(explicitPlan.searchForceRouted)
+            assertFalse("Force-routed overlay turn must detach SEARCH tool", GatedTool.SEARCH in explicitPlan.gatedTools)
+            assertTrue(explicitPlan.preTurnReferenceBlock.contains("[Web: ford.com]"))
+            assertTrue(explicitPlan.routingStatusLine.contains("Web: 1 page"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

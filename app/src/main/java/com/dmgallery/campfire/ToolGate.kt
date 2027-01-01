@@ -1,11 +1,12 @@
 package com.dmgallery.campfire
 
+import com.dmgallery.campfire.search.SearchIntentRouter
+import com.dmgallery.campfire.search.SearchToolSpine
 import java.util.Locale
 
 enum class GatedTool {
     SEARCH,
     CALCULATE,
-    KB_READ,
     KB_WRITE,
     DATE_TIME,
     PHONE,
@@ -13,7 +14,6 @@ enum class GatedTool {
     IMAGE_GEN,
     MUSIC_GEN,
     DOCS_OCR,
-    KIWIX_READ_ARTICLE,
     ESTIMATOR
 }
 
@@ -75,12 +75,12 @@ object ToolGate {
         """(?i)\b(generate\s+(?:a\s+)?(?:music|song|beat|loop|track|riff)|make\s+(?:a\s+)?(?:beat|music\s+loop|chiptune|song)|compose\s+(?:a\s+)?(?:song|melody|loop)|music\s+loop)\b"""
     )
 
-    private val KIWIX_READ_ARTICLE_REGEX = Regex(
-        """(?i)\b(?:read|open|show)\s+(?:article|result|hit)\s*#?\s*\d+\b"""
+    private val EXPLICIT_SEARCH_INTENT_REGEX = Regex(
+        """(?i)\b(web\s*search|look\s+up|search(?:\s+(?:online|the\s+web|for|my\s+notes?|kiwix|irc|the\s+code\s*book))?|find\s+online|check\s+(?:online|my\s+notes?|kiwix|irc|the\s+code\s*book)|deep\s+research|research|prices?\s+(?:of|for)|specs?\s+for|compare|versus|vs\.?|latest|current\s+(?:price|cost|weather|news|specs)|irc\s+(?:code|table)|building\s+code)\b"""
     )
 
-    private val EXPLICIT_SEARCH_INTENT_REGEX = Regex(
-        """(?i)\b(look\s+up|search(?:\s+(?:online|the\s+web|for))?|find\s+online|check\s+online|deep\s+research|research|prices?\s+(?:of|for)|specs?\s+for|compare|versus|vs\.?|latest|current\s+(?:price|cost|weather|news|specs)|irc\s+(?:code|table)|building\s+code)\b"""
+    private val PURE_MATH_LEAD_REGEX = Regex(
+        """(?i)^(?:calculate|calc|compute|convert|add\s+up|sum\s+of|multiply|divide|what(?:'s|\s+is)\s+\d)\b"""
     )
 
     private val ESTIMATOR_TOOL_REGEX = Regex(
@@ -91,7 +91,8 @@ object ToolGate {
         userMessage: String,
         profile: ProfileEntity?,
         hasAttachment: Boolean = false,
-        allowEstimatorTool: Boolean = false
+        allowEstimatorTool: Boolean = false,
+        searchForceRouted: Boolean = false
     ): Set<GatedTool> {
         val trimmed = userMessage.trim()
         if (trimmed.isBlank()) {
@@ -100,9 +101,8 @@ object ToolGate {
 
         val selected = LinkedHashSet<GatedTool>()
 
-        // Profile capability caps (when profile is null, default conservatively)
-        val smartSearchAllowed = profile == null || profile.smartSearchEnabled || profile.kiwixEnabled
-        val searchAllowed = profile == null || profile.webSearchEnabled || profile.smartSearchEnabled || profile.kiwixEnabled
+        // Profile capability caps (existing saved custom profiles keep their saved toggles — Amendment 5)
+        val searchAllowed = SearchToolSpine.isSearchEnabledForProfile(profile)
         val contactsAllowed = profile?.contactsEnabled == true
         val phoneAllowed = profile?.phoneToolsEnabled == true
         val imageAllowed = profile?.imageGenEnabled == true
@@ -116,10 +116,7 @@ object ToolGate {
             selected.add(GatedTool.CALCULATE)
         }
 
-        // 2. Knowledge Base read / write
-        if (KB_READ_REGEX.containsMatchIn(trimmed)) {
-            selected.add(GatedTool.KB_READ)
-        }
+        // 2. Knowledge Base write (explicit save/edit/rename only; KB reads go through unified SEARCH)
         if (KB_WRITE_REGEX.containsMatchIn(trimmed)) {
             selected.add(GatedTool.KB_WRITE)
         }
@@ -155,21 +152,28 @@ object ToolGate {
             selected.add(GatedTool.DOCS_OCR)
         }
 
-        // 9. Explicit Kiwix article read ("read article 2" / "open result 1")
-        if (smartSearchAllowed && KIWIX_READ_ARTICLE_REGEX.containsMatchIn(trimmed)) {
-            selected.add(GatedTool.KIWIX_READ_ARTICLE)
-        }
-
-        // 9b. Estimator launch/review tool (opt-in for phone agent overlay; off in general chat)
+        // 9. Estimator launch/review tool (opt-in for phone agent overlay; off in general chat)
         if (allowEstimatorTool && ESTIMATOR_TOOL_REGEX.containsMatchIn(trimmed)) {
             selected.add(GatedTool.ESTIMATOR)
         }
 
-        // 10. Model-callable Web & Reference Search on substantive turns or compound prompts with explicit search intent
+        // 10. Unified Search: attach on substantive turns or any explicit search/KB-read intent
+        //     unless pre-turn force-routing already injected search results (one injection per turn).
+        val hasExplicitSearchOrKbRead =
+            SearchIntentRouter.extractExplicitSearch(trimmed) != null ||
+                EXPLICIT_SEARCH_INTENT_REGEX.containsMatchIn(trimmed)
+        val isPureSingleLocalAction = selected.isNotEmpty() && !hasExplicitSearchOrKbRead && (
+            (selected == setOf(GatedTool.CALCULATE) && PURE_MATH_LEAD_REGEX.containsMatchIn(trimmed)) ||
+                selected == setOf(GatedTool.KB_WRITE) ||
+                selected == setOf(GatedTool.DATE_TIME) ||
+                selected == setOf(GatedTool.ESTIMATOR) ||
+                (selected == setOf(GatedTool.DOCS_OCR) && !trimmed.contains("?"))
+            )
         if (searchAllowed &&
+            !searchForceRouted &&
             !DynamicRetriever.shouldSkipRetrieval(trimmed) &&
             !isPureDeviceOrMediaCommand(trimmed) &&
-            (selected.isEmpty() || EXPLICIT_SEARCH_INTENT_REGEX.containsMatchIn(trimmed))
+            (selected.isEmpty() || hasExplicitSearchOrKbRead || !isPureSingleLocalAction)
         ) {
             selected.add(GatedTool.SEARCH)
         }

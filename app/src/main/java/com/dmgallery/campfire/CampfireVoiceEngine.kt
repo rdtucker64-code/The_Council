@@ -268,25 +268,45 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
     }
 
     /**
-     * Cleans markdown, formatting artifacts, and code blocks to produce natural speech.
+     * Cleans markdown, formatting artifacts, search citation labels, routing status lines,
+     * and code blocks to produce natural speech (Amendment 3).
      */
-    fun cleanTextForSpeech(raw: String): String {
-        var clean = raw
-        clean = clean.replace(Regex("<think>[\\s\\S]*?</think>"), "")
-        clean = clean.replace(Regex("```[\\s\\S]*?```"), "Code block omitted.")
-        clean = clean.replace(Regex("`[^`]*`"), "")
-        clean = clean.replace(Regex("\\[([^\\]]+)\\]\\([^)]+\\)"), "$1")
-        clean = clean.replace(Regex("!\\[[^\\]]*\\]\\([^)]+\\)"), "")
-        clean = clean.replace(Regex("[#*_~>]+"), " ")
-        clean = clean.replace(
-            Regex(
-                "\\[(?:ROLL|Purchased|Sold|No sale|Paid|Gave|Catalog|Quest Accepted|Quest Declined|Quest Log updated|Journal updated|Received)[^\\]]*\\]",
-                RegexOption.IGNORE_CASE
-            ),
-            ""
+    fun cleanTextForSpeech(raw: String): String = sanitizeForSpeech(raw)
+
+    companion object {
+        private val ROUTING_STATUS_LINE_REGEX = Regex(
+            """(?im)^\s*Search\s*(?:·|:).*$"""
         )
-        clean = clean.replace(Regex("\\s+"), " ").trim()
-        return clean
+        private val SEARCH_CITATION_LABEL_REGEX = Regex(
+            """\[(?:Web|KB|Wikipedia|Appropedia|Kiwix|IRC)(?:\s*[: ][^\]]*)?\]""",
+            RegexOption.IGNORE_CASE
+        )
+        private val NUMERIC_CITATION_REGEX = Regex("""\[\d{1,3}\]""")
+        private val REFERENCE_FENCE_REGEX = Regex("""<<<(?:END_)?REFERENCE_DATA>>>""", RegexOption.IGNORE_CASE)
+
+        fun sanitizeForSpeech(raw: String): String {
+            var clean = raw
+            clean = clean.replace(Regex("<think>[\\s\\S]*?</think>"), "")
+            clean = clean.replace(ROUTING_STATUS_LINE_REGEX, "")
+            clean = clean.replace(REFERENCE_FENCE_REGEX, "")
+            clean = clean.replace(Regex("```[\\s\\S]*?```"), "Code block omitted.")
+            clean = clean.replace(Regex("`[^`]*`"), "")
+            clean = clean.replace(Regex("\\[([^\\]]+)\\]\\([^)]+\\)"), "$1")
+            clean = clean.replace(Regex("!\\[[^\\]]*\\]\\([^)]+\\)"), "")
+            clean = clean.replace(SEARCH_CITATION_LABEL_REGEX, "")
+            clean = clean.replace(NUMERIC_CITATION_REGEX, "")
+            clean = clean.replace(Regex("[#*_~>]+"), " ")
+            clean = clean.replace(
+                Regex(
+                    "\\[(?:ROLL|Purchased|Sold|No sale|Paid|Gave|Catalog|Quest Accepted|Quest Declined|Quest Log updated|Journal updated|Received)[^\\]]*\\]",
+                    RegexOption.IGNORE_CASE
+                ),
+                ""
+            )
+            clean = clean.replace(Regex("\\s+([.,;:!?])"), "$1")
+            clean = clean.replace(Regex("\\s+"), " ").trim()
+            return clean
+        }
     }
 
     /**

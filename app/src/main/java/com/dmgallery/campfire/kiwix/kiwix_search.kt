@@ -2,12 +2,8 @@ package com.dmgallery.campfire
 
 import android.content.Context
 import android.util.Log
-import com.google.ai.edge.litertlm.Tool
-import com.google.ai.edge.litertlm.ToolParam
-import com.google.ai.edge.litertlm.ToolSet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
-import java.io.File
 
 data class ZimHit(
     val title: String,
@@ -24,12 +20,16 @@ object HtmlStripper {
     }
 }
 
+/**
+ * Internal Kiwix archive helper retained behind UnifiedSearchRouter and Deep Research.
+ * Not a model-facing ToolSet (all model search flows through SearchTool.search).
+ */
 class KiwixTools(
     private val context: Context,
     private val allowedCategories: List<String>,
     private val bookDao: KiwixBookDao,
     private val onSources: (String, List<String>) -> Unit = { _, _ -> }
-) : ToolSet {
+) {
 
     @Volatile
     private var lastHits: List<ZimHit> = emptyList()
@@ -38,10 +38,7 @@ class KiwixTools(
         Log.d("KiwixTool", "KiwixTools created: allowed=$allowedCategories")
     }
 
-    @Tool(description = "Search the offline reference library by keywords. Returns a numbered list of candidate articles. Use readKiwixArticle to read the best ones.")
-    fun searchKiwixLibrary(
-        @ToolParam(description = "Short search keywords, 1 to 3 words, using the core subject name") query: String
-    ): String {
+    fun searchKiwixLibrary(query: String): String {
         Log.d("KiwixTool", "called: query=$query allowed=$allowedCategories")
         return runBlocking(Dispatchers.IO) {
             try {
@@ -84,10 +81,7 @@ class KiwixTools(
         }
     }
 
-    @Tool(description = "Read the full text of one article from the most recent search results, by its number in the list.")
-    fun readKiwixArticle(
-        @ToolParam(description = "The article number from the candidate list, for example 1") number: Int
-    ): String {
+    fun readKiwixArticle(number: Int): String {
         val hit = lastHits.getOrNull(number - 1)
             ?: return "No article with that number. Run searchKiwixLibrary first."
         Log.d("KiwixTool", "read: ${hit.title}")
@@ -105,23 +99,5 @@ class KiwixTools(
                 "Could not read article: ${t.message}"
             }
         }
-    }
-}
-
-/**
- * Single-method wrapper exposing only readKiwixArticle when the user explicitly asks
- * to read a numbered result from a prior offline library search.
- */
-class KiwixArticleReaderTool(
-    private val kiwixTools: KiwixTools,
-    private val onResult: (String) -> Unit = {}
-) : ToolSet {
-    @Tool(description = "Read the full text of one article from the most recent offline library search results, by its number in the list.")
-    fun readKiwixArticle(
-        @ToolParam(description = "The article number from the candidate list, for example 1") number: Int
-    ): String {
-        val res = kiwixTools.readKiwixArticle(number)
-        onResult(res)
-        return res
     }
 }

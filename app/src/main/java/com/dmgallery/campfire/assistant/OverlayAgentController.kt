@@ -6,11 +6,18 @@ import com.dmgallery.campfire.CalculateTools
 import com.dmgallery.campfire.ChatClarificationTools
 import com.dmgallery.campfire.DateTimeTools
 import com.dmgallery.campfire.GatedTool
+import com.dmgallery.campfire.KbEntryEntity
 import com.dmgallery.campfire.ProfileEntity
 import com.dmgallery.campfire.ToolGate
 import com.dmgallery.campfire.TurnGuard
 import com.dmgallery.campfire.estimator.Question
+import com.dmgallery.campfire.search.PreTurnKbRecall
+import com.dmgallery.campfire.search.SearchIntentRouter
+import com.dmgallery.campfire.search.SearchResultFormatter
+import com.dmgallery.campfire.search.SearchToolSpine
+import com.dmgallery.campfire.search.UnifiedSearchRouter
 import com.google.ai.edge.litertlm.ToolProvider
+import com.google.ai.edge.litertlm.ToolSet
 import com.google.ai.edge.litertlm.tool
 
 /**
@@ -23,7 +30,12 @@ object OverlayAgentController {
     data class OverlayTurnPlan(
         val systemPrompt: String,
         val gatedTools: Set<GatedTool>,
-        val turnGuard: TurnGuard
+        val turnGuard: TurnGuard,
+        val searchForceRouted: Boolean = false,
+        val searchDisabledInProfile: Boolean = false,
+        val preTurnReferenceBlock: String = "",
+        val recalledKbNoteIds: Set<String> = emptySet(),
+        val routingStatusLine: String = ""
     )
 
     data class SanitizedOverlayReply(
@@ -36,13 +48,48 @@ object OverlayAgentController {
         userMessage: String,
         profile: ProfileEntity?,
         todayStr: String = "",
-        phoneCapabilities: PhoneCapabilitySnapshot? = null
+        phoneCapabilities: PhoneCapabilitySnapshot? = null,
+        kbNotes: List<KbEntryEntity> = emptyList(),
+        searchRouter: UnifiedSearchRouter? = null
     ): OverlayTurnPlan {
+        val searchEnabled = SearchToolSpine.isSearchEnabledForProfile(profile)
+        val explicitIntent = SearchIntentRouter.extractExplicitSearch(userMessage)
+        val kbRecall: PreTurnKbRecall = if (kbNotes.isNotEmpty() && !com.dmgallery.campfire.DynamicRetriever.shouldSkipRetrieval(userMessage)) {
+            SearchResultFormatter.buildPreTurnKbRecall(
+                allNotes = kbNotes,
+                promptText = userMessage
+            )
+        } else {
+            PreTurnKbRecall("", emptyList(), emptySet())
+        }
+
+        var searchForceRouted = false
+        var preTurnRefBlock = kbRecall.fencedBlock
+        var recalledIds = kbRecall.recalledNoteIds
+        var routingStatus = ""
+
+        if (explicitIntent != null) {
+            if (!searchEnabled) {
+                routingStatus = SearchToolSpine.SEARCH_DISABLED_STATUS
+            } else if (searchRouter != null) {
+                val res = searchRouter.searchBlocking(
+                    query = explicitIntent.query,
+                    scope = explicitIntent.scope,
+                    preTurnKbCandidates = kbRecall.candidates
+                )
+                searchForceRouted = true
+                preTurnRefBlock = res.fencedBlock
+                recalledIds = res.selectedHits.mapNotNull { it.noteId.takeIf { id -> id.isNotBlank() } }.toSet()
+                routingStatus = res.routingStatusLine
+            }
+        }
+
         val selectedTools = ToolGate.selectTools(
             userMessage = userMessage,
             profile = profile,
             hasAttachment = false,
-            allowEstimatorTool = true
+            allowEstimatorTool = true,
+            searchForceRouted = searchForceRouted
         )
         val basePrompt = profile?.systemPrompt?.takeIf { it.isNotBlank() }
             ?: AssistantPromptAssembler.DEFAULT_PERSONALITY_PROMPT
@@ -53,37 +100,52 @@ object OverlayAgentController {
             includeClarifyHint = true,
             responseBudgetTokens = profile?.maxTokens ?: 512,
             phoneCapabilities = phoneCapabilities,
-            contactsOrSmsIntent = ToolGate.hasContactsOrSmsIntent(userMessage)
+            contactsOrSmsIntent = ToolGate.hasContactsOrSmsIntent(userMessage),
+            searchForceRouted = searchForceRouted,
+            searchDisabledInProfile = !searchEnabled && (explicitIntent != null || !com.dmgallery.campfire.DynamicRetriever.shouldSkipRetrieval(userMessage))
         )
         return OverlayTurnPlan(
             systemPrompt = prompt,
             gatedTools = selectedTools,
-            turnGuard = TurnGuard()
+            turnGuard = TurnGuard(),
+            searchForceRouted = searchForceRouted,
+            searchDisabledInProfile = !searchEnabled,
+            preTurnReferenceBlock = preTurnRefBlock,
+            recalledKbNoteIds = recalledIds,
+            routingStatusLine = routingStatus
         )
     }
 
-    fun buildToolProviders(
+    fun buildToolSets(
         context: Context,
         plan: OverlayTurnPlan,
         actionGate: PhoneActionGate,
+        searchRouter: UnifiedSearchRouter? = null,
         onSources: (String) -> Unit = {},
         onPhoneReadUsed: () -> Unit = {},
         onPermissionRequired: (List<String>) -> Unit = {},
         contactsProvider: ContactsProvider = AndroidContactsProvider(context),
         smsProvider: SmsProvider = AndroidSmsProvider(context),
         permissionChecker: PhonePermissionChecker = AndroidPhonePermissionChecker(context)
-    ): List<ToolProvider> {
-        val toolList = mutableListOf<ToolProvider>()
-        fun safeTool(block: () -> ToolProvider): ToolProvider? = try { block() } catch (_: Exception) { null }
-
+    ): List<ToolSet> {
+        val toolSets = mutableListOf<ToolSet>()
+        if (GatedTool.SEARCH in plan.gatedTools && searchRouter != null) {
+            toolSets.add(
+                SearchToolSpine.buildSearchToolSet(
+                    router = searchRouter,
+                    excludeNoteIds = plan.recalledKbNoteIds,
+                    onRoutingStatus = onSources
+                )
+            )
+        }
         if (GatedTool.DATE_TIME in plan.gatedTools) {
-            safeTool { tool(DateTimeTools(onSources = onSources)) }?.let { toolList.add(it) }
+            toolSets.add(DateTimeTools(onSources = onSources))
         }
         if (GatedTool.CALCULATE in plan.gatedTools) {
-            safeTool { tool(CalculateTools(onSources = onSources)) }?.let { toolList.add(it) }
+            toolSets.add(CalculateTools(onSources = onSources))
         }
-        toolList.addAll(
-            PhoneToolsSpine.buildContactsAndPhoneToolProviders(
+        toolSets.addAll(
+            PhoneToolsSpine.buildContactsAndPhoneToolSets(
                 context = context,
                 gatedTools = plan.gatedTools,
                 turnGuard = plan.turnGuard,
@@ -97,12 +159,37 @@ object OverlayAgentController {
             )
         )
         if (GatedTool.ESTIMATOR in plan.gatedTools) {
-            safeTool {
-                tool(EstimatorAgentTools(context, onSources = onSources))
-            }?.let { toolList.add(it) }
+            toolSets.add(EstimatorAgentTools(context, onSources = onSources))
         }
+        return toolSets
+    }
 
-        return toolList
+    fun buildToolProviders(
+        context: Context,
+        plan: OverlayTurnPlan,
+        actionGate: PhoneActionGate,
+        searchRouter: UnifiedSearchRouter? = null,
+        onSources: (String) -> Unit = {},
+        onPhoneReadUsed: () -> Unit = {},
+        onPermissionRequired: (List<String>) -> Unit = {},
+        contactsProvider: ContactsProvider = AndroidContactsProvider(context),
+        smsProvider: SmsProvider = AndroidSmsProvider(context),
+        permissionChecker: PhonePermissionChecker = AndroidPhonePermissionChecker(context)
+    ): List<ToolProvider> {
+        return buildToolSets(
+            context = context,
+            plan = plan,
+            actionGate = actionGate,
+            searchRouter = searchRouter,
+            onSources = onSources,
+            onPhoneReadUsed = onPhoneReadUsed,
+            onPermissionRequired = onPermissionRequired,
+            contactsProvider = contactsProvider,
+            smsProvider = smsProvider,
+            permissionChecker = permissionChecker
+        ).mapNotNull { ts ->
+            try { tool(ts) } catch (_: Exception) { null }
+        }
     }
 
     fun sanitizeReply(

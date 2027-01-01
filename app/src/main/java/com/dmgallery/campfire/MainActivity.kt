@@ -68,6 +68,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Storage
@@ -1808,7 +1809,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     internal val turnToolOutcomes: MutableList<ToolOutcome> =
         java.util.Collections.synchronizedList(mutableListOf())
     internal val lastTurnActivityAtMs = java.util.concurrent.atomic.AtomicLong(0L)
-    internal var lastTurnKiwixTools: KiwixTools? = null
+
+    private class ToolRegistrationException(message: String) : Exception(message)
+
+    private data class ChatKbContext(
+        val personaBlock: String,
+        val kbRecall: com.dmgallery.campfire.search.PreTurnKbRecall
+    )
 
     private data class ScribeQueueItem(
         val chatId: String,
@@ -1953,128 +1960,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         updateSessionNotes(updated)
     }
 
-    private fun isDeviceOnline(): Boolean {
-        return try {
-            val cm = getApplication<Application>()
-                .getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
-            val network = cm?.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(network) ?: return false
-            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    private suspend fun runDynamicRetrieval(
-        e: Engine,
-        userMessage: String,
-        sessionNotes: String,
-        activeProfile: ProfileEntity?,
-        recentContext: String = ""
-    ): RetrievalResult {
-        val app = getApplication<Application>()
-        val smartSearchOn = activeProfile?.smartSearchEnabled == true || activeProfile?.kiwixEnabled == true
-        val webAccess = activeProfile?.webSearchEnabled == true
-        val allowedCategories = activeProfile?.kiwixCategories.orEmpty()
-            .split(",").map { it.trim() }.filter { it.isNotBlank() }
-
-        val codeBookTool = CodeBookTool(
-            context = app,
-            bookDao = kiwixBookDao,
-            currentUserPrompt = { userMessage }
-        )
-        val hasCodeBook = codeBookTool.hasCodeBookInstalled()
-        val webTool = if (webAccess) WebSearchTool(turnGuard = turnGuard) else null
-        val seenWebUrls = java.util.Collections.synchronizedSet(mutableSetOf<String>())
-        var webQueryCount = 0
-        val kiwixTool = if (smartSearchOn) {
-            KiwixTools(
-                context = app,
-                allowedCategories = allowedCategories,
-                bookDao = kiwixBookDao
-            ).also { lastTurnKiwixTools = it }
-        } else null
-
-        val forcePushbackSearch = DynamicRetriever.isPushbackOrSpecificityDemand(userMessage)
-        return DynamicRetriever.retrieve(
-            userMessage = userMessage,
-            sessionNotes = sessionNotes,
-            smartSearchEnabled = smartSearchOn,
-            webAccessEnabled = webAccess,
-            isOnline = isDeviceOnline(),
-            hasCodeBookInstalled = hasCodeBook,
-            recentContext = recentContext,
-            enableLlmRewriter = forcePushbackSearch,
-            forceSearch = forcePushbackSearch,
-            codeBookSearch = { q ->
-                val zimFiles = CodeBookIndex.findCodeBookZimFiles(app, kiwixBookDao)
-                if (zimFiles.isEmpty()) null
-                else {
-                    val (cleaned, results) = CodeBookIndex.search(
-                        zimFiles = zimFiles,
-                        rawQuery = q,
-                        fallbackUserPrompt = userMessage,
-                        context = app,
-                        maxResults = 5
-                    )
-                    if (results.isEmpty()) {
-                        CodeBookLookupOutcome("", 0, "")
-                    } else {
-                        val formatted = codeBookTool.formatSearchResults(cleaned, results)
-                        val label = "IRC Code Book \"${cleaned.cleanedQueryString.ifBlank { q.take(40) }}\": " +
-                                results.take(3).joinToString("; ") { it.title }
-                        CodeBookLookupOutcome(formatted, results.size, label)
-                    }
-                }
-            },
-            rewriteWithLlm = { rewriterPrompt ->
-                try {
-                    var out = ""
-                    e.createConversation(
-                        ConversationConfig(
-                            systemInstruction = Contents.of(DynamicRetriever.REWRITER_SYSTEM_PROMPT),
-                            thinkingConfig = ThinkingConfig(enableThinking = false),
-                            samplerConfig = SamplerConfig(20, 0.9, 0.1),
-                            maxOutputToken = 140
-                        )
-                    ).use { rwConv ->
-                        kotlinx.coroutines.withTimeout(3500L) {
-                            rwConv.sendMessageStream(rewriterPrompt).collect { chunk ->
-                                out += chunk.toString()
-                            }
-                        }
-                    }
-                    out.trim()
-                } catch (t: Throwable) {
-                    android.util.Log.w("DynamicRetriever", "Query rewriter failed: ${t.message}")
-                    null
-                }
-            },
-            webSearch = { q ->
-                withContext(Dispatchers.IO) {
-                    webQueryCount++
-                    val pagesToFetch = if (webQueryCount == 1) 2 else 1
-                    webTool?.searchAndExtract(
-                        query = q,
-                        seenUrls = seenWebUrls,
-                        maxPagesToFetch = pagesToFetch,
-                        contextHint = "$userMessage $recentContext"
-                    )
-                }
-            },
-            kiwixSearch = { q ->
-                withContext(Dispatchers.IO) {
-                    val kt = kiwixTool ?: return@withContext null
-                    val candidates = kt.searchKiwixLibrary(q)
-                    if (candidates.startsWith("Candidate articles:", ignoreCase = true)) {
-                        val firstArticle = kt.readKiwixArticle(1)
-                        "$candidates\n\n$firstArticle"
-                    } else {
-                        null
-                    }
-                }
-            }
-        )
+    private fun isWifiConnected(): Boolean {
+        return com.dmgallery.campfire.search.AndroidWifiConnectivityChecker(
+            getApplication<Application>()
+        ).isWifiConnected()
     }
 
     private class ResearchPhaseOutcome(
@@ -2106,7 +1995,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         onText: (String) -> Unit
     ): ResearchPhaseOutcome {
         val app = getApplication<Application>()
-        val online = isDeviceOnline()
+        val online = isWifiConnected()
         val webEnabled = activeProfile?.webSearchEnabled == true && online
         val kiwixEnabled = activeProfile?.smartSearchEnabled == true || activeProfile?.kiwixEnabled == true
         val codeBookTool = CodeBookTool(context = app, bookDao = kiwixBookDao, currentUserPrompt = { question })
@@ -2127,11 +2016,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (!ctx.canSearch) {
             return ResearchPhaseOutcome(
                 null,
-                "Deep research needs Web Access or Smart Search enabled (and a connection for web) — answered normally.",
+                "Deep research needs Web Access (on Wi-Fi) or Offline Library enabled — answered normally.",
                 researchCtx, depth
             )
         }
-        val offlineNotice = if (!online && activeProfile?.webSearchEnabled == true) "Offline: researched using the offline library only." else ""
+        val offlineNotice = if (!online && activeProfile?.webSearchEnabled == true) "No Wi-Fi: researched using the offline library only." else ""
 
         val thinkOn = (LlmEngineManager.activeModelCapabilities?.supportsThinking != false)
         val sysTokens = SentencePieceTokenEstimator.countTokens(activeProfile?.systemPrompt ?: SYSTEM_PROMPT) +
@@ -2174,31 +2063,27 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val webTool = if (webEnabled) WebSearchTool(turnGuard = turnGuard) else null
-        val kiwixTool = if (kiwixEnabled) {
-            KiwixTools(
+        val kiwixProvider = if (kiwixEnabled) {
+            com.dmgallery.campfire.search.KiwixSearchProvider(
                 context = app,
-                allowedCategories = activeProfile?.kiwixCategories.orEmpty().split(",").map { it.trim() }.filter { it.isNotBlank() },
-                bookDao = kiwixBookDao
+                bookDao = kiwixBookDao,
+                allowedCategories = activeProfile?.kiwixCategories.orEmpty().split(",").map { it.trim() }.filter { it.isNotBlank() }
             )
         } else null
-        val kiwixLock = kotlinx.coroutines.sync.Mutex() // KiwixTools keeps per-search state (lastHits)
         val backend = object : ResearchSearchBackend {
             override suspend fun web(query: String, seenUrls: MutableSet<String>, maxPages: Int, contextHint: String): List<RawSource> =
                 webTool?.searchStructured(query, seenUrls, maxPages, contextHint)?.pages
                     ?.map { RawSource(it.title, it.url, it.text, it.authority) }.orEmpty()
 
             override suspend fun kiwix(query: String): List<RawSource> {
-                val kt = kiwixTool ?: return emptyList()
-                return kiwixLock.withLock {
-                    withContext(Dispatchers.IO) {
-                        val candidates = kt.searchKiwixLibrary(query)
-                        if (!candidates.startsWith("Candidate articles:", ignoreCase = true)) emptyList()
-                        else {
-                            val article = kt.readKiwixArticle(1)
-                            val title = article.lineSequence().firstOrNull()?.trim('=', ' ').orEmpty().ifBlank { "Offline library" }
-                            listOf(RawSource("Offline library: $title", "", article, 3))
+                val kp = kiwixProvider ?: return emptyList()
+                return withContext(Dispatchers.IO) {
+                    val outcome = kp.search(query)
+                    if (outcome is com.dmgallery.campfire.search.ProviderOutcome.Hits) {
+                        outcome.candidates.map { c ->
+                            RawSource("${c.citationLabel} ${c.title}".trim(), "", c.snippet, c.authority)
                         }
-                    }
+                    } else emptyList()
                 }
             }
 
@@ -2754,7 +2639,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         incomingTurnTokens: Int = 0,
         budgetMode: ResponseBudgetPolicy.BudgetMode = ResponseBudgetPolicy.BudgetMode.ASSISTANT_CHAT,
         responseTokensOverride: Int? = null,
-        contextWindowOverride: Int? = null
+        contextWindowOverride: Int? = null,
+        searchForceRouted: Boolean = false,
+        searchDisabledInProfile: Boolean = false,
+        excludeKbNoteIds: Set<String> = emptySet()
     ): Conversation {
         val selectedProfile = profileOverride
             ?: (if (profileId.isNotBlank()) profileDao.getById(profileId) ?: profiles.firstOrNull { it.id == profileId } else null)
@@ -2834,7 +2722,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 responseBudgetTokens = if (budgetMode == ResponseBudgetPolicy.BudgetMode.DEEP_RESEARCH_SYNTHESIS) requestedMaxTokens else 0,
                 budgetMode = budgetMode,
                 phoneCapabilities = phoneCaps,
-                contactsOrSmsIntent = ToolGate.hasContactsOrSmsIntent(lastTurnUserPrompt)
+                contactsOrSmsIntent = ToolGate.hasContactsOrSmsIntent(lastTurnUserPrompt),
+                searchForceRouted = searchForceRouted,
+                searchDisabledInProfile = searchDisabledInProfile
             )
             prompt += toolPrompt
             android.util.Log.d("Context", "Tool prompt: ~${toolPrompt.length / 4} tokens (${toolPrompt.length} chars)")
@@ -2999,35 +2889,22 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
                         // Trigger-word gated tools ONLY (default: emptySet() -> zero tool schemas)
                         if (GatedTool.SEARCH in effectiveGatedTools) {
-                            val webToolForTurn = if (selectedProfile.webSearchEnabled) {
-                                WebSearchTool(turnGuard = turnGuard)
-                            } else null
-                            val allowedCats = selectedProfile.kiwixCategories
-                                .split(",").map { it.trim() }.filter { it.isNotBlank() }
-                            val kiwixForTurn = if (selectedProfile.smartSearchEnabled || selectedProfile.kiwixEnabled) {
-                                KiwixTools(
-                                    context = app,
-                                    allowedCategories = allowedCats,
-                                    bookDao = kiwixBookDao
-                                ).also { lastTurnKiwixTools = it }
-                            } else null
-                            val codeBookForTurn = CodeBookTool(
+                            val searchRouter = com.dmgallery.campfire.search.SearchToolSpine.buildRouter(
                                 context = app,
+                                kbDao = kbEntryDao,
                                 bookDao = kiwixBookDao,
-                                currentUserPrompt = { lastTurnUserPrompt }
+                                profile = selectedProfile,
+                                turnGuard = turnGuard,
+                                kbId = toolKbId
                             )
-                            val unifiedSearch = UnifiedSearchTool(
-                                context = app,
-                                kiwixTools = kiwixForTurn,
-                                webSearchTool = webToolForTurn,
-                                onSources = { recordToolSource("webSearch", it) },
-                                codeBookTool = codeBookForTurn,
-                                currentUserPrompt = { lastTurnUserPrompt }
-                            )
-                            safeTool { tool(unifiedSearch) }?.let { add(it) }
+                            com.dmgallery.campfire.search.SearchToolSpine.buildSearchToolProvider(
+                                router = searchRouter,
+                                excludeNoteIds = excludeKbNoteIds,
+                                onRoutingStatus = { statusLine -> recordToolSource("search", statusLine) }
+                            )?.let { add(it) }
                         }
 
-                        if (GatedTool.KB_READ in effectiveGatedTools || GatedTool.KB_WRITE in effectiveGatedTools) {
+                        if (GatedTool.KB_WRITE in effectiveGatedTools) {
                             val kbTools = KbTools(
                                 kbId = toolKbId,
                                 dao = kbEntryDao,
@@ -3041,8 +2918,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                     }
                                     recordToolSource("kb", msg)
                                 },
-                                allowWrites = GatedTool.KB_WRITE in effectiveGatedTools,
+                                allowWrites = true,
                                 isWebSearchTurn = { turnGuard.isWebSearchTurn },
+                                isPhoneReadTurn = { turnUsedPhoneReadTools },
                                 onNoteModified = { title -> turnModifiedNotes.add(title) },
                                 currentChatId = currentChatId,
                                 currentAttachmentPath = { lastTurnAttachmentPath },
@@ -3060,17 +2938,6 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
                         if (GatedTool.CALCULATE in effectiveGatedTools) {
                             safeTool { tool(CalculateTools(onSources = { recordToolSource("calculate", it) })) }?.let { add(it) }
-                        }
-
-                        if (GatedTool.KIWIX_READ_ARTICLE in effectiveGatedTools && lastTurnKiwixTools != null) {
-                            safeTool {
-                                tool(
-                                    KiwixArticleReaderTool(
-                                        kiwixTools = lastTurnKiwixTools!!,
-                                        onResult = { res -> recordToolSource("readKiwixArticle", res) }
-                                    )
-                                )
-                            }?.let { add(it) }
                         }
 
                         addAll(
@@ -3164,12 +3031,15 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             }
         )
 
-        return try {
+        val regResult = com.dmgallery.campfire.search.SearchToolSpine.createConversationOrSurfaceToolError(
+            hasTools = convConfig.tools.isNotEmpty(),
+            onStatus = { errMsg -> status = errMsg }
+        ) {
             e.createConversation(convConfig)
-        } catch (t: Throwable) {
-            android.util.Log.w("ChatViewModel", "createConversation failed with tools (${t.message}). Retrying without tools.", t)
-            e.createConversation(convConfig.copy(tools = emptyList()))
         }
+        return regResult.conversation ?: throw ToolRegistrationException(
+            regResult.errorMessage ?: com.dmgallery.campfire.search.SearchToolSpine.TOOL_REGISTRATION_USER_ERROR
+        )
     }
 
 
@@ -3462,13 +3332,40 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         }
     }
 
-    private suspend fun injectContextForChat(promptText: String, hasImageAttachment: Boolean = false): String {
+    private suspend fun injectContextForChat(promptText: String, hasImageAttachment: Boolean = false): ChatKbContext {
         return try {
             val allNotes = kbEntryDao.getAllForKb(GENERAL_KB_ID)
-            val activeChatProject = allNotes.firstOrNull {
+            val validNotes = allNotes.filterNot { KbUtils.isNoteDone(it) }
+
+            // 1. User Info & User Preferences persona tailoring (stays in system context)
+            val personaSections = mutableListOf<String>()
+            val userInfo = validNotes.firstOrNull { it.title.equals("User Info", ignoreCase = true) }
+                ?: validNotes.firstOrNull { it.topic.equals("User Info", ignoreCase = true) }
+            if (userInfo != null && userInfo.content.isNotBlank()) {
+                val preview = userInfo.content.take(400).trim().replace("\n", " ")
+                personaSections.add("User Profile (match expertise & role to this): $preview")
+            }
+            val userPrefs = validNotes.firstOrNull {
+                it.id != userInfo?.id && it.title.equals("User Preferences", ignoreCase = true)
+            } ?: validNotes.firstOrNull {
+                it.id != userInfo?.id && it.topic.equals("User Preferences", ignoreCase = true)
+            }
+            if (userPrefs != null && userPrefs.content.isNotBlank()) {
+                val preview = userPrefs.content.take(200).trim().replace("\n", " ")
+                personaSections.add("User Preferences: $preview")
+            }
+            val personaBlock = if (personaSections.isNotEmpty()) {
+                "[Background profile from the user's saved settings — use quietly to tailor tone and expertise.]\n" +
+                    personaSections.joinToString("\n")
+            } else ""
+
+            // 2. Amendment 1: Deterministic pre-turn KB recall routed through the exact same
+            //    fenced, [KB:]-labeled, capped format as unified search, returning recalled note IDs
+            //    so same-turn search() never duplicates them.
+            val activeChatProject = validNotes.firstOrNull {
                 it.topic.equals("User Projects", ignoreCase = true) &&
-                        currentChatId.isNotBlank() &&
-                        it.data.contains(currentChatId)
+                    currentChatId.isNotBlank() &&
+                    it.data.contains(currentChatId)
             }
             val recentUserText = if (currentChatId.isNotBlank()) {
                 val priorUserMsgs = messageDao.observeForChat(currentChatId).first()
@@ -3481,27 +3378,21 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                 listOf(chatTitle, priorUserMsgs).filter { it.isNotBlank() }.joinToString("\n")
             } else ""
 
-            val notesForScoring = if (activeChatProject != null) {
-                allNotes.filter { it.id != activeChatProject.id }
+            val kbRecall = if (!DynamicRetriever.shouldSkipRetrieval(promptText)) {
+                com.dmgallery.campfire.search.SearchResultFormatter.buildPreTurnKbRecall(
+                    allNotes = allNotes,
+                    promptText = promptText,
+                    recentContextText = recentUserText,
+                    activeChatProjectId = activeChatProject?.id
+                )
             } else {
-                allNotes
+                com.dmgallery.campfire.search.PreTurnKbRecall("", emptyList(), emptySet())
             }
-            val baseBlock = KbUtils.buildInjectionBlock(
-                notes = notesForScoring,
-                promptText = promptText,
-                recentContextText = recentUserText
-            )
 
-            val extraGuidance = buildString {
-                if (activeChatProject != null) {
-                    append("\n[Active Project Note for this Chat — \"${activeChatProject.title}\" [User Projects]:\n")
-                    append(activeChatProject.content.take(700).trim()).append("\n]")
-                }
-            }
-            (baseBlock + extraGuidance).trim()
+            ChatKbContext(personaBlock = personaBlock, kbRecall = kbRecall)
         } catch (t: Throwable) {
             android.util.Log.d("Context", "injectContextForChat error: ${t.message}")
-            ""
+            ChatKbContext("", com.dmgallery.campfire.search.PreTurnKbRecall("", emptyList(), emptySet()))
         }
     }
 
@@ -4536,9 +4427,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
             var finalPrompt = promptText
             var kbSystemContext = ""
+            var chatKbContext = ChatKbContext("", com.dmgallery.campfire.search.PreTurnKbRecall("", emptyList(), emptySet()))
 
             if (campaignIdNow == null) {
-                kbSystemContext = injectContextForChat(promptText, attachedPath.isNotBlank())
+                chatKbContext = injectContextForChat(promptText, attachedPath.isNotBlank())
+                kbSystemContext = chatKbContext.personaBlock
             }
 
             synchronized(kiwixSources) { kiwixSources.clear() }
@@ -4626,7 +4519,11 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             if (researchActive) {
                 finalPrompt = ReportComposer.synthesisUserPrompt(promptText)
             }
-            val gatedTools = if (campaignIdNow == null && !researchActive) {
+            val searchEnabledForTurn = com.dmgallery.campfire.search.SearchToolSpine.isSearchEnabledForProfile(activeProfile)
+            var searchForceRoutedForTurn = false
+            var searchDisabledNoticeForTurn = false
+            var excludeKbNoteIdsForTurn: Set<String> = chatKbContext.kbRecall.recalledNoteIds
+            var gatedTools: Set<GatedTool> = if (campaignIdNow == null && !researchActive) {
                 ToolGate.selectTools(
                     userMessage = promptText,
                     profile = activeProfile,
@@ -4676,25 +4573,81 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         if (campaignIdNow == null && retryCount == 0 && !researchActive) {
                             val chatBefore = chatDao.getById(chatId)
                             activeSessionNotesForTurn = (chatBefore?.sessionNotes?.ifBlank { currentSessionNotes } ?: currentSessionNotes).trim()
-                            val recentRetrievalContext = buildString {
-                                val titleHint = chatBefore?.title?.takeIf { it.isNotBlank() && !it.equals("New chat", ignoreCase = true) }.orEmpty()
-                                if (titleHint.isNotBlank()) append("Topic: $titleHint\n")
-                                val recentUsers = savedMessages.filter { it.fromUser }.takeLast(2).joinToString("\n") { it.text.take(220) }
-                                if (recentUsers.isNotBlank()) append(recentUsers)
-                            }.trim()
-                            val retrieval = runDynamicRetrieval(
-                                e = e,
+                            val recentUsersOnly = savedMessages.filter { it.fromUser }.takeLast(2).joinToString("\n") { it.text.take(220) }
+                            val explicitIntent = com.dmgallery.campfire.search.SearchIntentRouter.extractExplicitSearch(
                                 userMessage = promptText,
-                                sessionNotes = activeSessionNotesForTurn,
-                                activeProfile = activeProfile,
-                                recentContext = recentRetrievalContext
+                                recentUserContext = recentUsersOnly
                             )
-                            if (retrieval.sources.isNotEmpty()) {
-                                synchronized(kiwixSources) { kiwixSources.addAll(retrieval.sources) }
+
+                            val headerCheckBlock = DynamicRetriever.computeHeaderCheckIfRelevant(
+                                userMessage = promptText,
+                                sessionNotes = activeSessionNotesForTurn
+                            )
+                            if (!headerCheckBlock.isNullOrBlank()) {
+                                synchronized(kiwixSources) { kiwixSources.add("Header check (engineering estimate)") }
                             }
+
+                            var turnReferenceBlock = ""
+                            if (explicitIntent != null) {
+                                if (!searchEnabledForTurn) {
+                                    // Amendment 5: plain disabled status on saved profiles with search off
+                                    searchDisabledNoticeForTurn = true
+                                    synchronized(kiwixSources) {
+                                        kiwixSources.add(com.dmgallery.campfire.search.SearchToolSpine.SEARCH_DISABLED_STATUS)
+                                    }
+                                    if (chatKbContext.kbRecall.hasRecall) {
+                                        turnReferenceBlock = chatKbContext.kbRecall.fencedBlock
+                                    }
+                                } else {
+                                    // Force-route through unified search ONCE and merge any pre-turn KB recall
+                                    // into the same single fenced block (deduped by noteId).
+                                    val app = getApplication<Application>()
+                                    val router = com.dmgallery.campfire.search.SearchToolSpine.buildRouter(
+                                        context = app,
+                                        kbDao = kbEntryDao,
+                                        bookDao = kiwixBookDao,
+                                        profile = activeProfile,
+                                        turnGuard = turnGuard,
+                                        kbId = GENERAL_KB_ID
+                                    )
+                                    val searchRes = router.search(
+                                        query = explicitIntent.query,
+                                        scope = explicitIntent.scope,
+                                        preTurnKbCandidates = chatKbContext.kbRecall.candidates
+                                    )
+                                    searchForceRoutedForTurn = true
+                                    excludeKbNoteIdsForTurn = searchRes.selectedHits
+                                        .mapNotNull { it.noteId.takeIf { id -> id.isNotBlank() } }
+                                        .toSet()
+                                    synchronized(kiwixSources) { kiwixSources.add(searchRes.routingStatusLine) }
+                                    turnReferenceBlock = searchRes.fencedBlock
+                                }
+                            } else {
+                                // Normal turn: keep deterministic pre-turn KB recall (Amendment 1)
+                                // routed through the exact same fenced [KB:] format, deduped by noteId
+                                // against any same-turn model search(query) call.
+                                if (chatKbContext.kbRecall.hasRecall) {
+                                    turnReferenceBlock = chatKbContext.kbRecall.fencedBlock
+                                }
+                                if (!searchEnabledForTurn && !DynamicRetriever.shouldSkipRetrieval(promptText)) {
+                                    searchDisabledNoticeForTurn = true
+                                }
+                            }
+
+                            gatedTools = ToolGate.selectTools(
+                                userMessage = promptText,
+                                profile = activeProfile,
+                                hasAttachment = attachedPath.isNotBlank() || docToolsChatId == chatId,
+                                searchForceRouted = searchForceRoutedForTurn
+                            )
                             combinedExtraContext = kbSystemContext
-                            if (retrieval.contextBlock.isNotBlank()) {
-                                finalPrompt = "${retrieval.contextBlock}\n\nUser message:\n$finalPrompt"
+
+                            val preTurnSections = listOfNotNull(
+                                headerCheckBlock?.takeIf { it.isNotBlank() },
+                                turnReferenceBlock.takeIf { it.isNotBlank() }
+                            )
+                            if (preTurnSections.isNotEmpty()) {
+                                finalPrompt = "${preTurnSections.joinToString("\n\n")}\n\nUser message:\n$finalPrompt"
                             }
                         }
 
@@ -4708,7 +4661,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             incomingTurnTokens = SentencePieceTokenEstimator.countTokens(finalPrompt),
                             budgetMode = researchBudgetMode,
                             responseTokensOverride = researchReportTokens,
-                            contextWindowOverride = researchCtxForTurn
+                            contextWindowOverride = researchCtxForTurn,
+                            searchForceRouted = searchForceRoutedForTurn,
+                            searchDisabledInProfile = searchDisabledNoticeForTurn,
+                            excludeKbNoteIds = excludeKbNoteIdsForTurn
                         )
                     }
                     val conv = conversation ?: throw java.io.IOException("Conversation unavailable")
@@ -5045,7 +5001,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                 incomingTurnTokens = SentencePieceTokenEstimator.countTokens(finalPrompt),
                                 budgetMode = researchBudgetMode,
                                 responseTokensOverride = researchReportTokens,
-                                contextWindowOverride = researchCtxForTurn
+                                contextWindowOverride = researchCtxForTurn,
+                                searchForceRouted = searchForceRoutedForTurn,
+                                searchDisabledInProfile = searchDisabledNoticeForTurn,
+                                excludeKbNoteIds = excludeKbNoteIdsForTurn
                             )
                         }
                     }
@@ -5109,6 +5068,13 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     finalStats = stats
                     messages[replyIdx] = messages[replyIdx].copy(text = renderedReply, stats = stats)
 
+                } catch (tre: ToolRegistrationException) {
+                    val msg = tre.message ?: com.dmgallery.campfire.search.SearchToolSpine.TOOL_REGISTRATION_USER_ERROR
+                    status = msg
+                    finalCleanReply = msg
+                    finalStats = "Tools unavailable for this turn (registration failed)"
+                    messages[replyIdx] = messages[replyIdx].copy(text = msg, stats = finalStats)
+                    needsRetry = false
                 } catch (t: Throwable) {
                     if (t !is CancellationException) {
                         status = "Database error: ${t.message}"
@@ -5741,9 +5707,9 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         profileAutoSpeakDraft = false
         profileVoiceSpeedDraft = 1.0f
         profileMtpDraft = false
-        profileToolsEnabledDraft = false
-        profileWebSearchEnabledDraft = false
-        profileKbEnabledDraft = false
+        profileToolsEnabledDraft = true
+        profileWebSearchEnabledDraft = true
+        profileKbEnabledDraft = true
         profileContactsDraft = false
         profilePhoneToolsDraft = true
         profileImageGenDraft = false
@@ -5755,7 +5721,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         profileMaxTokensDraft = 1024
         profileContextWindowDraft = 8192
         profileEditorOpen = true
-        profileKiwixEnabledDraft = false
+        profileKiwixEnabledDraft = true
         profileKiwixCategoriesDraft = ""
     }
 
@@ -5803,9 +5769,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             profileAutoSpeakDraft = false
             profileVoiceSpeedDraft = 1.0f
             profileMtpDraft = false
-            profileToolsEnabledDraft = false
-            profileWebSearchEnabledDraft = false
-            profileKbEnabledDraft = false
+            profileToolsEnabledDraft = true
+            profileWebSearchEnabledDraft = true
+            profileKbEnabledDraft = true
+            profileKiwixEnabledDraft = true
             profileContactsDraft = false
             profilePhoneToolsDraft = true
             profileImageGenDraft = false
@@ -11637,12 +11604,47 @@ fun ActiveChatScreen(
                                                     }
                                                 }
                                                 if (m.stats.isNotBlank() && !m.stats.contains("Scribe:") && !m.stats.startsWith("Speaker:")) {
-                                                    Spacer(Modifier.height(4.dp))
-                                                    Text(
-                                                        m.stats,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.outline
-                                                    )
+                                                    val statsLines = m.stats.lines().map { it.trim() }.filter { it.isNotBlank() }
+                                                    val searchStatusLines = statsLines.filter {
+                                                        it.startsWith("Search · ") || it.startsWith("Search: disabled")
+                                                    }
+                                                    val otherStats = statsLines.filterNot { it in searchStatusLines }.joinToString("\n")
+                                                    if (searchStatusLines.isNotEmpty()) {
+                                                        Spacer(Modifier.height(6.dp))
+                                                        searchStatusLines.forEach { searchStatus ->
+                                                            Surface(
+                                                                shape = RoundedCornerShape(8.dp),
+                                                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                                                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                                                            ) {
+                                                                Row(
+                                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                                    verticalAlignment = Alignment.CenterVertically,
+                                                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                                ) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Default.Search,
+                                                                        contentDescription = null,
+                                                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                                        modifier = Modifier.size(13.dp)
+                                                                    )
+                                                                    Text(
+                                                                        text = searchStatus,
+                                                                        style = MaterialTheme.typography.labelSmall,
+                                                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if (otherStats.isNotBlank()) {
+                                                        Spacer(Modifier.height(4.dp))
+                                                        Text(
+                                                            otherStats,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.outline
+                                                        )
+                                                    }
                                                 }
 
                                                 if (!m.fromUser && (displayText.contains("Tap to regenerate", ignoreCase = true) || m.stats.contains("Tap to regenerate", ignoreCase = true))) {

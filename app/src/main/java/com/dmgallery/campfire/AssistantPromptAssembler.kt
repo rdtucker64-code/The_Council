@@ -46,7 +46,9 @@ object AssistantPromptAssembler {
         responseBudgetTokens: Int = 0,
         budgetMode: ResponseBudgetPolicy.BudgetMode = ResponseBudgetPolicy.BudgetMode.ASSISTANT_CHAT,
         phoneCapabilities: PhoneCapabilitySnapshot? = null,
-        contactsOrSmsIntent: Boolean = false
+        contactsOrSmsIntent: Boolean = false,
+        searchForceRouted: Boolean = false,
+        searchDisabledInProfile: Boolean = false
     ): String = buildString {
         if (todayStr.isNotBlank()) {
             append("\n\nCurrent Date: $todayStr.\n")
@@ -75,18 +77,18 @@ object AssistantPromptAssembler {
         if (gatedTools.isNotEmpty()) {
             append("\nAvailable tools for this turn (you may call multiple independent tools together in one turn):\n")
             if (GatedTool.SEARCH in gatedTools) {
-                append("- Web & Library Search: Call webSearch(query) for a single lookup or multiSearch(queries) for up to 4 independent queries in parallel to verify parts, specs, dosages, or current facts.\n")
+                append(
+                    "- Search: You HAVE the search(query) tool. It searches Ryan's personal Knowledge Base notes, live Web (when on Wi-Fi), " +
+                        "offline Kiwix library (Wikipedia and Appropedia), and the IRC building code book in parallel. " +
+                        "Call search(query) for factual questions, specs, building codes, current events, or Ryan's projects rather than guessing, " +
+                        "and cite the returned [label] tags inline. Never claim you lack search or web access.\n"
+                )
             }
             if (GatedTool.CALCULATE in gatedTools) {
                 append("- Math & Conversions: Call calculate for arithmetic, fractions, feet-inches, unit conversions, or electrical formulas.\n")
             }
-            if (GatedTool.KB_READ in gatedTools || GatedTool.KB_WRITE in gatedTools) {
-                val writeHint = if (GatedTool.KB_WRITE in gatedTools) {
-                    "and write tools (kbSaveNote, kbEditNote, kbRenameNote) for explicit save/edit requests."
-                } else {
-                    "for personal Knowledge Base notes."
-                }
-                append("- Personal Notes: Use read tools (kbSearch, kbList, kbReadNote) $writeHint\n")
+            if (GatedTool.KB_WRITE in gatedTools) {
+                append("- Personal Notes (Write): Call kbSaveNote, kbEditNote, or kbRenameNote for explicit save, edit, or rename requests.\n")
             }
             if (GatedTool.DATE_TIME in gatedTools) {
                 append("- Clock Time: Call getDateTime if you need the exact current clock time.\n")
@@ -119,12 +121,22 @@ object AssistantPromptAssembler {
             if (GatedTool.DOCS_OCR in gatedTools) {
                 append("- Attached Documents & OCR: Call readDocument, searchDocumentText, or extractTextFromImage.\n")
             }
-            if (GatedTool.KIWIX_READ_ARTICLE in gatedTools) {
-                append("- Offline Library Reader: Call readKiwixArticle(number) to read the requested article.\n")
-            }
             if (GatedTool.ESTIMATOR in gatedTools) {
                 append("- Cost Estimator (launch/review only): Call startEstimatorBrief(projectName, brief) to prefill a new brief, or openEstimateReview(projectQuery) to view an existing estimate. You cannot approve scope or send customer copies.\n")
             }
+        }
+        if (searchForceRouted) {
+            append(
+                "\nSearch results for this turn are already provided inside <<<REFERENCE_DATA>>> below. " +
+                    "Answer directly from them, cite sources inline using the exact [label] tags, copy numbers and code sections verbatim, " +
+                    "and never claim you lack search or web access.\n"
+            )
+        } else if (searchDisabledInProfile && GatedTool.SEARCH !in gatedTools) {
+            append(
+                "\nSearch status for this turn:\n" +
+                    "- Search is currently disabled in this profile's settings. Tell Ryan plainly that Search is disabled in this profile " +
+                    "(he can turn it on in Active Chat Settings or Persona Settings) — never claim you lack search access in general.\n"
+            )
         }
         if (contactsOrSmsIntent && GatedTool.CONTACTS !in gatedTools && phoneCapabilities != null) {
             append("\nPhone access status for this turn:\n")
@@ -164,7 +176,9 @@ object AssistantPromptAssembler {
         responseBudgetTokens: Int = 0,
         budgetMode: ResponseBudgetPolicy.BudgetMode = ResponseBudgetPolicy.BudgetMode.ASSISTANT_CHAT,
         phoneCapabilities: PhoneCapabilitySnapshot? = null,
-        contactsOrSmsIntent: Boolean = false
+        contactsOrSmsIntent: Boolean = false,
+        searchForceRouted: Boolean = false,
+        searchDisabledInProfile: Boolean = false
     ): String = buildString {
         append(basePrompt.ifBlank { DEFAULT_SYSTEM_PROMPT })
         append(
@@ -176,7 +190,9 @@ object AssistantPromptAssembler {
                 responseBudgetTokens = responseBudgetTokens,
                 budgetMode = budgetMode,
                 phoneCapabilities = phoneCapabilities,
-                contactsOrSmsIntent = contactsOrSmsIntent
+                contactsOrSmsIntent = contactsOrSmsIntent,
+                searchForceRouted = searchForceRouted,
+                searchDisabledInProfile = searchDisabledInProfile
             )
         )
         if (summary.isNotBlank()) {

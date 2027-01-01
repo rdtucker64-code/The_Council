@@ -1,9 +1,6 @@
 package com.dmgallery.campfire
 
 import android.util.Log
-import com.google.ai.edge.litertlm.Tool
-import com.google.ai.edge.litertlm.ToolParam
-import com.google.ai.edge.litertlm.ToolSet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -41,14 +38,11 @@ class WebSearchTool(
     private val braveApiKey: String = "",
     private val searxngUrl: String = "",
     private val onSources: (String) -> Unit = {}
-) : ToolSet {
+) {
 
     private val turnSeenUrls: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
-    @Tool(description = "Search the live internet for current events, news, product specs, prices, or how-tos. Returns clean extracted text from top web pages.")
-    fun webSearch(
-        @ToolParam(description = "Single plain text search query string to look up on the internet, e.g. 'Mount Monadnock trail conditions' or 'Pixel 9 specs'. Do not format as a list or array.") query: String
-    ): String = searchAndExtract(query, turnSeenUrls, 2)
+    fun webSearch(query: String): String = searchAndExtract(query, turnSeenUrls, 2)
 
     /**
      * Non-tool entry point used by DynamicRetriever to avoid re-fetching duplicate URLs across

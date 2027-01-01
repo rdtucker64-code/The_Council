@@ -191,10 +191,20 @@ fun CampfireAssistantOverlay(
         coroutineScope.launch(Dispatchers.IO) {
             var tempConv: Conversation? = null
             try {
-                val generalProfile = try {
-                    DatabaseProvider.get(context).profileDao().getById("general")
+                val db = try {
+                    DatabaseProvider.get(context)
                 } catch (_: Throwable) {
                     null
+                }
+                val generalProfile = try {
+                    db?.profileDao()?.getById("general")
+                } catch (_: Throwable) {
+                    null
+                }
+                val kbNotes = try {
+                    db?.kbEntryDao()?.getAllForKb(GENERAL_KB_ID).orEmpty()
+                } catch (_: Throwable) {
+                    emptyList()
                 }
                 val todayStr = try {
                     ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy", Locale.ENGLISH))
@@ -208,17 +218,36 @@ fun CampfireAssistantOverlay(
                     phoneToolsToggleOn = generalProfile?.phoneToolsEnabled == true
                 )
 
+                val overlayTurnGuard = TurnGuard()
+                val searchRouter = db?.let {
+                    com.dmgallery.campfire.search.SearchToolSpine.buildRouterFromDatabase(
+                        context = context,
+                        database = it,
+                        profile = generalProfile,
+                        turnGuard = overlayTurnGuard
+                    )
+                }
+
                 val plan = OverlayAgentController.planTurn(
                     userMessage = trimmed,
                     profile = generalProfile,
                     todayStr = todayStr,
-                    phoneCapabilities = phoneCaps
-                )
+                    phoneCapabilities = phoneCaps,
+                    kbNotes = kbNotes,
+                    searchRouter = searchRouter
+                ).copy(turnGuard = overlayTurnGuard)
+
+                if (plan.routingStatusLine.isNotBlank()) {
+                    withContext(Dispatchers.Main) {
+                        actionPills.add(plan.routingStatusLine)
+                    }
+                }
 
                 val toolList = OverlayAgentController.buildToolProviders(
                     context = context,
                     plan = plan,
                     actionGate = actionGate,
+                    searchRouter = searchRouter,
                     onSources = { s -> coroutineScope.launch(Dispatchers.Main) { actionPills.add(s) } },
                     onPermissionRequired = { perms ->
                         coroutineScope.launch(Dispatchers.Main) {
@@ -243,10 +272,34 @@ fun CampfireAssistantOverlay(
                     tools = toolList
                 )
 
+                val overlayUserPrompt = if (plan.preTurnReferenceBlock.isNotBlank()) {
+                    "${plan.preTurnReferenceBlock}\n\nUser message:\n$trimmed"
+                } else {
+                    trimmed
+                }
+
                 LlmEngineManager.engineMutex.withLock {
-                    tempConv = engine.createConversation(config)
+                    val regResult = com.dmgallery.campfire.search.SearchToolSpine.createConversationOrSurfaceToolError(
+                        hasTools = toolList.isNotEmpty(),
+                        onStatus = { errMsg ->
+                            coroutineScope.launch(Dispatchers.Main) {
+                                localStatus = errMsg
+                            }
+                        }
+                    ) {
+                        engine.createConversation(config)
+                    }
+                    if (regResult.conversation == null) {
+                        withContext(Dispatchers.Main) {
+                            responseText = regResult.errorMessage
+                                ?: com.dmgallery.campfire.search.SearchToolSpine.TOOL_REGISTRATION_USER_ERROR
+                            localStatus = "Tool error"
+                        }
+                        return@withLock
+                    }
+                    tempConv = regResult.conversation
                     val sb = StringBuilder()
-                    tempConv?.sendMessageStream(trimmed)?.collect { chunk ->
+                    tempConv?.sendMessageStream(overlayUserPrompt)?.collect { chunk ->
                         sb.append(chunk.toString())
                         val preview = OverlayAgentController.sanitizeReply(
                             rawReply = sb.toString(),

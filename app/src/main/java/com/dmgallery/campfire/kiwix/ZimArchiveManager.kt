@@ -13,6 +13,8 @@ import java.io.RandomAccessFile
 import java.net.URLDecoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.InflaterInputStream
 
 data class ZimAssetResult(
@@ -50,10 +52,31 @@ data class ZimDirent(
 )
 
 object ZimArchiveManager {
-    private val ZIM_LOCK = Any()
+    private val ZIM_LOCK = ReentrantLock()
     private val openedArchives = ConcurrentHashMap<String, Archive>()
     private val openErrors = ConcurrentHashMap<String, String>()
     private val mimeCache = ConcurrentHashMap<String, List<String>>()
+
+    /**
+     * Runs [block] while holding [ZIM_LOCK] if acquired within [lockTimeoutMs];
+     * returns null immediately if an abandoned native ZIM call is still holding the lock.
+     */
+    fun <T> withZimLockTry(lockTimeoutMs: Long = 300L, block: () -> T): T? {
+        val acquired = try {
+            ZIM_LOCK.tryLock(lockTimeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return null
+        }
+        if (!acquired) return null
+        return try {
+            block()
+        } finally {
+            ZIM_LOCK.unlock()
+        }
+    }
+
+    internal fun isZimLockHeldForTest(): Boolean = ZIM_LOCK.isLocked
 
     @Volatile
     private var lastOpenedArchive: Archive? = null
@@ -424,9 +447,7 @@ object ZimArchiveManager {
     }
 
     @Volatile
-    private var lastDecompClusterKey: String? = null
-    @Volatile
-    private var lastDecompClusterBytes: ByteArray? = null
+    private var lastDecompCluster: Pair<String, ByteArray>? = null
 
     fun readEntryData(file: File, dirent: ZimDirent, context: Context? = null): ByteArray? {
         // 1. Integer-index access via Archive if native is loaded (bypasses C++ path/transliterator lookups)
@@ -482,8 +503,9 @@ object ZimArchiveManager {
                     }
                 } else if (rawComp == 2 || rawComp == 3) {
                     val clusterCacheKey = "${file.absolutePath}:${dirent.clusterNumber}"
-                    val decompBytes = if (lastDecompClusterKey == clusterCacheKey && lastDecompClusterBytes != null) {
-                        lastDecompClusterBytes!!
+                    val cachedCluster = lastDecompCluster
+                    val decompBytes = if (cachedCluster != null && cachedCluster.first == clusterCacheKey) {
+                        cachedCluster.second
                     } else {
                         val nextClusterOffset = if (dirent.clusterNumber + 1 < header.clusterCount) {
                             raf.seek(header.clusterPtrPos + (dirent.clusterNumber + 1) * 8L)
@@ -495,8 +517,7 @@ object ZimArchiveManager {
                         raf.seek(clusterOffset + 1L)
                         raf.readFully(compBytes)
                         val inflated = InflaterInputStream(ByteArrayInputStream(compBytes)).readBytes()
-                        lastDecompClusterKey = clusterCacheKey
-                        lastDecompClusterBytes = inflated
+                        lastDecompCluster = clusterCacheKey to inflated
                         inflated
                     }
                     val blobIdx = dirent.blobNumber.toInt()
@@ -555,12 +576,34 @@ object ZimArchiveManager {
         return null
     }
 
-    fun searchArchive(file: File, query: String, maxHits: Int = 8): List<ZimHit> = synchronized(ZIM_LOCK) {
+    fun searchArchive(file: File, query: String, maxHits: Int = 8): List<ZimHit> {
+        ZIM_LOCK.lock()
+        return try {
+            searchArchiveLocked(file, query, maxHits)
+        } finally {
+            ZIM_LOCK.unlock()
+        }
+    }
+
+    /**
+     * Bounded-wait search for background search routing: returns null if [ZIM_LOCK] is currently
+     * held by a slow/abandoned native ZIM call so the caller fails fast instead of blocking.
+     */
+    fun searchArchiveNonBlocking(
+        file: File,
+        query: String,
+        maxHits: Int = 8,
+        lockTimeoutMs: Long = 300L
+    ): List<ZimHit>? = withZimLockTry(lockTimeoutMs) {
+        searchArchiveLocked(file, query, maxHits)
+    }
+
+    private fun searchArchiveLocked(file: File, query: String, maxHits: Int = 8): List<ZimHit> {
         val header = readZimHeader(file)
-        if (!header.isValid || header.articleCount <= 0) return@synchronized emptyList()
+        if (!header.isValid || header.articleCount <= 0) return emptyList()
 
         val cleanQuery = query.trim().replace(Regex("[\"'`]+"), "")
-        if (cleanQuery.isBlank()) return@synchronized emptyList()
+        if (cleanQuery.isBlank()) return emptyList()
 
         val searchTerms = mutableListOf<String>()
         searchTerms.add(cleanQuery)
@@ -646,15 +689,33 @@ object ZimArchiveManager {
             android.util.Log.e("ZimArchiveManager", "searchArchive error on ${file.name}: ${t.message}", t)
         }
 
-        hits
+        return hits
     }
 
-    fun readArticleHtml(archivePath: String, path: String, context: Context? = null): String? = synchronized(ZIM_LOCK) {
+    fun readArticleHtml(archivePath: String, path: String, context: Context? = null): String? {
+        ZIM_LOCK.lock()
+        return try {
+            readArticleHtmlLocked(archivePath, path, context)
+        } finally {
+            ZIM_LOCK.unlock()
+        }
+    }
+
+    fun readArticleHtmlNonBlocking(
+        archivePath: String,
+        path: String,
+        context: Context? = null,
+        lockTimeoutMs: Long = 300L
+    ): String? = withZimLockTry(lockTimeoutMs) {
+        readArticleHtmlLocked(archivePath, path, context)
+    }
+
+    private fun readArticleHtmlLocked(archivePath: String, path: String, context: Context? = null): String? {
         val file = File(archivePath)
-        if (!file.exists()) return@synchronized null
-        val dirent = findEntry(file, path) ?: return@synchronized null
-        val data = readEntryData(file, dirent, context) ?: return@synchronized null
-        String(data, Charsets.UTF_8)
+        if (!file.exists()) return null
+        val dirent = findEntry(file, path) ?: return null
+        val data = readEntryData(file, dirent, context) ?: return null
+        return String(data, Charsets.UTF_8)
     }
 
     fun findAllZimFiles(context: Context, forceRefresh: Boolean = false): List<File> {

@@ -90,42 +90,6 @@ object ToolIntentSuggester {
             )
         }
 
-        // 4. Web Search Intent
-        if (lower.startsWith("search web for") ||
-            lower.startsWith("google ") ||
-            lower.contains("current stock price") ||
-            lower.contains("today's news") ||
-            lower.contains("weather forecast")
-        ) {
-            val query = prompt
-                .replace(Regex("^(search web for|google|search the web for)\\s*", RegexOption.IGNORE_CASE), "")
-                .trim()
-            return ToolSuggestion(
-                category = "Web Search",
-                title = "Search the Web?",
-                description = "Fetch live internet search results and web pages.",
-                actionPrompt = "Search the web for: ${query.ifBlank { prompt }}",
-                iconName = "search"
-            )
-        }
-
-        // 5. Offline Kiwix Library Intent
-        if (lower.startsWith("search kiwix") ||
-            lower.startsWith("offline wiki") ||
-            lower.contains("in the offline library")
-        ) {
-            val query = prompt
-                .replace(Regex("^(search kiwix for|offline wiki for|search library for)\\s*", RegexOption.IGNORE_CASE), "")
-                .trim()
-            return ToolSuggestion(
-                category = "Offline Library",
-                title = "Search Kiwix Library?",
-                description = "Look up articles in the offline ZIM reference library.",
-                actionPrompt = "Search the Kiwix library for: ${query.ifBlank { prompt }}",
-                iconName = "library"
-            )
-        }
-
         return null
     }
 }

@@ -3,9 +3,6 @@ package com.dmgallery.campfire
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.util.Log
-import com.google.ai.edge.litertlm.Tool
-import com.google.ai.edge.litertlm.ToolParam
-import com.google.ai.edge.litertlm.ToolSet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.jsoup.Jsoup
@@ -1298,15 +1295,15 @@ object CodeBookIndex {
 }
 
 /**
- * Dedicated tool for searching the IRC / ICC Building Code ZIM archive on device,
- * completely separate from general Kiwix Wikipedia/encyclopedia lookups.
+ * Internal engine for searching the IRC / ICC Building Code ZIM archive on device.
+ * Stays strictly behind UnifiedSearchRouter and Deep Research (not a model-facing ToolSet).
  */
 class CodeBookTool(
     private val context: Context,
     private val bookDao: KiwixBookDao? = null,
     private val currentUserPrompt: () -> String = { "" },
     private val onSources: (String) -> Unit = {}
-) : ToolSet {
+) {
 
     companion object {
         fun looksLikeCodeBookQuery(query: String, userPrompt: String = ""): Boolean =
@@ -1317,14 +1314,7 @@ class CodeBookTool(
         return CodeBookIndex.findCodeBookZimFiles(context, bookDao).isNotEmpty()
     }
 
-    @Tool(
-        description = "Search the 2021 IRC (International Residential Code) building code book for construction rules, " +
-                "framing, headers, jack studs, full-height king studs, spans, footings, stairs, or specific IRC sections/tables " +
-                "(e.g. 'R602.7.5' or 'Table R602.7(1)'). Returns the clean plain-text code section and tables as simple rows."
-    )
-    fun searchCodeBook(
-        @ToolParam(description = "Building code keywords or IRC section/table number, e.g. 'jack studs header', 'R602.7.5', or 'Table R602.7(1)'") query: String
-    ): String {
+    fun searchCodeBook(query: String): String {
         return runBlocking(Dispatchers.IO) {
             try {
                 val zimFiles = CodeBookIndex.findCodeBookZimFiles(context, bookDao)
@@ -1401,7 +1391,7 @@ class CodeBookTool(
                 }
             }
             if (referencedTables.isNotEmpty()) {
-                sb.append("Referenced tables for follow-up lookup (call searchCodeBook with table name if needed): ")
+                sb.append("Referenced tables: ")
                 sb.append(referencedTables.joinToString(", "))
                 sb.append("\n")
             }

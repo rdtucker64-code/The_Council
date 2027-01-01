@@ -339,28 +339,13 @@ class CodeBookToolTest {
     }
 
     @Test
-    fun testCodeBookToolMethodsTakeSingleParameterForLiteRtReflection() {
-        try {
-            val toolMethods = CodeBookTool::class.java.declaredMethods.filter {
-                it.isAnnotationPresent(Tool::class.java)
-            }
-            assertTrue("Expected at least 1 @Tool method on CodeBookTool", toolMethods.isNotEmpty())
-            for (method in toolMethods) {
-                assertEquals(
-                    "@Tool method '${method.name}' must take 1 parameter for LiteRT-LM reflection",
-                    1,
-                    method.parameterCount
-                )
-            }
-        } catch (_: UnsupportedClassVersionError) {
-            // When Gradle daemon runs on JDK 17 while litertlm-android is class version 65 (JDK 21),
-            // verify the compiled CodeBookTool.class bytecode directly.
-            val classStream = javaClass.classLoader?.getResourceAsStream("com/dmgallery/campfire/CodeBookTool.class")
-            assertNotNull("CodeBookTool.class resource must exist", classStream)
-            val bytes = classStream!!.use { it.readBytes() }
-            val ascii = String(bytes, Charsets.ISO_8859_1)
-            assertTrue("searchCodeBook method must exist in bytecode", ascii.contains("searchCodeBook"))
-            assertTrue("searchCodeBook must take single String parameter", ascii.contains("(Ljava/lang/String;)Ljava/lang/String;"))
+    fun testCodeBookToolExposesNoDirectModelToolMethodsBehindUnifiedRouter() {
+        val toolMethods = CodeBookTool::class.java.declaredMethods.filter {
+            it.isAnnotationPresent(Tool::class.java)
         }
+        assertTrue(
+            "CodeBookTool must stay internal behind UnifiedSearchRouter with zero @Tool methods, found: ${toolMethods.map { it.name }}",
+            toolMethods.isEmpty()
+        )
     }
 }

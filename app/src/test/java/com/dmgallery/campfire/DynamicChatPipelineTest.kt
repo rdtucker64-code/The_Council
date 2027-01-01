@@ -131,20 +131,17 @@ class DynamicChatPipelineTest {
             ToolGate.selectTools("calculate 5' 3 1/2\" + 2' 9 3/4\"", fullProfile)
         )
         assertEquals(
-            setOf(GatedTool.KB_READ),
+            "KB read queries route through unified SEARCH (scoped to KB_ONLY by SearchIntentRouter)",
+            setOf(GatedTool.SEARCH),
             ToolGate.selectTools("what did I save in my notes about the barn?", fullProfile)
         )
         assertEquals(
-            setOf(GatedTool.KB_READ, GatedTool.KB_WRITE),
+            setOf(GatedTool.KB_WRITE),
             ToolGate.selectTools("save this to my notes", fullProfile)
         )
         assertEquals(
             setOf(GatedTool.KB_WRITE),
             ToolGate.selectTools("remember this", fullProfile)
-        )
-        assertEquals(
-            setOf(GatedTool.KIWIX_READ_ARTICLE),
-            ToolGate.selectTools("read article 2", fullProfile)
         )
         assertTrue(
             "Attachment triggers DOCS_OCR",
@@ -218,118 +215,36 @@ class DynamicChatPipelineTest {
     }
 
     @Test
-    fun dynamicRetrieverUsesCodeBookOnlyWhenHitsFoundAndNeverCallsRewriterOrWeb() = runBlocking {
-        var rewriterCalled = false
-        var webCalled = false
-        var codeBookCalled = false
-
-        val screenshotMsg = "im building a house for a guy and he only gave me 2x6 and 2x10 for headers for his load bearing walls. " +
-                "all the openings were under 4ft so i decided to go with 3 ply 2x6 headers for everything. should i have gone woth the 2x10"
-
-        val res = DynamicRetriever.retrieve(
-            userMessage = screenshotMsg,
-            sessionNotes = "",
-            smartSearchEnabled = true,
-            webAccessEnabled = true,
-            isOnline = true,
-            hasCodeBookInstalled = true,
-            codeBookSearch = {
-                codeBookCalled = true
-                CodeBookLookupOutcome(
-                    formattedText = "=== IRC Code Book: Table R602.7(1) ===\nRoof and ceiling | 2-2x6 | 3-2 | 2",
-                    hitCount = 1,
-                    sourceLabel = "IRC Code Book: Table R602.7(1)"
-                )
-            },
-            rewriteWithLlm = {
-                rewriterCalled = true
-                """{"search":true,"queries":["header span"]}"""
-            },
-            webSearch = {
-                webCalled = true
-                "web results"
-            },
-            kiwixSearch = { null }
-        )
-
-        assertTrue("CodeBook search must run", codeBookCalled)
-        assertTrue(res.usedCodeBook)
-        assertFalse("CodeBook queries must NEVER call LLM rewriter when hits found", rewriterCalled)
-        assertFalse("CodeBook queries must stay code-book ONLY when hits found", webCalled)
-        assertFalse("headerCheck must NOT run when building width & snow load are missing", res.ranHeaderCheck)
-        assertTrue(res.contextBlock.contains("Table R602.7(1)"))
-    }
-
-    @Test
-    fun dynamicRetrieverFallsBackToWebOnlyOnZeroCodeBookHitsAndHandlesBadRewriterJson() = runBlocking {
-        var rewriterCalled = false
-        var webQueries = mutableListOf<String>()
-
-        val res = DynamicRetriever.retrieve(
-            userMessage = "IRC Table R602.7 header span for 3-ply 2x6 at 70 psf snow",
-            sessionNotes = "",
-            smartSearchEnabled = true,
-            webAccessEnabled = true,
-            isOnline = true,
-            hasCodeBookInstalled = true,
-            codeBookSearch = { CodeBookLookupOutcome("", 0, "") },
-            rewriteWithLlm = {
-                rewriterCalled = true
-                "NOT VALID JSON AT ALL sorry"
-            },
-            webSearch = { q ->
-                webQueries.add(q)
-                "Published span table excerpt for 2x6 headers under 70 psf snow load in residential framing."
-            },
-            kiwixSearch = { null }
-        )
-
-        assertTrue("Zero-hit code book must fall back to rewriter/web", rewriterCalled)
-        assertTrue("Fallback keyword query must still execute web search", webQueries.isNotEmpty())
-        assertTrue(res.usedWeb)
-        assertTrue(res.contextBlock.contains("Published span table"))
-    }
-
-    @Test
-    fun dynamicRetrieverInjectsHeaderCheckOnlyWhenAllFourFactsPresent() = runBlocking {
+    fun headerCheckRunsOnlyWhenCurrentTurnAsksAboutHeadersAndAllFourFactsPresent() {
         // Missing ground snow load -> must NOT run headerCheck
-        val incomplete = DynamicRetriever.retrieve(
+        val incomplete = DynamicRetriever.computeHeaderCheckIfRelevant(
             userMessage = "building is 28x64, openings are 38 1/2 inches, using 3-ply 2x6 headers",
-            sessionNotes = "",
-            smartSearchEnabled = false,
-            webAccessEnabled = false,
-            isOnline = false,
-            hasCodeBookInstalled = false,
-            codeBookSearch = { null },
-            rewriteWithLlm = { null },
-            webSearch = { null },
-            kiwixSearch = { null }
+            sessionNotes = ""
         )
-        assertFalse("Must NOT run headerCheck without ground snow load", incomplete.ranHeaderCheck)
+        assertNull("Must NOT run headerCheck without ground snow load", incomplete)
 
-        // All four present in Session Facts -> MUST run headerCheck & inject
+        // All four present in Session Facts + current turn asks about header -> MUST run headerCheck
         val completeFacts = """
             - 3-ply 2x6 headers on load bearing walls
             - 28x64 ft house
             - 38 1/2 inch door opening span
             - 50 psf ground snow load
         """.trimIndent()
-        val complete = DynamicRetriever.retrieve(
+        val complete = DynamicRetriever.computeHeaderCheckIfRelevant(
             userMessage = "does my front door header pass?",
-            sessionNotes = completeFacts,
-            smartSearchEnabled = false,
-            webAccessEnabled = false,
-            isOnline = false,
-            hasCodeBookInstalled = false,
-            codeBookSearch = { null },
-            rewriteWithLlm = { null },
-            webSearch = { null },
-            kiwixSearch = { null }
+            sessionNotes = completeFacts
         )
-        assertTrue("headerCheck must run when all 4 facts exist", complete.ranHeaderCheck)
-        assertTrue(complete.contextBlock.contains(HeaderCheckCalculator.DISCLAIMER))
-        assertTrue(complete.contextBlock.contains("0.7 x 50.0 psf ground = 35.0 psf"))
-        assertTrue(complete.contextBlock.contains("C_r = 1.0"))
+        assertNotNull("headerCheck must run when all 4 facts exist and user asks about header", complete)
+        assertTrue(complete!!.contains(HeaderCheckCalculator.DISCLAIMER))
+        assertTrue(complete.contains("0.7 x 50.0 psf ground = 35.0 psf"))
+        assertTrue(complete.contains("C_r = 1.0"))
+
+        // Unrelated Turn 2 with framing facts still in sessionNotes -> must NOT stick/re-inject
+        val unrelated = DynamicRetriever.computeHeaderCheckIfRelevant(
+            userMessage = "what is a good marinade for venison?",
+            sessionNotes = completeFacts
+        )
+        assertNull("Header check must NOT stick onto unrelated turns via sessionNotes", unrelated)
     }
 
     // ── Phase 3: SessionFactsScribe ──
@@ -500,99 +415,5 @@ class DynamicChatPipelineTest {
         assertFalse(
             ChatClarificationTools.shouldSuppressClarifyPopup("My dishwasher stops mid-cycle and flashes an error light")
         )
-    }
-
-    @Test
-    fun rewriterParsesUpToThreeQueriesSkipsVagueFallbackAndInjectsGroundingRule() = runBlocking {
-        val threeQueryJson = """{"search":true,"queries":["Johnson 1500 pocket door hanger adjustment","pocket door roller jump track fix","Johnson 1125 ball bearing roller replacement"]}"""
-        val parsed = DynamicRetriever.parseRewriterJson(threeQueryJson, "pocket door hardware")
-        assertTrue(parsed.shouldSearch)
-        assertEquals(3, parsed.queries.size)
-
-        // Malformed rewriter output on pure opinion/brainstorming must NOT fire fallback search
-        val opinionFallback = DynamicRetriever.parseRewriterJson(
-            "not json",
-            "what do you think makes a good weekend hobby"
-        )
-        assertFalse("Pure opinion/brainstorming without lookup signals must not fallback-search", opinionFallback.shouldSearch)
-
-        // Malformed rewriter output on physical repair / diagnostic / inspection questions MUST fallback-search
-        assertTrue(
-            "Symptom diagnostic must pass lookup signal gate",
-            DynamicRetriever.parseRewriterJson(
-                "not json",
-                "theyre hard to pull out of the pocket all the hardware on the doorside seems fine"
-            ).shouldSearch
-        )
-        assertTrue(
-            "Inspection how-to must pass lookup signal gate",
-            DynamicRetriever.parseRewriterJson(
-                "not json",
-                "how can i check the hardware when i go there tonight"
-            ).shouldSearch
-        )
-        assertTrue(
-            "Failure-mode question on physical assembly must pass lookup signal gate",
-            DynamicRetriever.parseRewriterJson(
-                "not json",
-                "what could go wrong with pocket doors"
-            ).shouldSearch
-        )
-
-        // Grounding instruction must be injected whenever web/library context is retrieved
-        val res = DynamicRetriever.retrieve(
-            userMessage = "ivermectin pour-on cattle dose ml per kg",
-            sessionNotes = "",
-            smartSearchEnabled = true,
-            webAccessEnabled = true,
-            isOnline = true,
-            hasCodeBookInstalled = false,
-            codeBookSearch = { null },
-            rewriteWithLlm = { """{"search":true,"queries":["ivermectin topical cattle dosage mg kg merck vet manual","cattle pour on dewormer withdrawal time extension"]}""" },
-            webSearch = { q -> "[Source: Merck Vet Manual — https://www.merckvetmanual.com/cattle] Topical ivermectin is administered at 500 mcg/kg (1 mL per 10 kg body weight) for '$q'." },
-            kiwixSearch = { null }
-        )
-        assertTrue(res.usedWeb)
-        assertEquals(2, res.sources.count { it.startsWith("Web search:") })
-        assertTrue("Context block must include grounding and conflict-noting instruction", res.contextBlock.contains("Reference data below"))
-        assertTrue(res.contextBlock.contains("conflicts or gaps"))
-    }
-
-    @Test
-    fun pushbackTriggersForcedSearchUsingRecentConversationTopic() = runBlocking {
-        assertTrue(DynamicRetriever.isPushbackOrSpecificityDemand("still basics"))
-        assertTrue(DynamicRetriever.isPushbackOrSpecificityDemand("be more specific"))
-        assertTrue(DynamicRetriever.isPushbackOrSpecificityDemand("that's too generic, give me actual parts"))
-        assertTrue(DynamicRetriever.isPushbackOrSpecificityDemand("can you look it up"))
-        assertFalse(DynamicRetriever.isPushbackOrSpecificityDemand("thanks, that makes sense"))
-        assertFalse(DynamicRetriever.isPushbackOrSpecificityDemand("what causes a pocket door to bind"))
-
-        val executedQueries = mutableListOf<String>()
-        val res = DynamicRetriever.retrieve(
-            userMessage = "still basics, be more specific",
-            sessionNotes = "",
-            smartSearchEnabled = true,
-            webAccessEnabled = true,
-            isOnline = true,
-            hasCodeBookInstalled = false,
-            codeBookSearch = { null },
-            // Even if rewriter wrongly says search=false, forceSearch MUST override using recentContext
-            rewriteWithLlm = { """{"search":false,"queries":[]}""" },
-            webSearch = { q ->
-                executedQueries.add(q)
-                "[Source: Fine Homebuilding] Check pocket door split jamb nails, hanger apron adjustment wrench, and floor guide clearance."
-            },
-            kiwixSearch = { null },
-            recentContext = "Topic: Pocket Door Troubleshoot\ntheyre hard to pull out of the pocket",
-            enableLlmRewriter = true,
-            forceSearch = true
-        )
-
-        assertTrue("Pushback turn must force web search", res.usedWeb)
-        assertEquals(1, executedQueries.size)
-        val qLower = executedQueries[0].lowercase()
-        assertTrue("Forced query must target recent topic, got: $qLower", qLower.contains("pocket") && qLower.contains("door"))
-        assertFalse("Forced query must strip pushback meta-words, got: $qLower", qLower.contains("basics") || qLower.contains("specific"))
-        assertTrue(res.contextBlock.contains("Reference data below"))
     }
 }
