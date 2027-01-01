@@ -598,6 +598,232 @@ object ZimArchiveManager {
         searchArchiveLocked(file, query, maxHits)
     }
 
+    /**
+     * Item 4: Tokenizes a multi-word query into ordered ZIM search probes:
+     * 1. Full phrase (Wikipedia sentence-case, Title Case, lowercase)
+     * 2. Contiguous multi-word subsets (length k-1 down to 2) in sentence-case & Title Case
+     * 3. Non-contiguous 2-word significant pairs (for 3..5 term queries)
+     * 4. Individual significant terms as fallback pool (longest/most distinctive first)
+     */
+    internal fun buildMultiwordSearchTerms(query: String): List<String> {
+        val cleanQuery = query.trim().replace(Regex("[\"'`]+"), "")
+        if (cleanQuery.isBlank()) return emptyList()
+
+        val stopWords = CodeBookQueryCleaner.FILLER_WORDS + setOf("timeline", "history")
+        val coreWords = cleanQuery.split(Regex("[^a-zA-Z0-9]+"))
+            .map { it.trim() }
+            .filter { it.length >= 2 && it.lowercase(Locale.ROOT) !in stopWords }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+
+        fun sentenceCase(words: List<String>, sep: String): String {
+            return words.mapIndexed { idx, w ->
+                val low = w.lowercase(Locale.ROOT)
+                if (idx == 0) low.replaceFirstChar { it.titlecase(Locale.ROOT) } else low
+            }.joinToString(sep)
+        }
+
+        fun titleCase(words: List<String>, sep: String): String {
+            return words.joinToString(sep) { w ->
+                w.lowercase(Locale.ROOT).replaceFirstChar { it.titlecase(Locale.ROOT) }
+            }
+        }
+
+        fun addPhraseVariants(dest: MutableList<String>, words: List<String>) {
+            if (words.isEmpty()) return
+            dest.add(sentenceCase(words, "_"))
+            dest.add(titleCase(words, "_"))
+            dest.add(words.joinToString("_") { it.lowercase(Locale.ROOT) })
+            if (words.size >= 2) {
+                dest.add(sentenceCase(words, " "))
+            }
+        }
+
+        val terms = mutableListOf<String>()
+        if (coreWords.size >= 2) {
+            // 1. Full phrase variants
+            addPhraseVariants(terms, coreWords)
+            // 2. Contiguous multi-word subsets (e.g. "Hydraulic_ram", "Ram_pump" for "hydraulic ram pump")
+            val maxSubLen = minOf(coreWords.size - 1, 3)
+            for (len in maxSubLen downTo 2) {
+                for (start in 0..(coreWords.size - len)) {
+                    addPhraseVariants(terms, coreWords.subList(start, start + len))
+                }
+            }
+            // 3. Non-contiguous 2-word pairs (e.g. "Hydraulic_pump")
+            if (coreWords.size in 3..5) {
+                for (i in coreWords.indices) {
+                    for (j in (i + 2) until coreWords.size) {
+                        addPhraseVariants(terms, listOf(coreWords[i], coreWords[j]))
+                    }
+                }
+            }
+        } else {
+            val rawWords = cleanQuery.split(Regex("\\s+")).filter { it.isNotBlank() }
+            addPhraseVariants(terms, rawWords)
+        }
+
+        // 4. Individual significant words (longest/most distinctive first so generic first words don't monopolize)
+        val fallbackWords = coreWords.ifEmpty {
+            cleanQuery.split(Regex("[^a-zA-Z0-9]+")).filter { it.length >= 2 }
+        }.sortedByDescending { it.length }
+        for (cw in fallbackWords) {
+            val low = cw.lowercase(Locale.ROOT)
+            terms.add(low.replaceFirstChar { it.titlecase(Locale.ROOT) })
+            terms.add(low)
+        }
+
+        return terms.filter { it.isNotBlank() }.distinct()
+    }
+
+    /**
+     * Item 4: Ranks candidate ZIM hits by query-term coverage rather than raw alphabetical prefix order.
+     * Contiguous multi-word matches and higher query-term coverage outrank single-word prefix hits.
+     */
+    internal fun rankZimHitsByCoverage(
+        hits: List<ZimHit>,
+        query: String,
+        maxHits: Int
+    ): List<ZimHit> {
+        if (hits.isEmpty() || maxHits <= 0) return emptyList()
+
+        val cleanQuery = query.trim().replace(Regex("[\"'`]+"), "")
+        val stopWords = CodeBookQueryCleaner.FILLER_WORDS + setOf("timeline", "history")
+        val coreWords = cleanQuery.split(Regex("[^a-zA-Z0-9]+"))
+            .map { it.lowercase(Locale.ROOT) }
+            .filter { it.length >= 2 && it !in stopWords }
+            .distinct()
+        if (coreWords.isEmpty()) return hits.take(maxHits)
+
+        val coreStems = coreWords.map { KbUtils.stemWord(it) }
+        val fullPhrase = coreWords.joinToString(" ")
+        val bigrams = if (coreWords.size >= 2) {
+            (0 until coreWords.size - 1).map { "${coreWords[it]} ${coreWords[it + 1]}" }
+        } else emptyList()
+
+        fun scoreHit(hit: ZimHit): Double {
+            val normTitle = hit.title.replace('_', ' ').lowercase(Locale.ROOT).replace(Regex("\\s+"), " ").trim()
+            val normPath = hit.path.substringAfter('/').replace('_', ' ').lowercase(Locale.ROOT).replace(Regex("\\s+"), " ").trim()
+            val titleTokens = normTitle.split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }
+            val titleStems = titleTokens.map { KbUtils.stemWord(it) }.toSet()
+            val pathTokens = normPath.split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }
+            val pathStems = pathTokens.map { KbUtils.stemWord(it) }.toSet()
+
+            var score = 0.0
+            if (normTitle == fullPhrase || normPath == fullPhrase) {
+                score += 100.0
+            } else if (coreWords.size >= 2 && normTitle.contains(fullPhrase)) {
+                score += 45.0
+            }
+            val matchedBigrams = bigrams.count { bg -> normTitle.contains(bg) || normPath.contains(bg) }
+            score += matchedBigrams * 28.0
+
+            var titleMatched = 0
+            var pathOnlyMatched = 0
+            for (i in coreWords.indices) {
+                val w = coreWords[i]
+                val st = coreStems[i]
+                val inTitle = w in titleTokens || st in titleStems ||
+                    titleTokens.any { it.startsWith(w) || (w.length >= 4 && it.contains(w)) }
+                val inPath = w in pathTokens || st in pathStems
+                if (inTitle) {
+                    titleMatched++
+                    score += 22.0
+                } else if (inPath) {
+                    pathOnlyMatched++
+                    score += 10.0
+                }
+            }
+
+            val totalMatched = titleMatched + pathOnlyMatched
+            val coverage = totalMatched.toDouble() / coreWords.size.toDouble()
+            score += coverage * 35.0
+
+            // Penalize extra unrelated words in the title so concise matches ("Hydraulic ram")
+            // beat tangential compound titles ("Electro-hydraulic water closet")
+            val extraTitleWords = (titleTokens.size - titleMatched).coerceAtLeast(0)
+            score -= extraTitleWords * 3.5
+
+            if (normTitle.contains("(disambiguation)") || normTitle.startsWith("list of ")) {
+                score -= 18.0
+            }
+            return score
+        }
+
+        return hits
+            .distinctBy { it.path.lowercase(Locale.ROOT) }
+            .map { it to scoreHit(it) }
+            .sortedWith(compareByDescending<Pair<ZimHit, Double>> { it.second }.thenBy { it.first.title.length })
+            .take(maxHits)
+            .map { it.first }
+    }
+
+    /**
+     * Pure-Kotlin simulation of ZIM prefix probing + multiword candidate pooling + coverage ranking
+     * over a synthetic list of archive titles (used for deterministic JVM unit tests).
+     */
+    internal fun searchTitleListByCoverage(
+        archiveTitles: List<String>,
+        query: String,
+        maxHits: Int = 3,
+        archiveFilename: String = "wikipedia_en_test.zim"
+    ): List<ZimHit> {
+        val cleanQuery = query.trim().replace(Regex("[\"'`]+"), "")
+        if (cleanQuery.isBlank() || archiveTitles.isEmpty()) return emptyList()
+
+        val sorted = archiveTitles.map { title ->
+            val url = title.replace(' ', '_')
+            url to title
+        }.sortedBy { it.first }
+
+        val terms = buildMultiwordSearchTerms(cleanQuery)
+        val poolLimit = (maxHits * 10).coerceAtLeast(30)
+        val hits = mutableListOf<ZimHit>()
+        val seenPaths = HashSet<String>()
+
+        for (term in terms) {
+            if (hits.size >= poolLimit) break
+            val termLower = term.replace('_', ' ').lowercase(Locale.ROOT)
+            val qLower = cleanQuery.lowercase(Locale.ROOT)
+            val isSingleWordProbe = !term.contains('_') && !term.contains(' ')
+            val perTermCap = if (isSingleWordProbe) 8 else 15
+            var addedForTerm = 0
+
+            // Emulate case-sensitive sorted lower-bound scan (identical to searchArchiveLocked)
+            var lo = 0
+            var hi = sorted.size
+            while (lo < hi) {
+                val mid = (lo + hi) ushr 1
+                if (sorted[mid].first < term) lo = mid + 1 else hi = mid
+            }
+            val scanEnd = minOf(lo + 40, sorted.size)
+            for (idx in lo until scanEnd) {
+                if (hits.size >= poolLimit || addedForTerm >= perTermCap) break
+                val (url, title) = sorted[idx]
+                val normP = url.replace('_', ' ').lowercase(Locale.ROOT)
+                val normT = title.replace('_', ' ').lowercase(Locale.ROOT)
+                if (normT.contains(termLower) || normP.contains(termLower) ||
+                    normT.contains(qLower) || normP.contains(qLower)
+                ) {
+                    val pathKey = "C/$url"
+                    if (seenPaths.add(pathKey)) {
+                        hits.add(
+                            ZimHit(
+                                title = title,
+                                path = pathKey,
+                                snippet = "",
+                                archivePath = "/fake/$archiveFilename",
+                                archiveFilename = archiveFilename
+                            )
+                        )
+                        addedForTerm++
+                    }
+                }
+            }
+        }
+
+        return rankZimHitsByCoverage(hits, cleanQuery, maxHits)
+    }
+
     private fun searchArchiveLocked(file: File, query: String, maxHits: Int = 8): List<ZimHit> {
         val header = readZimHeader(file)
         if (!header.isValid || header.articleCount <= 0) return emptyList()
@@ -605,47 +831,26 @@ object ZimArchiveManager {
         val cleanQuery = query.trim().replace(Regex("[\"'`]+"), "")
         if (cleanQuery.isBlank()) return emptyList()
 
-        val searchTerms = mutableListOf<String>()
-        searchTerms.add(cleanQuery)
-        searchTerms.add(cleanQuery.replace(' ', '_'))
-
-        val titleCased = cleanQuery.split(Regex("\\s+")).joinToString("_") { word ->
-            word.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
-        }
-        searchTerms.add(titleCased)
-
-        val stopWords = CodeBookQueryCleaner.FILLER_WORDS + setOf("timeline", "history")
-        val coreWords = cleanQuery.split(Regex("[^a-zA-Z0-9]+"))
-            .filter { it.lowercase(Locale.ROOT) !in stopWords && it.length > 2 }
-        if (coreWords.size >= 2) {
-            val coreJoined = coreWords.joinToString("_")
-            searchTerms.add(coreJoined)
-            searchTerms.add(
-                coreWords.joinToString("_") { word ->
-                    word.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
-                }
-            )
-        }
-        for (cw in coreWords) {
-            searchTerms.add(cw)
-            searchTerms.add(cw.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() })
-        }
-
+        val searchTerms = buildMultiwordSearchTerms(cleanQuery)
+        val poolLimit = (maxHits * 10).coerceAtLeast(30)
         val hits = mutableListOf<ZimHit>()
         val seenPaths = HashSet<String>()
 
         try {
             RandomAccessFile(file, "r").use { raf ->
-                for (term in searchTerms.distinct()) {
-                    if (hits.size >= maxHits) break
+                for (term in searchTerms) {
+                    if (hits.size >= poolLimit) break
+                    val isSingleWordProbe = !term.contains('_') && !term.contains(' ')
+                    val perTermCap = if (isSingleWordProbe) 8 else 15
+                    var addedForTerm = 0
                     val targetNamespaces = charArrayOf('C', 'A')
                     for (ns in targetNamespaces) {
-                        if (hits.size >= maxHits) break
+                        if (hits.size >= poolLimit || addedForTerm >= perTermCap) break
                         val lb = findLowerBound(raf, header, ns, term)
                         val scanEnd = minOf(lb + 40L, header.articleCount)
 
                         for (idx in lb until scanEnd) {
-                            if (hits.size >= maxHits) break
+                            if (hits.size >= poolLimit || addedForTerm >= perTermCap) break
                             val rawEntry = readDirentAtIndex(raf, header, idx) ?: break
                             if (rawEntry.namespace != ns) break // Passed the namespace
 
@@ -659,10 +864,10 @@ object ZimArchiveManager {
                             if (p.startsWith("-/") || p.startsWith("I/") || p.startsWith("M/") || p.startsWith("X/")) continue
                             if (p.endsWith(".css") || p.endsWith(".js") || p.endsWith(".png") || p.endsWith(".jpg")) continue
 
-                            val normP = p.replace('_', ' ').lowercase()
-                            val normT = t.replace('_', ' ').lowercase()
-                            val qLower = cleanQuery.lowercase()
-                            val termLower = term.replace('_', ' ').lowercase()
+                            val normP = p.replace('_', ' ').lowercase(Locale.ROOT)
+                            val normT = t.replace('_', ' ').lowercase(Locale.ROOT)
+                            val qLower = cleanQuery.lowercase(Locale.ROOT)
+                            val termLower = term.replace('_', ' ').lowercase(Locale.ROOT)
 
                             val matches = normT.contains(termLower) || normP.contains(termLower) ||
                                     normT.contains(qLower) || normP.contains(qLower)
@@ -679,6 +884,7 @@ object ZimArchiveManager {
                                             archiveFilename = file.name
                                         )
                                     )
+                                    addedForTerm++
                                 }
                             }
                         }
@@ -689,7 +895,7 @@ object ZimArchiveManager {
             android.util.Log.e("ZimArchiveManager", "searchArchive error on ${file.name}: ${t.message}", t)
         }
 
-        return hits
+        return rankZimHitsByCoverage(hits, cleanQuery, maxHits)
     }
 
     fun readArticleHtml(archivePath: String, path: String, context: Context? = null): String? {

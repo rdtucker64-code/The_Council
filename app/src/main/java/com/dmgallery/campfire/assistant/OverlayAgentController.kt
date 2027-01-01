@@ -15,6 +15,7 @@ import com.dmgallery.campfire.search.PreTurnKbRecall
 import com.dmgallery.campfire.search.SearchIntentRouter
 import com.dmgallery.campfire.search.SearchResultFormatter
 import com.dmgallery.campfire.search.SearchToolSpine
+import com.dmgallery.campfire.search.UnifiedSearchResult
 import com.dmgallery.campfire.search.UnifiedSearchRouter
 import com.google.ai.edge.litertlm.ToolProvider
 import com.google.ai.edge.litertlm.ToolSet
@@ -35,7 +36,8 @@ object OverlayAgentController {
         val searchDisabledInProfile: Boolean = false,
         val preTurnReferenceBlock: String = "",
         val recalledKbNoteIds: Set<String> = emptySet(),
-        val routingStatusLine: String = ""
+        val routingStatusLine: String = "",
+        val preFetchedSearchResult: UnifiedSearchResult? = null
     )
 
     data class SanitizedOverlayReply(
@@ -50,10 +52,14 @@ object OverlayAgentController {
         todayStr: String = "",
         phoneCapabilities: PhoneCapabilitySnapshot? = null,
         kbNotes: List<KbEntryEntity> = emptyList(),
-        searchRouter: UnifiedSearchRouter? = null
+        searchRouter: UnifiedSearchRouter? = null,
+        recentUserContext: String = ""
     ): OverlayTurnPlan {
         val searchEnabled = SearchToolSpine.isSearchEnabledForProfile(profile)
-        val explicitIntent = SearchIntentRouter.extractExplicitSearch(userMessage)
+        val explicitIntent = SearchIntentRouter.extractExplicitSearch(
+            userMessage = userMessage,
+            recentUserContext = recentUserContext
+        )
         val kbRecall: PreTurnKbRecall = if (kbNotes.isNotEmpty() && !com.dmgallery.campfire.DynamicRetriever.shouldSkipRetrieval(userMessage)) {
             SearchResultFormatter.buildPreTurnKbRecall(
                 allNotes = kbNotes,
@@ -67,6 +73,7 @@ object OverlayAgentController {
         var preTurnRefBlock = kbRecall.fencedBlock
         var recalledIds = kbRecall.recalledNoteIds
         var routingStatus = ""
+        var preFetchedResult: UnifiedSearchResult? = null
 
         if (explicitIntent != null) {
             if (!searchEnabled) {
@@ -78,6 +85,7 @@ object OverlayAgentController {
                     preTurnKbCandidates = kbRecall.candidates
                 )
                 searchForceRouted = true
+                preFetchedResult = res
                 preTurnRefBlock = res.fencedBlock
                 recalledIds = res.selectedHits.mapNotNull { it.noteId.takeIf { id -> id.isNotBlank() } }.toSet()
                 routingStatus = res.routingStatusLine
@@ -112,7 +120,56 @@ object OverlayAgentController {
             searchDisabledInProfile = !searchEnabled,
             preTurnReferenceBlock = preTurnRefBlock,
             recalledKbNoteIds = recalledIds,
-            routingStatusLine = routingStatus
+            routingStatusLine = routingStatus,
+            preFetchedSearchResult = preFetchedResult
+        )
+    }
+
+    /**
+     * Builds the second-pass OverlayTurnPlan after [com.dmgallery.campfire.search.PseudoToolCallInterceptor]
+     * intercepts a plain-text `search(...)` pseudo-call from pass 1.
+     */
+    fun planInterceptedSearchPass(
+        userMessage: String,
+        profile: ProfileEntity?,
+        searchResult: UnifiedSearchResult,
+        todayStr: String = "",
+        phoneCapabilities: PhoneCapabilitySnapshot? = null,
+        turnGuard: TurnGuard = TurnGuard()
+    ): OverlayTurnPlan {
+        val selectedTools = ToolGate.selectTools(
+            userMessage = userMessage,
+            profile = profile,
+            hasAttachment = false,
+            allowEstimatorTool = true,
+            searchForceRouted = true
+        )
+        val basePrompt = profile?.systemPrompt?.takeIf { it.isNotBlank() }
+            ?: AssistantPromptAssembler.DEFAULT_PERSONALITY_PROMPT
+        val prompt = AssistantPromptAssembler.assemble(
+            basePrompt = basePrompt,
+            todayStr = todayStr,
+            gatedTools = selectedTools,
+            includeClarifyHint = false,
+            responseBudgetTokens = profile?.maxTokens ?: 512,
+            phoneCapabilities = phoneCapabilities,
+            contactsOrSmsIntent = ToolGate.hasContactsOrSmsIntent(userMessage),
+            searchForceRouted = true,
+            searchDisabledInProfile = false
+        )
+        val recalledIds = searchResult.selectedHits
+            .mapNotNull { it.noteId.takeIf { id -> id.isNotBlank() } }
+            .toSet()
+        return OverlayTurnPlan(
+            systemPrompt = prompt,
+            gatedTools = selectedTools,
+            turnGuard = turnGuard,
+            searchForceRouted = true,
+            searchDisabledInProfile = false,
+            preTurnReferenceBlock = searchResult.fencedBlock,
+            recalledKbNoteIds = recalledIds,
+            routingStatusLine = searchResult.routingStatusLine,
+            preFetchedSearchResult = searchResult
         )
     }
 
@@ -134,7 +191,8 @@ object OverlayAgentController {
                 SearchToolSpine.buildSearchToolSet(
                     router = searchRouter,
                     excludeNoteIds = plan.recalledKbNoteIds,
-                    onRoutingStatus = onSources
+                    onRoutingStatus = onSources,
+                    preFetchedResult = plan.preFetchedSearchResult
                 )
             )
         }

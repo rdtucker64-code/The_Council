@@ -157,8 +157,10 @@ object ToolGate {
             selected.add(GatedTool.ESTIMATOR)
         }
 
-        // 10. Unified Search: attach on substantive turns or any explicit search/KB-read intent
-        //     unless pre-turn force-routing already injected search results (one injection per turn).
+        // 10. Unified Search: attach on substantive turns, explicit search/KB-read intent, AND
+        //     force-routed turns (Item 2: keep GatedTool.SEARCH attached on force-routed turns so
+        //     the model's tool list stays truthful; single-injection is enforced in SearchTool's
+        //     pre-fetched cache guard rather than by detaching the tool).
         val hasExplicitSearchOrKbRead =
             SearchIntentRouter.extractExplicitSearch(trimmed) != null ||
                 EXPLICIT_SEARCH_INTENT_REGEX.containsMatchIn(trimmed)
@@ -169,11 +171,13 @@ object ToolGate {
                 selected == setOf(GatedTool.ESTIMATOR) ||
                 (selected == setOf(GatedTool.DOCS_OCR) && !trimmed.contains("?"))
             )
-        if (searchAllowed &&
-            !searchForceRouted &&
-            !DynamicRetriever.shouldSkipRetrieval(trimmed) &&
-            !isPureDeviceOrMediaCommand(trimmed) &&
-            (selected.isEmpty() || hasExplicitSearchOrKbRead || !isPureSingleLocalAction)
+        if (searchAllowed && (
+                searchForceRouted || (
+                    !DynamicRetriever.shouldSkipRetrieval(trimmed) &&
+                        !isPureDeviceOrMediaCommand(trimmed) &&
+                        (selected.isEmpty() || hasExplicitSearchOrKbRead || !isPureSingleLocalAction)
+                    )
+                )
         ) {
             selected.add(GatedTool.SEARCH)
         }

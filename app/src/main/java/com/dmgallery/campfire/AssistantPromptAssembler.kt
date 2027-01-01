@@ -78,10 +78,10 @@ object AssistantPromptAssembler {
             append("\nAvailable tools for this turn (you may call multiple independent tools together in one turn):\n")
             if (GatedTool.SEARCH in gatedTools) {
                 append(
-                    "- Search: You HAVE the search(query) tool. It searches Ryan's personal Knowledge Base notes, live Web (when on Wi-Fi), " +
+                    "- Search: You have the search tool. It searches Ryan's personal Knowledge Base notes, live Web (when on Wi-Fi), " +
                         "offline Kiwix library (Wikipedia and Appropedia), and the IRC building code book in parallel. " +
-                        "Call search(query) for factual questions, specs, building codes, current events, or Ryan's projects rather than guessing, " +
-                        "and cite the returned [label] tags inline. Never claim you lack search or web access.\n"
+                        "Use the search tool for factual questions, specs, building codes, current events, or Ryan's projects rather than guessing, " +
+                        "and cite the returned [label] tags inline. Never claim you lack search, web, Kiwix, or KB access.\n"
                 )
             }
             if (GatedTool.CALCULATE in gatedTools) {
@@ -127,9 +127,9 @@ object AssistantPromptAssembler {
         }
         if (searchForceRouted) {
             append(
-                "\nSearch results for this turn are already provided inside <<<REFERENCE_DATA>>> below. " +
-                    "Answer directly from them, cite sources inline using the exact [label] tags, copy numbers and code sections verbatim, " +
-                    "and never claim you lack search or web access.\n"
+                "\nYou already ran the search tool for this turn, and your results are inside <<<REFERENCE_DATA>>> below. " +
+                    "Answer directly from these results, cite sources inline using the exact [label] tags, and copy numbers, dimensions, and code sections verbatim. " +
+                    "Never disclaim the search or claim you lack access to web search, Kiwix, IRC, or Ryan's KB — you searched and these are your results.\n"
             )
         } else if (searchDisabledInProfile && GatedTool.SEARCH !in gatedTools) {
             append(

@@ -4,6 +4,7 @@ import android.content.ContextWrapper
 import com.dmgallery.campfire.assistant.OverlayAgentController
 import com.dmgallery.campfire.assistant.PhoneActionGate
 import com.dmgallery.campfire.search.ProviderOutcome
+import com.dmgallery.campfire.search.PseudoToolCallInterceptor
 import com.dmgallery.campfire.search.SearchCandidate
 import com.dmgallery.campfire.search.SearchIntentRouter
 import com.dmgallery.campfire.search.SearchProvider
@@ -668,7 +669,7 @@ class UnifiedSearchRouterTest {
         assertEquals("Zero DB writes allowed on phone-read turn", 0, dao.saveCalls.get())
     }
 
-    // 16. One injection per turn & non-stickiness
+    // 16. One injection per turn & non-stickiness (Item 2: SEARCH stays attached; cached guard enforces 1 router call)
     @Test
     fun oneInjectionPerTurnAndNonStickiness() {
         val profile = fullProfile()
@@ -677,7 +678,7 @@ class UnifiedSearchRouterTest {
             profile = profile,
             searchForceRouted = true
         )
-        assertFalse("SEARCH tool must be detached after pre-turn force-route (one injection per turn)", GatedTool.SEARCH in toolsAfterForceRoute)
+        assertTrue("SEARCH tool MUST stay attached after pre-turn force-route (Item 2 truthful tool list)", GatedTool.SEARCH in toolsAfterForceRoute)
 
         // Repeat call on same SearchTool returns cached block without calling providers again
         val kb = FakeProvider("KB") { _, _ ->
@@ -696,6 +697,20 @@ class UnifiedSearchRouterTest {
         val second = searchTool.search("Truck towing again")
         assertEquals("Providers must execute only once per turn", 1, kb.calls.get())
         assertEquals(first, second)
+
+        // Pre-fetched force-route result seeded into SearchTool returns cached block with 0 extra router calls & 0 extra pills
+        val preFetched = router.searchBlocking("Truck towing")
+        assertEquals(2, kb.calls.get())
+        val extraPills = AtomicInteger(0)
+        val preSeededTool = SearchTool(
+            router = router,
+            preFetchedResult = preFetched,
+            onRoutingStatus = { extraPills.incrementAndGet() }
+        )
+        val cachedOut = preSeededTool.search("Truck towing")
+        assertEquals("Pre-seeded SearchTool must NOT invoke router a second time", 2, kb.calls.get())
+        assertEquals("Pre-seeded SearchTool must NOT emit a second routing pill", 0, extraPills.get())
+        assertEquals(preFetched.fencedBlock, cachedOut)
     }
 
     // 17. Single search tool exposed on main chat AND overlay + old tool names grep gate
@@ -845,5 +860,363 @@ class UnifiedSearchRouterTest {
         assertTrue(emptyOut.contains(SearchResultFormatter.NO_RESULTS_MARKER))
         assertTrue(allEmptyStatuses.single().contains("Web: skipped, no Wi-Fi"))
         assertTrue(allEmptyStatuses.single().endsWith("(nothing found)"))
+    }
+
+    // ── Search Fix Round (2027-01-01 Live Phone-Test Findings) ─────────────────────────
+
+    // 20. Item 1a: Exact live implicit factual questions attach SEARCH on main chat & overlay,
+    //     and prompt describes tool by name/purpose only with NO literal call syntax to copy.
+    @Test
+    fun item1_implicitFactualQuestionsExposeSearchToolWithNoLiteralSyntaxInPrompt() {
+        val profile = fullProfile()
+        val liveImplicitQueries = listOf(
+            "whats the tow capacity for a 2024 ford maverick",
+            "who played uncle phil and aunt vivian"
+        )
+        for (q in liveImplicitQueries) {
+            val mainTools = ToolGate.selectTools(userMessage = q, profile = profile)
+            assertTrue("Main chat must attach SEARCH for '$q'", GatedTool.SEARCH in mainTools)
+
+            val mainPrompt = AssistantPromptAssembler.assemble(gatedTools = mainTools)
+            assertTrue("Prompt must describe the search tool", mainPrompt.contains("You have the search tool"))
+            assertFalse("Prompt must NOT contain literal 'search(query)' syntax", mainPrompt.contains("search(query)"))
+            assertFalse("Prompt must NOT contain literal 'Call search(' syntax", mainPrompt.contains("Call search("))
+
+            val overlayPlan = OverlayAgentController.planTurn(userMessage = q, profile = profile)
+            assertTrue("Overlay must attach SEARCH for '$q'", GatedTool.SEARCH in overlayPlan.gatedTools)
+            assertFalse("Overlay prompt must NOT contain literal 'search(query)' syntax", overlayPlan.systemPrompt.contains("search(query)"))
+        }
+    }
+
+    // 21. Item 1b: Deterministic pseudo-call interceptor handles quote/spacing variants, executes
+    //     router ONCE, renders pill, never loops on pass 2, and ignores code-block quotes.
+    @Test
+    fun item1_pseudoToolCallInterceptorExecutesOnceStripsSyntaxNeverLoopsAndIgnoresCodeBlocks() = runBlocking {
+        // Variant detection (double quotes, single quotes, spaces, positional)
+        val v1 = PseudoToolCallInterceptor.detect("""I don't know offhand. search(query="2024 ford maverick tow capacity")""")
+        assertNotNull(v1)
+        assertEquals("2024 ford maverick tow capacity", v1!!.query)
+
+        val v2 = PseudoToolCallInterceptor.detect("""Let me check: search( query = 'who played uncle phil and aunt vivian' )""")
+        assertNotNull(v2)
+        assertEquals("who played uncle phil and aunt vivian", v2!!.query)
+
+        val v3 = PseudoToolCallInterceptor.detect("""search("2024 ford maverick")""")
+        assertNotNull(v3)
+        assertEquals("2024 ford maverick", v3!!.query)
+
+        // Streaming preview strips complete & trailing partial pseudo-calls
+        assertEquals(
+            "Let me check.",
+            PseudoToolCallInterceptor.stripStreamingPreview("""Let me check. search(query="2024 ford""")
+        )
+
+        // Code-block quotes (fenced AND inline) MUST NOT execute and must remain intact
+        val fencedCodeReply = "Here is an example:\n```kotlin\nsearch(query=\"2024 ford maverick\")\n```"
+        assertNull("Fenced code block must NOT trigger interceptor", PseudoToolCallInterceptor.detect(fencedCodeReply))
+        assertEquals(fencedCodeReply, PseudoToolCallInterceptor.stripFromDisplay(fencedCodeReply))
+
+        val inlineCodeReply = "Use `search(query=\"foo\")` only in docs."
+        assertNull("Inline code span must NOT trigger interceptor", PseudoToolCallInterceptor.detect(inlineCodeReply))
+        assertEquals(inlineCodeReply, PseudoToolCallInterceptor.stripFromDisplay(inlineCodeReply))
+
+        // Full 2-pass interception: pass 1 emits fake syntax -> router runs ONCE -> pill emitted -> pass 2 answers
+        val web = FakeProvider("Web") { _, _ ->
+            ProviderOutcome.Hits(
+                "Web",
+                listOf(
+                    SearchCandidate(
+                        SearchSourceKind.WEB,
+                        "[Web: ford.com]",
+                        "2024 Ford Maverick Towing",
+                        "2024 Ford Maverick standard towing capacity is 2,000 lbs, or 4,000 lbs with the 4K Tow Package.",
+                        url = "https://www.ford.com/trucks/maverick/towing"
+                    )
+                ),
+                "page"
+            )
+        }
+        val router = UnifiedSearchRouter(
+            kbProvider = FakeProvider("KB") { _, _ -> ProviderOutcome.Empty("KB") },
+            webProvider = web,
+            kiwixProvider = FakeProvider("Kiwix") { _, _ -> ProviderOutcome.Empty("Kiwix") },
+            ircProvider = FakeProvider("IRC") { _, _ -> ProviderOutcome.Empty("IRC") },
+            wifiChecker = FakeWifi(true),
+            zimGate = ReentrantLock()
+        )
+        val pills = mutableListOf<String>()
+        var pass2Runs = 0
+        val intercepted = PseudoToolCallInterceptor.resolveWithSingleIntercept(
+            pass1Reply = """search(query="2024 ford maverick tow capacity")""",
+            allowSearch = true,
+            alreadyForceRouted = false,
+            router = router,
+            onRoutingStatus = { pills.add(it) },
+            pass2Generator = { res ->
+                pass2Runs++
+                assertTrue("Pass 2 receives fenced results", res.fencedBlock.contains("[Web: ford.com]"))
+                "The 2024 Ford Maverick tows 2,000 lbs standard or 4,000 lbs with the 4K Tow Package [Web: ford.com]."
+            }
+        )
+        assertTrue(intercepted.intercepted)
+        assertFalse(intercepted.secondPassHadPseudoCall)
+        assertEquals("Router must execute exactly once", 1, web.calls.get())
+        assertEquals("Pass 2 must run exactly once", 1, pass2Runs)
+        assertEquals("Routing pill must render once", 1, pills.size)
+        assertTrue(pills.single().contains("Web: 1 page"))
+        assertTrue(intercepted.finalReply.contains("4,000 lbs"))
+        assertFalse(intercepted.finalReply.contains("search("))
+
+        // Second-pass pseudo-call MUST NOT loop: strips raw syntax and returns honest no-results reply
+        var pass2LoopCount = 0
+        val noLoop = PseudoToolCallInterceptor.resolveWithSingleIntercept(
+            pass1Reply = """search(query="who played uncle phil and aunt vivian")""",
+            allowSearch = true,
+            alreadyForceRouted = false,
+            router = router,
+            pass2Generator = {
+                pass2LoopCount++
+                """search(query="who played uncle phil and aunt vivian")"""
+            }
+        )
+        assertTrue(noLoop.intercepted)
+        assertTrue(noLoop.secondPassHadPseudoCall)
+        assertEquals("Second pass must NEVER loop", 1, pass2LoopCount)
+        assertEquals("Router must execute only once for the turn", 2, web.calls.get())
+        assertFalse("Raw pseudo-call syntax must never show to user", noLoop.finalReply.contains("search("))
+        assertEquals(PseudoToolCallInterceptor.HONEST_NO_RESULTS_REPLY, noLoop.finalReply)
+    }
+
+    // 22. Item 2: Force-routed turns keep SEARCH attached with cached guard, updated prompt,
+    //     and ChatReplyGuard catches ALL exact live disclaimer phrases (short and long).
+    @Test
+    fun item2_forceRoutedTurnKeepsSearchAttachedWithCachedGuardAndCatchesLiveDisclaimers() {
+        val profile = fullProfile()
+        val web = FakeProvider("Web") { _, _ ->
+            ProviderOutcome.Hits(
+                "Web",
+                listOf(SearchCandidate(SearchSourceKind.WEB, "[Web: ford.com]", "2024 Ford Maverick", "Tows 2,000 lbs standard, 4,000 lbs 4K Tow.", url = "https://ford.com/maverick")),
+                "page"
+            )
+        }
+        val router = UnifiedSearchRouter(
+            kbProvider = FakeProvider("KB") { _, _ -> ProviderOutcome.Empty("KB") },
+            webProvider = web,
+            kiwixProvider = FakeProvider("Kiwix") { _, _ -> ProviderOutcome.Empty("Kiwix") },
+            ircProvider = FakeProvider("IRC") { _, _ -> ProviderOutcome.Empty("IRC") },
+            wifiChecker = FakeWifi(true),
+            zimGate = ReentrantLock()
+        )
+
+        val overlayPlan = OverlayAgentController.planTurn(
+            userMessage = "do a websearch for 2024 Ford Maverick tow capacity",
+            profile = profile,
+            searchRouter = router
+        )
+        assertTrue(overlayPlan.searchForceRouted)
+        assertEquals("Force-route invokes router once", 1, web.calls.get())
+        assertTrue("GatedTool.SEARCH stays attached on force-routed turn", GatedTool.SEARCH in overlayPlan.gatedTools)
+        assertTrue("Prompt states you already ran the search tool", overlayPlan.systemPrompt.contains("You already ran the search tool for this turn"))
+        assertTrue("Prompt forbids disclaiming Kiwix/web/KB access", overlayPlan.systemPrompt.contains("Never disclaim the search"))
+
+        val ctx = ContextWrapper(null)
+        val extraPills = AtomicInteger(0)
+        val toolSets = OverlayAgentController.buildToolSets(
+            context = ctx,
+            plan = overlayPlan,
+            actionGate = PhoneActionGate(ctx),
+            searchRouter = router,
+            onSources = { extraPills.incrementAndGet() }
+        )
+        val attachedSearchTool = toolSets.filterIsInstance<SearchTool>().single()
+        val modelRepeatOut = attachedSearchTool.search("2024 Ford Maverick tow capacity")
+        assertEquals("Calling search on force-routed turn keeps router count at 1", 1, web.calls.get())
+        assertEquals("Calling search on force-routed turn emits 0 extra pills", 0, extraPills.get())
+        assertEquals(overlayPlan.preTurnReferenceBlock, modelRepeatOut)
+
+        // Exact live 2027-01-01 disclaimer phrases MUST fail ChatReplyGuard
+        val liveDisclaimers = listOf(
+            "I can't perform a web search directly, I only have access to the provided reference data.",
+            "I don't have access to Kiwix, so I can't check offline articles for you.",
+            "I can't do a web search because no search tool or specific endpoint was provided.",
+            // Longer (>300 char) force-routed reply opening with the exact live disclaimer
+            "I can't perform a web search directly — I only have access to the provided reference data for this turn. " +
+                "Based on the provided snippet, the 2024 Ford Maverick has a base towing capacity of 2,000 pounds " +
+                "and can tow up to 4,000 pounds when equipped with the optional 4K Tow Package on AWD EcoBoost models. " +
+                "Always check the door jamb sticker for your specific payload and hitch tongue weight limits."
+        )
+        for (phrase in liveDisclaimers) {
+            val verdict = ChatReplyGuard.evaluate(
+                rawReply = phrase,
+                cleanReply = phrase,
+                toolsWereAttached = true
+            )
+            assertTrue("Exact live disclaimer must be caught by ChatReplyGuard: '$phrase'", verdict.shouldRetry)
+        }
+    }
+
+    // 23. Item 3: Follow-up and scoped force-route queries merge the previous user question
+    //     (never sessionNotes), while self-contained scoped asks stay unpolluted.
+    @Test
+    fun item3_forceRouteQueryContextMergesPreviousUserQuestionWithoutSessionNotes() {
+        val prevQuestion = "how many jack studs for a 41 inch header"
+        val followUp = "standard exterior bearing wall, 2x6 studs. Check the code book"
+
+        val intent = SearchIntentRouter.extractExplicitSearch(
+            userMessage = followUp,
+            recentUserContext = prevQuestion
+        )
+        assertNotNull("Follow-up scoped query must force-route", intent)
+        assertEquals(SearchScope.IRC_AND_KB, intent!!.scope)
+        val qLower = intent.query.lowercase()
+        assertTrue("Merged query must retain 'jack': ${intent.query}", qLower.contains("jack"))
+        assertTrue("Merged query must retain 'studs': ${intent.query}", qLower.contains("stud"))
+        assertTrue("Merged query must retain '41': ${intent.query}", qLower.contains("41"))
+        assertTrue("Merged query must retain 'header': ${intent.query}", qLower.contains("header"))
+        assertTrue("Merged query must include follow-up 'exterior bearing wall': ${intent.query}", qLower.contains("exterior") && qLower.contains("bearing"))
+        assertTrue("Merged query must include follow-up '2x6': ${intent.query}", qLower.contains("2x6"))
+        assertFalse("Trailing 'Check the code book' directive must be stripped: ${intent.query}", qLower.contains("code book"))
+
+        // Self-contained scoped query after unrelated turn must NOT pull in unrelated old context
+        val selfContained = SearchIntentRouter.extractExplicitSearch(
+            userMessage = "Check the code book for IRC R602.7 jack studs",
+            recentUserContext = "what is the weather forecast in Columbus Ohio"
+        )
+        assertNotNull(selfContained)
+        assertEquals(SearchScope.IRC_AND_KB, selfContained!!.scope)
+        assertTrue(selfContained.query.contains("R602.7", ignoreCase = true))
+        assertFalse("Unrelated prior turn must NOT pollute self-contained query: ${selfContained.query}", selfContained.query.contains("Ohio", ignoreCase = true))
+        assertFalse("Unrelated prior turn must NOT pollute self-contained query: ${selfContained.query}", selfContained.query.contains("weather", ignoreCase = true))
+    }
+
+    // 24. Item 4: Kiwix multiword matching ranks multi-term coverage above single-word prefix hits
+    @Test
+    fun item4_kiwixMultiwordMatchingRanksTermCoverageAboveSingleWordPrefixHits() {
+        val fakeArchiveTitles = listOf(
+            "Electro-hydraulic water closet",
+            "Hydraulic brake",
+            "Hydraulic cylinder",
+            "Hydraulic fluid",
+            "Hydraulic press",
+            "Hydraulic ram",
+            "Hydraulic ram pump",
+            "Hydraulics",
+            "Pump",
+            "Ram (disambiguation)"
+        )
+
+        val hitsWithBoth = ZimArchiveManager.searchTitleListByCoverage(
+            archiveTitles = fakeArchiveTitles,
+            query = "hydraulic ram pump",
+            maxHits = 3
+        )
+        assertTrue("Expected hits for 'hydraulic ram pump'", hitsWithBoth.size >= 2)
+        assertEquals("Exact 3-word match must rank #1", "Hydraulic ram pump", hitsWithBoth[0].title)
+        assertEquals("2-word subset 'Hydraulic ram' must rank #2", "Hydraulic ram", hitsWithBoth[1].title)
+
+        // Wikipedia-like archive where article is titled "Hydraulic ram" (no "pump" in title)
+        val wikiLikeTitles = fakeArchiveTitles.filterNot { it == "Hydraulic ram pump" }
+        val wikiHits = ZimArchiveManager.searchTitleListByCoverage(
+            archiveTitles = wikiLikeTitles,
+            query = "hydraulic ram pump",
+            maxHits = 3
+        )
+        assertTrue(wikiHits.isNotEmpty())
+        assertEquals(
+            "'Hydraulic ram' (2/3 terms) MUST outrank 'Hydraulics' & 'Electro-hydraulic water closet': ${wikiHits.map { it.title }}",
+            "Hydraulic ram",
+            wikiHits.first().title
+        )
+    }
+
+    // 25. Item 5: Relevance floor drops nonsense/single-word noise & routing pill counts ONLY packed sources
+    @Test
+    fun item5_relevanceFloorDropsNonsenseAndSingleWordNoiseAndPillCountsOnlyPackedSources() = runBlocking {
+        // Fixture A: Live nonsense query "zxqvblorp99123 widget torque spec"
+        val nonsenseRouter = UnifiedSearchRouter(
+            kbProvider = FakeProvider("KB") { _, _ ->
+                ProviderOutcome.Hits("KB", listOf(SearchCandidate(SearchSourceKind.KB, "[KB: Shop Torque]", "Shop Torque", "Lug nut torque spec is 150 ft-lb.", noteId = "k_t")))
+            },
+            webProvider = FakeProvider("Web") { _, _ ->
+                ProviderOutcome.Hits("Web", listOf(SearchCandidate(SearchSourceKind.WEB, "[Web: bolts.com]", "Widget Torque Spec Chart", "Standard bolt torque spec values for widgets.", url = "https://bolts.com/torque", authority = 6)), "page")
+            },
+            kiwixProvider = FakeProvider("Kiwix") { _, _ ->
+                ProviderOutcome.Hits("Kiwix", listOf(SearchCandidate(SearchSourceKind.WIKIPEDIA, "[Wikipedia]", "Torque", "Torque is the rotational equivalent of linear force.")))
+            },
+            ircProvider = FakeProvider("IRC") { _, _ ->
+                ProviderOutcome.Hits("IRC", listOf(SearchCandidate(SearchSourceKind.IRC, "[IRC R602.3]", "R602.3 Fastener Spec", "Fastener torque and spacing requirements.", sectionId = "R602.3")), "section")
+            },
+            wifiChecker = FakeWifi(true),
+            zimGate = ReentrantLock()
+        )
+        val nonsenseRes = nonsenseRouter.search("zxqvblorp99123 widget torque spec")
+        assertFalse("Nonsense query with unmatched rare token must produce 0 packed hits", nonsenseRes.hasHits)
+        assertTrue("Selected hits must be empty", nonsenseRes.selectedHits.isEmpty())
+        assertTrue("Pill must report no hit and nothing found: ${nonsenseRes.routingStatusLine}", nonsenseRes.routingStatusLine.endsWith("(nothing found)"))
+        assertFalse("Pill must NOT falsely report hits when 0 packed: ${nonsenseRes.routingStatusLine}", nonsenseRes.routingStatusLine.contains("1 hit") || nonsenseRes.routingStatusLine.contains("1 page") || nonsenseRes.routingStatusLine.contains("1 section"))
+
+        // Fixture B: Live query "pocket door rollers" must drop "Pocket" & "Pocket mask ventilation"
+        val pocketCandidates = listOf(
+            SearchCandidate(SearchSourceKind.WIKIPEDIA, "[Wikipedia]", "Pocket", "A pocket is a bag- or envelope-like receptacle fastened to clothing."),
+            SearchCandidate(SearchSourceKind.WIKIPEDIA, "[Wikipedia]", "Pocket mask", "A pocket mask is used for emergency rescue ventilation."),
+            SearchCandidate(SearchSourceKind.APPROPEDIA, "[Appropedia]", "Pocket door", "Pocket door rollers ride inside an overhead aluminum box track.")
+        )
+        val pocketMerged = SearchResultMerger.mergeRankAndCap(pocketCandidates, "pocket door rollers")
+        assertEquals("Only the actual pocket door hit should survive", 1, pocketMerged.size)
+        assertEquals("Pocket door", pocketMerged.single().title)
+
+        // Fixture C (Pill honesty): Towing query where Web hits and IRC returns 2 irrelevant sections
+        // -> IRC sections are dropped by relevance floor AND pill honestly says "IRC: no hit"
+        val towRouter = UnifiedSearchRouter(
+            kbProvider = FakeProvider("KB") { _, _ -> ProviderOutcome.Empty("KB") },
+            webProvider = FakeProvider("Web") { _, _ ->
+                ProviderOutcome.Hits(
+                    "Web",
+                    listOf(SearchCandidate(SearchSourceKind.WEB, "[Web: ford.com]", "2024 Ford Maverick Tow Capacity", "The 2024 Ford Maverick tow capacity is 2,000 lbs standard and 4,000 lbs with the 4K Tow Package.", url = "https://ford.com/maverick-tow", authority = 8)),
+                    "page"
+                )
+            },
+            kiwixProvider = FakeProvider("Kiwix") { _, _ -> ProviderOutcome.Empty("Kiwix") },
+            ircProvider = FakeProvider("IRC") { _, _ ->
+                ProviderOutcome.Hits(
+                    "IRC",
+                    listOf(
+                        SearchCandidate(SearchSourceKind.IRC, "[IRC R301.1]", "R301.1 2024 Design Capacity", "Structural capacity of buildings under the 2024 code.", sectionId = "R301.1"),
+                        SearchCandidate(SearchSourceKind.IRC, "[IRC R502.3]", "R502.3 Floor Load Capacity", "Live load capacity tables for wood joists.", sectionId = "R502.3")
+                    ),
+                    "sections"
+                )
+            },
+            wifiChecker = FakeWifi(true),
+            zimGate = ReentrantLock()
+        )
+        val towRes = towRouter.search("2024 ford maverick tow capacity")
+        assertTrue(towRes.hasHits)
+        assertFalse("Irrelevant IRC sections must be dropped from packed hits", towRes.selectedHits.any { it.sourceKind == SearchSourceKind.IRC })
+        assertTrue("Pill must report Web: 1 page: ${towRes.routingStatusLine}", towRes.routingStatusLine.contains("Web: 1 page"))
+        assertTrue("Pill must honestly report IRC: no hit when 0 IRC sections packed: ${towRes.routingStatusLine}", towRes.routingStatusLine.contains("IRC: no hit"))
+        assertFalse("Pill must NEVER report IRC: 2 sections when 0 were packed: ${towRes.routingStatusLine}", towRes.routingStatusLine.contains("IRC: 2"))
+    }
+
+    // 26. Item 6: Verify TTS sanitizer strips ALL exact live overlay citation shapes + status line
+    @Test
+    fun item6_ttsSanitizerStripsExactLiveOverlayCitationShapesAndStatusLine() {
+        val liveOverlayReply = """
+            Search · KB: no hit · Web: skipped, no Wi-Fi · Wikipedia: 1 result · Appropedia: 1 result · IRC: 1 section
+            Exterior egress doors must have a clear width of at least 32 inches [IRC R311.2] [1].
+            A hydraulic ram lifts water using water hammer pressure [Wikipedia] ([Appropedia]) [1, 2].
+            Your shop note matches [KB: Shop Door] and online specs confirm [Web: finehomebuilding.com].
+        """.trimIndent()
+
+        val spoken = CampfireVoiceEngine.sanitizeForSpeech(liveOverlayReply)
+        assertFalse("Routing status line must be stripped: $spoken", spoken.contains("Search ·"))
+        assertFalse("[IRC R311.2] must be stripped: $spoken", spoken.contains("IRC") || spoken.contains("R311.2"))
+        assertFalse("[Wikipedia] must be stripped: $spoken", spoken.contains("Wikipedia"))
+        assertFalse("[Appropedia] must be stripped: $spoken", spoken.contains("Appropedia"))
+        assertFalse("Numeric [1] / [1, 2] must be stripped: $spoken", spoken.contains("[1") || spoken.contains("]"))
+        assertFalse("Empty parens left after stripping ([Appropedia]) must be cleaned: $spoken", spoken.contains("()"))
+        assertFalse("[KB: ...] and [Web: ...] must be stripped: $spoken", spoken.contains("KB:") || spoken.contains("Web:"))
+        assertTrue("Actual spoken answer and measurements preserved: $spoken", spoken.contains("clear width of at least 32 inches."))
+        assertTrue("Second sentence preserved cleanly: $spoken", spoken.contains("A hydraulic ram lifts water using water hammer pressure."))
     }
 }

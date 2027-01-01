@@ -32,11 +32,12 @@ class SearchTool(
     private val router: UnifiedSearchRouter,
     private val excludeNoteIds: Set<String> = emptySet(),
     private val onRoutingStatus: (String) -> Unit = {},
-    private val onResult: (UnifiedSearchResult) -> Unit = {}
+    private val onResult: (UnifiedSearchResult) -> Unit = {},
+    preFetchedResult: UnifiedSearchResult? = null
 ) : ToolSet {
 
-    private val executedOnce = AtomicBoolean(false)
-    private val lastResult = AtomicReference<UnifiedSearchResult?>(null)
+    private val executedOnce = AtomicBoolean(preFetchedResult != null)
+    private val lastResult = AtomicReference<UnifiedSearchResult?>(preFetchedResult)
 
     @Tool(
         description = "Search Ryan's personal Knowledge Base notes, live Web (when on Wi-Fi), " +
@@ -171,26 +172,30 @@ object SearchToolSpine {
         router: UnifiedSearchRouter,
         excludeNoteIds: Set<String> = emptySet(),
         onRoutingStatus: (String) -> Unit = {},
-        onResult: (UnifiedSearchResult) -> Unit = {}
+        onResult: (UnifiedSearchResult) -> Unit = {},
+        preFetchedResult: UnifiedSearchResult? = null
     ): SearchTool = SearchTool(
         router = router,
         excludeNoteIds = excludeNoteIds,
         onRoutingStatus = onRoutingStatus,
-        onResult = onResult
+        onResult = onResult,
+        preFetchedResult = preFetchedResult
     )
 
     fun buildSearchToolProvider(
         router: UnifiedSearchRouter,
         excludeNoteIds: Set<String> = emptySet(),
         onRoutingStatus: (String) -> Unit = {},
-        onResult: (UnifiedSearchResult) -> Unit = {}
+        onResult: (UnifiedSearchResult) -> Unit = {},
+        preFetchedResult: UnifiedSearchResult? = null
     ): ToolProvider? = try {
         tool(
             buildSearchToolSet(
                 router = router,
                 excludeNoteIds = excludeNoteIds,
                 onRoutingStatus = onRoutingStatus,
-                onResult = onResult
+                onResult = onResult,
+                preFetchedResult = preFetchedResult
             )
         )
     } catch (t: Throwable) {
@@ -224,5 +229,183 @@ object SearchToolSpine {
             onStatus(msg)
             ToolRegistrationResult(conversation = null, errorMessage = msg)
         }
+    }
+}
+
+/**
+ * Item 1b: Deterministic plain-text pseudo-tool-call interceptor shared by Main Chat and Overlay.
+ *
+ * When a small on-device model writes literal `search(query="...")` as plain reply text instead
+ * of emitting a native tool call, this interceptor:
+ * 1. Detects the pseudo-call (tolerating quote/spacing/positional variants) while strictly
+ *    ignoring fenced (```...```) and inline (`...`) code blocks.
+ * 2. Strips the fake syntax from displayed text.
+ * 3. Drives at most ONE intercepted search + second model pass per turn. If pass 2 still emits
+ *    a pseudo-call, it strips the syntax and falls back to an honest no-results reply — never
+ *    looping and never displaying raw pseudo-call text.
+ */
+data class PseudoSearchCall(
+    val query: String,
+    val rawMatch: String
+)
+
+data class InterceptedTurnResult(
+    val finalReply: String,
+    val searchResult: UnifiedSearchResult? = null,
+    val intercepted: Boolean = false,
+    val secondPassHadPseudoCall: Boolean = false
+)
+
+object PseudoToolCallInterceptor {
+
+    const val HONEST_NO_RESULTS_REPLY =
+        "I couldn't find verified results for that right now."
+
+    // Matches fenced code blocks (```...```) or inline code spans (`...`) so code quotes are ignored.
+    private val CODE_SEGMENT_REGEX = Regex("""```[\s\S]*?(?:```|$)|`[^`\n]*`""")
+
+    // Matches plain-text search pseudo-calls:
+    //   search(query="...") / search(query='...') / search( query = "..." ) / search("...") / search('...') / search(q="...")
+    private val PSEUDO_CALL_REGEX = Regex(
+        """(?i)(?<![A-Za-z0-9_])search\s*\(\s*(?:(?:query|q)\s*=\s*)?(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')\s*\)\s*;?"""
+    )
+
+    // Matches a trailing partial pseudo-call while tokens are still streaming in.
+    private val TRAILING_PARTIAL_PSEUDO_CALL_REGEX = Regex(
+        """(?i)(?<![A-Za-z0-9_])search\s*\(\s*(?:(?:query|q)\s*=\s*)?(?:["'][^"'\n]*)?$"""
+    )
+
+    private data class TextSegment(val text: String, val isCode: Boolean)
+
+    private fun splitCodeSegments(input: String): List<TextSegment> {
+        if (input.isEmpty()) return emptyList()
+        val segments = mutableListOf<TextSegment>()
+        var cursor = 0
+        for (m in CODE_SEGMENT_REGEX.findAll(input)) {
+            if (m.range.first > cursor) {
+                segments.add(TextSegment(input.substring(cursor, m.range.first), isCode = false))
+            }
+            segments.add(TextSegment(m.value, isCode = true))
+            cursor = m.range.last + 1
+        }
+        if (cursor < input.length) {
+            segments.add(TextSegment(input.substring(cursor), isCode = false))
+        }
+        return segments
+    }
+
+    /**
+     * Returns the first plain-text `search(...)` pseudo-call outside fenced/inline code blocks,
+     * or null if none is present.
+     */
+    fun detect(reply: String): PseudoSearchCall? {
+        if (reply.isBlank() || !reply.contains("search", ignoreCase = true)) return null
+        for (seg in splitCodeSegments(reply)) {
+            if (seg.isCode) continue
+            val m = PSEUDO_CALL_REGEX.find(seg.text) ?: continue
+            val rawQuery = (m.groupValues[1].ifEmpty { m.groupValues[2] })
+                .replace("\\\"", "\"")
+                .replace("\\'", "'")
+                .trim()
+            if (rawQuery.isNotBlank()) {
+                return PseudoSearchCall(query = rawQuery, rawMatch = m.value)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Strips all plain-text `search(...)` pseudo-calls outside code blocks while preserving
+     * fenced/inline code examples verbatim.
+     */
+    fun stripFromDisplay(reply: String): String {
+        if (reply.isBlank() || !reply.contains("search", ignoreCase = true)) return reply.trim()
+        val rebuilt = buildString {
+            for (seg in splitCodeSegments(reply)) {
+                if (seg.isCode) {
+                    append(seg.text)
+                } else {
+                    append(PSEUDO_CALL_REGEX.replace(seg.text, ""))
+                }
+            }
+        }
+        return rebuilt
+            .replace(Regex("""[ \t]{2,}"""), " ")
+            .replace(Regex("""(?m)^[ \t]+$"""), "")
+            .replace(Regex("""\n{3,}"""), "\n\n")
+            .trim()
+    }
+
+    /**
+     * Strips complete and trailing partial plain-text pseudo-calls while streaming so fake
+     * syntax never flashes in the live reply bubble.
+     */
+    fun stripStreamingPreview(partialReply: String): String {
+        val withoutComplete = stripFromDisplay(partialReply)
+        if (withoutComplete.isBlank() || !withoutComplete.contains("search", ignoreCase = true)) {
+            return withoutComplete
+        }
+        val segments = splitCodeSegments(withoutComplete)
+        if (segments.isEmpty() || segments.last().isCode) return withoutComplete
+        val updatedLast = TRAILING_PARTIAL_PSEUDO_CALL_REGEX.replace(segments.last().text, "")
+        return buildString {
+            for (i in 0 until segments.lastIndex) append(segments[i].text)
+            append(updatedLast)
+        }.trim()
+    }
+
+    /**
+     * Executes at most ONE intercepted search + second model pass when [pass1Reply] contains
+     * a plain-text `search(...)` pseudo-call. If [pass2Generator] still emits a pseudo-call,
+     * it strips the syntax and returns an honest no-results reply without looping.
+     */
+    suspend fun resolveWithSingleIntercept(
+        pass1Reply: String,
+        allowSearch: Boolean,
+        alreadyForceRouted: Boolean,
+        router: UnifiedSearchRouter?,
+        excludeNoteIds: Set<String> = emptySet(),
+        onRoutingStatus: (String) -> Unit = {},
+        pass2Generator: suspend (UnifiedSearchResult) -> String
+    ): InterceptedTurnResult {
+        val detected = detect(pass1Reply)
+            ?: return InterceptedTurnResult(finalReply = pass1Reply.trim(), intercepted = false)
+
+        if (!allowSearch || alreadyForceRouted || router == null) {
+            val stripped = stripFromDisplay(pass1Reply)
+            return InterceptedTurnResult(
+                finalReply = stripped.ifBlank { HONEST_NO_RESULTS_REPLY },
+                intercepted = false
+            )
+        }
+
+        val scope = SearchIntentRouter.detectScope(detected.query)
+        val searchRes = router.search(
+            query = detected.query,
+            scope = scope,
+            excludeNoteIds = excludeNoteIds
+        )
+        onRoutingStatus(searchRes.routingStatusLine)
+
+        val pass2Raw = pass2Generator(searchRes)
+        val pass2Pseudo = detect(pass2Raw)
+        if (pass2Pseudo != null) {
+            // Never loop: strip raw syntax and answer honestly without results if empty.
+            val stripped2 = stripFromDisplay(pass2Raw)
+            return InterceptedTurnResult(
+                finalReply = stripped2.ifBlank { HONEST_NO_RESULTS_REPLY },
+                searchResult = searchRes,
+                intercepted = true,
+                secondPassHadPseudoCall = true
+            )
+        }
+
+        val clean2 = pass2Raw.trim()
+        return InterceptedTurnResult(
+            finalReply = clean2.ifBlank { HONEST_NO_RESULTS_REPLY },
+            searchResult = searchRes,
+            intercepted = true,
+            secondPassHadPseudoCall = false
+        )
     }
 }

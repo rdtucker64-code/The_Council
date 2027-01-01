@@ -177,6 +177,100 @@ object SearchIntentRouter {
         """(?i)^(?:hey\s+|ok\s+|okay\s+)?(?:please\s+)?(?:can\s+you\s+|could\s+you\s+|would\s+you\s+|go\s+ahead\s+and\s+|just\s+)?(?:do\s+a\s+|run\s+a\s+)?(?:web\s*search(?:\s+(?:for|about|on))?|search\s+(?:the\s+(?:web|internet)\s+(?:for|about|on)|online\s+(?:for|about|on)|my\s+(?:saved\s+)?notes?\s+(?:for|about|on)|the\s+(?:irc\s+)?code\s*book\s+(?:for|about|on)|irc\s+(?:for|about|on)|kiwix(?:\s+library)?\s+(?:for|about|on)|for|about|on)|check\s+(?:online\s+(?:for|about|on)|my\s+(?:saved\s+)?notes?\s+(?:for|about|on)|the\s+(?:irc\s+)?code\s*book\s+(?:for|about|on)|irc\s+(?:for|about|on)|kiwix(?:\s+library)?\s+(?:for|about|on)|appropedia\s+(?:for|about|on)|the\s+building\s+code\s+(?:for|about|on))|find\s+online\s+(?:for\s+)?|look\s+up(?:\s+in\s+(?:my\s+notes?|kiwix|the\s+code\s*book|irc))?(?:\s+(?:for|about))?|google)\s*:?\s*"""
     )
 
+    private val TRAILING_SCOPE_OR_SEARCH_REGEX = Regex(
+        """(?i)[.,;!?-]*\s*(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?(?:(?:check|search|look\s+(?:it|that|this)?\s*up(?:\s+in)?|look\s+in)\s+(?:the\s+)?(?:irc(?:\s+code(?:\s*book)?)?|code\s*book|building\s+code|kiwix(?:\s+library)?|offline\s+(?:wiki|wikipedia|library)|appropedia|my\s+(?:saved\s+)?notes?|kb|knowledge\s+base|online|the\s+web)|(?:do\s+a\s+|run\s+a\s+)?web\s*search|look\s+(?:it|that|this)\s+up|find\s+online|check\s+online)[?!.\s]*$"""
+    )
+
+    private val STANDALONE_QUESTION_LEAD_REGEX = Regex(
+        """(?i)^(?:what|whats|what's|who|whos|who's|where|when|how|why|which)\b"""
+    )
+
+    private val FOLLOWUP_FRAGMENT_LEAD_REGEX = Regex(
+        """(?i)^(?:yes|no|yeah|yep|nope|standard|exterior|interior|bearing|non-?bearing|load-?bearing|it'?s|that'?s|for|with|using|on|in|about|\d+(?:\s*x\s*\d+|\s*(?:in|inch|inches|ft|foot|feet|psf|psi)))\b"""
+    )
+
+    private val QUERY_CORE_STOPWORDS = setOf(
+        "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+        "do", "does", "did", "can", "could", "would", "should", "will", "shall",
+        "how", "many", "much", "what", "whats", "who", "where", "when", "why", "which",
+        "for", "of", "to", "in", "on", "at", "by", "with", "from", "about", "into",
+        "my", "your", "our", "his", "her", "their", "this", "that", "these", "those",
+        "please", "need", "want", "tell", "me", "give", "find", "check", "search", "look",
+        "up", "it", "there", "i", "we", "you", "and", "or", "if", "so", "just", "get"
+    )
+
+    private fun extractCoreQueryPhrase(text: String): String {
+        return text.replace("’", "'")
+            .replace(Regex("""[^A-Za-z0-9./\-'\s]"""), " ")
+            .split(Regex("""\s+"""))
+            .map { it.trim('.', '-', '/', '\'') }
+            .filter { tok ->
+                val low = tok.lowercase(Locale.ROOT)
+                tok.isNotBlank() && (tok.any { it.isDigit() } || (tok.length >= 2 && low !in QUERY_CORE_STOPWORDS))
+            }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+            .take(10)
+            .joinToString(" ")
+    }
+
+    private fun mergeFollowUpWithPreviousQuestion(
+        strippedCurrent: String,
+        recentUserContext: String,
+        hadTrailingDirective: Boolean,
+        hasExplicitScopePhrase: Boolean
+    ): String {
+        val lastUserTurn = recentUserContext.lines()
+            .map { it.trim() }
+            .lastOrNull { it.isNotBlank() }
+            .orEmpty()
+        if (lastUserTurn.isBlank()) return strippedCurrent
+
+        val prevCore = extractCoreQueryPhrase(lastUserTurn)
+        if (prevCore.isBlank()) return strippedCurrent
+
+        val curTokens = SearchResultMerger.tokenizeQuery(strippedCurrent)
+        val prevTokens = SearchResultMerger.tokenizeQuery(prevCore)
+        val curStems = curTokens.map { KbUtils.stemWord(it) }.toSet()
+        val prevStems = prevTokens.map { KbUtils.stemWord(it) }.toSet()
+
+        val isAnaphoric = strippedCurrent.length < 2 ||
+            strippedCurrent.equals("it", true) ||
+            strippedCurrent.equals("that", true) ||
+            strippedCurrent.equals("this", true) ||
+            Regex("""(?i)\b(?:it|that|this|them|those|same\s+one)\b""").containsMatchIn(strippedCurrent)
+
+        val hasExplicitSectionRef = CodeBookQueryCleaner.clean(strippedCurrent).sectionRef != null
+        val isStandaloneQuestion = STANDALONE_QUESTION_LEAD_REGEX.containsMatchIn(strippedCurrent)
+        val isModifierFragment = !isStandaloneQuestion && !hasExplicitSectionRef &&
+            FOLLOWUP_FRAGMENT_LEAD_REGEX.containsMatchIn(strippedCurrent)
+        val sharedStemCount = curStems.intersect(prevStems).size
+        val alreadyContainsMostPrev = prevStems.isNotEmpty() &&
+            sharedStemCount.toDouble() / prevStems.size.toDouble() >= 0.65
+
+        val shouldMerge = when {
+            alreadyContainsMostPrev -> false
+            isAnaphoric -> true
+            hadTrailingDirective && !isStandaloneQuestion && !hasExplicitSectionRef -> true
+            isModifierFragment && hasExplicitScopePhrase -> true
+            sharedStemCount >= 1 && !isStandaloneQuestion && !hasExplicitSectionRef -> true
+            else -> false
+        }
+        if (!shouldMerge) return strippedCurrent
+
+        val extraCurrentWords = strippedCurrent
+            .replace(Regex("""[.,;!?]+"""), " ")
+            .split(Regex("""\s+"""))
+            .filter { it.isNotBlank() }
+            .filterNot { w ->
+                val stem = KbUtils.stemWord(w.lowercase(Locale.ROOT))
+                stem.length >= 3 && stem in prevStems && !w.any { it.isDigit() }
+            }
+            .joinToString(" ")
+            .trim()
+
+        return if (extraCurrentWords.isBlank()) prevCore else "$prevCore $extraCurrentWords"
+    }
+
     fun detectScope(text: String): SearchScope {
         val trimmed = text.trim()
         if (trimmed.isBlank()) return SearchScope.ALL
@@ -205,19 +299,36 @@ object SearchIntentRouter {
         }
 
         val extractedQuery = if (isBareFollowUp) {
-            DynamicRetriever.extractPushbackFallbackQuery(
-                userMessage = "",
-                recentContext = recentUserContext,
-                sessionNotes = ""
-            ).ifBlank { recentUserContext.trim().take(120) }
+            val lastUserTurn = recentUserContext.lines().map { it.trim() }.lastOrNull { it.isNotBlank() }.orEmpty()
+            extractCoreQueryPhrase(lastUserTurn).ifBlank {
+                DynamicRetriever.extractPushbackFallbackQuery(
+                    userMessage = "",
+                    recentContext = recentUserContext,
+                    sessionNotes = ""
+                ).ifBlank { lastUserTurn.take(120) }
+            }
         } else {
-            val stripped = PREFIX_STRIP_REGEX.replaceFirst(trimmed, "")
+            val hadTrailingDirective = TRAILING_SCOPE_OR_SEARCH_REGEX.containsMatchIn(trimmed)
+            val withoutTrailing = TRAILING_SCOPE_OR_SEARCH_REGEX.replaceFirst(trimmed, "")
+            val stripped = PREFIX_STRIP_REGEX.replaceFirst(withoutTrailing, "")
                 .replace(Regex("""(?i)\b(?:in\s+my\s+(?:saved\s+)?notes?|from\s+my\s+(?:saved\s+)?notes?|in\s+(?:the\s+)?(?:irc|code\s*book|building\s+code|kiwix|offline\s+library)|on\s+the\s+web|online)\b"""), " ")
                 .replace(Regex("""\s+"""), " ")
-                .trim(' ', '?', '.', '!', ':', '"', '\'')
+                .trim(' ', '?', '.', '!', ':', ',', '"', '\'')
             when {
-                stripped.length >= 2 && !stripped.equals("it", true) && !stripped.equals("that", true) && !stripped.equals("this", true) -> stripped
-                recentUserContext.isNotBlank() -> DynamicRetriever.extractPushbackFallbackQuery("", recentUserContext, "")
+                stripped.length >= 2 && !stripped.equals("it", true) && !stripped.equals("that", true) && !stripped.equals("this", true) -> {
+                    mergeFollowUpWithPreviousQuestion(
+                        strippedCurrent = stripped,
+                        recentUserContext = recentUserContext,
+                        hadTrailingDirective = hadTrailingDirective,
+                        hasExplicitScopePhrase = hasExplicitScopePhrase
+                    )
+                }
+                recentUserContext.isNotBlank() -> {
+                    val lastUserTurn = recentUserContext.lines().map { it.trim() }.lastOrNull { it.isNotBlank() }.orEmpty()
+                    extractCoreQueryPhrase(lastUserTurn).ifBlank {
+                        DynamicRetriever.extractPushbackFallbackQuery("", recentUserContext, "")
+                    }
+                }
                 else -> trimmed
             }
         }
@@ -257,6 +368,49 @@ object SearchResultMerger {
     private val PERSONAL_CUE_REGEX = Regex(
         """(?i)\b(?:my|mine|our|ours|project|build|truck|car|house|barn|shop|garage|farm|notes?|saved|todo|to-do|estimate|client)\b"""
     )
+
+    private val GENERIC_LOW_SIGNAL_TOKENS = setOf(
+        "spec", "specs", "specification", "specifications", "capacity", "size", "sizing",
+        "rating", "weight", "type", "model", "part", "parts", "price", "cost", "guide",
+        "info", "information", "definition", "widget", "torque", "standard", "code",
+        "table", "section", "value", "number", "max", "min", "best", "new", "year",
+        "width", "length", "height", "depth", "load", "limit", "range", "rate",
+        "data", "details", "overview", "dosing", "dose"
+    )
+
+    private val YEAR_TOKEN_REGEX = Regex("""^(?:19|20)\d{2}$""")
+    private val LUMBER_OR_UNIT_TOKEN_REGEX = Regex("""^(?:\d+x\d+|\d+(?:\.\d+)?(?:in|ft|lb|lbs|kg|mm|cm|psf|psi|amp|amps|v|w|kw|hp|cc|ml|mg|oz|gal))$""")
+    private val IRC_REF_TOKEN_REGEX = Regex("""^[a-z]\d{3,4}(?:\.\d+)*$""")
+    private val RARE_CONSONANT_RUN_REGEX = Regex("""[bcdfghjklmnpqrstvwxz]{5,}""")
+
+    /**
+     * Identifies high-specificity / gibberish / rare alphanumeric tokens (e.g. "zxqvblorp99123")
+     * whose absence from a candidate document strongly signals a false-positive hit.
+     */
+    internal fun isStronglyDistinctiveToken(token: String): Boolean {
+        val low = token.lowercase(Locale.ROOT)
+        if (low.length < 5) return false
+        if (YEAR_TOKEN_REGEX.matches(low) || LUMBER_OR_UNIT_TOKEN_REGEX.matches(low) || IRC_REF_TOKEN_REGEX.matches(low)) {
+            return false
+        }
+        val hasLetter = low.any { it in 'a'..'z' }
+        val hasDigit = low.any { it in '0'..'9' }
+        // Mixed alphanumeric identifier (e.g., zxqvblorp99123, xr9000b) — exclude short model tokens like f150
+        if (hasLetter && hasDigit && low.length >= 6) return true
+        // Unusual consonant clusters (e.g. zxqvblorp) not ending in normal English plural suffixes
+        if (hasLetter && RARE_CONSONANT_RUN_REGEX.containsMatchIn(low) &&
+            !low.endsWith("ths") && !low.endsWith("ghts") && !low.endsWith("ngths")
+        ) {
+            return true
+        }
+        // Very low vowel ratio on long alphabetic strings (gibberish / rare acronyms)
+        val lettersOnly = low.filter { it in 'a'..'z' }
+        if (lettersOnly.length >= 7) {
+            val vowels = lettersOnly.count { it in "aeiouy" }
+            if (vowels.toDouble() / lettersOnly.length.toDouble() < 0.16) return true
+        }
+        return false
+    }
 
     fun tokenizeQuery(query: String): List<String> {
         if (query.isBlank()) return emptyList()
@@ -304,22 +458,47 @@ object SearchResultMerger {
         val bodyStems = bodyWords.map { KbUtils.stemWord(it) }.toSet()
 
         var score = 0.0
+        var matchedTotal = 0
+        var matchedSubject = 0
+        var subjectTotal = 0
+        var matchedNonGeneric = 0
+        var nonGenericSubjectTotal = 0
+        var unmatchedDistinctive = 0
         if (queryStems.isNotEmpty()) {
             var titleHits = 0
             var bodyHits = 0
             for (i in queryTokens.indices) {
                 val raw = queryTokens[i]
                 val stem = KbUtils.stemWord(raw)
+                val isYear = YEAR_TOKEN_REGEX.matches(raw)
+                val isIrcRefForNonIrc = candidate.sourceKind != SearchSourceKind.IRC && IRC_REF_TOKEN_REGEX.matches(raw)
+                val isSubjectToken = !isYear && !isIrcRefForNonIrc
+                if (isSubjectToken) {
+                    subjectTotal++
+                    if (raw !in GENERIC_LOW_SIGNAL_TOKENS) nonGenericSubjectTotal++
+                }
                 val inSec = secLower.isNotBlank() && (secLower.contains(raw) || secLower.contains(stem))
                 val inTitle = raw in titleWords || stem in titleStems || titleLower.contains(raw)
                 val inBody = raw in bodyWords || stem in bodyStems || bodyLower.contains(raw)
+                val matched = inSec || inTitle || inBody
                 if (inSec) score += 5.0
                 if (inTitle) {
                     titleHits++
-                    score += 3.0
+                    score += if (isYear) 0.5 else 3.0
                 } else if (inBody) {
                     bodyHits++
-                    score += 1.25
+                    score += if (isYear) 0.25 else 1.25
+                }
+                if (matched) {
+                    matchedTotal++
+                    if (isSubjectToken) {
+                        matchedSubject++
+                        if (raw !in GENERIC_LOW_SIGNAL_TOKENS) {
+                            matchedNonGeneric++
+                        }
+                    }
+                } else if (isStronglyDistinctiveToken(raw)) {
+                    unmatchedDistinctive++
                 }
             }
             val coverage = (titleHits + bodyHits).toDouble() / queryTokens.size.toDouble()
@@ -327,17 +506,36 @@ object SearchResultMerger {
             if (query.trim().length >= 4 && titleLower.contains(query.trim().lowercase(Locale.ROOT))) {
                 score += 4.0
             }
+
+            // Item 5: Unmatched rare/distinctive tokens and single-word / generic-only matches on
+            // multi-word queries must drag score down so nonsense queries ("zxqvblorp99123 widget
+            // torque spec"), incidental single-word hits ("pocket door rollers" -> "Pocket mask"),
+            // and generic-word collisions ("2024 ford maverick tow capacity" -> IRC "2024 Capacity")
+            // fail the relevance floor.
+            if (!candidate.exactMatch) {
+                if (unmatchedDistinctive > 0) {
+                    score -= unmatchedDistinctive * 12.0
+                }
+                if (nonGenericSubjectTotal > 0 && matchedNonGeneric == 0) {
+                    score -= 6.0
+                } else if (subjectTotal >= 3 && matchedSubject <= 1) {
+                    score -= 6.0
+                }
+            }
         }
 
-        // Domain-intent boosts
-        if (candidate.sourceKind == SearchSourceKind.KB && PERSONAL_CUE_REGEX.containsMatchIn(query)) {
-            score += 2.0
-        }
-        if (candidate.sourceKind == SearchSourceKind.IRC && CodeBookQueryCleaner.looksLikeCodeBookQuery(query)) {
-            score += 2.5
-        }
-        if (candidate.sourceKind == SearchSourceKind.WEB) {
-            score += (candidate.authority.coerceIn(-4, 9)) * 0.35
+        // Domain-intent boosts (only when candidate has positive relevance signal — never rescue
+        // penalized/irrelevant hits above MIN_RELEVANCE_SCORE)
+        if (matchedTotal > 0 && score > 0.0) {
+            if (candidate.sourceKind == SearchSourceKind.KB && PERSONAL_CUE_REGEX.containsMatchIn(query)) {
+                score += 2.0
+            }
+            if (candidate.sourceKind == SearchSourceKind.IRC && CodeBookQueryCleaner.looksLikeCodeBookQuery(query)) {
+                score += 2.5
+            }
+            if (candidate.sourceKind == SearchSourceKind.WEB) {
+                score += (candidate.authority.coerceIn(-4, 9)) * 0.35
+            }
         }
         if (candidate.exactMatch) {
             score += 15.0
@@ -869,9 +1067,9 @@ class UnifiedSearchRouter(
             totalCapChars = SearchResultMerger.MAX_TOTAL_CHARS
         )
 
-        val expandedOutcomes = expandKiwixStatusOutcomes(outcomes)
+        val packedOutcomes = reconcileStatusOutcomesWithSelected(outcomes, selected)
         val statusLine = SearchResultFormatter.formatRoutingStatus(
-            outcomes = expandedOutcomes,
+            outcomes = packedOutcomes,
             hasHits = selected.isNotEmpty()
         )
         val fenced = SearchResultFormatter.format(cleanQuery, selected)
@@ -880,7 +1078,7 @@ class UnifiedSearchRouter(
             query = cleanQuery,
             scope = scope,
             selectedHits = selected,
-            outcomes = expandedOutcomes,
+            outcomes = packedOutcomes,
             fencedBlock = fenced,
             routingStatusLine = statusLine,
             hasHits = selected.isNotEmpty(),
@@ -897,20 +1095,53 @@ class UnifiedSearchRouter(
         search(query, scope, excludeNoteIds, preTurnKbCandidates)
     }
 
-    private fun expandKiwixStatusOutcomes(outcomes: List<ProviderOutcome>): List<ProviderOutcome> {
+    /**
+     * Item 5 (Pill Honesty): Reconciles raw provider outcomes against [selected] hits actually
+     * packed into context. Preserves Skipped and Dropped statuses verbatim, but counts only
+     * surviving packed hits for Hits/Empty outcomes so the routing pill never claims e.g.
+     * "IRC: 2 sections" when 0 IRC sections survived relevance filtering.
+     */
+    private fun reconcileStatusOutcomesWithSelected(
+        outcomes: List<ProviderOutcome>,
+        selected: List<SearchCandidate>
+    ): List<ProviderOutcome> {
         val out = mutableListOf<ProviderOutcome>()
         for (o in outcomes) {
-            if (o is ProviderOutcome.Hits && o.sourceName == "Kiwix") {
-                val grouped = o.candidates.groupBy { it.sourceKind }
-                if (grouped.isEmpty()) {
-                    out.add(ProviderOutcome.Empty("Kiwix"))
-                } else {
-                    for ((kind, list) in grouped) {
-                        out.add(ProviderOutcome.Hits(kind.displayName, list, if (list.size == 1) "result" else "results"))
+            if (o is ProviderOutcome.Skipped || o is ProviderOutcome.Dropped) {
+                out.add(o)
+                continue
+            }
+            when (o.sourceName) {
+                "KB" -> {
+                    val packed = selected.filter { it.sourceKind == SearchSourceKind.KB }
+                    if (packed.isEmpty()) out.add(ProviderOutcome.Empty("KB"))
+                    else out.add(ProviderOutcome.Hits("KB", packed, if (packed.size == 1) "hit" else "hits"))
+                }
+                "Web" -> {
+                    val packed = selected.filter { it.sourceKind == SearchSourceKind.WEB }
+                    if (packed.isEmpty()) out.add(ProviderOutcome.Empty("Web"))
+                    else out.add(ProviderOutcome.Hits("Web", packed, if (packed.size == 1) "page" else "pages"))
+                }
+                "Kiwix" -> {
+                    val packed = selected.filter {
+                        it.sourceKind == SearchSourceKind.WIKIPEDIA ||
+                            it.sourceKind == SearchSourceKind.APPROPEDIA ||
+                            it.sourceKind == SearchSourceKind.KIWIX
+                    }
+                    if (packed.isEmpty()) {
+                        out.add(ProviderOutcome.Empty("Kiwix"))
+                    } else {
+                        for ((kind, list) in packed.groupBy { it.sourceKind }) {
+                            out.add(ProviderOutcome.Hits(kind.displayName, list, if (list.size == 1) "result" else "results"))
+                        }
                     }
                 }
-            } else {
-                out.add(o)
+                "IRC" -> {
+                    val packed = selected.filter { it.sourceKind == SearchSourceKind.IRC }
+                    if (packed.isEmpty()) out.add(ProviderOutcome.Empty("IRC"))
+                    else out.add(ProviderOutcome.Hits("IRC", packed, if (packed.size == 1) "section" else "sections"))
+                }
+                else -> out.add(o)
             }
         }
         return out

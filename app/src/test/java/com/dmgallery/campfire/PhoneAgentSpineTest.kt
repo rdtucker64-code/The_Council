@@ -369,16 +369,31 @@ class PhoneAgentSpineTest {
             }
             assertEquals(listOf("search"), toolNames)
 
-            // 2. Explicit "do a websearch" force-routes pre-turn and detaches SEARCH (one injection per turn)
+            // 2. Explicit "do a websearch" force-routes pre-turn, KEEPS SEARCH attached (Item 2),
+            //    and caches pre-fetched results so any model call to search() never re-runs the router.
             val explicitPlan = OverlayAgentController.planTurn(
                 userMessage = "do a websearch for 2024 Ford Maverick towing capacity",
                 profile = full,
                 searchRouter = router
             )
             assertTrue(explicitPlan.searchForceRouted)
-            assertFalse("Force-routed overlay turn must detach SEARCH tool", GatedTool.SEARCH in explicitPlan.gatedTools)
+            assertTrue("Force-routed overlay turn MUST keep SEARCH attached so tool list is truthful", GatedTool.SEARCH in explicitPlan.gatedTools)
+            assertNotNull("Force-routed overlay plan must carry preFetchedSearchResult", explicitPlan.preFetchedSearchResult)
             assertTrue(explicitPlan.preTurnReferenceBlock.contains("[Web: ford.com]"))
             assertTrue(explicitPlan.routingStatusLine.contains("Web: 1 page"))
+
+            val pillCountAfterForceRoute = java.util.concurrent.atomic.AtomicInteger(0)
+            val forceRoutedTools = OverlayAgentController.buildToolSets(
+                context = ctx,
+                plan = explicitPlan,
+                actionGate = PhoneActionGate(ctx),
+                searchRouter = router,
+                onSources = { pillCountAfterForceRoute.incrementAndGet() }
+            )
+            val searchTool = forceRoutedTools.filterIsInstance<com.dmgallery.campfire.search.SearchTool>().single()
+            val cachedBlock = searchTool.search("2024 Ford Maverick towing capacity")
+            assertEquals("Cached guard must return exact pre-fetched fenced block", explicitPlan.preTurnReferenceBlock, cachedBlock)
+            assertEquals("Cached guard must NOT emit a second pill", 0, pillCountAfterForceRoute.get())
         } finally {
             dir.deleteRecursively()
         }

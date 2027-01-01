@@ -67,6 +67,9 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -2642,7 +2645,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
         contextWindowOverride: Int? = null,
         searchForceRouted: Boolean = false,
         searchDisabledInProfile: Boolean = false,
-        excludeKbNoteIds: Set<String> = emptySet()
+        excludeKbNoteIds: Set<String> = emptySet(),
+        preFetchedSearchResult: com.dmgallery.campfire.search.UnifiedSearchResult? = null
     ): Conversation {
         val selectedProfile = profileOverride
             ?: (if (profileId.isNotBlank()) profileDao.getById(profileId) ?: profiles.firstOrNull { it.id == profileId } else null)
@@ -2900,7 +2904,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             com.dmgallery.campfire.search.SearchToolSpine.buildSearchToolProvider(
                                 router = searchRouter,
                                 excludeNoteIds = excludeKbNoteIds,
-                                onRoutingStatus = { statusLine -> recordToolSource("search", statusLine) }
+                                onRoutingStatus = { statusLine -> recordToolSource("search", statusLine) },
+                                preFetchedResult = preFetchedSearchResult
                             )?.let { add(it) }
                         }
 
@@ -4523,6 +4528,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
             var searchForceRoutedForTurn = false
             var searchDisabledNoticeForTurn = false
             var excludeKbNoteIdsForTurn: Set<String> = chatKbContext.kbRecall.recalledNoteIds
+            var preFetchedSearchResultForTurn: com.dmgallery.campfire.search.UnifiedSearchResult? = null
             var gatedTools: Set<GatedTool> = if (campaignIdNow == null && !researchActive) {
                 ToolGate.selectTools(
                     userMessage = promptText,
@@ -4616,6 +4622,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                         preTurnKbCandidates = chatKbContext.kbRecall.candidates
                                     )
                                     searchForceRoutedForTurn = true
+                                    preFetchedSearchResultForTurn = searchRes
                                     excludeKbNoteIdsForTurn = searchRes.selectedHits
                                         .mapNotNull { it.noteId.takeIf { id -> id.isNotBlank() } }
                                         .toSet()
@@ -4664,7 +4671,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                             contextWindowOverride = researchCtxForTurn,
                             searchForceRouted = searchForceRoutedForTurn,
                             searchDisabledInProfile = searchDisabledNoticeForTurn,
-                            excludeKbNoteIds = excludeKbNoteIdsForTurn
+                            excludeKbNoteIds = excludeKbNoteIdsForTurn,
+                            preFetchedSearchResult = preFetchedSearchResultForTurn
                         )
                     }
                     val conv = conversation ?: throw java.io.IOException("Conversation unavailable")
@@ -4753,12 +4761,17 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                     thought = if (thought.isNotEmpty() && t.startsWith(thought)) t else thought + t
                                 }
 
-                                val displayReply = reply
+                                val rawDisplayReply = reply
                                     .replace(Regex("<\\|tool_call\\>.*?(<\\|\\>|$)", RegexOption.DOT_MATCHES_ALL), "")
                                     .replace("<|tool_call>", "")
                                     .replace("<|observation>", "")
                                     .replace("<|>", "")
                                     .trim()
+                                val displayReply = if (!isDndTurn) {
+                                    com.dmgallery.campfire.search.PseudoToolCallInterceptor.stripStreamingPreview(rawDisplayReply)
+                                } else {
+                                    rawDisplayReply
+                                }
 
                                 messages[replyIdx] = messages[replyIdx].copy(text = displayReply, thinking = thought)
 
@@ -4868,6 +4881,128 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         .replace("<|observation>", "")
                         .replace("<|>", "")
                         .trim()
+
+                    // Item 1b: Deterministic plain-text pseudo-call interceptor (`search(query="...")`).
+                    // Runs at most ONCE per turn: executes UnifiedSearchRouter, renders the same
+                    // routing pill, and runs a clean second pass with fenced results + cached SearchTool.
+                    if (!needsRetry && !isDndTurn && !researchActive &&
+                        com.dmgallery.campfire.search.PseudoToolCallInterceptor.detect(cleanReply) != null
+                    ) {
+                        val interceptRouter = if (searchEnabledForTurn && !searchForceRoutedForTurn) {
+                            com.dmgallery.campfire.search.SearchToolSpine.buildRouter(
+                                context = getApplication<Application>(),
+                                kbDao = kbEntryDao,
+                                bookDao = kiwixBookDao,
+                                profile = activeProfile,
+                                turnGuard = turnGuard,
+                                kbId = GENERAL_KB_ID
+                            )
+                        } else null
+
+                        val intercepted = com.dmgallery.campfire.search.PseudoToolCallInterceptor.resolveWithSingleIntercept(
+                            pass1Reply = cleanReply,
+                            allowSearch = searchEnabledForTurn,
+                            alreadyForceRouted = searchForceRoutedForTurn,
+                            router = interceptRouter,
+                            excludeNoteIds = excludeKbNoteIdsForTurn,
+                            onRoutingStatus = { statusLine ->
+                                synchronized(kiwixSources) { kiwixSources.add(statusLine) }
+                            },
+                            pass2Generator = { searchRes ->
+                                searchForceRoutedForTurn = true
+                                preFetchedSearchResultForTurn = searchRes
+                                excludeKbNoteIdsForTurn = excludeKbNoteIdsForTurn + searchRes.selectedHits
+                                    .mapNotNull { it.noteId.takeIf { id -> id.isNotBlank() } }
+                                    .toSet()
+                                withContext(Dispatchers.Main) {
+                                    if (replyIdx in messages.indices) {
+                                        messages[replyIdx] = messages[replyIdx].copy(text = "", thinking = "")
+                                    }
+                                }
+                                conversation?.close()
+                                val savedForPass2 = messageDao.observeForChat(chatId).first()
+                                    .filter { it.id != userMessageId && it.id != assistantMessageId && it.text.isNotBlank() }
+                                val pass2GatedTools = ToolGate.selectTools(
+                                    userMessage = promptText,
+                                    profile = activeProfile,
+                                    hasAttachment = attachedPath.isNotBlank() || docToolsChatId == chatId,
+                                    searchForceRouted = true
+                                )
+                                val pass2UserPrompt = "${searchRes.fencedBlock}\n\nUser message:\n$promptText"
+                                val pass2Conv = newConversation(
+                                    e = e,
+                                    history = savedForPass2,
+                                    promptOverride = activeChatPromptOverride,
+                                    profileOverride = activeChatProfileOverride,
+                                    extraSystemContext = combinedExtraContext,
+                                    gatedTools = pass2GatedTools,
+                                    incomingTurnTokens = SentencePieceTokenEstimator.countTokens(pass2UserPrompt),
+                                    budgetMode = researchBudgetMode,
+                                    responseTokensOverride = researchReportTokens,
+                                    contextWindowOverride = researchCtxForTurn,
+                                    searchForceRouted = true,
+                                    searchDisabledInProfile = false,
+                                    excludeKbNoteIds = excludeKbNoteIdsForTurn,
+                                    preFetchedSearchResult = searchRes
+                                )
+                                conversation = pass2Conv
+                                var pass2Reply = ""
+                                var pass2Thought = ""
+                                val pass2Img = attachedPath.isNotBlank() && File(attachedPath).exists() &&
+                                    (currentAttachment?.isImage != false && com.dmgallery.campfire.files.FileProcessor.isImageFile(File(attachedPath).name, ""))
+                                val pass2Msg = if (pass2Img) {
+                                    com.google.ai.edge.litertlm.Message.user(
+                                        Contents.of(Content.ImageFile(attachedPath), Content.Text(pass2UserPrompt))
+                                    )
+                                } else {
+                                    com.google.ai.edge.litertlm.Message.user(pass2UserPrompt)
+                                }
+                                val handlePass2Chunk: suspend (com.google.ai.edge.litertlm.Message) -> Unit = { chunk ->
+                                    val nowChunk = System.currentTimeMillis()
+                                    lastTurnActivityAtMs.set(nowChunk)
+                                    if (first < 0) first = nowChunk - t0
+                                    pass2Reply += chunk.toString()
+                                    chunk.finishReason?.takeIf { it.isNotBlank() }?.let { lastFinishReason = it }
+                                    val t2 = chunk.channels["thought"].orEmpty()
+                                    if (t2.isNotEmpty()) {
+                                        pass2Thought = if (pass2Thought.isNotEmpty() && t2.startsWith(pass2Thought)) t2 else pass2Thought + t2
+                                    }
+                                    val cleanPreview = com.dmgallery.campfire.search.PseudoToolCallInterceptor.stripStreamingPreview(
+                                        pass2Reply
+                                            .replace(Regex("<\\|tool_call\\>.*?(<\\|\\>|$)", RegexOption.DOT_MATCHES_ALL), "")
+                                            .replace("<|tool_call>", "")
+                                            .replace("<|observation>", "")
+                                            .replace("<|>", "")
+                                            .trim()
+                                    )
+                                    messages[replyIdx] = messages[replyIdx].copy(text = cleanPreview, thinking = pass2Thought)
+                                }
+                                if (!pass2Conv.automaticToolCalling) {
+                                    ParallelToolRunner.sendMessageWithParallelTools(
+                                        conv = pass2Conv,
+                                        initialMessage = pass2Msg,
+                                        onToolBatchStart = { lastTurnActivityAtMs.set(System.currentTimeMillis()) },
+                                        onToolBatchDone = { lastTurnActivityAtMs.set(System.currentTimeMillis()) },
+                                        onChunk = handlePass2Chunk
+                                    )
+                                } else {
+                                    pass2Conv.sendMessageStream(pass2Msg).collect { chunk ->
+                                        handlePass2Chunk(chunk)
+                                    }
+                                }
+                                thought = pass2Thought
+                                pass2Reply
+                                    .replace(Regex("<\\|tool_call\\>.*?<\\|\\>", RegexOption.DOT_MATCHES_ALL), "")
+                                    .replace("<|tool_call>", "")
+                                    .replace("<|observation>", "")
+                                    .replace("<|>", "")
+                                    .trim()
+                            }
+                        )
+                        cleanReply = intercepted.finalReply
+                        reply = intercepted.finalReply
+                        messages[replyIdx] = messages[replyIdx].copy(text = cleanReply, thinking = thought)
+                    }
 
                     // Phase 1A: Structural-first guard (exception, malformed call, EMPTY/ERROR tool, blank),
                     // then short apology/deflection check. Silent single retry with failed turn dropped & no tools.
@@ -5004,7 +5139,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                 contextWindowOverride = researchCtxForTurn,
                                 searchForceRouted = searchForceRoutedForTurn,
                                 searchDisabledInProfile = searchDisabledNoticeForTurn,
-                                excludeKbNoteIds = excludeKbNoteIdsForTurn
+                                excludeKbNoteIds = excludeKbNoteIdsForTurn,
+                                preFetchedSearchResult = preFetchedSearchResultForTurn
                             )
                         }
                     }
@@ -11496,47 +11632,41 @@ fun ActiveChatScreen(
                                             }
                                         )
                                     }
-                                    val surfaceModifier = if (!m.fromUser && m.debugPrompt.isNotBlank()) {
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .combinedClickable(
-                                                onClick = {},
-                                                onLongClick = { showPromptDialog = true }
-                                            )
-                                    } else {
-                                        Modifier.fillMaxWidth()
-                                    }
-                                    val bubbleBody: @Composable () -> Unit = {
-                                        Surface(
-                                            modifier = surfaceModifier,
-                                            shape = RoundedCornerShape(0.dp),
-                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
-                                            color = if (m.fromUser) {
-                                                MaterialTheme.colorScheme.surfaceVariant
-                                            } else {
-                                                MaterialTheme.colorScheme.surface
+                                    // Item 7: Keep text selection clean and never hijack long-press
+                                    // with a surface-level combinedClickable. Prompt inspection lives
+                                    // in the bottom action row alongside Copy and Read Aloud.
+                                    Surface(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(0.dp),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+                                        color = if (m.fromUser) {
+                                            MaterialTheme.colorScheme.surfaceVariant
+                                        } else {
+                                            MaterialTheme.colorScheme.surface
+                                        }
+                                    ) {
+                                        Column(modifier = Modifier.padding(12.dp)) {
+                                            val speakerHeader = if (!m.fromUser && m.stats.startsWith("Speaker:")) {
+                                                m.stats.removePrefix("Speaker:").trim().takeIf { it.isNotBlank() }
+                                            } else null
+                                            if (speakerHeader != null) {
+                                                Text(
+                                                    text = speakerHeader,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                                Spacer(Modifier.height(4.dp))
                                             }
-                                        ) {
-                                            Column(modifier = Modifier.padding(12.dp)) {
-                                                val speakerHeader = if (!m.fromUser && m.stats.startsWith("Speaker:")) {
-                                                    m.stats.removePrefix("Speaker:").trim().takeIf { it.isNotBlank() }
-                                                } else null
-                                                if (speakerHeader != null) {
-                                                    Text(
-                                                        text = speakerHeader,
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = MaterialTheme.colorScheme.primary
-                                                    )
-                                                    Spacer(Modifier.height(4.dp))
-                                                }
-                                                if (displayText.isNotBlank()) {
+                                            if (displayText.isNotBlank()) {
+                                                SelectionContainer {
                                                     ChatMarkdownView(
                                                         markdown = displayText,
                                                         modifier = Modifier.fillMaxWidth(),
                                                         isFromUser = m.fromUser
                                                     )
                                                 }
+                                            }
                                                 if (m.imagePath.isNotBlank()) {
                                                     val attachFile = remember(m.imagePath) { File(m.imagePath) }
                                                     if (attachFile.exists()) {
@@ -11661,10 +11791,55 @@ fun ActiveChatScreen(
                                                 if (!m.fromUser && displayText.isNotBlank()) {
                                                     val cleanMsg = vm.voiceEngine.cleanTextForSpeech(displayText)
                                                     val isThisSpeaking = vm.voiceEngine.isSpeaking && vm.voiceEngine.currentlySpeakingText == cleanMsg
+                                                    val replyClipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+                                                    var copiedJustNow by remember(m.text) { mutableStateOf(false) }
+                                                    LaunchedEffect(copiedJustNow) {
+                                                        if (copiedJustNow) {
+                                                            kotlinx.coroutines.delay(1500L)
+                                                            copiedJustNow = false
+                                                        }
+                                                    }
                                                     Row(
-                                                        modifier = Modifier.fillMaxWidth(),
-                                                        horizontalArrangement = Arrangement.End
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .padding(top = 4.dp),
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                                        verticalAlignment = Alignment.CenterVertically
                                                     ) {
+                                                        if (copiedJustNow) {
+                                                            Text(
+                                                                text = "Copied",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.primary
+                                                            )
+                                                        }
+                                                        if (m.debugPrompt.isNotBlank()) {
+                                                            IconButton(
+                                                                onClick = { showPromptDialog = true },
+                                                                modifier = Modifier.size(28.dp)
+                                                            ) {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.Info,
+                                                                    contentDescription = "Inspect prompt",
+                                                                    tint = MaterialTheme.colorScheme.outline,
+                                                                    modifier = Modifier.size(16.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                        IconButton(
+                                                            onClick = {
+                                                                replyClipboard.setText(androidx.compose.ui.text.AnnotatedString(displayText))
+                                                                copiedJustNow = true
+                                                            },
+                                                            modifier = Modifier.size(28.dp)
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = if (copiedJustNow) Icons.Default.Check else Icons.Default.ContentCopy,
+                                                                contentDescription = "Copy reply",
+                                                                tint = if (copiedJustNow) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                        }
                                                         IconButton(
                                                             onClick = {
                                                                 if (isThisSpeaking) {
@@ -11673,7 +11848,7 @@ fun ActiveChatScreen(
                                                                     vm.speakMessage(displayText, speakerName = speakerHeader)
                                                                 }
                                                             },
-                                                            modifier = Modifier.size(24.dp)
+                                                            modifier = Modifier.size(28.dp)
                                                         ) {
                                                             Icon(
                                                                 imageVector = if (isThisSpeaking) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
@@ -11727,14 +11902,8 @@ fun ActiveChatScreen(
                                             }
                                         }
                                     }
-                                    if (!m.fromUser && m.debugPrompt.isNotBlank()) {
-                                        bubbleBody()
-                                    } else {
-                                        SelectionContainer { bubbleBody() }
-                                    }
                                 }
                             }
-                        }
 
                         if (!m.fromUser) {
                             val reinforcementTags = remember(m.text) { CombatEngine.parseReinforcementsTag(m.text) }

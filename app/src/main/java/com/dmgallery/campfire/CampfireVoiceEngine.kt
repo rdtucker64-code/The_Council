@@ -278,10 +278,10 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
             """(?im)^\s*Search\s*(?:·|:).*$"""
         )
         private val SEARCH_CITATION_LABEL_REGEX = Regex(
-            """\[(?:Web|KB|Wikipedia|Appropedia|Kiwix|IRC)(?:\s*[: ][^\]]*)?\]""",
+            """\[(?:Web|KB|Wikipedia|Appropedia|Kiwix|IRC)(?:\s*[: /,-][^\]]*)?\]""",
             RegexOption.IGNORE_CASE
         )
-        private val NUMERIC_CITATION_REGEX = Regex("""\[\d{1,3}\]""")
+        private val NUMERIC_CITATION_REGEX = Regex("""\[\d{1,3}(?:\s*[,;\-–]\s*\d{1,3})*\]""")
         private val REFERENCE_FENCE_REGEX = Regex("""<<<(?:END_)?REFERENCE_DATA>>>""", RegexOption.IGNORE_CASE)
 
         fun sanitizeForSpeech(raw: String): String {
@@ -295,6 +295,7 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
             clean = clean.replace(Regex("!\\[[^\\]]*\\]\\([^)]+\\)"), "")
             clean = clean.replace(SEARCH_CITATION_LABEL_REGEX, "")
             clean = clean.replace(NUMERIC_CITATION_REGEX, "")
+            clean = clean.replace(Regex("\\(\\s*\\)"), "")
             clean = clean.replace(Regex("[#*_~>]+"), " ")
             clean = clean.replace(
                 Regex(

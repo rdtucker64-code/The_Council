@@ -14,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
@@ -179,6 +180,7 @@ fun CampfireAssistantOverlay(
         focusManager.clearFocus()
         voiceLoop.cancel()
         voiceEngine.stopSpeaking()
+        val previousOverlayUserMessage = lastUserMessage
         lastUserMessage = trimmed
         lastTurnWasVoice = fromVoice
         isThinking = true
@@ -234,7 +236,8 @@ fun CampfireAssistantOverlay(
                     todayStr = todayStr,
                     phoneCapabilities = phoneCaps,
                     kbNotes = kbNotes,
-                    searchRouter = searchRouter
+                    searchRouter = searchRouter,
+                    recentUserContext = previousOverlayUserMessage
                 ).copy(turnGuard = overlayTurnGuard)
 
                 if (plan.routingStatusLine.isNotBlank()) {
@@ -306,14 +309,101 @@ fun CampfireAssistantOverlay(
                             userMessage = trimmed,
                             fromClarifyChip = fromClarifyChip
                         )
+                        val cleanPreview = com.dmgallery.campfire.search.PseudoToolCallInterceptor.stripStreamingPreview(preview.text)
                         withContext(Dispatchers.Main) {
-                            responseText = preview.text
+                            responseText = cleanPreview
                             localStatus = "Responding..."
                         }
                     }
 
+                    // Item 1b: Deterministic plain-text pseudo-call interceptor on Overlay
+                    // (max 1 intercepted search per turn; never loops, never displays fake syntax).
+                    var effectiveRawReply = sb.toString()
+                    if (com.dmgallery.campfire.search.PseudoToolCallInterceptor.detect(effectiveRawReply) != null) {
+                        val intercepted = com.dmgallery.campfire.search.PseudoToolCallInterceptor.resolveWithSingleIntercept(
+                            pass1Reply = effectiveRawReply,
+                            allowSearch = !plan.searchDisabledInProfile,
+                            alreadyForceRouted = plan.searchForceRouted,
+                            router = searchRouter,
+                            excludeNoteIds = plan.recalledKbNoteIds,
+                            onRoutingStatus = { statusLine ->
+                                coroutineScope.launch(Dispatchers.Main) {
+                                    actionPills.add(statusLine)
+                                }
+                            },
+                            pass2Generator = { searchRes ->
+                                withContext(Dispatchers.Main) {
+                                    responseText = ""
+                                    localStatus = "Searching..."
+                                }
+                                try { tempConv?.close() } catch (_: Exception) {}
+                                tempConv = null
+
+                                val pass2Plan = OverlayAgentController.planInterceptedSearchPass(
+                                    userMessage = trimmed,
+                                    profile = generalProfile,
+                                    searchResult = searchRes,
+                                    todayStr = todayStr,
+                                    phoneCapabilities = phoneCaps,
+                                    turnGuard = overlayTurnGuard
+                                )
+                                val pass2Tools = OverlayAgentController.buildToolProviders(
+                                    context = context,
+                                    plan = pass2Plan,
+                                    actionGate = actionGate,
+                                    searchRouter = searchRouter,
+                                    onSources = { s -> coroutineScope.launch(Dispatchers.Main) { actionPills.add(s) } },
+                                    onPermissionRequired = { perms ->
+                                        coroutineScope.launch(Dispatchers.Main) {
+                                            pendingPhonePermissions = (pendingPhonePermissions + perms).distinct()
+                                        }
+                                    },
+                                    permissionChecker = permissionChecker
+                                )
+                                val pass2Config = ConversationConfig(
+                                    systemInstruction = Contents.of(pass2Plan.systemPrompt),
+                                    thinkingConfig = ThinkingConfig(enableThinking = false),
+                                    samplerConfig = SamplerConfig(
+                                        topK = generalProfile?.topK ?: 40,
+                                        topP = (generalProfile?.topP ?: 0.95f).toDouble(),
+                                        temperature = (generalProfile?.temperature ?: 0.7f).toDouble()
+                                    ),
+                                    maxOutputToken = (generalProfile?.maxTokens ?: 512).coerceAtMost(1024),
+                                    tools = pass2Tools
+                                )
+                                val pass2UserPrompt = "${pass2Plan.preTurnReferenceBlock}\n\nUser message:\n$trimmed"
+                                val pass2Reg = com.dmgallery.campfire.search.SearchToolSpine.createConversationOrSurfaceToolError(
+                                    hasTools = pass2Tools.isNotEmpty(),
+                                    onStatus = { errMsg ->
+                                        coroutineScope.launch(Dispatchers.Main) { localStatus = errMsg }
+                                    }
+                                ) {
+                                    engine.createConversation(pass2Config)
+                                }
+                                val pass2Conv = pass2Reg.conversation ?: return@resolveWithSingleIntercept ""
+                                tempConv = pass2Conv
+                                val sb2 = StringBuilder()
+                                pass2Conv.sendMessageStream(pass2UserPrompt).collect { chunk ->
+                                    sb2.append(chunk.toString())
+                                    val preview2 = OverlayAgentController.sanitizeReply(
+                                        rawReply = sb2.toString(),
+                                        userMessage = trimmed,
+                                        fromClarifyChip = fromClarifyChip
+                                    )
+                                    val cleanPreview2 = com.dmgallery.campfire.search.PseudoToolCallInterceptor.stripStreamingPreview(preview2.text)
+                                    withContext(Dispatchers.Main) {
+                                        responseText = cleanPreview2
+                                        localStatus = "Responding..."
+                                    }
+                                }
+                                sb2.toString()
+                            }
+                        )
+                        effectiveRawReply = intercepted.finalReply
+                    }
+
                     val finalReply = OverlayAgentController.sanitizeReply(
-                        rawReply = sb.toString(),
+                        rawReply = effectiveRawReply,
                         userMessage = trimmed,
                         fromClarifyChip = fromClarifyChip
                     )
@@ -824,26 +914,70 @@ fun CampfireAssistantOverlay(
                     )
                 }
 
-                // Response Area (tapping while speaking interrupts TTS)
+                // Response Area (selectable + one-tap Copy; tapping while speaking interrupts TTS)
                 AnimatedVisibility(visible = responseText.isNotBlank()) {
+                    val overlayClipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+                    var overlayCopied by remember(responseText) { mutableStateOf(false) }
+                    LaunchedEffect(overlayCopied) {
+                        if (overlayCopied) {
+                            kotlinx.coroutines.delay(1500L)
+                            overlayCopied = false
+                        }
+                    }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 12.dp)
-                            .heightIn(max = 260.dp)
-                            .verticalScroll(rememberScrollState())
-                            .clickable(
-                                enabled = voiceEngine.isSpeaking,
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = { voiceEngine.stopSpeaking() }
-                            )
+                            .padding(vertical = 8.dp)
                     ) {
-                        Text(
-                            text = responseText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .verticalScroll(rememberScrollState())
+                                .clickable(
+                                    enabled = voiceEngine.isSpeaking,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = { voiceEngine.stopSpeaking() }
+                                )
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    text = responseText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (overlayCopied) {
+                                Text(
+                                    text = "Copied",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    overlayClipboard.setText(androidx.compose.ui.text.AnnotatedString(responseText))
+                                    overlayCopied = true
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (overlayCopied) Icons.Default.Check else Icons.Default.ContentCopy,
+                                    contentDescription = "Copy reply",
+                                    tint = if (overlayCopied) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                     }
                 }
 

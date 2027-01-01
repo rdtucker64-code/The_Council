@@ -59,6 +59,16 @@ object ChatReplyGuard {
         Regex("""\bcan'?t\s+(?:access|search)\s+the\s+(?:web|internet)\b""", RegexOption.IGNORE_CASE)
     )
 
+    // Item 2: Live search disclaimers observed on force-routed turns — checked in the opening
+    // 400 characters of ANY reply (even if the reply continues past SHORT_REPLY_THRESHOLD).
+    private val SEARCH_DISCLAIMER_PATTERNS = listOf(
+        Regex("""\bcan(?:'t|not)\s+(?:perform|do|run)\s+a\s+web\s*search(?:\s+directly)?\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bonly\s+have\s+access\s+to\s+(?:the\s+)?provided\s+reference\s+data\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bdon'?t\s+have\s+access\s+to\s+(?:a\s+|the\s+)?(?:kiwix|web\s*search|search\s+tool|internet|live\s+web)\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bno\s+search\s+tool(?:\s+or\s+specific\s+endpoint)?\s+was\s+provided\b""", RegexOption.IGNORE_CASE),
+        Regex("""\bno\s+access\s+to\s+(?:a\s+|the\s+)?(?:kiwix|web\s*search|search(?:\s+tool)?|internet|live\s+web)\b""", RegexOption.IGNORE_CASE)
+    )
+
     fun classifyToolResult(toolName: String, result: String): ToolOutcome {
         val trimmed = result.trim()
         if (trimmed.isBlank()) {
@@ -110,9 +120,17 @@ object ChatReplyGuard {
         return MALFORMED_TOOL_PATTERNS.any { it.containsMatchIn(rawReply) }
     }
 
+    fun matchesSearchDisclaimer(cleanReply: String): Boolean {
+        val opening = cleanReply.trim().take(400)
+        if (opening.isEmpty()) return false
+        return SEARCH_DISCLAIMER_PATTERNS.any { it.containsMatchIn(opening) }
+    }
+
     fun matchesApologyOrDeflection(cleanReply: String): Boolean {
         val trimmed = cleanReply.trim()
-        if (trimmed.isEmpty() || trimmed.length >= SHORT_REPLY_THRESHOLD) return false
+        if (trimmed.isEmpty()) return false
+        if (matchesSearchDisclaimer(trimmed)) return true
+        if (trimmed.length >= SHORT_REPLY_THRESHOLD) return false
         return APOLOGY_DEFLECTION_PATTERNS.any { it.containsMatchIn(trimmed) }
     }
 
