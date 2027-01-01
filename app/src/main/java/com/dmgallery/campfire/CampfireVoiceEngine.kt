@@ -127,6 +127,9 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
     private var tts: TextToSpeech? = null
     private var speechRecognizer: SpeechRecognizer? = null
     val piperEngine = PiperOnnxEngine(context)
+    val kokoroEngine = com.dmgallery.campfire.kokoro.KokoroOnnxEngine(context)
+    val kokoroStore = com.dmgallery.campfire.kokoro.KokoroModelStore(context)
+    val kokoroBlendStore = com.dmgallery.campfire.kokoro.KokoroBlendStore(context)
     private val coroutineScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var activeJob: kotlinx.coroutines.Job? = null
     @Volatile
@@ -148,6 +151,8 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
         get() = listeningRequested || isListening
     internal val captureGuard = VoiceCaptureSessionGuard()
     var speechError by mutableStateOf<String?>(null)
+        private set
+    var ttsStatusMessage by mutableStateOf<String?>(null)
         private set
     var installedDeviceVoices by mutableStateOf<List<Voice>>(emptyList())
         private set
@@ -364,6 +369,89 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
         val gen = ++speakGeneration
         pendingOnFinished = onFinished
 
+        // Check Kokoro backend preference & honest fallback policy
+        val preferredBackend = kokoroBlendStore.getPreferredBackend()
+        val kokoroDecision = com.dmgallery.campfire.kokoro.KokoroFallbackPolicy.decide(
+            preferredBackend = preferredBackend,
+            modelStatus = kokoroStore.inspectStatus()
+        )
+        ttsStatusMessage = kokoroDecision.statusMessage
+        if (kokoroDecision.useKokoro) {
+            val assignedBlend = kokoroBlendStore.getAssignedBlend()
+            currentlySpeakingText = textToSpeak
+            isSpeaking = true
+            activeJob = coroutineScope.launch {
+                var hadError = false
+                try {
+                    kokoroEngine.speakBlend(
+                        text = textToSpeak,
+                        blend = assignedBlend,
+                        modelFile = kokoroStore.modelFile,
+                        voicesFile = kokoroStore.voicesFile,
+                        configFile = kokoroStore.configFile,
+                        onStart = {
+                            if (gen == speakGeneration) isSpeaking = true
+                        },
+                        onDone = {
+                            if (gen == speakGeneration) {
+                                isSpeaking = false
+                                currentlySpeakingText = ""
+                                if (!hadError) {
+                                    val cb = pendingOnFinished
+                                    pendingOnFinished = null
+                                    cb?.invoke()
+                                }
+                            }
+                        },
+                        onError = { err ->
+                            hadError = true
+                            Log.e(tag, "Kokoro synthesis error: $err")
+                            if (gen == speakGeneration) {
+                                ttsStatusMessage = "Kokoro failed ($err), using Piper"
+                                isSpeaking = false
+                                currentlySpeakingText = ""
+                                // Fall back immediately to Piper if available so reply is never unspoken
+                                speakWithPiperOrSystem(textToSpeak, voiceId, speed, gen, onFinished)
+                            }
+                        }
+                    )
+                } finally {
+                    if (gen == speakGeneration && !hadError) {
+                        isSpeaking = false
+                        currentlySpeakingText = ""
+                    }
+                }
+            }
+            return
+        }
+
+        speakWithPiperOrSystem(textToSpeak, voiceId, speed, gen, onFinished)
+    }
+
+    /**
+     * Preloads Kokoro ONNX session in background (non-blocking) when assistant overlay opens.
+     */
+    fun warmUpKokoro() {
+        val preferred = kokoroBlendStore.getPreferredBackend()
+        if (preferred != com.dmgallery.campfire.kokoro.KokoroTtsBackend.KOKORO) return
+        val status = kokoroStore.inspectStatus()
+        if (status !is com.dmgallery.campfire.kokoro.KokoroModelStore.Status.Ready) {
+            ttsStatusMessage = com.dmgallery.campfire.kokoro.KokoroFallbackPolicy.decide(preferred, status).statusMessage
+            return
+        }
+        coroutineScope.launch(Dispatchers.IO) {
+            kokoroEngine.warmUp(kokoroStore.modelFile, kokoroStore.configFile)
+        }
+    }
+
+    private fun speakWithPiperOrSystem(
+        textToSpeak: String,
+        voiceId: String,
+        speed: Float,
+        gen: Long,
+        onFinished: (() -> Unit)?
+    ) {
+        pendingOnFinished = onFinished
         if (voiceId.startsWith("piper_")) {
             val modelName = voiceId.removePrefix("piper_")
             val ttsDir = File(context.getExternalFilesDir(null), "models/audio/tts")
@@ -445,6 +533,7 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
         pendingOnFinished = null
         activeJob?.cancel()
         activeJob = null
+        kokoroEngine.stop()
         piperEngine.stop()
         tts?.stop()
         isSpeaking = false
@@ -582,6 +671,7 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
         stopSpeaking()
         cancelListening()
         coroutineScope.cancel()
+        kokoroEngine.release()
         piperEngine.release()
         try {
             tts?.shutdown()

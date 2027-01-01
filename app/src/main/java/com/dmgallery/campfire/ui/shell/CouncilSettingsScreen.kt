@@ -253,8 +253,8 @@ fun SettingsHomeScreen(
 
             SettingsMenuSectionCard(
                 icon = Icons.Default.RecordVoiceOver,
-                title = "Kokoro TTS Spike",
-                subtitle = "Experimental Kokoro-82M ONNX voice blend audition (Piper untouched)",
+                title = "Voice & Kokoro TTS",
+                subtitle = "Kokoro / Piper toggle, saved voice blends, pauses & model download",
                 onClick = onOpenKokoroSpike
             )
 

@@ -66,6 +66,46 @@ object KokoroMath {
         }
         return out
     }
+
+    /**
+     * Weighted blend of 1..N voice style vectors with L2 renormalization matching
+     * the weighted average of input vector norms.
+     */
+    fun blendWeightedStyleVectors(
+        vectors: List<FloatArray>,
+        weights: List<Float>
+    ): FloatArray {
+        require(vectors.isNotEmpty() && vectors.size == weights.size) {
+            "vectors and weights must be non-empty and equal length"
+        }
+        if (vectors.size == 1) return vectors[0].copyOf()
+        val dim = vectors[0].size
+        require(vectors.all { it.size == dim }) { "All style vectors must have equal length" }
+
+        val totalW = weights.sumOf { it.toDouble().coerceAtLeast(0.0) }
+        if (totalW <= 1e-12) return vectors[0].copyOf()
+
+        val out = FloatArray(dim)
+        var targetNorm = 0.0
+        for (vIdx in vectors.indices) {
+            val w = weights[vIdx].toDouble().coerceAtLeast(0.0) / totalW
+            if (w <= 0.0) continue
+            val vec = vectors[vIdx]
+            targetNorm += w * l2Norm(vec)
+            for (i in 0 until dim) {
+                out[i] = (out[i].toDouble() + w * vec[i].toDouble()).toFloat()
+            }
+        }
+
+        val rawNorm = l2Norm(out)
+        if (rawNorm > 1e-12 && targetNorm > 1e-12) {
+            val scale = targetNorm / rawNorm
+            for (i in out.indices) {
+                out[i] = (out[i].toDouble() * scale).toFloat()
+            }
+        }
+        return out
+    }
 }
 
 /**
@@ -110,34 +150,125 @@ data class KokoroRecipe(
 /**
  * Splits long text into sentence-sized chunks so each chunk stays safely inside
  * Kokoro's 510-phoneme-token window while preserving natural sentence cadence.
+ *
+ * Does NOT split inside abbreviations (Dr., Mr., vs., etc., e.g., i.e.) or
+ * decimals/code references/times (R602.7, 2.4, 7:30).
  */
 object KokoroSentenceChunker {
     const val DEFAULT_MAX_CHARS = 220
 
-    private val SENTENCE_SPLIT_RX = Regex("(?<=[.!?\\n])\\s+")
+    data class KokoroChunk(
+        val text: String,
+        val pauseKind: KokoroSilenceTrimmer.PauseKind
+    )
+
+    private val ABBREVIATIONS = setOf(
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "ave", "blvd",
+        "vs", "etc", "fig", "no", "sec", "ch", "pt", "approx", "min", "max",
+        "e.g", "i.e", "a.m", "p.m", "u.s", "u.k"
+    )
+
     private val CLAUSE_SPLIT_RX = Regex("(?<=[,;:\\u2014])\\s+")
 
     fun chunk(text: String, maxChars: Int = DEFAULT_MAX_CHARS): List<String> {
+        return chunkWithPauses(text, maxChars).map { it.text }
+    }
+
+    fun chunkWithPauses(
+        text: String,
+        maxChars: Int = DEFAULT_MAX_CHARS
+    ): List<KokoroChunk> {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return emptyList()
         val limit = maxChars.coerceAtLeast(20)
 
-        val sentences = trimmed.split(SENTENCE_SPLIT_RX)
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-
-        val out = ArrayList<String>()
+        val sentences = splitSentencesSafely(trimmed)
+        val out = ArrayList<KokoroChunk>()
         for (sentence in sentences) {
             if (sentence.length <= limit) {
-                out.add(sentence)
+                out.add(KokoroChunk(sentence, trailingPauseKind(sentence)))
             } else {
-                splitOverlongSentence(sentence, limit, out)
+                val pieces = ArrayList<String>()
+                splitOverlongSentence(sentence, limit, pieces)
+                pieces.forEach { piece ->
+                    out.add(KokoroChunk(piece, trailingPauseKind(piece)))
+                }
             }
         }
         return out
     }
 
+    private fun trailingPauseKind(piece: String): KokoroSilenceTrimmer.PauseKind {
+        val last = piece.trimEnd().lastOrNull() ?: return KokoroSilenceTrimmer.PauseKind.SENTENCE
+        return when (last) {
+            ',' -> KokoroSilenceTrimmer.PauseKind.COMMA
+            ';', ':', '\u2014' -> KokoroSilenceTrimmer.PauseKind.CLAUSE
+            else -> KokoroSilenceTrimmer.PauseKind.SENTENCE
+        }
+    }
+
+    private fun splitSentencesSafely(text: String): List<String> {
+        val out = ArrayList<String>()
+        val start = intArrayOf(0)
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c == '\n') {
+                val part = text.substring(start[0], i).trim()
+                if (part.isNotEmpty()) out.add(part)
+                start[0] = i + 1
+                i++
+                continue
+            }
+            if (c == '.' || c == '!' || c == '?') {
+                val nextIsSpaceOrEnd = (i + 1 >= text.length) || text[i + 1].isWhitespace()
+                if (!nextIsSpaceOrEnd) {
+                    // Decimal (2.4, R602.7), URL, filename, e.g., etc.
+                    i++
+                    continue
+                }
+                if (c == '.' && isAbbreviationBefore(text, i)) {
+                    i++
+                    continue
+                }
+                // Consume consecutive punctuation (e.g., "?!", "...")
+                var end = i
+                while (end + 1 < text.length && (text[end + 1] == '.' || text[end + 1] == '!' || text[end + 1] == '?')) {
+                    end++
+                }
+                val part = text.substring(start[0], end + 1).trim()
+                if (part.isNotEmpty()) out.add(part)
+                var nextStart = end + 1
+                while (nextStart < text.length && text[nextStart].isWhitespace() && text[nextStart] != '\n') {
+                    nextStart++
+                }
+                start[0] = nextStart
+                i = nextStart
+                continue
+            }
+            i++
+        }
+        if (start[0] < text.length) {
+            val tail = text.substring(start[0]).trim()
+            if (tail.isNotEmpty()) out.add(tail)
+        }
+        return out
+    }
+
+    private fun isAbbreviationBefore(text: String, dotIndex: Int): Boolean {
+        var j = dotIndex - 1
+        while (j >= 0 && (text[j].isLetter() || text[j] == '.')) {
+            j--
+        }
+        val token = text.substring(j + 1, dotIndex).lowercase()
+        if (token in ABBREVIATIONS) return true
+        // Single uppercase initial (e.g. "J. Smith")
+        if (token.length == 1 && text[dotIndex - 1].isUpperCase()) return true
+        return false
+    }
+
     private fun splitOverlongSentence(sentence: String, limit: Int, out: MutableList<String>) {
+        // Avoid splitting times like 7:30 on colon
         val clauses = sentence.split(CLAUSE_SPLIT_RX)
             .map { it.trim() }
             .filter { it.isNotEmpty() }

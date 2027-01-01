@@ -104,6 +104,10 @@ fun CampfireAssistantOverlay(
 
     val voiceEngine = remember { CampfireVoiceEngine(context) }
     val voiceLoop = remember { AssistantVoiceLoopController.create(context) }
+    LaunchedEffect(Unit) {
+        // Warm up Kokoro asynchronously without blocking mic listening
+        voiceEngine.warmUpKokoro()
+    }
     DisposableEffect(Unit) {
         onDispose {
             voiceLoop.release()
@@ -157,7 +161,8 @@ fun CampfireAssistantOverlay(
         isFollowUpListening -> "Listening for follow-up..."
         isListening -> "Listening..."
         isTranscribing -> "Transcribing..."
-        voiceEngine.isSpeaking -> "Speaking..."
+        voiceEngine.isSpeaking -> voiceEngine.ttsStatusMessage ?: "Speaking..."
+        voiceEngine.ttsStatusMessage != null -> voiceEngine.ttsStatusMessage!!
         localStatus != null -> localStatus!!
         else -> OverlayAgentController.formatEngineStatusLabel(engineStatus)
     }
