@@ -486,6 +486,28 @@ object ConsequenceEngine {
         return TIMID_ROLE_MARKERS.any { text.contains(it) }
     }
 
+    private fun merchantRefusalSummary(merchant: NpcEntity, witnessIndex: Int): String {
+        val roleLow = merchant.role.lowercase()
+        val variants = listOf(
+            "${merchant.name} snaps the cashbox shut and refuses to serve you.",
+            "${merchant.name} sweeps wares back behind the counter and cuts off all trade with you.",
+            "${merchant.name} throws a cloth over the display and tells you to take your coin elsewhere.",
+            "${merchant.name} locks the stall shutters and refuses to do business with you."
+        )
+        return when {
+            roleLow.contains("arcane") || roleLow.contains("relic") || roleLow.contains("magic") || roleLow.contains("curio") ->
+                "${merchant.name} seals the display case in a warded latch and refuses to trade with you."
+            roleLow.contains("smith") || roleLow.contains("forge") || roleLow.contains("arm") || roleLow.contains("weapon") ->
+                "${merchant.name} sets a heavy hammer across the counter and bars you from the forge."
+            roleLow.contains("apoth") || roleLow.contains("herb") || roleLow.contains("alchem") ->
+                "${merchant.name} pulls the vials out of reach and refuses to sell you a single tonic."
+            else -> {
+                val idx = kotlin.math.abs(merchant.id.hashCode() + witnessIndex) % variants.size
+                variants[idx]
+            }
+        }
+    }
+
     fun selectImmediateReactions(
         eventType: ConsequenceEventType,
         targetNpc: NpcEntity?,
@@ -506,6 +528,7 @@ object ConsequenceEngine {
                         )
                     )
                 }
+                var merchantWitnessIdx = 0
                 for (w in witnesses) {
                     when {
                         isGuardRole(w) -> reactions.add(
@@ -522,7 +545,7 @@ object ConsequenceEngine {
                                     npcId = w.id,
                                     npcName = w.name,
                                     kind = ImmediateReactionKind.REFUSE_SERVICE,
-                                    summary = "${w.name} slams the ledger shut and refuses to serve you."
+                                    summary = merchantRefusalSummary(w, merchantWitnessIdx++)
                                 )
                             )
                             if (inSettlement) {

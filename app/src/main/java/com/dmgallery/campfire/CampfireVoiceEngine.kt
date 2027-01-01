@@ -278,7 +278,13 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
         clean = clean.replace(Regex("\\[([^\\]]+)\\]\\([^)]+\\)"), "$1")
         clean = clean.replace(Regex("!\\[[^\\]]*\\]\\([^)]+\\)"), "")
         clean = clean.replace(Regex("[#*_~>]+"), " ")
-        clean = clean.replace(Regex("\\[ROLL[^\\]]*\\]"), "")
+        clean = clean.replace(
+            Regex(
+                "\\[(?:ROLL|Purchased|Sold|No sale|Paid|Gave|Catalog|Quest Accepted|Quest Declined|Quest Log updated|Journal updated|Received)[^\\]]*\\]",
+                RegexOption.IGNORE_CASE
+            ),
+            ""
+        )
         clean = clean.replace(Regex("\\s+"), " ").trim()
         return clean
     }

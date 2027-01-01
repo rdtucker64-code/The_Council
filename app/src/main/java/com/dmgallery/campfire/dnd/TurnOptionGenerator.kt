@@ -61,10 +61,15 @@ object TurnOptionGenerator {
             if (options.size < maxOptions) options.add("Decline $title.")
         }
 
+        fun npcAlreadyEngagedThisEpoch(npcId: String): Boolean {
+            val low = npcId.lowercase()
+            return "speak:$low" in taken || "ask_work:$low" in taken || "browse_shop:$low" in taken
+        }
+
         // 1. Present NPC with an unoffered quest lead (exclude just-asked NPCs in this epoch)
         val leadNpc = snapshot.presentNpcs.firstOrNull { npc ->
             npc.hasQuestLead &&
-                "ask_work:${npc.id.lowercase()}" !in taken &&
+                !npcAlreadyEngagedThisEpoch(npc.id) &&
                 firstOffered == null
         }
         if (leadNpc != null && options.size < maxOptions) {
@@ -72,26 +77,38 @@ object TurnOptionGenerator {
             usedNpcIds.add(leadNpc.id)
         }
 
-        // 2. Present shopkeeper NPC (grounded in committed shop, not refusing service, not just browsed)
+        // 2. Unspoken non-merchant present NPC (ensures town merchants never crowd out story NPCs like River-Vein)
+        val unspokenNonMerchantNpc = snapshot.presentNpcs.firstOrNull { npc ->
+            npc.shopName.isBlank() &&
+                npc.id !in usedNpcIds &&
+                !npcAlreadyEngagedThisEpoch(npc.id)
+        }
+        if (unspokenNonMerchantNpc != null && options.size < maxOptions) {
+            val promptVerb = if (unspokenNonMerchantNpc.attitudeScore <= -2) "Confront or apologize to" else "Speak with"
+            options.add("$promptVerb ${unspokenNonMerchantNpc.displayName}.")
+            usedNpcIds.add(unspokenNonMerchantNpc.id)
+        }
+
+        // 3. Present shopkeeper NPC (grounded in committed shop, NEVER browse if refusing service, skip just-engaged)
         val shopNpc = snapshot.presentNpcs.firstOrNull { npc ->
             npc.shopName.isNotBlank() &&
                 !npc.refusesService &&
                 npc.id !in usedNpcIds &&
-                "browse_shop:${npc.id.lowercase()}" !in taken
+                !npcAlreadyEngagedThisEpoch(npc.id)
         }
         if (shopNpc != null && options.size < maxOptions) {
             options.add("Browse ${shopNpc.shopName} with ${shopNpc.displayName}.")
             usedNpcIds.add(shopNpc.id)
         }
 
-        // 3. Another present NPC to speak with (exclude already-spoken NPC in this epoch)
+        // 4. Another unspoken present NPC (including hostile/service-refusing NPCs who remain talkable for confrontation/apology!)
         val otherNpc = snapshot.presentNpcs.firstOrNull { npc ->
             npc.id !in usedNpcIds &&
-                "speak:${npc.id.lowercase()}" !in taken &&
-                "ask_work:${npc.id.lowercase()}" !in taken
+                !npcAlreadyEngagedThisEpoch(npc.id)
         }
         if (otherNpc != null && options.size < maxOptions) {
-            options.add("Speak with ${otherNpc.displayName}.")
+            val promptVerb = if (otherNpc.attitudeScore <= -2 || otherNpc.refusesService) "Confront or apologize to" else "Speak with"
+            options.add("$promptVerb ${otherNpc.displayName}.")
             usedNpcIds.add(otherNpc.id)
         }
 

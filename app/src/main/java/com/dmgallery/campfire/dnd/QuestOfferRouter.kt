@@ -93,12 +93,8 @@ object QuestOfferRouter {
         return IntentKind.NONE
     }
 
-    private fun npcMentionedInText(npc: NpcEntity, text: String): Boolean {
-        val low = text.lowercase()
-        if (npc.name.isNotBlank() && low.contains(npc.name.lowercase())) return true
-        val parts = npc.name.split(" ").filter { it.length >= 3 }
-        return parts.any { part -> Regex("\\b${Regex.escape(part.lowercase())}\\b").containsMatchIn(low) }
-    }
+    private fun npcMentionedInText(npc: NpcEntity, text: String): Boolean =
+        NpcNameMatcher.matchesText(npc.name, text)
 
     private fun questMentionedInText(quest: QuestEntity, text: String): Boolean {
         val low = text.lowercase()
@@ -253,8 +249,80 @@ object QuestOfferRouter {
                     )
                 }
 
-                // Scoped conversation or explicit work request with zero leads: let normal narration handle naturally
-                return RouteOutcome(handled = false)
+                // Amendment 4: No local lead on candidate NPCs -> never promote another NPC's LEAD to OFFERED,
+                // but provide a knowledge-grounded referral (never Room omniscience, never leaking hidden/secret/dead/undiscovered/unreachable givers).
+                val askedNpc = if (candidateNpcs.size == 1) candidateNpcs.first() else {
+                    NpcNameMatcher.findBestMatch(playerInput, candidateNpcs) ?: candidateNpcs.firstOrNull()
+                }
+                val askedName = askedNpc?.name ?: "No one here"
+                val allLocs = repo.getLocations(campaignId).associateBy { it.id }
+                val allEdges = repo.getEdges(campaignId).filter { !it.hidden && !it.locked }
+                val reachableFromHere = allEdges
+                    .filter { it.fromId == curLocId || it.toId == curLocId }
+                    .map { if (it.fromId == curLocId) it.toId else it.fromId }
+                    .toSet()
+                val curLocObj = allLocs[curLocId]
+                val curRegion = curLocObj?.region.orEmpty()
+                val npcById = allNpcs.associateBy { it.id }
+
+                data class SafeLeadReferral(val giver: NpcEntity?, val locName: String, val priority: Int)
+                val referrals = mutableListOf<SafeLeadReferral>()
+                for (q in allQuests) {
+                    if (!q.status.equals("LEAD", ignoreCase = true) && !q.status.equals("OFFERED", ignoreCase = true)) continue
+                    if (q.status.equals("WITHDRAWN", ignoreCase = true)) continue
+                    val coolUntil = declinedCooldowns[q.id] ?: 0
+                    if (q.status.equals("LEAD", ignoreCase = true) && state.day < coolUntil) continue
+
+                    val giver = q.giverNpcId.takeIf { it.isNotBlank() }?.let { npcById[it] }
+                    if (giver != null) {
+                        if (giver.id in candidateIds) continue
+                        if (repo.isHiddenOrSecretSceneNpc(giver)) continue
+                        if (!giver.status.equals("ALIVE", ignoreCase = true)) continue
+                        val gLocId = giver.lastSeenLocationId.ifBlank { giver.homeLocationId }
+                        val gLoc = allLocs[gLocId]
+                        val playerKnowsGiver = giver.metState.equals("MET", ignoreCase = true) || giver.metState.equals("HEARD_OF", ignoreCase = true)
+                        val samePlaceOrSettlement = (gLocId.isNotBlank() && gLocId == curLocId) ||
+                            (askedNpc != null && askedNpc.settlementId.isNotBlank() && askedNpc.settlementId == giver.settlementId)
+                        val sharedFaction = askedNpc != null && askedNpc.factionId.isNotBlank() && askedNpc.factionId == giver.factionId
+                        val reachablePublicPlace = gLoc != null && (gLoc.id in reachableFromHere) && (gLoc.visited || (curRegion.isNotBlank() && gLoc.region.equals(curRegion, ignoreCase = true)))
+                        if (playerKnowsGiver || samePlaceOrSettlement || sharedFaction || reachablePublicPlace) {
+                            val prio = when {
+                                samePlaceOrSettlement -> 1
+                                playerKnowsGiver -> 2
+                                sharedFaction -> 3
+                                else -> 4
+                            }
+                            referrals.add(SafeLeadReferral(giver, gLoc?.name.orEmpty(), prio))
+                        } else if (gLoc != null && gLoc.id in reachableFromHere) {
+                            // Reachable place exists, but giver is unknown -> place-level rumor only, never name undiscovered giver
+                            referrals.add(SafeLeadReferral(null, gLoc.name, 5))
+                        }
+                    } else if (q.targetLocationId.isNotBlank() && q.targetLocationId in reachableFromHere) {
+                        allLocs[q.targetLocationId]?.let { tLoc ->
+                            referrals.add(SafeLeadReferral(null, tLoc.name, 5))
+                        }
+                    }
+                }
+
+                val bestRef = referrals.minByOrNull { it.priority }
+                val referralText = when {
+                    bestRef?.giver != null && bestRef.locName.isNotBlank() && bestRef.giver.lastSeenLocationId != curLocId ->
+                        "$askedName has no work to offer you right now, but suggests checking with ${bestRef.giver.name} at ${bestRef.locName} if you're looking for work."
+                    bestRef?.giver != null ->
+                        "$askedName has no work to offer you right now, but suggests speaking with ${bestRef.giver.name} about available work."
+                    bestRef != null && bestRef.locName.isNotBlank() ->
+                        "$askedName has no work to offer you right now, though rumor has it folks around ${bestRef.locName} might need a hand."
+                    else ->
+                        "$askedName has no work to offer you right now."
+                }
+                return RouteOutcome(
+                    handled = true,
+                    intent = IntentKind.ASK_WORK,
+                    giverNpc = askedNpc,
+                    promotedLeadToOffered = false,
+                    outcomeForNarrator = referralText,
+                    semanticActionKey = askedNpc?.let { "ask_work:${it.id.lowercase()}" } ?: "ask_work:none"
+                )
             }
 
             IntentKind.ACCEPT_OFFER -> {

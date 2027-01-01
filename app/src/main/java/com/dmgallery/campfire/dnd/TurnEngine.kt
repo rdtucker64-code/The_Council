@@ -23,6 +23,7 @@ data class TurnResult(
     val episodeMessages: List<String> = emptyList(),
     val encounterId: String = "",
     val encounterTargetNpcIds: Map<String, String> = emptyMap(),
+    val encounterTargetRoles: Map<String, String> = emptyMap(),
     val worldBulletins: List<String> = emptyList(),
     val openingAttackInput: String? = null,
     val openingAttackIsMelee: Boolean = false
@@ -134,6 +135,182 @@ class TurnEngine(
             )
         }
         return dao.getLocations(campaignId).firstOrNull { it.id == locId }?.layoutNotes ?: fallbackNotes
+    }
+
+    private data class TurnSkillRollOutcome(
+        val isSuccess: Boolean,
+        val outcomeTier: RollOutcomeTier,
+        val rollStats: String,
+        val outcomeText: String
+    )
+
+    private suspend fun resolveTurnSkillRoll(
+        campaignId: String,
+        locId: String,
+        locName: String,
+        effectiveRollSkill: String,
+        classified: ClassifiedAction,
+        matchedTriggerRecord: ClueEntity?,
+        effectiveDcOverride: Int?,
+        metNpcIdForBeat: String?,
+        presentNpcs: List<NpcEntity>,
+        alliedPersuasionAdvantage: Boolean,
+        sheet: CharacterSheet?,
+        rollRandom: kotlin.random.Random
+    ): TurnSkillRollOutcome {
+        val res = RollEngine.modifierFor(sheet, effectiveRollSkill)
+        val targetNpc = metNpcIdForBeat?.let { id -> presentNpcs.firstOrNull { it.id == id } } ?: presentNpcs.firstOrNull()
+        val baseRollMode = if (effectiveRollSkill.equals("Persuasion", ignoreCase = true) &&
+            (NestedArcEngine.hasPersuasionAdvantage(targetNpc) || alliedPersuasionAdvantage)
+        ) {
+            RollMode.ADVANTAGE
+        } else {
+            RollMode.NORMAL
+        }
+        val allyHelp = AllyBriefingEngine.resolveAllyHelpForPlayer(
+            repo = storyRepository,
+            campaignId = campaignId,
+            currentLocationId = locId,
+            skill = effectiveRollSkill,
+            alreadyHasAdvantage = baseRollMode == RollMode.ADVANTAGE
+        )
+        val rollMode = if (allyHelp.grantAdvantage) RollMode.ADVANTAGE else baseRollMode
+        val finalDcOverride = if (allyHelp.dcAdjustment != 0) {
+            val baseDc = effectiveDcOverride ?: classified.difficulty.dc()
+            (baseDc + allyHelp.dcAdjustment).coerceAtLeast(5)
+        } else {
+            effectiveDcOverride
+        }
+        val rollKey = matchedTriggerRecord?.rosterId?.takeIf { it.isNotBlank() } ?: effectiveRollSkill.lowercase()
+        val rollRes = RollEngine.resolveAndReport(
+            repo = storyRepository,
+            campaignId = campaignId,
+            rollKey = rollKey,
+            resolved = res,
+            difficulty = classified.difficulty,
+            mode = rollMode,
+            random = rollRandom,
+            dcOverride = finalDcOverride,
+            sheet = sheet
+        )
+        val helpSuffix = if (allyHelp.helped && allyHelp.note.isNotBlank()) " (${allyHelp.note})" else ""
+        val outcomeText = when {
+            rollRes.success -> "Succeeded on $effectiveRollSkill check (${rollRes.outcomeTier.name}).$helpSuffix"
+            rollRes.outcomeTier == RollOutcomeTier.NEAR_MISS -> {
+                if (classified.isAttackIntent) {
+                    "Glancing miss on $effectiveRollSkill check (${rollRes.total} vs DC ${rollRes.dc}); no damage taken.$helpSuffix"
+                } else {
+                    "Partial success (near miss) on $effectiveRollSkill check (${rollRes.total} vs DC ${rollRes.dc}) — you scrape through at a minor cost (time slips or tension rises; no unexplained injury).$helpSuffix"
+                }
+            }
+            else -> {
+                val lowerSkill = effectiveRollSkill.lowercase()
+                if (lowerSkill.contains("stealth") || lowerSkill.contains("sleight") || lowerSkill.contains("thieves")) {
+                    NpcGossipEngine.recordRoomEvent(
+                        repo = storyRepository,
+                        campaignId = campaignId,
+                        locationId = locId,
+                        kind = SecretKind.FAILED_STEALTH_OR_THEFT,
+                        summary = "Someone was spotted trying to sneak or pilfer in $locName."
+                    )
+                }
+                "Failed on $effectiveRollSkill check (${rollRes.outcomeTier.name}).$helpSuffix"
+            }
+        }
+        return TurnSkillRollOutcome(
+            isSuccess = rollRes.success,
+            outcomeTier = rollRes.outcomeTier,
+            rollStats = RollEngine.resultMessage(rollRes),
+            outcomeText = outcomeText
+        )
+    }
+
+    private fun validateNarrationAttackTarget(
+        actionText: String,
+        classified: ClassifiedAction,
+        locName: String,
+        presentNpcs: List<NpcEntity>,
+        allNpcs: List<NpcEntity>,
+        locations: List<LocationEntity>
+    ): TurnResult? {
+        if (!classified.isAttackIntent || ConsequenceEngine.isHypotheticalOrNegated(actionText)) return null
+        val matchedPresentTarget = NpcNameMatcher.findBestMatch(actionText, presentNpcs)
+            ?: classified.targetId?.let { tid -> presentNpcs.firstOrNull { it.id == tid } }
+        if (matchedPresentTarget != null) return null
+
+        val absentTarget = NpcConversationEngine.detectAbsentNamedNpc(actionText, presentNpcs, allNpcs, locations)
+        if (absentTarget != null) {
+            val (absNpc, absLoc) = absentTarget
+            return TurnResult(
+                narrationText = "${absNpc.name} isn't here — they're in $absLoc.",
+                rollCardStats = "",
+                combatTriggered = false,
+                encounterEnemyRole = null,
+                revealedClue = null,
+                interactionMode = ChatInteractionMode.NARRATION,
+                debugPrompt = "=== ATTACK TARGET ABSENT (0 LLM CALLS) ==="
+            )
+        }
+        val deadOrDown = NpcNameMatcher.findBestMatch(
+            actionText,
+            allNpcs.filter { it.status.equals("DEAD", ignoreCase = true) || it.status.equals("UNCONSCIOUS", ignoreCase = true) }
+        )
+        if (deadOrDown != null) {
+            return TurnResult(
+                narrationText = "${deadOrDown.name} is already down.",
+                rollCardStats = "",
+                combatTriggered = false,
+                encounterEnemyRole = null,
+                revealedClue = null,
+                interactionMode = ChatInteractionMode.NARRATION,
+                debugPrompt = "=== ATTACK TARGET ALREADY DOWN (0 LLM CALLS) ==="
+            )
+        }
+        if (presentNpcs.isEmpty()) {
+            return TurnResult(
+                narrationText = "There is no valid target here in $locName to attack.",
+                rollCardStats = "",
+                combatTriggered = false,
+                encounterEnemyRole = null,
+                revealedClue = null,
+                interactionMode = ChatInteractionMode.NARRATION,
+                debugPrompt = "=== ATTACK NO PRESENT TARGET (0 LLM CALLS) ==="
+            )
+        }
+        return null
+    }
+
+    private fun resolveBareOptionOrStaleResult(
+        playerInput: String,
+        convState: ConversationModeState,
+        flagsObj: JSONObject,
+        locId: String
+    ): Pair<String?, TurnResult?> {
+        val bareOptIndex = if (convState.mode != ChatInteractionMode.CONVERSATION) {
+            InputRouteClassifier.parseBareOptionNumber(playerInput)
+        } else null
+        if (bareOptIndex == null) return playerInput to null
+        val curEpoch = NestedFlagsCodec.getSceneEpoch(flagsObj)
+        val storedOpts = NestedFlagsCodec.getLastGeneratedOptions(flagsObj)
+        val isFresh = storedOpts != null &&
+            storedOpts.epoch == curEpoch &&
+            storedOpts.locationId == locId &&
+            bareOptIndex in 1..storedOpts.options.size
+        return if (isFresh) {
+            storedOpts.options[bareOptIndex - 1] to null
+        } else {
+            null to TurnResult(
+                narrationText = "No option #$bareOptIndex is available right now — type what you want to do.",
+                rollCardStats = "",
+                combatTriggered = false,
+                encounterEnemyRole = null,
+                revealedClue = null,
+                activeConversationNpcName = null,
+                speakerName = null,
+                interactionMode = ChatInteractionMode.NARRATION,
+                debugPrompt = "=== BARE OPTION STALE/OUT-OF-RANGE (0 LLM CALLS) ===\nRequested: $bareOptIndex\nStoredEpoch: ${storedOpts?.epoch}\nCurrentEpoch: $curEpoch"
+            )
+        }
     }
 
     suspend fun executeTurn(
@@ -311,34 +488,9 @@ class TurnEngine(
             ?: "Explore $locName."
 
         val convState = NestedFlagsCodec.getConversationState(flagsObj)
-        val bareOptIndex = if (convState.mode != ChatInteractionMode.CONVERSATION) {
-            InputRouteClassifier.parseBareOptionNumber(playerInput)
-        } else null
-        val effectivePlayerInput = if (bareOptIndex != null) {
-            val curEpoch = NestedFlagsCodec.getSceneEpoch(flagsObj)
-            val storedOpts = NestedFlagsCodec.getLastGeneratedOptions(flagsObj)
-            val isFresh = storedOpts != null &&
-                storedOpts.epoch == curEpoch &&
-                storedOpts.locationId == locId &&
-                bareOptIndex in 1..storedOpts.options.size
-            if (isFresh) {
-                storedOpts.options[bareOptIndex - 1]
-            } else {
-                return TurnResult(
-                    narrationText = "No option #$bareOptIndex is available right now — type what you want to do.",
-                    rollCardStats = "",
-                    combatTriggered = false,
-                    encounterEnemyRole = null,
-                    revealedClue = null,
-                    activeConversationNpcName = null,
-                    speakerName = null,
-                    interactionMode = ChatInteractionMode.NARRATION,
-                    debugPrompt = "=== BARE OPTION STALE/OUT-OF-RANGE (0 LLM CALLS) ===\nRequested: $bareOptIndex\nStoredEpoch: ${storedOpts?.epoch}\nCurrentEpoch: $curEpoch"
-                )
-            }
-        } else {
-            playerInput
-        }
+        val (resolvedBareText, staleBareResult) = resolveBareOptionOrStaleResult(playerInput, convState, flagsObj, locId)
+        if (staleBareResult != null) return staleBareResult
+        val effectivePlayerInput = resolvedBareText ?: playerInput
 
         // 1. Action Classification & Mechanical Outcome
         val worldNpcLocations = npcs
@@ -455,6 +607,10 @@ class TurnEngine(
         )
         if (epActionResult != null) return epActionResult
 
+        // Amendment 7: Validate attack-from-narration target BEFORE entering combat or narration;
+        // absent, dead, or nonexistent targets honestly refuse rather than rolling Athletics or spawning phantom foes.
+        validateNarrationAttackTarget(actionText, classified, locName, presentNpcs, npcs, locations)?.let { return it }
+
         val bypassConvForWorldOrQuestAction = convState.mode != ChatInteractionMode.CONVERSATION &&
             (QuestOfferRouter.detectIntent(actionText) != QuestOfferRouter.IntentKind.NONE ||
                 InputRouteClassifier.blocksImplicitNpcTalk(actionText, presentNpcs))
@@ -536,6 +692,8 @@ class TurnEngine(
 
         val effectiveRollSkill: String? = when {
             preAction.handled -> null
+            // Amendment 7: Combat engine owns attack rolls & damage — never roll a bogus Athletics DC 13 skill check on attack-from-narration
+            classified.isAttackIntent -> null
             classified.requiresRoll && classified.skill != null -> classified.skill
             matchedTriggerRecord != null && !matchedTriggerRecord.plainSight ->
                 matchedTriggerRecord.triggerSkill.ifBlank { "Investigation" }
@@ -548,68 +706,24 @@ class TurnEngine(
             preAction.updatedSheet?.let { activeSheet = it }
             commerceTransfers.addAll(preAction.transfers)
         } else if (effectiveRollSkill != null) {
-            val res = RollEngine.modifierFor(sheet, effectiveRollSkill)
-            val targetNpc = metNpcIdForBeat?.let { id -> presentNpcs.firstOrNull { it.id == id } } ?: presentNpcs.firstOrNull()
-            val baseRollMode = if (effectiveRollSkill.equals("Persuasion", ignoreCase = true) &&
-                (NestedArcEngine.hasPersuasionAdvantage(targetNpc) || preAction.alliedPersuasionAdvantage)
-            ) {
-                RollMode.ADVANTAGE
-            } else {
-                RollMode.NORMAL
-            }
-            val allyHelp = AllyBriefingEngine.resolveAllyHelpForPlayer(
-                repo = storyRepository,
+            val rollOut = resolveTurnSkillRoll(
                 campaignId = campaignId,
-                currentLocationId = locId,
-                skill = effectiveRollSkill,
-                alreadyHasAdvantage = baseRollMode == RollMode.ADVANTAGE
+                locId = locId,
+                locName = locName,
+                effectiveRollSkill = effectiveRollSkill,
+                classified = classified,
+                matchedTriggerRecord = matchedTriggerRecord,
+                effectiveDcOverride = effectiveDcOverride,
+                metNpcIdForBeat = metNpcIdForBeat,
+                presentNpcs = presentNpcs,
+                alliedPersuasionAdvantage = preAction.alliedPersuasionAdvantage,
+                sheet = sheet,
+                rollRandom = rollRandom
             )
-            val rollMode = if (allyHelp.grantAdvantage) RollMode.ADVANTAGE else baseRollMode
-            val finalDcOverride = if (allyHelp.dcAdjustment != 0) {
-                val baseDc = effectiveDcOverride ?: classified.difficulty.dc()
-                (baseDc + allyHelp.dcAdjustment).coerceAtLeast(5)
-            } else {
-                effectiveDcOverride
-            }
-            val rollKey = matchedTriggerRecord?.rosterId?.takeIf { it.isNotBlank() } ?: effectiveRollSkill.lowercase()
-            val rollRes = RollEngine.resolveAndReport(
-                repo = storyRepository,
-                campaignId = campaignId,
-                rollKey = rollKey,
-                resolved = res,
-                difficulty = classified.difficulty,
-                mode = rollMode,
-                random = rollRandom,
-                dcOverride = finalDcOverride,
-                sheet = sheet
-            )
-            isSuccess = rollRes.success
-            lastRollOutcomeTier = rollRes.outcomeTier
-            rollStats = RollEngine.resultMessage(rollRes)
-            val helpSuffix = if (allyHelp.helped && allyHelp.note.isNotBlank()) " (${allyHelp.note})" else ""
-            outcomeText = when {
-                rollRes.success -> "Succeeded on $effectiveRollSkill check (${rollRes.outcomeTier.name}).$helpSuffix"
-                rollRes.outcomeTier == RollOutcomeTier.NEAR_MISS -> {
-                    if (classified.isAttackIntent) {
-                        "Glancing miss on $effectiveRollSkill check (${rollRes.total} vs DC ${rollRes.dc}); no damage taken.$helpSuffix"
-                    } else {
-                        "Partial success (near miss) on $effectiveRollSkill check (${rollRes.total} vs DC ${rollRes.dc}) — you scrape through at a minor cost (time slips or tension rises; no unexplained injury).$helpSuffix"
-                    }
-                }
-                else -> {
-                    val lowerSkill = effectiveRollSkill.lowercase()
-                    if (lowerSkill.contains("stealth") || lowerSkill.contains("sleight") || lowerSkill.contains("thieves")) {
-                        NpcGossipEngine.recordRoomEvent(
-                            repo = storyRepository,
-                            campaignId = campaignId,
-                            locationId = locId,
-                            kind = SecretKind.FAILED_STEALTH_OR_THEFT,
-                            summary = "Someone was spotted trying to sneak or pilfer in $locName."
-                        )
-                    }
-                    "Failed on $effectiveRollSkill check (${rollRes.outcomeTier.name}).$helpSuffix"
-                }
-            }
+            isSuccess = rollOut.isSuccess
+            lastRollOutcomeTier = rollOut.outcomeTier
+            rollStats = rollOut.rollStats
+            outcomeText = rollOut.outcomeText
             if (classified.isAttackIntent) {
                 activeConvNpcId = null
             }
@@ -1107,6 +1221,7 @@ class TurnEngine(
         val reactionText: String = "",
         val encounterId: String = "",
         val encounterTargetNpcIds: Map<String, String> = emptyMap(),
+        val encounterTargetRoles: Map<String, String> = emptyMap(),
         val interveneCombatTriggered: Boolean = false,
         val interveneEnemyName: String? = null
     )
@@ -1128,20 +1243,16 @@ class TurnEngine(
         var reactionText = ""
         var encounterId = ""
         val targetMap = LinkedHashMap<String, String>()
+        val roleMap = LinkedHashMap<String, String>()
         var interveneCombat = false
         var interveneEnemy: String? = null
 
         val isHypothetical = ConsequenceEngine.isHypotheticalOrNegated(actionText)
-        val matchedPresentNpc = presentNpcs.firstOrNull { npc ->
-            actionText.contains(npc.name, ignoreCase = true) ||
-                npc.name.split(" ").any { part -> part.length >= 3 && actionText.contains(part, ignoreCase = true) }
-        } ?: presentNpcs.firstOrNull()
+        val matchedPresentNpc = NpcNameMatcher.findBestMatch(actionText, presentNpcs)
+            ?: presentNpcs.firstOrNull()
 
         if (classified.isAttackIntent && !isHypothetical) {
-            val matchedByName = presentNpcs.firstOrNull { npc ->
-                actionText.contains(npc.name, ignoreCase = true) ||
-                    npc.name.split(" ").any { part -> part.length >= 3 && actionText.contains(part, ignoreCase = true) }
-            }
+            val matchedByName = NpcNameMatcher.findBestMatch(actionText, presentNpcs)
             val extractedTargetName = AttackDetector.findTargetNpcName(
                 actionText,
                 presentNpcs.joinToString(", ") { it.name },
@@ -1171,6 +1282,7 @@ class TurnEngine(
             encounterId = "enc_${state.day}_${state.minuteOfDay}_${targetNpc?.id ?: "foe"}"
             if (targetNpc != null) {
                 targetMap[targetNpc.name] = targetNpc.id
+                roleMap[targetNpc.name] = targetNpc.role
             }
             val evType = if (classification == ConsequenceEngine.TargetClassification.INNOCENT) {
                 ConsequenceEngine.ConsequenceEventType.ATTACK_INNOCENT
@@ -1193,6 +1305,7 @@ class TurnEngine(
                 interveneCombat = true
                 interveneEnemy = intervener.npcName
                 targetMap[intervener.npcName] = intervener.npcId
+                presentNpcs.firstOrNull { it.id == intervener.npcId }?.let { roleMap[intervener.npcName] = it.role }
             }
         } else if (!isHypothetical && effectiveRollSkill != null) {
             val sk = effectiveRollSkill.lowercase()
@@ -1257,6 +1370,7 @@ class TurnEngine(
             reactionText = reactionText,
             encounterId = encounterId,
             encounterTargetNpcIds = targetMap,
+            encounterTargetRoles = roleMap,
             interveneCombatTriggered = interveneCombat,
             interveneEnemyName = interveneEnemy
         )
@@ -1427,10 +1541,8 @@ class TurnEngine(
                 consequenceWire.interveneEnemyName ?: activeSkin.defaultMinionName()
             classified.isAttackIntent -> {
                 val primaryTargetName = consequenceWire.encounterTargetNpcIds.keys.firstOrNull()
-                val matchedNpc = presentNpcs.firstOrNull { npc ->
-                    actionText.contains(npc.name, ignoreCase = true) ||
-                        npc.name.split(" ").any { part -> part.length >= 3 && actionText.contains(part, ignoreCase = true) }
-                } ?: presentNpcs.firstOrNull()
+                val matchedNpc = NpcNameMatcher.findBestMatch(actionText, presentNpcs)
+                    ?: presentNpcs.firstOrNull()
                 when {
                     !primaryTargetName.isNullOrBlank() -> primaryTargetName
                     matchedNpc != null -> matchedNpc.name
@@ -1497,6 +1609,7 @@ class TurnEngine(
             combatExtraEnemies = emptyList(),
             encounterId = consequenceWire.encounterId,
             encounterTargetNpcIds = consequenceWire.encounterTargetNpcIds,
+            encounterTargetRoles = consequenceWire.encounterTargetRoles,
             worldBulletins = preAction.worldBulletins,
             openingAttackInput = if (classified.isAttackIntent) actionText else null,
             openingAttackIsMelee = openingAttackIsMelee
@@ -2276,15 +2389,10 @@ class TurnEngine(
         llmSummarize: (suspend (systemPrompt: String, userPrompt: String) -> String)?
     ): TurnResult? {
         fun findExplicitSwitchNpc(npcsHere: List<NpcEntity>): NpcEntity? {
-            for (npc in npcsHere) {
-                val parts = listOf(npc.name.lowercase()) + npc.name.lowercase().split(" ").filter { it.length >= 3 }
-                for (p in parts) {
-                    val esc = Regex.escape(p)
-                    val switchPattern = Regex("\\b(walk|go|head|move|turn|sit|approach|step|talk|speak)\\s+(over\\s+to|up\\s+to|back\\s+to|back\\s+towards|towards|to|beside|next\\s+to|by|with)\\s+(?:[a-z]+\\s+){0,3}$esc\\b")
-                    if (switchPattern.containsMatchIn(lowerAction)) return npc
-                }
-            }
-            return null
+            val hasSwitchPrefix = Regex("\\b(walk|go|head|move|turn|sit|approach|step|talk|speak)\\s+(over\\s+to|up\\s+to|back\\s+to|back\\s+towards|towards|to|beside|next\\s+to|by|with)\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(lowerAction)
+            if (!hasSwitchPrefix) return null
+            return NpcNameMatcher.findBestMatch(actionText, npcsHere)
         }
 
         val activeConvNpc = convState.activeNpcId
@@ -2376,6 +2484,30 @@ class TurnEngine(
                         debugPrompt = convRes.debugPrompt
                     )
                 }
+            } else if (Regex("^\\s*(?:(?:i|we)(?:'m|'ll|'d|\\s+want\\s+to|\\s+try\\s+to)?\\s+)?(?:talk\\s+to|speak\\s+(?:to|with)|chat\\s+with|address)\\s+\\S+", RegexOption.IGNORE_CASE).containsMatchIn(lowerAction)) {
+                // Explicit "talk to <target>" / "speak with <target>" matched no present NPC -> return honest 0-LLM response
+                // rather than letting DM narration invent unspoken player questions!
+                val unavailableMatch = NpcNameMatcher.findBestMatch(
+                    actionText,
+                    allNpcsNow.filter { !it.isPresentAndTalkable() }
+                )
+                val msg = when {
+                    unavailableMatch != null ->
+                        "${unavailableMatch.name} cannot speak right now (${unavailableMatch.status.lowercase()})."
+                    presentNpcs.isNotEmpty() ->
+                        "You don't see anyone by that name here to talk to. Present here: ${presentNpcs.joinToString(", ") { NpcConversationEngine.publicDisplayName(it) }}."
+                    else ->
+                        "There is no one here to talk to right now."
+                }
+                return TurnResult(
+                    narrationText = msg,
+                    rollCardStats = "",
+                    combatTriggered = false,
+                    encounterEnemyRole = null,
+                    revealedClue = null,
+                    interactionMode = ChatInteractionMode.NARRATION,
+                    debugPrompt = "=== EXPLICIT TALK UNRESOLVED (0 LLM CALLS) ==="
+                )
             }
         }
 

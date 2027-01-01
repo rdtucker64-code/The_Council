@@ -115,22 +115,8 @@ object InputRouteClassifier {
         return MERCHANT_SEARCH_REGEX.containsMatchIn(t)
     }
 
-    fun isVocativeNpcAddress(input: String, presentNpcs: List<NpcEntity>): Boolean {
-        val t = input.trim()
-        if (t.isBlank() || presentNpcs.isEmpty()) return false
-        val low = t.lowercase()
-        return presentNpcs.any { npc ->
-            val full = npc.name.trim().lowercase()
-            val first = full.split(" ").firstOrNull().orEmpty()
-            val patterns = listOfNotNull(
-                full.takeIf { it.length >= 3 },
-                first.takeIf { it.length >= 3 }
-            )
-            patterns.any { p ->
-                Regex("^\\s*${Regex.escape(p)}\\s*[,:!]").containsMatchIn(low)
-            }
-        }
-    }
+    fun isVocativeNpcAddress(input: String, presentNpcs: List<NpcEntity>): Boolean =
+        NpcNameMatcher.isVocativeAddress(input, presentNpcs)
 
     fun isExplicitSpeech(input: String, presentNpcs: List<NpcEntity> = emptyList()): Boolean {
         val t = input.trim()

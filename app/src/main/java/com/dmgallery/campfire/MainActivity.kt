@@ -1205,8 +1205,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
 
                 if (replyIdx < conversationBubbles.size) {
-                    val displayLine = if (!convRes.endNotice.isNullOrBlank()) {
-                        "${convRes.replyText}\n\n${convRes.endNotice}"
+                    val notice = convRes.endNotice?.trim().orEmpty()
+                    val displayLine = if (notice.isNotBlank() && !convRes.replyText.contains(notice, ignoreCase = true)) {
+                        "${convRes.replyText}\n\n$notice"
                     } else {
                         convRes.replyText
                     }
@@ -4255,9 +4256,10 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                         } else {
                             narrativeBody
                         }
+                        val cleanEndNotice = turnResult.conversationEndNotice?.takeIf { it.isNotBlank() }?.let { BeatTextCleaner.stripMarkdown(it) }
                         val finalReply = listOfNotNull(
                             finalReplyBase,
-                            turnResult.conversationEndNotice?.takeIf { it.isNotBlank() }?.let { BeatTextCleaner.stripMarkdown(it) },
+                            cleanEndNotice?.takeIf { !finalReplyBase.contains(it, ignoreCase = true) },
                             turnResult.npcInitiatedApproach?.takeIf { it.isNotBlank() }?.let { BeatTextCleaner.stripMarkdown(it) },
                             turnResult.episodeMessages.takeIf { it.isNotEmpty() }?.joinToString("\n\n") { BeatTextCleaner.stripMarkdown(it) }
                         ).joinToString("\n\n")
@@ -4370,6 +4372,7 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                     mergedTargetNpcIds[npcName] = npcId
                                 }
                             }
+                            val openingInput = turnResult.openingAttackInput
                             beginOrUpdateCombatOnActiveMap(
                                 encounterPairs = encounterPairs,
                                 npcStatsMap = npcStatsWithOneShot,
@@ -4378,15 +4381,18 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                 sceneDescription = sceneInfo.second,
                                 encounterId = turnResult.encounterId,
                                 enemyNpcIdByName = mergedTargetNpcIds,
-                                preferAdjacentForFirstEnemy = turnResult.openingAttackIsMelee
+                                preferAdjacentForFirstEnemy = turnResult.openingAttackIsMelee,
+                                enemyRoleByName = turnResult.encounterTargetRoles,
+                                skipOpeningEnemyTurns = !openingInput.isNullOrBlank()
                             )
-                            // Amendment 1: if combat started from an explicit narration attack, resolve that opening attack
-                            // using strict CombatWeaponResolver (unarmed wording never falls back to equipped ranged weapon).
-                            val openingInput = turnResult.openingAttackInput
+                            // Amendment 7: resolve player's declared opening attack FIRST (using strict CombatWeaponResolver),
+                            // then run enemy retaliation, persist HP + explicit HP_CHANGED event, and post ONE structured combat record to chat.
                             val liveSheetForOpening = sheet
                             if (!openingInput.isNullOrBlank() && combatState.active && liveSheetForOpening != null && liveSheetForOpening.hp > 0) {
                                 val firstTarget = combatState.enemies.firstOrNull { !it.isDown }
                                 if (firstTarget != null) {
+                                    val hpBeforeOpening = liveSheetForOpening.hp
+                                    val scaleFt = combatState.grid.feetPerSquare
                                     val distNow = BattleMap.chebyshevDistance(combatState.playerX, combatState.playerY, firstTarget.x, firstTarget.y)
                                     val weaponRes = com.dmgallery.campfire.dnd.CombatWeaponResolver.resolve(openingInput, liveSheetForOpening, distNow)
                                     if (weaponRes.attack != null && DndRules.canUseWeaponAtDistance(weaponRes.attack.name, distNow)) {
@@ -4399,11 +4405,65 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                             mode = RollMode.NORMAL
                                         )
                                         if (openAtk.ok) {
-                                            combatState = if (openAtk.combatOver) CombatState.EMPTY else openAtk.combat
-                                            turnState = openAtk.turn
-                                            sheet = openAtk.sheet
-                                            storyRepository.saveCharacterSheet(campaignIdNow, openAtk.sheet)
+                                            var curCombatAfter = openAtk.combat
+                                            var curTurnAfter = openAtk.turn
+                                            var curSheetAfter = openAtk.sheet
+                                            if (!openAtk.combatOver) {
+                                                val canSpare = canCurrentFightSparePlayer(curCombatAfter.enemies)
+                                                val endRes = CombatTurns.endTurn(
+                                                    combat = curCombatAfter,
+                                                    turn = curTurnAfter,
+                                                    sheet = curSheetAfter,
+                                                    canSparePlayer = canSpare
+                                                )
+                                                curCombatAfter = endRes.outcome.combat
+                                                curTurnAfter = endRes.outcome.turn
+                                                curSheetAfter = endRes.outcome.sheet
+                                            }
+                                            combatState = if (openAtk.combatOver || !curCombatAfter.active) CombatState.EMPTY else curCombatAfter
+                                            turnState = curTurnAfter
+                                            sheet = curSheetAfter
+                                            storyRepository.saveCharacterSheet(campaignIdNow, curSheetAfter)
                                             saveCombatAndTurnState(campaignIdNow)
+
+                                            // Explicit committed HP_CHANGED event when player HP moved (no consequence double-count)
+                                            if (curSheetAfter.hp != hpBeforeOpening) {
+                                                val stNow = storyRepository.getState(campaignIdNow)
+                                                storyRepository.saveEvent(
+                                                    StoryEventEntity(
+                                                        id = "hp_cbt_${java.util.UUID.randomUUID().toString().take(8)}",
+                                                        campaignId = campaignIdNow,
+                                                        day = stNow?.day ?: 1,
+                                                        minute = stNow?.minuteOfDay ?: 480,
+                                                        type = "HP_CHANGED",
+                                                        payload = "Combat vs ${firstTarget.label}: HP $hpBeforeOpening -> ${curSheetAfter.hp}/${curSheetAfter.hpMax}.",
+                                                        source = "APP",
+                                                        applied = true
+                                                    )
+                                                )
+                                            }
+
+                                            // Post ONE structured combat record to chat grounded in committed combat state & turn.log
+                                            val updatedFoe = curCombatAfter.enemies.firstOrNull { it.id == firstTarget.id } ?: firstTarget
+                                            val combatRecord = buildString {
+                                                append("⚔️ Combat vs ${updatedFoe.label} (${distNow * scaleFt} ft · Enemy HP ${updatedFoe.hp}/${updatedFoe.hpMax} · AC ${updatedFoe.ac})")
+                                                if (curTurnAfter.log.isNotEmpty()) {
+                                                    append("\n")
+                                                    append(curTurnAfter.log.joinToString("\n"))
+                                                }
+                                            }
+                                            val combatMsgId = java.util.UUID.randomUUID().toString()
+                                            messages.add(ChatMessage(fromUser = false, text = combatRecord, stats = "Combat"))
+                                            messageDao.save(
+                                                MessageEntity(
+                                                    id = combatMsgId,
+                                                    chatId = chatId,
+                                                    fromUser = false,
+                                                    text = combatRecord,
+                                                    stats = "Combat",
+                                                    createdAt = System.currentTimeMillis()
+                                                )
+                                            )
                                         }
                                     }
                                 }
@@ -11335,13 +11395,12 @@ fun ActiveChatScreen(
                 TextButton(onClick = { vm.createBlankSheet(); showSheet = true }) { Text("+ Add a character sheet") }
             }
 
-            // 1b. Unified Two-Layer Room Battlemap (skipped in DM Chat toggle)
-            if (isCampaignChat && !isMapFirstGame) {
-                if (vm.combatState.active) {
-                    CombatTurnPanel(vm = vm)
-                } else {
-                    RoomWalkMapPanel(vm = vm)
-                }
+            // 1b. Active Combat Panel (always rendered when combat is active in campaign chat;
+            // RoomWalkMapPanel remains strictly gated while walkable exploration is frozen).
+            if (isCampaignChat && vm.combatState.active) {
+                CombatTurnPanel(vm = vm)
+            } else if (isCampaignChat && !isMapFirstGame && vm.walkableExplorationEnabled) {
+                RoomWalkMapPanel(vm = vm)
             }
 
             val groupedChatItems = remember(

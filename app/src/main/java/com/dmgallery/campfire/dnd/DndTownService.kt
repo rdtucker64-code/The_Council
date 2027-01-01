@@ -67,12 +67,64 @@ object DndTownService {
         return newSettlement
     }
 
+    private val PROCEDURAL_MERCHANT_PERSONAS: List<Pair<String, String>> = listOf(
+        "Brisk, loud-voiced, and proud of every item on the shelves." to "Keep trade brisk and outshine rival stalls.",
+        "Soft-spoken, meticulous, and quick to inspect every coin under the light." to "Maintain an impeccable reputation for honest stock.",
+        "Dry-humored, watchful, and fond of trading local gossip alongside goods." to "Hear every rumor passing through town before anyone else.",
+        "Warm, talkative, and quick to offer samples or practical travel advice." to "Make every traveler remember this stall on their return trip.",
+        "Terse, weathered, and protective of hard-won inventory." to "Keep the shelves stocked despite lean supply routes.",
+        "Curious, fidgety, and eager to examine rare curiosities or odd salvage." to "Acquire one truly extraordinary piece to display."
+    )
+
+    fun catalogForShopRole(shopType: String, shopName: String = ""): List<ShopItem> {
+        val combined = "$shopType $shopName".lowercase()
+        return when {
+            combined.contains("blacksmith") || combined.contains("smith") || combined.contains("scrap") ||
+                combined.contains("armorer") || combined.contains("weapon") || combined.contains("forge") ||
+                combined.contains("rigging") || combined.contains("shipwright") || combined.contains("quartermaster") ||
+                combined.contains("gunsmith") || combined.contains("hardware") || combined.contains("cyber") ||
+                combined.contains("outfitter") || combined.contains("gear") -> DndRulesEngine.blacksmithCatalog()
+            combined.contains("apoth") || combined.contains("stim") || combined.contains("med") ||
+                combined.contains("alchem") || combined.contains("heal") || combined.contains("witch") ||
+                combined.contains("tonic") || combined.contains("remedy") || combined.contains("clinic") ||
+                combined.contains("herb") -> DndRulesEngine.apothecaryCatalog()
+            combined.contains("magic") || combined.contains("arcane") || combined.contains("relic") ||
+                combined.contains("curio") || combined.contains("scroll") || combined.contains("rune") ||
+                combined.contains("enchant") || combined.contains("crystal") || combined.contains("mystic") ||
+                combined.contains("occult") || combined.contains("artifice") || combined.contains("oddities") ||
+                combined.contains("wizard") -> DndRulesEngine.magicCuriosCatalog()
+            combined.contains("tavern") || combined.contains("inn") || combined.contains("pub") ||
+                combined.contains("rumhouse") || combined.contains("saloon") || combined.contains("cantina") ||
+                combined.contains("alehouse") || combined.contains("taproom") || combined.contains("brewery") ||
+                combined.contains("kitchen") || combined.contains("bakery") -> DndRulesEngine.tavernCatalog()
+            else -> DndRulesEngine.generalStoreCatalog()
+        }
+    }
+
+    private fun distinctProceduralPersona(seed: Long, index: Int, shopType: String): Pair<String, String> {
+        val typeHint = shopType.lowercase()
+        val baseOffset = kotlin.math.abs((seed xor (index.toLong() * 31L)).toInt()) % PROCEDURAL_MERCHANT_PERSONAS.size
+        val pickedIdx = (baseOffset + index) % PROCEDURAL_MERCHANT_PERSONAS.size
+        val (basePers, baseMot) = PROCEDURAL_MERCHANT_PERSONAS[pickedIdx]
+        return when {
+            typeHint.contains("arcane") || typeHint.contains("relic") || typeHint.contains("magic") || typeHint.contains("curio") ->
+                "Hushed, sharp-eyed, and fiercely protective of delicate curios." to "Authenticate rare relics without drawing unwanted eyes."
+            typeHint.contains("smith") || typeHint.contains("forge") || typeHint.contains("arm") || typeHint.contains("weapon") ->
+                "Blunt, soot-smudged, and impatient with shoddy steel." to "Keep blades sharp and commissions paid on time."
+            typeHint.contains("apoth") || typeHint.contains("herb") || typeHint.contains("alchem") ->
+                "Careful, ink-stained, and precise about every dose and tincture." to "Source clean reagents and keep locals healthy."
+            typeHint.contains("tavern") || typeHint.contains("inn") || typeHint.contains("rumhouse") ->
+                "Boisterous, quick with a pour, and alert to troublemakers." to "Keep mugs full and brawls outside the door."
+            else -> basePers to baseMot
+        }
+    }
+
     private data class ShopSpec(
         val name: String,
         val type: String,
         val ownerName: String,
-        val personality: String = "Practical and sharp-eyed merchant.",
-        val motivation: String = "Earn a decent living trading goods."
+        val personality: String = "",
+        val motivation: String = ""
     )
 
     internal fun parseGeneratedShops(raw: String): List<Triple<String, String, String>> {
@@ -278,13 +330,16 @@ object DndTownService {
                 }
                 return "${tradition.firstNames.first()} ${tradition.surnames.last()}"
             }
-            shopTypes.take(3).map { shopType ->
+            shopTypes.take(3).mapIndexed { idx, shopType ->
                 val cleanType = shopType.trim()
                 val shopName = "$settlementDisplayName $cleanType"
+                val (pers, mot) = distinctProceduralPersona(seed, idx, cleanType)
                 ShopSpec(
                     name = shopName.take(60),
                     type = cleanType.take(40),
-                    ownerName = nextProceduralOwner()
+                    ownerName = nextProceduralOwner(),
+                    personality = pers,
+                    motivation = mot
                 )
             }
         }
@@ -293,43 +348,49 @@ object DndTownService {
         val npcs = storyRepository.getNpcs(campaignId).toMutableList()
         val npcHomeId = shopLocationId.ifBlank { settlement.id }
 
-        for (spec in shops) {
+        shops.forEachIndexed { idx, spec ->
             val shopName = spec.name
             val shopType = spec.type
             val ownerName = spec.ownerName
-            val typeLow = shopType.lowercase()
-            val catalog = when {
-                typeLow.contains("blacksmith") || typeLow.contains("smith") || typeLow.contains("scrap") ||
-                    typeLow.contains("gear") || typeLow.contains("arm") || typeLow.contains("weapon") ||
-                    typeLow.contains("rigging") || typeLow.contains("shipwright") || typeLow.contains("quartermaster") ||
-                    typeLow.contains("gunsmith") || typeLow.contains("hardware") || typeLow.contains("cyber") ||
-                    typeLow.contains("outfitter") -> DndRulesEngine.blacksmithCatalog()
-                typeLow.contains("apoth") || typeLow.contains("stim") || typeLow.contains("med") ||
-                    typeLow.contains("alchem") || typeLow.contains("heal") || typeLow.contains("witch") ||
-                    typeLow.contains("tonic") || typeLow.contains("remedy") || typeLow.contains("clinic") ||
-                    typeLow.contains("herb") -> DndRulesEngine.apothecaryCatalog()
-                else -> DndRulesEngine.tavernCatalog()
-            }
+            val catalog = catalogForShopRole(shopType, shopName)
+            val fallbackPersona = distinctProceduralPersona("${campaignId}_${settlement.id}".hashCode().toLong(), idx, shopType)
+            val finalPersonality = spec.personality.trim().ifBlank { fallbackPersona.first }
+            val finalMotivation = spec.motivation.trim().ifBlank { fallbackPersona.second }
 
-            // Register shopkeeper NPC first so ShopEntity links by shopkeeperNpcId
-            val nextRosterId = StoryRepository.nextRosterId("N", npcs.map { it.rosterId })
-            val npcEntity = NpcEntity(
-                id = "${campaignId}_$nextRosterId",
-                campaignId = campaignId,
-                rosterId = nextRosterId,
-                name = ownerName,
-                homeLocationId = npcHomeId,
-                lastSeenLocationId = npcHomeId,
-                status = "ALIVE",
-                attitude = 0,
-                metState = "MET",
-                role = "$shopType Proprietor at $shopName",
-                settlementId = settlement.id,
-                personality = spec.personality,
-                motivation = spec.motivation
-            )
-            storyRepository.saveNpc(npcEntity)
-            npcs.add(npcEntity)
+            // Reuse existing matching NPC personality if already committed, rather than overwriting with a template
+            val existingKeeper = npcs.firstOrNull { it.name.equals(ownerName, ignoreCase = true) && it.status.equals("ALIVE", ignoreCase = true) }
+            val npcEntity = if (existingKeeper != null) {
+                val updated = existingKeeper.copy(
+                    homeLocationId = existingKeeper.homeLocationId.ifBlank { npcHomeId },
+                    lastSeenLocationId = existingKeeper.lastSeenLocationId.ifBlank { npcHomeId },
+                    metState = "MET",
+                    settlementId = existingKeeper.settlementId.ifBlank { settlement.id },
+                    personality = existingKeeper.personality.ifBlank { finalPersonality },
+                    motivation = existingKeeper.motivation.ifBlank { finalMotivation }
+                )
+                storyRepository.saveNpc(updated)
+                updated
+            } else {
+                val nextRosterId = StoryRepository.nextRosterId("N", npcs.map { it.rosterId })
+                val created = NpcEntity(
+                    id = "${campaignId}_$nextRosterId",
+                    campaignId = campaignId,
+                    rosterId = nextRosterId,
+                    name = ownerName,
+                    homeLocationId = npcHomeId,
+                    lastSeenLocationId = npcHomeId,
+                    status = "ALIVE",
+                    attitude = 0,
+                    metState = "MET",
+                    role = "$shopType Proprietor at $shopName",
+                    settlementId = settlement.id,
+                    personality = finalPersonality,
+                    motivation = finalMotivation
+                )
+                storyRepository.saveNpc(created)
+                npcs.add(created)
+                created
+            }
 
             val shop = ShopEntity(
                 id = "shop_" + UUID.randomUUID().toString().take(8),

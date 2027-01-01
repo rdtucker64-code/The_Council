@@ -444,7 +444,9 @@ fun ChatViewModel.beginOrUpdateCombatOnActiveMap(
     isReinforcements: Boolean = false,
     encounterId: String = "",
     enemyNpcIdByName: Map<String, String> = emptyMap(),
-    preferAdjacentForFirstEnemy: Boolean = false
+    preferAdjacentForFirstEnemy: Boolean = false,
+    enemyRoleByName: Map<String, String> = emptyMap(),
+    skipOpeningEnemyTurns: Boolean = false
 ) {
     val wasActive = combatState.active
     if (!wasActive) {
@@ -486,11 +488,19 @@ fun ChatViewModel.beginOrUpdateCombatOnActiveMap(
         isReinforcements = isReinforcements,
         encounterId = encounterId,
         enemyNpcIdByName = mergedNpcIds,
-        preferAdjacentForFirstEnemy = preferAdjacentForFirstEnemy
+        preferAdjacentForFirstEnemy = preferAdjacentForFirstEnemy,
+        enemyRoleByName = enemyRoleByName
     )
     if (!wasActive && combatState.active && sheet != null) {
         val prevSheet = sheet!!
-        val opened = CombatTurns.openCombat(combatState, turnState, prevSheet)
+        val opened = if (skipOpeningEnemyTurns) {
+            // Amendment 7: when player initiates with an explicit narration attack, initialize combat order
+            // and let the player's declared opening attack resolve BEFORE enemy retaliation!
+            val ordered = CombatTurns.withOrder(combatState, turnState.copy(log = emptyList(), dmPieces = emptyList()), prevSheet.mod(1))
+            CombatTurns.startPlayerTurn(ordered, turnState.copy(log = emptyList(), dmPieces = emptyList()), prevSheet)
+        } else {
+            CombatTurns.openCombat(combatState, turnState, prevSheet)
+        }
         combatState = opened.combat
         turnState = opened.turn
         sheet = opened.sheet

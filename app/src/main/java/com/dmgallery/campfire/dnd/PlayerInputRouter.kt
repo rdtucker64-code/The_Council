@@ -784,15 +784,8 @@ object PlayerInputRouter {
             return null
         }
 
-        fun findMentionedNpc(candidates: List<NpcEntity>): NpcEntity? = candidates.firstOrNull { npc ->
-            val fullLower = npc.name.trim().lowercase()
-            val firstWord = fullLower.split(" ").firstOrNull().orEmpty()
-            val lastWord = fullLower.split(" ").lastOrNull().orEmpty()
-            val fullHit = fullLower.length >= 3 && Regex("\\b${Regex.escape(fullLower)}\\b").containsMatchIn(lower)
-            val firstHit = firstWord.length >= 3 && Regex("\\b${Regex.escape(firstWord)}\\b").containsMatchIn(lower)
-            val lastHit = lastWord.length >= 4 && Regex("\\b${Regex.escape(lastWord)}\\b").containsMatchIn(lower)
-            fullHit || firstHit || lastHit
-        }
+        fun findMentionedNpc(candidates: List<NpcEntity>): NpcEntity? =
+            com.dmgallery.campfire.dnd.NpcNameMatcher.findBestMatch(trimmed, candidates)
 
         // 1. Player helps ANY alive NPC (supports both crew allies and non-job helpers for generic first-Help attitude +1)
         // Exempt active season lead NPCs at the current location when no episode is active so "help <Lead>" starts the lead.

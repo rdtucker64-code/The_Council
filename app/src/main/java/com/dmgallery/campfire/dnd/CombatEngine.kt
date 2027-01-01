@@ -272,7 +272,24 @@ object CombatEngine {
         }
     }
 
-    fun parseNpcStats(statsText: String, defaultName: String, level: Int = 1): EnemyStats {
+    private val ARMED_COMBATANT_ROLE_REGEX = Regex(
+        "\\b(guard|soldier|watch|knight|warden|sentinel|enforcer|patrol|militia|bandit|raider|brigand|marauder|assassin|cultist|thug|cutthroat|pirate|corsair|mercenary|warrior|fighter|barbarian|champion|boss|captain|warlord|monster|beast|goblin|orc|ogre|skeleton|zombie|wolf|spider|gnoll|ghoul|bugbear|hobgoblin)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CIVILIAN_NONCOMBATANT_ROLE_REGEX = Regex(
+        "\\b(merchant|proprietor|shopkeeper|vendor|trader|stall|artisan|craftsman|smith|baker|clothier|weaver|tinker|tinkerer|scholar|sage|librarian|clerk|scribe|herbalist|apothecary|healer|farmer|villager|commoner|citizen|townsfolk|resident|bard|innkeeper|barkeep|tavern|courier|broker|fixer|caretaker|mystic|relic|curio|collector|local\\s+contact|acquaintance)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isCivilianNonCombatantRole(roleHint: String): Boolean {
+        val clean = roleHint.trim()
+        if (clean.isBlank()) return false
+        if (ARMED_COMBATANT_ROLE_REGEX.containsMatchIn(clean)) return false
+        return CIVILIAN_NONCOMBATANT_ROLE_REGEX.containsMatchIn(clean)
+    }
+
+    fun parseNpcStats(statsText: String, defaultName: String, level: Int = 1, roleHint: String = ""): EnemyStats {
         val hpMatch = Regex("HP\\s*(\\d+)", RegexOption.IGNORE_CASE).find(statsText)
         val acMatch = Regex("AC\\s*(\\d+)", RegexOption.IGNORE_CASE).find(statsText)
         val atkMatch = Regex("([A-Za-z ]+?)\\s*([+-]\\d+)\\s*(?:\\(([^)]+)\\))?", RegexOption.IGNORE_CASE)
@@ -282,7 +299,11 @@ object CombatEngine {
                 n != "HP" && n != "AC" && !n.endsWith("HP") && !n.endsWith("AC")
             }
 
-        val tpl = EnemyTemplates.find(defaultName)
+        val tpl = if (statsText.isBlank() && isCivilianNonCombatantRole(roleHint)) {
+            EnemyTemplates.TABLE.first { it.name == "Commoner" }
+        } else {
+            EnemyTemplates.find(defaultName)
+        }
         val extraLevels = (level - 1).coerceAtLeast(0)
         val roleHpStep = when (tpl.role) {
             "elite" -> 8
@@ -477,7 +498,8 @@ object CombatEngine {
         isReinforcements: Boolean = false,
         encounterId: String = "",
         enemyNpcIdByName: Map<String, String> = emptyMap(),
-        preferAdjacentForFirstEnemy: Boolean = false
+        preferAdjacentForFirstEnemy: Boolean = false,
+        enemyRoleByName: Map<String, String> = emptyMap()
     ): CombatState {
         val isAlreadyActive = currentState.active
         // Labeled-reinforcements ruling: unlabeled repeat [ENCOUNTER: ...] while combat is active
@@ -522,8 +544,11 @@ object CombatEngine {
 
             val allowedCount = if (isNamedCharacter) 1 else requestedCount
 
+            val roleHintForEnemy = enemyRoleByName.entries.firstOrNull { (name, _) ->
+                name.equals(baseName, ignoreCase = true) || name.equals(cleanBaseName, ignoreCase = true)
+            }?.value.orEmpty()
             val stats = npcStatsMap[cleanBaseName]
-                ?: parseNpcStats("", baseName, playerLevel)
+                ?: parseNpcStats("", baseName, playerLevel, roleHint = roleHintForEnemy)
 
             for (i in 1..allowedCount) {
                 val num = existingSameTypeCount + i

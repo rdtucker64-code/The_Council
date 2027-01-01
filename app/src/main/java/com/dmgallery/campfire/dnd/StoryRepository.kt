@@ -1846,19 +1846,36 @@ class StoryRepository(
             }
 
             // Ensure CharacterSheet exists in characters table before opening narration
-            if (characterDao != null && characterDao.getForCampaign(campaignId) == null) {
-                val defaultSheet = CharacterSheet()
-                characterDao.save(CharacterEntity(campaignId, defaultSheet.toJson().toString(), System.currentTimeMillis()))
+            val existingChar = characterDao?.getForCampaign(campaignId)
+            val heroLevelForEconomy = if (existingChar != null) {
+                runCatching { CharacterSheet.fromJson(JSONObject(existingChar.json)).level }.getOrDefault(1).coerceAtLeast(1)
+            } else {
+                if (characterDao != null) {
+                    val defaultSheet = CharacterSheet()
+                    characterDao.save(CharacterEntity(campaignId, defaultSheet.toJson().toString(), System.currentTimeMillis()))
+                }
+                1
             }
 
-            // Enforce quest opening rules: seeded OFFERED quests start as LEAD; if !allowActiveQuest, seeded ACTIVE starts as LEAD too
+            // Enforce quest opening rules: seeded OFFERED quests start as LEAD; if !allowActiveQuest, seeded ACTIVE starts as LEAD too.
+            // Amendment 2: apply a minimal level-scaled economy ceiling (max 100 coins per hero level for starter leads)
+            // so Level-1 leads do not display absurd 1,500–3,000 coin payouts; full quest economy authoring stays in Phase C.
+            val maxSeededLeadRewardGold = (heroLevelForEconomy * 100).coerceAtLeast(50)
             val quests = storyDao.getQuests(campaignId)
             val stepsByQuest = storyDao.getQuestSteps(campaignId).groupBy { it.questId }
             for (q in quests) {
                 val shouldDemote = q.status.equals("OFFERED", ignoreCase = true) ||
                     (!allowActiveQuest && q.status.equals("ACTIVE", ignoreCase = true))
+                val nextStatus = if (shouldDemote) "LEAD" else q.status
+                val cappedGold = if (nextStatus.equals("LEAD", ignoreCase = true) && q.rewardGold > maxSeededLeadRewardGold) {
+                    maxSeededLeadRewardGold
+                } else {
+                    q.rewardGold
+                }
+                if (shouldDemote || cappedGold != q.rewardGold) {
+                    storyDao.saveQuest(q.copy(status = nextStatus, rewardGold = cappedGold))
+                }
                 if (shouldDemote) {
-                    storyDao.saveQuest(q.copy(status = "LEAD"))
                     for (step in stepsByQuest[q.id].orEmpty()) {
                         if (step.status.equals("ACTIVE", ignoreCase = true)) {
                             storyDao.saveQuestStep(step.copy(status = "PENDING"))

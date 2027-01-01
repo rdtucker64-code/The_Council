@@ -121,11 +121,14 @@ class ActionClassifier(
             )
         }
 
-        // 1. Attack detection
+        // 1. Attack detection (TurnEngine skips skill check for isAttackIntent so combat engine owns attack rolls)
         val isAttack = AttackDetector.isAttackIntent(cleanInput)
         if (isAttack) {
             val npcName = AttackDetector.findTargetNpcName(cleanInput, presentNpcs.map { it.second }.joinToString(", "), presentNpcs.map { it.second })
-            val matchedNpc = presentNpcs.firstOrNull { it.second.equals(npcName, ignoreCase = true) }
+            val matchedNpc = presentNpcs.firstOrNull { (_, name) ->
+                (npcName != null && name.equals(npcName, ignoreCase = true)) ||
+                    com.dmgallery.campfire.dnd.NpcNameMatcher.matchesText(name, cleanInput)
+            }
             return ClassifiedAction(
                 requiresRoll = true,
                 skill = "Athletics",

@@ -23,7 +23,8 @@ object CommerceActionResolver {
         val handled: Boolean,
         val resolved: TradeResolutionResult? = null,
         val outcomeForNarrator: String = "",
-        val semanticActionKey: String = ""
+        val semanticActionKey: String = "",
+        val confirmationBadge: String = ""
     )
 
     private val WORD_NUMBERS = mapOf(
@@ -31,24 +32,110 @@ object CommerceActionResolver {
         "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10
     )
 
+    private val WARE_INQUIRY_REGEX = Regex(
+        "\\b(what\\s+do\\s+you\\s+(?:have\\s+for\\s+sale|sell|have\\s+in\\s+stock|carry|offer)|" +
+            "what'?s\\s+(?:for\\s+sale|in\\s+stock|on\\s+offer|on\\s+the\\s+menu)|" +
+            "show\\s+me\\s+(?:your\\s+)?(?:wares|goods|stock|items|catalog|menu)|" +
+            "browse\\s+(?:your\\s+)?(?:wares|goods|shop|stall|stock)|" +
+            "look\\s+at\\s+(?:your\\s+)?(?:wares|goods|stock)|" +
+            "got\\s+(?:anything|any\\s+wares|goods)\\s+(?:for\\s+sale|to\\s+sell))\\b",
+        RegexOption.IGNORE_CASE
+    )
+
     private val NEGOTIATION_OR_QUESTION_REGEX = Regex(
-        "\\?|" +
-            "\\b(how\\s+much|what\\s+do\\s+you\\s+(?:sell|have|charge|want)|what'?s\\s+the\\s+price|" +
+        "\\b(how\\s+much|what\\s+do\\s+you\\s+(?:sell|have|charge|want)|what'?s\\s+the\\s+price|" +
             "better\\s+deal|cut\\s+me\\s+a\\s+deal|lower\\s+the\\s+price|too\\s+expensive|too\\s+much|" +
-            "would\\s+you\\s+take|will\\s+you\\s+take|could\\s+you\\s+do|can\\s+you\\s+do|can\\s+we\\s+make|" +
+            "would\\s+you\\s+take|will\\s+you\\s+take|could\\s+you\\s+do|can\\s+we\\s+make|" +
             "haggle|bargain|negotiate|browse|window\\s+shop|look\\s+at\\s+(?:your\\s+)?wares|show\\s+me\\s+what)\\b",
         RegexOption.IGNORE_CASE
     )
 
+    private val POLITE_BUY_REQUEST_REGEX = Regex(
+        "^(?:(?:can|could|may)\\s+i\\s+(?:get|have|buy|purchase)|let\\s+me\\s+(?:get|have|buy))\\s+(.+)$",
+        RegexOption.IGNORE_CASE
+    )
+
     private val EXPLICIT_BUY_REGEX = Regex(
-        "^(?:i\\s+(?:want\\s+to\\s+|will\\s+|'ll\\s+)?|please\\s+)?(?:buy|purchase|get\\s+me|give\\s+me)\\s+(.+)$",
+        "^(?:i\\s+(?:want\\s+to\\s+|will\\s+|'ll\\s+)?|i'?ll\\s+|ill\\s+|please\\s+)?(?:buy|purchase|get\\s+me|give\\s+me|have)\\s+(.+)$",
         RegexOption.IGNORE_CASE
     )
 
     private val SHORTHAND_TAKE_REGEX = Regex(
-        "^(?:i'?ll\\s+|i\\s+will\\s+)?take\\s+(\\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an)(?:\\s+(?:of\\s+(?:those|them|that)|(.+)))?$",
+        "^(?:i'?ll\\s+|ill\\s+|i\\s+will\\s+)?(?:take|have)\\s+(\\d+|one|two|three|four|five|six|seven|eight|nine|ten|a|an)(?:\\s+(?:of\\s+(?:those|them|that)|(.+)))?$",
         RegexOption.IGNORE_CASE
     )
+
+    private val TRAILING_COURTESY_REGEX = Regex(
+        "(?:[,\\s]+(?:please|pls|thanks|thank\\s+you|if\\s+you\\s+would|if\\s+you\\s+please|for\\s+me|right\\s+now|now|mate|friend|pal|keeper|barkeep|merchant))+$",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val LEADING_ARTICLE_REGEX = Regex(
+        "^(?:a|an|the|some|of)\\s+",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun cleanItemPhrase(raw: String): String {
+        var s = raw.trim().trimEnd('.', '!', '?', ',')
+        s = s.replace(TRAILING_COURTESY_REGEX, "").trim()
+        s = s.replace(Regex("\\s+(?:for\\s+\\d+.*|from\\s+.+)$", RegexOption.IGNORE_CASE), "").trim()
+        s = s.replace(TRAILING_COURTESY_REGEX, "").trim()
+        s = s.replace(LEADING_ARTICLE_REGEX, "").trim()
+        return s
+    }
+
+    private fun singularizeToken(tok: String): String {
+        val low = tok.lowercase()
+        return when {
+            low.length > 4 && low.endsWith("ies") -> low.dropLast(3) + "y"
+            low.length > 4 && (low.endsWith("ches") || low.endsWith("shes") || low.endsWith("xes") || low.endsWith("zes")) -> low.dropLast(2)
+            low.length > 3 && low.endsWith("s") && !low.endsWith("ss") -> low.dropLast(1)
+            else -> low
+        }
+    }
+
+    private fun matchCatalogItem(
+        rawItemTarget: String,
+        openMerchantItems: List<Pair<DmStateShop, EffectiveShopItem>>
+    ): Pair<DmStateShop, EffectiveShopItem>? {
+        val reqClean = cleanItemPhrase(rawItemTarget)
+        if (reqClean.isBlank()) return null
+        val reqLow = reqClean.lowercase()
+        val reqSingular = reqLow.split(Regex("[^a-z0-9]+"))
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { singularizeToken(it) }
+
+        // 1. Exact full name match
+        openMerchantItems.firstOrNull { (_, item) ->
+            item.name.equals(reqClean, ignoreCase = true)
+        }?.let { return it }
+
+        // 2. Direct substring match
+        val directMatches = openMerchantItems.filter { (_, item) ->
+            val itemLow = item.name.lowercase()
+            itemLow.contains(reqLow) || reqLow.contains(itemLow)
+        }
+        if (directMatches.size == 1) return directMatches.first()
+
+        // 3. Singularized phrase or token match (e.g. "ales" -> "ale" -> "Mug of Common Ale")
+        val stopWords = setOf("of", "the", "and", "in", "for", "with", "mug", "cup", "bottle", "vial", "pitcher", "pack", "set", "pair")
+        val reqTokens = reqSingular.split(" ").filter { it.length >= 3 && it !in stopWords }
+        if (reqTokens.isEmpty()) return directMatches.firstOrNull()
+
+        val tokenMatches = openMerchantItems.filter { (_, item) ->
+            val itemTokens = item.name.lowercase()
+                .split(Regex("[^a-z0-9]+"))
+                .filter { it.isNotBlank() }
+                .map { singularizeToken(it) }
+                .toSet()
+            reqTokens.all { rt -> rt in itemTokens }
+        }
+        // Only resolve when unambiguous (exactly 1 matching item); otherwise return null to ask for clarification
+        return if (tokenMatches.size == 1) tokenMatches.first() else null
+    }
+
+    fun isWareInquiry(input: String): Boolean =
+        WARE_INQUIRY_REGEX.containsMatchIn(input.trim())
 
     private val EXPLICIT_SELL_REGEX = Regex(
         "^(?:i\\s+(?:want\\s+to\\s+|will\\s+|'ll\\s+)?|please\\s+)?sell\\s+(?:my\\s+)?(.+)$",
@@ -110,8 +197,22 @@ object CommerceActionResolver {
         }
     }
 
-    fun isNegotiationOrQuestion(input: String): Boolean =
-        NEGOTIATION_OR_QUESTION_REGEX.containsMatchIn(input.trim())
+    fun isNegotiationOrQuestion(input: String): Boolean {
+        val trimmed = input.trim()
+        if (NEGOTIATION_OR_QUESTION_REGEX.containsMatchIn(trimmed)) return true
+        // Amendment 6: "Can I get 2 ales?" is an explicit polite buy despite the '?';
+        // all other question-mark sentences remain non-buying questions.
+        if (trimmed.contains("?")) {
+            val withoutQ = trimmed.trimEnd('?', '.', '!', ' ')
+            if (POLITE_BUY_REQUEST_REGEX.containsMatchIn(withoutQ) &&
+                !Regex("\\b(how\\s+much|price|cost|discount|cheaper|better\\s+deal|would\\s+you|what\\s+if)\\b", RegexOption.IGNORE_CASE).containsMatchIn(withoutQ)
+            ) {
+                return false
+            }
+            return true
+        }
+        return false
+    }
 
     suspend fun tryResolve(
         repo: StoryRepository,
@@ -121,10 +222,19 @@ object CommerceActionResolver {
         scopedMerchantNpcId: String? = null,
         recentConversationLines: List<String> = emptyList()
     ): CommerceAttemptResult {
-        val trimmed = playerInput.trim().trimEnd('.', '!')
-        if (trimmed.isBlank()) return CommerceAttemptResult(handled = false)
-        // Questions, hypotheticals, negations, and negotiation talk NEVER mutate state.
-        if (isNegotiationOrQuestion(trimmed) || ConsequenceEngine.isHypotheticalOrNegated(trimmed)) {
+        val rawTrimmed = playerInput.trim()
+        if (rawTrimmed.isBlank()) return CommerceAttemptResult(handled = false)
+        // Questions, hypotheticals, negations, and negotiation talk NEVER mutate state
+        // (except explicit polite buy requests like "Can I get 2 ales?").
+        if (isNegotiationOrQuestion(rawTrimmed)) {
+            return CommerceAttemptResult(handled = false)
+        }
+        val trimmed = rawTrimmed.trimEnd('.', '!', '?').trim()
+        val isPoliteBuy = POLITE_BUY_REQUEST_REGEX.containsMatchIn(trimmed)
+        if (!isPoliteBuy && ConsequenceEngine.isHypotheticalOrNegated(trimmed)) {
+            return CommerceAttemptResult(handled = false)
+        }
+        if (isPoliteBuy && Regex("\\b(don'?t|do\\s+not|won'?t|never|what\\s+if|would\\s+you)\\b", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)) {
             return CommerceAttemptResult(handled = false)
         }
 
@@ -150,7 +260,8 @@ object CommerceActionResolver {
                 return CommerceAttemptResult(
                     handled = true,
                     resolved = TradeResolutionResult(false, msg, failureReason = "NO_SHOP"),
-                    outcomeForNarrator = "$msg State plainly in character that you have nothing to sell; do NOT invent a shop, item, or price."
+                    outcomeForNarrator = "$msg State plainly in character that you have nothing to sell; do NOT invent a shop, item, or price.",
+                    confirmationBadge = "[No sale: $msg]"
                 )
             }
             if (scopedShops.all { it.serviceRefused }) {
@@ -159,13 +270,15 @@ object CommerceActionResolver {
                 return CommerceAttemptResult(
                     handled = true,
                     resolved = TradeResolutionResult(false, msg, failureReason = "SERVICE_REFUSED"),
-                    outcomeForNarrator = msg
+                    outcomeForNarrator = msg,
+                    confirmationBadge = "[No sale: $msg]"
                 )
             }
             val openMerchantItems = scopedShops.filter { !it.serviceRefused }.flatMap { shop ->
                 shop.effectiveCatalog.map { item -> shop to item }
             }
-            val matchedEntry = if (rawItemTarget.isBlank()) {
+            val cleanedTarget = cleanItemPhrase(rawItemTarget)
+            val matchedEntry = if (cleanedTarget.isBlank()) {
                 // Shorthand ("I'll take 1"): resolve ONLY if unambiguously 1 item in catalog or 1 item mentioned in last 2 turns
                 when {
                     openMerchantItems.size == 1 -> openMerchantItems.first()
@@ -178,28 +291,23 @@ object CommerceActionResolver {
                     }
                 }
             } else {
-                openMerchantItems.firstOrNull { (_, item) ->
-                    item.name.equals(rawItemTarget, ignoreCase = true)
-                } ?: openMerchantItems.firstOrNull { (_, item) ->
-                    val itemLow = item.name.lowercase()
-                    val reqLow = rawItemTarget.lowercase()
-                    itemLow.contains(reqLow) || reqLow.contains(itemLow)
-                }
+                matchCatalogItem(cleanedTarget, openMerchantItems)
             }
 
             if (matchedEntry == null) {
                 val available = openMerchantItems.take(5).joinToString(", ") { (_, item) ->
                     "${item.name} (${item.effectiveBuyPrice} ${snapshot.currencyPlural})"
                 }
-                val msg = if (rawItemTarget.isBlank()) {
+                val msg = if (cleanedTarget.isBlank()) {
                     "Clarify which item you want to buy (available here: $available); nothing bought and currency is unchanged."
                 } else {
-                    "No merchant here sells \"$rawItemTarget\" (available here: $available); nothing bought and currency is unchanged."
+                    "No merchant here sells \"$cleanedTarget\" (available here: $available); nothing bought and currency is unchanged."
                 }
                 return CommerceAttemptResult(
                     handled = true,
                     resolved = TradeResolutionResult(false, msg, failureReason = "ITEM_NOT_SOLD"),
-                    outcomeForNarrator = "$msg Do NOT invent items or quote prices outside the committed catalog."
+                    outcomeForNarrator = "$msg Do NOT invent items or quote prices outside the committed catalog.",
+                    confirmationBadge = "[No sale: $msg]"
                 )
             }
             val (shop, shopItem) = matchedEntry
@@ -212,21 +320,40 @@ object CommerceActionResolver {
                 locationId = snapshot.locationId,
                 merchantNpcId = shop.keeperNpcId
             )
+            val totalCost = quantity * shopItem.effectiveBuyPrice
+            val badge = if (res.success) {
+                "[Purchased ${quantity}x ${shopItem.name} for $totalCost ${snapshot.currencyPlural}]"
+            } else {
+                "[No sale: ${res.summary}]"
+            }
             return CommerceAttemptResult(
                 handled = true,
                 resolved = res,
                 outcomeForNarrator = res.summary,
-                semanticActionKey = if (res.success) "buy:${shopItem.name.lowercase()}" else ""
+                semanticActionKey = if (res.success) "buy:${shopItem.name.lowercase()}" else "",
+                confirmationBadge = badge
             )
         }
 
-        // 0. Shorthand "I'll take 1" / "I'll take two healing potions" (never hijack quest acceptance like "I'll take the job")
+        // 0. Polite explicit buy request ("Can I get 2 ales?", "Could I have a stew please")
+        val politeBuyMatch = POLITE_BUY_REQUEST_REGEX.find(trimmed)
+        if (politeBuyMatch != null) {
+            val rawPayload = cleanItemPhrase(politeBuyMatch.groupValues[1])
+            val isQuestWord = Regex("\\b(job|quest|contract|offer|mission|task|bounty|work|info|information|directions|help)\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(rawPayload)
+            if (rawPayload.isNotBlank() && !isQuestWord && (scopedMerchantNpcId != null || scopedShops.isNotEmpty())) {
+                val (qty, rawTarget) = parseQuantityAndItem(rawPayload)
+                if (rawTarget.isNotBlank()) {
+                    return executeBuy(qty, rawTarget)
+                }
+            }
+        }
+
+        // 0b. Shorthand "I'll take 1" / "ill take 2 ales please" (never hijack quest acceptance like "I'll take the job")
         val shorthandMatch = SHORTHAND_TAKE_REGEX.find(trimmed)
         if (shorthandMatch != null) {
             val qtyToken = shorthandMatch.groupValues[1].lowercase()
-            val itemPart = shorthandMatch.groupValues[2]
-                .replace(Regex("\\s+(?:for\\s+\\d+.*|from\\s+.+)$", RegexOption.IGNORE_CASE), "")
-                .trim()
+            val itemPart = cleanItemPhrase(shorthandMatch.groupValues[2])
             val isQuestWord = Regex("\\b(job|quest|contract|offer|mission|task|bounty|work)\\b", RegexOption.IGNORE_CASE)
                 .containsMatchIn(itemPart)
             if (!isQuestWord && (scopedMerchantNpcId != null || scopedShops.isNotEmpty())) {
@@ -238,9 +365,7 @@ object CommerceActionResolver {
         // 1. Explicit BUY / PURCHASE
         val buyMatch = EXPLICIT_BUY_REGEX.find(trimmed)
         if (buyMatch != null) {
-            val rawPayload = buyMatch.groupValues[1]
-                .replace(Regex("\\s+(?:for\\s+\\d+.*|from\\s+.+)$", RegexOption.IGNORE_CASE), "")
-                .trim()
+            val rawPayload = cleanItemPhrase(buyMatch.groupValues[1])
             if (rawPayload.isBlank()) return CommerceAttemptResult(handled = false)
             val (qty, rawTarget) = parseQuantityAndItem(rawPayload)
             if (rawTarget.isBlank()) return CommerceAttemptResult(handled = false)
