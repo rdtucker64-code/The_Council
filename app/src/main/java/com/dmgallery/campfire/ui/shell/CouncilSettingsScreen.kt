@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -178,7 +179,8 @@ fun SettingsHomeScreen(
     onOpenModelManager: () -> Unit,
     onOpenNudgesAndBrief: () -> Unit,
     onOpenLicenses: () -> Unit,
-    onOpenPermissions: () -> Unit
+    onOpenPermissions: () -> Unit,
+    onOpenKokoroSpike: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val preferredStt = remember(context) { WhisperModelRegistry.getPreferredModel(context) }
@@ -247,6 +249,13 @@ fun SettingsHomeScreen(
                 title = "Permissions & Defaults",
                 subtitle = "Digital assistant, dictation keyboard, microphone & notifications",
                 onClick = onOpenPermissions
+            )
+
+            SettingsMenuSectionCard(
+                icon = Icons.Default.RecordVoiceOver,
+                title = "Kokoro TTS Spike",
+                subtitle = "Experimental Kokoro-82M ONNX voice blend audition (Piper untouched)",
+                onClick = onOpenKokoroSpike
             )
 
             Spacer(Modifier.height(8.dp))

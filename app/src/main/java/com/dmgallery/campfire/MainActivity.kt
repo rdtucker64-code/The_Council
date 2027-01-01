@@ -203,6 +203,7 @@ enum class AppScreen {
     SETTINGS,
     SETTINGS_USER_DATA,
     SETTINGS_PERMISSIONS,
+    SETTINGS_KOKORO_SPIKE,
     CREATE_PROFILE,
     RECENT_CHATS,
     MODEL_MANAGER,
@@ -7284,7 +7285,8 @@ fun CampfireSideDrawerSheet(
                 label = { Text("Settings") },
                 selected = currentScreen == AppScreen.SETTINGS ||
                     currentScreen == AppScreen.SETTINGS_USER_DATA ||
-                    currentScreen == AppScreen.SETTINGS_PERMISSIONS,
+                    currentScreen == AppScreen.SETTINGS_PERMISSIONS ||
+                    currentScreen == AppScreen.SETTINGS_KOKORO_SPIKE,
                 onClick = {
                     onNavigateToScreen(AppScreen.SETTINGS)
                     onCloseDrawer()
@@ -7467,7 +7469,8 @@ fun CampfireApp(
                     subscreenBackTarget = AppScreen.SETTINGS
                     currentScreen = AppScreen.CREDITS
                 },
-                onOpenPermissions = { currentScreen = AppScreen.SETTINGS_PERMISSIONS }
+                onOpenPermissions = { currentScreen = AppScreen.SETTINGS_PERMISSIONS },
+                onOpenKokoroSpike = { currentScreen = AppScreen.SETTINGS_KOKORO_SPIKE }
             )
             AppScreen.SETTINGS_USER_DATA -> UserDataSettingsScreen(
                 vm = vm,
@@ -7482,6 +7485,9 @@ fun CampfireApp(
                 }
             )
             AppScreen.SETTINGS_PERMISSIONS -> PermissionsDefaultsScreen(
+                onBack = { currentScreen = AppScreen.SETTINGS }
+            )
+            AppScreen.SETTINGS_KOKORO_SPIKE -> com.dmgallery.campfire.kokoro.KokoroSpikeScreen(
                 onBack = { currentScreen = AppScreen.SETTINGS }
             )
             AppScreen.CHAT -> {
