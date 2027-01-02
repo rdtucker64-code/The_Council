@@ -557,6 +557,7 @@ object NpcConversationEngine {
             roleLower.contains("smith") -> "a soot-stained smith"
             roleLower.contains("guard") || roleLower.contains("watch") -> "a town guard"
             roleLower.contains("mayor") -> "a stern official"
+            npc.name.isNotBlank() && !roleLower.contains("secret") && !roleLower.contains("hidden") && !roleLower.contains("spy") && !roleLower.contains("cultist") -> npc.name.trim()
             npc.role.isNotBlank() &&
                 !roleLower.contains("secret") &&
                 !roleLower.contains("killer") &&
@@ -658,7 +659,8 @@ object NpcConversationEngine {
         playerInput: String,
         presentNpcs: List<NpcEntity>,
         allNpcs: List<NpcEntity>,
-        locations: List<LocationEntity>
+        locations: List<LocationEntity>,
+        flagsObj: JSONObject? = null
     ): Pair<NpcEntity, String>? {
         val lower = playerInput.trim().lowercase()
         if (lower.isBlank()) return null
@@ -669,8 +671,19 @@ object NpcConversationEngine {
         val absentNpcs = allNpcs.filter { it.id !in presentIds && it.isPresentAndTalkable() }
         val matchedAbsent = com.dmgallery.campfire.dnd.NpcNameMatcher.findBestMatch(playerInput, absentNpcs) ?: return null
 
-        val npcLocId = matchedAbsent.lastSeenLocationId.ifBlank { matchedAbsent.homeLocationId }
-        val npcLocName = locations.firstOrNull { it.id == npcLocId }?.name ?: "another room"
+        val obsMem = flagsObj?.let { NestedFlagsCodec.getNpcObservedMemory(it, matchedAbsent.id) }
+        val npcLocName = when {
+            obsMem != null -> locations.firstOrNull { it.id == obsMem.locationId }?.name.orEmpty()
+            flagsObj == null -> {
+                val npcLocId = matchedAbsent.lastSeenLocationId.ifBlank { matchedAbsent.homeLocationId }
+                locations.firstOrNull { it.id == npcLocId }?.name.orEmpty()
+            }
+            matchedAbsent.metState == "MET" -> {
+                val loc = locations.firstOrNull { it.id == matchedAbsent.lastSeenLocationId }
+                if (loc != null && loc.visited) loc.name else ""
+            }
+            else -> ""
+        }
         return matchedAbsent to npcLocName
     }
 
@@ -1501,10 +1514,11 @@ PLAYER: $playerMessage"""
     ): ConversationEnterResult {
         val dao = repo
         val state = dao.getState(campaignId) ?: return ConversationEnterResult(false)
+        val preFlagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
         val npc = dao.getNpcs(campaignId).firstOrNull {
             it.id == npcId &&
                 it.isPresentAndTalkable() &&
-                (it.lastSeenLocationId.ifBlank { it.homeLocationId }) == state.currentLocationId
+                dao.isVisiblyPresentAt(it, state.currentLocationId, preFlagsObj)
         } ?: return ConversationEnterResult(false)
 
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
@@ -1729,7 +1743,7 @@ PLAYER: $playerMessage"""
         val npc = dao.getNpcs(campaignId).firstOrNull {
             it.id == npcId &&
                 it.isPresentAndTalkable() &&
-                (it.lastSeenLocationId.ifBlank { it.homeLocationId }) == state.currentLocationId
+                dao.isVisiblyPresentAt(it, state.currentLocationId, flagsObj)
         }
         if (npc == null) {
             val summary = exitConversation(repo, campaignId, llmSummarize)

@@ -1448,6 +1448,9 @@ class TurnEngine(
             storyRepository.saveStateLocked(campaignId, stNow.copy(flags = flNow.toString()))
         }
 
+        if (locId.isNotBlank()) {
+            storyRepository.promoteVisiblyPresentNpcsAtLocation(campaignId, locId, skipMaskedStrangerArchetypes = false)
+        }
         val stateSnapshot = dao.buildDmStateSnapshot(campaignId, sheetOverride = sheet)
         val dmStateBlock = dao.formatDmStateBlock(
             snapshot = stateSnapshot,
@@ -2437,11 +2440,17 @@ class TurnEngine(
                     Regex("\\b(hi|hey|hello|talk|speak|ask|greet|tell|hey\\s+there|excuse\\s+me)\\b", RegexOption.IGNORE_CASE).containsMatchIn(lowerAction)
                 )
             if (looksLikeTalkOrAddress) {
-                val absent = NpcConversationEngine.detectAbsentNamedNpc(actionText, presentNpcs, allNpcsNow, allLocsNow)
+                val curFlags = storyRepository.getState(campaignId)?.flags?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
+                val absent = NpcConversationEngine.detectAbsentNamedNpc(actionText, presentNpcs, allNpcsNow, allLocsNow, curFlags)
                 if (absent != null) {
-                    val (absentNpc, absentLocName) = absent
+                    val (absentNpc, observedLocName) = absent
+                    val honestText = if (observedLocName.isNotBlank()) {
+                        "${absentNpc.name} isn't here. You last saw them at $observedLocName."
+                    } else {
+                        "${absentNpc.name} isn't here, and you aren't sure where they are right now."
+                    }
                     return TurnResult(
-                        narrationText = "${absentNpc.name} isn't here — they're in $absentLocName.",
+                        narrationText = honestText,
                         rollCardStats = "",
                         combatTriggered = false,
                         encounterEnemyRole = null,

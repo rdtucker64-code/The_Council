@@ -71,12 +71,13 @@ class ActionClassifier(
     }
 
     private fun matchWorldNpc(lowerInput: String, candidates: List<WorldNpcLocation>): WorldNpcLocation? {
-        // 1. Match full name or significant name tokens (word-boundary)
+        val normInput = com.dmgallery.campfire.dnd.NpcNameMatcher.normalize(lowerInput)
+        // 1. Match full name or significant name tokens (word-boundary, diacritic-folded)
         candidates.firstOrNull { npc ->
-            val full = npc.name.lowercase()
-            if (lowerInput.contains(full)) return@firstOrNull true
-            val parts = full.split(Regex("[^a-z0-9]+")).filter { it.length >= 3 && it !in NAME_STOPWORDS }
-            parts.any { part -> Regex("\\b${Regex.escape(part)}\\b").containsMatchIn(lowerInput) }
+            val full = com.dmgallery.campfire.dnd.NpcNameMatcher.normalize(npc.name)
+            if (full.isNotBlank() && normInput.contains(full)) return@firstOrNull true
+            val parts = com.dmgallery.campfire.dnd.NpcNameMatcher.tokens(npc.name).filter { it !in NAME_STOPWORDS }
+            parts.any { part -> Regex("\\b${Regex.escape(part)}\\b").containsMatchIn(normInput) }
         }?.let { return it }
 
         // 2. Match distinctive role tokens (e.g. "purser", "engineer", "gambler", "singer", "widow", "deckhand")

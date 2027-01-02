@@ -1082,6 +1082,68 @@ object NestedFlagsCodec {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Phase B.1.2 (Defect 2): Player-observed NPC memory & mobility tier
+    // NOTE: Autonomous major-NPC overland travel is deferred to Phase C.
+    // Mobility tier currently anchors merchants/residents and scopes routines
+    // strictly intra-town; it does not spawn autonomous cross-world commutes.
+    // -------------------------------------------------------------------------
+
+    data class ObservedNpcMemory(
+        val locationId: String,
+        val day: Int,
+        val source: String = "OBSERVED" // OBSERVED or HEARD
+    )
+
+    enum class NpcMobilityTier {
+        LOCAL_RESIDENT,
+        ANCHORED_MERCHANT,
+        MAJOR_TRAVELER
+    }
+
+    fun getNpcObservedMemory(flagsObj: JSONObject, npcId: String): ObservedNpcMemory? {
+        if (npcId.isBlank()) return null
+        val mapObj = runCatching { flagsObj.optJSONObject("npcObservedMemory") }.getOrNull() ?: return null
+        val entry = runCatching { mapObj.optJSONObject(npcId) }.getOrNull() ?: return null
+        val locId = entry.optString("locationId", "").trim()
+        if (locId.isBlank()) return null
+        val day = entry.optInt("day", 0).coerceAtLeast(0)
+        val source = entry.optString("source", "OBSERVED").trim().ifBlank { "OBSERVED" }
+        return ObservedNpcMemory(locationId = locId, day = day, source = source)
+    }
+
+    fun setNpcObservedMemory(
+        flagsObj: JSONObject,
+        npcId: String,
+        locationId: String,
+        day: Int,
+        source: String = "OBSERVED"
+    ) {
+        if (npcId.isBlank() || locationId.isBlank()) return
+        val mapObj = runCatching { flagsObj.optJSONObject("npcObservedMemory") }.getOrNull() ?: JSONObject()
+        val entry = JSONObject()
+            .put("locationId", locationId.trim())
+            .put("day", day.coerceAtLeast(0))
+            .put("source", source.trim().ifBlank { "OBSERVED" })
+        mapObj.put(npcId, entry)
+        flagsObj.put("npcObservedMemory", mapObj)
+    }
+
+    fun getNpcMobilityTier(flagsObj: JSONObject, npcId: String): NpcMobilityTier? {
+        if (npcId.isBlank()) return null
+        val mapObj = runCatching { flagsObj.optJSONObject("npcMobilityTier") }.getOrNull() ?: return null
+        val raw = mapObj.optString(npcId, "").trim()
+        if (raw.isBlank()) return null
+        return runCatching { NpcMobilityTier.valueOf(raw) }.getOrNull()
+    }
+
+    fun setNpcMobilityTier(flagsObj: JSONObject, npcId: String, tier: NpcMobilityTier) {
+        if (npcId.isBlank()) return
+        val mapObj = runCatching { flagsObj.optJSONObject("npcMobilityTier") }.getOrNull() ?: JSONObject()
+        mapObj.put(npcId, tier.name)
+        flagsObj.put("npcMobilityTier", mapObj)
+    }
+
     fun getFactionSeasons(flagsObj: JSONObject): MutableList<FactionSeasonState> {
         val arr = flagsObj.optJSONArray("factionSeasons") ?: return mutableListOf()
         val out = mutableListOf<FactionSeasonState>()

@@ -280,17 +280,41 @@ object NpcRoutineEngine {
         val npcs = storyRepository.getNpcs(campaignId).filter { it.status == "ALIVE" }
         if (npcs.isEmpty()) return
 
+        val locsById = locations.associateBy { it.id }
+        val allShops = storyRepository.getShopsForCampaign(campaignId)
+        val merchantNpcIds = allShops.mapNotNull { it.shopkeeperNpcId.takeIf { id -> id.isNotBlank() } }.toSet()
+
         for (npc in npcs) {
             if (closedEp != null && closedEp.isSlotBoundNpc(npc.id)) continue
             if (getRoutineProfile(flagsObj, npc.id) != null) continue
             val homeLoc = npc.homeLocationId.ifBlank { npc.lastSeenLocationId }.ifBlank { locations.firstOrNull()?.id.orEmpty() }
-            val peerLocs = locations.filter { it.id != homeLoc }
+            val homeEntity = locsById[homeLoc]
+            val homeParentId = homeEntity?.parentId.orEmpty().ifBlank { homeLoc }
+            // Defect 2: Merchants stay anchored to their shop/town; normal NPCs only move intra-town
+            // (same parent settlement / child rooms). Autonomous major-NPC overland travel is deferred to Phase C.
+            val isMerchant = npc.id in merchantNpcIds ||
+                npc.role.contains("merchant", ignoreCase = true) ||
+                npc.role.contains("proprietor", ignoreCase = true) ||
+                npc.role.contains("shopkeeper", ignoreCase = true) ||
+                npc.role.contains("smith", ignoreCase = true) ||
+                npc.role.contains("apothecary", ignoreCase = true)
+            val peerLocs = if (isMerchant) {
+                emptyList()
+            } else {
+                locations.filter { loc ->
+                    loc.id != homeLoc && (
+                        loc.parentId == homeParentId ||
+                            loc.id == homeParentId ||
+                            (homeEntity != null && homeEntity.parentId.isNotBlank() && loc.parentId == homeEntity.parentId)
+                        )
+                }
+            }
             val seed = kotlin.math.abs(npc.id.hashCode())
-            val hasJob = (seed % 4) != 0 || npc.role.isNotBlank()
-            val workLoc = if (hasJob && peerLocs.isNotEmpty() && (seed % 3 == 0)) {
+            val hasJob = isMerchant || (seed % 4) != 0 || npc.role.isNotBlank()
+            val workLoc = if (!isMerchant && hasJob && peerLocs.isNotEmpty() && (seed % 3 == 0)) {
                 peerLocs[seed % peerLocs.size].id
             } else homeLoc
-            val leisureLoc = if (peerLocs.isNotEmpty() && (seed % 2 == 0)) {
+            val leisureLoc = if (!isMerchant && peerLocs.isNotEmpty() && (seed % 2 == 0)) {
                 peerLocs[(seed + 1) % peerLocs.size].id
             } else homeLoc
             ensureNpcDailyRoutine(

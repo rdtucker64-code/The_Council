@@ -20,10 +20,14 @@ object NpcNameMatcher {
         "barkeep", "innkeeper", "merchant", "guard"
     )
 
-    fun normalize(raw: String): String = raw
-        .lowercase()
-        .replace(Regex("[^a-z0-9]+"), " ")
-        .trim()
+    fun normalize(raw: String): String {
+        val decomposed = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFD)
+        val stripped = decomposed.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+        return stripped
+            .lowercase()
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
+    }
 
     fun tokens(raw: String): List<String> = normalize(raw)
         .split(" ")

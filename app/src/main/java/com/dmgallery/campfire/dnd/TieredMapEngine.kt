@@ -165,6 +165,11 @@ object TieredMapEngine {
         return TravelPath(nodeIds = nodes, edgeMinutes = costs, totalMinutes = total)
     }
 
+    fun isNpcInTransit(flagsObj: JSONObject, npcId: String): Boolean {
+        if (npcId.isBlank()) return false
+        return runCatching { readTransitMap(flagsObj)[npcId]?.remainingRoute?.isNotEmpty() == true }.getOrDefault(false)
+    }
+
     private fun readTransitMap(flagsObj: JSONObject): MutableMap<String, NpcTransitState> {
         val result = mutableMapOf<String, NpcTransitState>()
         val obj = flagsObj.optJSONObject(FLAG_NPC_TRANSIT) ?: return result
@@ -1106,6 +1111,7 @@ object TieredMapEngine {
             NestedFlagsCodec.setTravelProgressJson(flagsObj, null)
             st
         }
+        storyRepo.promoteVisiblyPresentNpcsAtLocation(campaignId, destId, skipMaskedStrangerArchetypes = false)
     }
 
     /**

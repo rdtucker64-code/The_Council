@@ -272,4 +272,121 @@ class PhaseB12TruthFixTest {
         val sheetAfter = h.repo.getCharacterSheet(h.cid)!!
         assertTrue(sheetAfter.inventory.none { it.name.contains("Crown", ignoreCase = true) })
     }
+
+    // -------------------------------------------------------------------------
+    // DEFECT 2 — Presence / location truth
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun b12_defect2_absentNpcDialog_refusesHonestly_usesObservedMemoryOnly_neverTeleportsOrLeaksHiddenLocation() = runBlocking {
+        val h = newHarness("b12_d2_absent")
+        val town = LocationEntity("${h.cid}_L1", h.cid, "L1", "Oakhaven", region = "Vale", baseDescription = "Town.", visited = true)
+        val sanctuary = LocationEntity("${h.cid}_L2", h.cid, "L2", "Whispering Grove", region = "Vale", baseDescription = "Shrine.", visited = false)
+        val secretCave = LocationEntity("${h.cid}_L3", h.cid, "L3", "Secret Vault", region = "Vale", baseDescription = "Hidden.", visited = false)
+        listOf(town, sanctuary, secretCave).forEach { h.repo.saveLocation(it) }
+
+        val knownElsewhere = NpcEntity("${h.cid}_N1", h.cid, "N1", "Theron Ashwood", homeLocationId = sanctuary.id, lastSeenLocationId = sanctuary.id, metState = "MET", role = "Apothecary")
+        val hiddenNpc = NpcEntity("${h.cid}_N2", h.cid, "N2", "Mirelle Vane", homeLocationId = secretCave.id, lastSeenLocationId = secretCave.id, metState = "HEARD_OF", role = "Scholar")
+        h.repo.saveNpc(knownElsewhere)
+        h.repo.saveNpc(hiddenNpc)
+
+        val initFlags = org.json.JSONObject()
+        NestedFlagsCodec.setNpcObservedMemory(initFlags, knownElsewhere.id, sanctuary.id, 1, "OBSERVED")
+        h.repo.saveStateLocked(h.cid, StoryStateEntity(h.cid, currentLocationId = town.id, day = 1, minuteOfDay = 540, flags = initFlags.toString(), schemaVersion = 3))
+
+        // Speaking to observed-elsewhere NPC refuses honestly and cites observed memory ONLY
+        val resKnown = com.dmgallery.campfire.dnd.TurnEngine(h.repo).executeTurn(
+            campaignId = h.cid,
+            playerInput = "speak with theron",
+            llmGenerate = { _, _ -> "Should not run" }
+        )
+        assertEquals(ChatInteractionMode.NARRATION, resKnown.interactionMode)
+        assertTrue("Expected honest observed last-seen note: ${resKnown.narrationText}", resKnown.narrationText.contains("Whispering Grove"))
+        assertTrue(resKnown.narrationText.contains("isn't here", ignoreCase = true))
+
+        // Speaking to HEARD_OF NPC with NO observed location must NOT leak Secret Vault omnisciently
+        val resHidden = com.dmgallery.campfire.dnd.TurnEngine(h.repo).executeTurn(
+            campaignId = h.cid,
+            playerInput = "speak with mirelle",
+            llmGenerate = { _, _ -> "Should not run" }
+        )
+        assertEquals(ChatInteractionMode.NARRATION, resHidden.interactionMode)
+        assertFalse("Must never leak unobserved location: ${resHidden.narrationText}", resHidden.narrationText.contains("Secret Vault"))
+        assertTrue(resHidden.narrationText.contains("aren't sure where", ignoreCase = true))
+
+        // Direct enterConversation also refuses absent NPC
+        assertFalse(NpcConversationEngine.enterConversation(h.repo, h.cid, knownElsewhere.id).entered)
+    }
+
+    @Test
+    fun b12_defect2_witnessSelection_excludesAbsentAndInTransitNpcs_andFleeDoesNotTeleportToOtherTown() = runBlocking {
+        val h = newHarness("b12_d2_witness")
+        val town = LocationEntity("${h.cid}_L1", h.cid, "L1", "Oakhaven", region = "Vale", baseDescription = "Town.", visited = true)
+        val otherTown = LocationEntity("${h.cid}_L2", h.cid, "L2", "Mirewatch Post", region = "Marsh", baseDescription = "Outpost.", visited = true)
+        h.repo.saveLocation(town)
+        h.repo.saveLocation(otherTown)
+        h.repo.saveEdge(LocationEdgeEntity("${h.cid}_E1", h.cid, town.id, otherTown.id, travelMinutes = 60))
+
+        val victim = NpcEntity("${h.cid}_N1", h.cid, "N1", "Jakub", homeLocationId = town.id, lastSeenLocationId = town.id, metState = "MET", role = "Blacksmith")
+        val presentTimid = NpcEntity("${h.cid}_N2", h.cid, "N2", "Eliška", homeLocationId = town.id, lastSeenLocationId = town.id, metState = "MET", role = "Scholar")
+        val absentNpc = NpcEntity("${h.cid}_N3", h.cid, "N3", "Sylva Moss", homeLocationId = otherTown.id, lastSeenLocationId = otherTown.id, metState = "MET", role = "Antiquarian")
+        listOf(victim, presentTimid, absentNpc).forEach { h.repo.saveNpc(it) }
+        h.repo.saveStateLocked(h.cid, StoryStateEntity(h.cid, currentLocationId = town.id, day = 1, minuteOfDay = 600, schemaVersion = 3))
+
+        h.repo.recordConsequenceEvent(
+            campaignId = h.cid,
+            spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
+                type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.ATTACK_INNOCENT,
+                summary = "Player struck Jakub.",
+                targetNpcId = victim.id,
+                locationId = town.id
+            )
+        )
+
+        val npcsAfter = h.repo.getNpcs(h.cid).associateBy { it.id }
+        // Absent NPC at Mirewatch Post MUST stay untouched (attitude 0)
+        assertEquals(0, npcsAfter[absentNpc.id]!!.attitude)
+        assertEquals(otherTown.id, npcsAfter[absentNpc.id]!!.lastSeenLocationId)
+        // Present timid witness reacted, and did NOT teleport across world edge to Mirewatch Post
+        assertTrue(npcsAfter[presentTimid.id]!!.attitude < 0)
+        assertEquals(town.id, npcsAfter[presentTimid.id]!!.lastSeenLocationId)
+    }
+
+    @Test
+    fun b12_defect2_routinesStayIntraTown_openingDoesNotTeleportAwayNpcs_andNamedNpcNeverShowsRoleOnly() = runBlocking {
+        val h = newHarness("b12_d2_routines")
+        val town = LocationEntity("${h.cid}_L1", h.cid, "L1", "Oakhaven", region = "Vale", baseDescription = "Town.", visited = true)
+        val distant = LocationEntity("${h.cid}_L2", h.cid, "L2", "Distant Citadel", region = "North", baseDescription = "Far away.", visited = false)
+        h.repo.saveLocation(town)
+        h.repo.saveLocation(distant)
+        val remoteNpc = NpcEntity("${h.cid}_N1", h.cid, "N1", "Theron Ashwood", homeLocationId = distant.id, lastSeenLocationId = distant.id, metState = "UNKNOWN", role = "Apothecary")
+        val localNpc = NpcEntity("${h.cid}_N2", h.cid, "N2", "Natálie Novak", homeLocationId = town.id, lastSeenLocationId = town.id, metState = "UNKNOWN", role = "Antiquarian")
+        h.repo.saveNpc(remoteNpc)
+        h.repo.saveNpc(localNpc)
+        h.repo.saveStateLocked(h.cid, StoryStateEntity(h.cid, currentLocationId = town.id, day = 1, minuteOfDay = 540, schemaVersion = 3))
+
+        // commitOpeningState mentioning remoteNpc must NOT teleport them into Oakhaven
+        h.repo.commitOpeningState(h.cid, preferredLocationName = "Oakhaven", preferredPresentNpcNames = listOf("Theron Ashwood", "Natálie Novak"))
+        val afterOpen = h.repo.getNpcs(h.cid).associateBy { it.id }
+        assertEquals(distant.id, afterOpen[remoteNpc.id]!!.lastSeenLocationId)
+        assertEquals(town.id, afterOpen[localNpc.id]!!.lastSeenLocationId)
+        assertEquals("MET", afterOpen[localNpc.id]!!.metState)
+
+        // Routines stay strictly intra-town (never assign Distant Citadel as work/leisure for Oakhaven NPC)
+        com.dmgallery.campfire.dnd.NpcRoutineEngine.ensureAllOpenWorldNpcRoutines(h.repo, h.cid)
+        val flags = org.json.JSONObject(h.repo.getState(h.cid)!!.flags)
+        val localProf = com.dmgallery.campfire.dnd.NpcRoutineEngine.getRoutineProfile(flags, localNpc.id)!!
+        assertEquals(town.id, localProf.workLocationId)
+        assertEquals(town.id, localProf.leisureLocationId)
+
+        // Present named NPC never degrades to bare role label even if metState were UNKNOWN
+        assertEquals("Natálie Novak", NpcConversationEngine.publicDisplayName(localNpc))
+    }
+
+    @Test
+    fun b12_defect2_diacriticNameMatching_matchesNatalieAndAccentedNames() {
+        val natalie = NpcEntity("c_N1", "c", "N1", "Natálie Novak", homeLocationId = "c_L1", lastSeenLocationId = "c_L1", metState = "MET", role = "Antiquarian")
+        assertEquals("c_N1", com.dmgallery.campfire.dnd.NpcNameMatcher.findBestMatch("speak with natalie", listOf(natalie))?.id)
+        assertEquals("c_N1", com.dmgallery.campfire.dnd.NpcNameMatcher.findBestMatch("speak with Natálie", listOf(natalie))?.id)
+    }
 }

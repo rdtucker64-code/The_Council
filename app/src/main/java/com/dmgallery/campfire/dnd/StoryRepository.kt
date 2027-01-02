@@ -1153,7 +1153,7 @@ class StoryRepository(
             allNpcs.filter { npc ->
                 npc.id != targetNpc?.id &&
                     npc.isPresentAndTalkable() &&
-                    (npc.lastSeenLocationId == effectiveLocId || (npc.lastSeenLocationId.isBlank() && npc.homeLocationId == effectiveLocId)) &&
+                    isVisiblyPresentAt(npc, effectiveLocId, flagsObj) &&
                     NpcGossipEngine.isAwakeAndListening(flagsObj, npc, st.minuteOfDay)
             }
         } else {
@@ -1435,6 +1435,10 @@ class StoryRepository(
             merchantNpcIds = merchantNpcIds,
             inSettlement = localSettlement != null
         )
+        val allLocationsForFlee = if (reactions.any { it.kind == ConsequenceEngine.ImmediateReactionKind.FLEE }) {
+            storyDao.getLocations(campaignId).associateBy { it.id }
+        } else emptyMap()
+        val effectiveParentId = allLocationsForFlee[effectiveLocId]?.parentId.orEmpty().ifBlank { effectiveLocId }
         val allEdges = if (reactions.any { it.kind == ConsequenceEngine.ImmediateReactionKind.FLEE }) {
             storyDao.getEdges(campaignId)
         } else emptyList()
@@ -1442,8 +1446,15 @@ class StoryRepository(
         for (react in reactions) {
             when (react.kind) {
                 ConsequenceEngine.ImmediateReactionKind.FLEE -> {
-                    val adjEdge = allEdges.firstOrNull { !it.locked && !it.hidden && (it.fromId == effectiveLocId || it.toId == effectiveLocId) }
-                    val fleeDest = adjEdge?.let { if (it.fromId == effectiveLocId) it.toId else it.fromId }.orEmpty()
+                    // Defect 2: fleeing witnesses retreat intra-town only — never teleport across world edges to another town.
+                    val intraTownEdge = allEdges.firstOrNull { edge ->
+                        !edge.locked && !edge.hidden && (edge.fromId == effectiveLocId || edge.toId == effectiveLocId) && run {
+                            val candId = if (edge.fromId == effectiveLocId) edge.toId else edge.fromId
+                            val candLoc = allLocationsForFlee[candId]
+                            candLoc != null && (candLoc.parentId == effectiveParentId || candLoc.id == effectiveParentId)
+                        }
+                    }
+                    val fleeDest = intraTownEdge?.let { if (it.fromId == effectiveLocId) it.toId else it.fromId }.orEmpty()
                     val rIdx = allNpcs.indexOfFirst { it.id == react.npcId }
                     if (rIdx >= 0) {
                         val fleeing = allNpcs[rIdx]
@@ -1644,17 +1655,20 @@ class StoryRepository(
             nameLow.startsWith("brother ")
     }
 
-    fun isVisiblyPresentAt(npc: NpcEntity, locationId: String): Boolean {
+    fun isVisiblyPresentAt(npc: NpcEntity, locationId: String, flagsObj: JSONObject? = null): Boolean {
         if (locationId.isBlank()) return false
         if (isHiddenOrSecretSceneNpc(npc)) return false
+        if (flagsObj != null && TieredMapEngine.isNpcInTransit(flagsObj, npc.id)) {
+            return false
+        }
         val npcLoc = npc.lastSeenLocationId.ifBlank { npc.homeLocationId }
         return npcLoc == locationId
     }
 
     /**
      * Promotes visibly present ALIVE, non-hidden/non-secret NPCs at [locationId] from UNKNOWN -> MET
-     * so narration, combat, Journal People, and STATE share one committed identity.
-     * Hidden, secret, detained, dead, and off-screen NPCs are never promoted.
+     * and records player-observed location in `npcObservedMemory`.
+     * Hidden, secret, detained, dead, in-transit, and off-screen NPCs are never promoted.
      */
     suspend fun promoteVisiblyPresentNpcsAtLocation(
         campaignId: String,
@@ -1666,10 +1680,17 @@ class StoryRepository(
         runAtomicTransaction(campaignId) {
             val st = storyDao.getState(campaignId)
             val curDay = st?.day ?: 1
+            val flagsObj = runCatching { JSONObject(st?.flags.orEmpty()) }.getOrDefault(JSONObject())
+            var flagsChanged = false
             val npcs = storyDao.getNpcs(campaignId)
             for (npc in npcs) {
-                if (!isVisiblyPresentAt(npc, locationId)) continue
+                if (!isVisiblyPresentAt(npc, locationId, flagsObj)) continue
                 if (skipMaskedStrangerArchetypes && isMaskedStrangerArchetype(npc)) continue
+                val existingObs = NestedFlagsCodec.getNpcObservedMemory(flagsObj, npc.id)
+                if (existingObs == null || existingObs.locationId != locationId || existingObs.day != curDay) {
+                    NestedFlagsCodec.setNpcObservedMemory(flagsObj, npc.id, locationId, curDay, "OBSERVED")
+                    flagsChanged = true
+                }
                 if (!npc.metState.equals("MET", ignoreCase = true)) {
                     storyDao.saveNpc(
                         npc.copy(
@@ -1680,6 +1701,9 @@ class StoryRepository(
                     )
                     promoted++
                 }
+            }
+            if (flagsChanged && st != null) {
+                storyDao.saveState(st.copy(flags = flagsObj.toString()))
             }
         }
         return promoted
@@ -1810,9 +1834,14 @@ class StoryRepository(
                 for (nameHint in preferredPresentNpcNames) {
                     val clean = nameHint.trim()
                     if (clean.isBlank() || clean.equals("Player", ignoreCase = true)) continue
-                    val matched = allNpcs.firstOrNull {
-                        !isHiddenOrSecretSceneNpc(it) &&
-                            (it.name.equals(clean, ignoreCase = true) || it.name.startsWith(clean, ignoreCase = true))
+                    val matched = allNpcs.firstOrNull { npc ->
+                        !isHiddenOrSecretSceneNpc(npc) &&
+                            // Defect 2: never teleport an NPC anchored at another distinct world location into the starting town
+                            (chosenLoc == null ||
+                                npc.homeLocationId.isBlank() ||
+                                npc.homeLocationId == chosenLoc.id ||
+                                isVisiblyPresentAt(npc, chosenLoc.id, flagsObj)) &&
+                            (npc.name.equals(clean, ignoreCase = true) || npc.name.startsWith(clean, ignoreCase = true))
                     }
                     if (matched != null && presentCandidates.none { it.id == matched.id }) {
                         presentCandidates.add(matched)
@@ -1821,7 +1850,7 @@ class StoryRepository(
             }
             if (chosenLoc != null) {
                 for (npc in allNpcs) {
-                    if (isVisiblyPresentAt(npc, chosenLoc.id) && presentCandidates.none { it.id == npc.id }) {
+                    if (isVisiblyPresentAt(npc, chosenLoc.id, flagsObj) && presentCandidates.none { it.id == npc.id }) {
                         presentCandidates.add(npc)
                     }
                 }
@@ -1831,10 +1860,14 @@ class StoryRepository(
                 val targetLocId = chosenLoc?.id ?: npc.lastSeenLocationId.ifBlank { npc.homeLocationId }
                 val updatedNpc = npc.copy(
                     metState = "MET",
-                    lastSeenLocationId = targetLocId
+                    lastSeenLocationId = targetLocId,
+                    lastSeenDay = updatedState.day
                 )
                 if (updatedNpc != npc) {
                     storyDao.saveNpc(updatedNpc)
+                }
+                if (targetLocId.isNotBlank()) {
+                    NestedFlagsCodec.setNpcObservedMemory(flagsObj, npc.id, targetLocId, updatedState.day, "OBSERVED")
                 }
                 val existingProf = NestedFlagsCodec.getNpcProfile(flagsObj, npc.id)
                 val existingWant = existingProf?.publicWant?.ifBlank { existingProf.wantsAndFears }.orEmpty()
@@ -2388,14 +2421,19 @@ class StoryRepository(
         }
 
         val presentNpcEntities = if (curLocId.isNotBlank()) {
-            npcs.filter { isVisiblyPresentAt(it, curLocId) }
+            npcs.filter { isVisiblyPresentAt(it, curLocId, flagsObj) }
         } else emptyList()
         val presentNpcIds = presentNpcEntities.map { it.id }.toSet()
+        // Keep presentShops strictly aligned with keeper presence when a keeperNpcId is assigned
+        val presentShopsAligned = presentShops.filter { s ->
+            s.keeperNpcId.isBlank() || s.keeperNpcId in presentNpcIds
+        }
+        val shopByKeeperIdAligned = presentShopsAligned.filter { it.keeperNpcId.isNotBlank() }.associateBy { it.keeperNpcId }
         val foundClueTexts = storyDao.getClues(campaignId).filter { it.found }.map { "${it.title} ${it.text}" }
 
         val presentNpcs = presentNpcEntities.map { npc ->
             val profile = NestedFlagsCodec.getNpcProfile(flagsObj, npc.id)
-            val shop = shopByKeeperId[npc.id]
+            val shop = shopByKeeperIdAligned[npc.id]
             val safeRole = profile?.publicRole?.takeIf { it.isNotBlank() }
                 ?: npc.role.takeIf { it.isNotBlank() && !isSecretRoleText(it) }
                 ?: shop?.let { "${it.type} keeper" }
@@ -2499,7 +2537,7 @@ class StoryRepository(
             exits = exits,
             pois = pois,
             presentNpcs = presentNpcs,
-            presentShops = presentShops,
+            presentShops = presentShopsAligned,
             activeQuestTitle = activeQuest?.title.orEmpty(),
             activeQuestStep = activeStepText,
             offeredQuestTitles = offeredQuestTitles,
@@ -2631,6 +2669,9 @@ class StoryRepository(
         if (existing != null && existing.schemaVersion >= 3 && corruptInputHook == null) {
             val demoted = cleanupPhantomOfferedQuests(campaignId)
             repairLeadQuestRewardsIfNeeded(campaignId)
+            if (existing.currentLocationId.isNotBlank()) {
+                promoteVisiblyPresentNpcsAtLocation(campaignId, existing.currentLocationId, skipMaskedStrangerArchetypes = false)
+            }
             return CampaignOpenResult(
                 ok = true,
                 migratedFromKb = false,
@@ -2938,13 +2979,21 @@ class StoryRepository(
                 }
             }
 
+            val locByIdForEdges = locations.associateBy { it.id }
             val edges = edgePairs.mapIndexed { idx, (fromId, toId) ->
+                val fromLoc = locByIdForEdges[fromId]
+                val toLoc = locByIdForEdges[toId]
+                val isIntraTown = fromLoc != null && toLoc != null && (
+                    fromLoc.parentId == toLoc.id ||
+                        toLoc.parentId == fromLoc.id ||
+                        (fromLoc.parentId.isNotBlank() && fromLoc.parentId == toLoc.parentId)
+                    )
                 LocationEdgeEntity(
                     id = "${campaignId}_E${idx + 1}",
                     campaignId = campaignId,
                     fromId = fromId,
                     toId = toId,
-                    travelMinutes = 10,
+                    travelMinutes = if (isIntraTown) 10 else 60,
                     locked = false,
                     hidden = false
                 )
@@ -3591,9 +3640,15 @@ class StoryRepository(
             val (personality, voice) = resolveSafeNpcPersonalityAndVoice(npc, profile, foundClueTexts)
             // Gate canonical Motivation out of the Player Journal on initial meet; only surface what was learned in play.
             val motivation = ""
-            val lastSeen = locsById[npc.lastSeenLocationId]?.name
-                ?: locsById[npc.homeLocationId]?.name
-                ?: "Unknown"
+            val obsMem = NestedFlagsCodec.getNpcObservedMemory(flagsObj, npc.id)
+            val lastSeen = when {
+                obsMem != null -> locsById[obsMem.locationId]?.name ?: "Unknown"
+                npc.metState == "MET" -> {
+                    val loc = locsById[npc.lastSeenLocationId]
+                    if (loc != null && loc.visited) loc.name else "Unknown"
+                }
+                else -> "Unknown"
+            }
             val attWord = NoteFormat.attitudeLabel(npc.attitude)
             val revealedIds = NestedFlagsCodec.getNpcRevealedFacts(flagsObj, npc.id)
             val revealedFactText = if (revealedIds.isNotEmpty()) {

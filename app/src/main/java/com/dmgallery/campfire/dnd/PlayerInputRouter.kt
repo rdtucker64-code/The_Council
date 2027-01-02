@@ -141,18 +141,18 @@ object PlayerInputRouter {
         val lower = rawText.lowercase()
 
         // Tier 1: Exact full display name
+        val normLower = com.dmgallery.campfire.dnd.NpcNameMatcher.normalize(lower)
         val exactFull = candidates.filter { npc ->
-            val full = npc.name.trim().lowercase()
-            full.length >= 3 && Regex("\\b${Regex.escape(full)}\\b").containsMatchIn(lower)
+            val full = com.dmgallery.campfire.dnd.NpcNameMatcher.normalize(npc.name)
+            full.length >= 3 && Regex("\\b${Regex.escape(full)}\\b").containsMatchIn(normLower)
         }
         if (exactFull.isNotEmpty()) return exactFull
 
-        // Tier 2: Any non-title name token (first name or surname)
+        // Tier 2: Any non-title name token (first name or surname, diacritic-folded)
         val byNamePart = candidates.filter { npc ->
-            val parts = npc.name.trim().lowercase()
-                .split(Regex("[^a-z0-9]+"))
-                .filter { it.length >= 3 && it !in ACCUSE_TITLE_STOPWORDS }
-            parts.any { part -> Regex("\\b${Regex.escape(part)}\\b").containsMatchIn(lower) }
+            val parts = com.dmgallery.campfire.dnd.NpcNameMatcher.tokens(npc.name)
+                .filter { it !in ACCUSE_TITLE_STOPWORDS }
+            parts.any { part -> Regex("\\b${Regex.escape(part)}\\b").containsMatchIn(normLower) }
         }
         if (byNamePart.isNotEmpty()) return byNamePart
 
