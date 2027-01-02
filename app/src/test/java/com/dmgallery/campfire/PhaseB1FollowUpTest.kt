@@ -152,8 +152,8 @@ class PhaseB1FollowUpTest {
                 "Fresh stew, common ale, and dwarven stout on tap."
             }
         )
-        assertTrue("Ware inquiry must inject MUST DELIVER catalog rule", capturedWarePrompt.contains("MUST DELIVER:") && capturedWarePrompt.contains("Mug of Common Ale"))
-        assertTrue("Ware inquiry must append deterministic catalog badge", wareRes.replyText.contains("[Catalog — Greenhollow Taproom:"))
+        assertTrue("Ware inquiry must inject non-duplicating MUST DELIVER catalog rule", capturedWarePrompt.contains("MUST DELIVER:") && capturedWarePrompt.contains("Greenhollow Taproom"))
+        assertTrue("Ware inquiry must append deterministic catalog badge", wareRes.replyText.contains("[Catalog — Greenhollow Taproom:") && wareRes.replyText.contains("Mug of Common Ale"))
         assertEquals(15, h.repo.getCharacterSheet(h.cid)!!.gold)
 
         // B) Negotiation / price question MUST NOT buy

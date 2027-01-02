@@ -1099,6 +1099,7 @@ class TurnEngine(
         val outcomeForNarrator: String = "",
         val guaranteedQuestPitch: String = "",
         val guaranteedQuestTitle: String = "",
+        val catalogBadge: String = "",
         val updatedSheet: CharacterSheet? = null,
         val transfers: List<String> = emptyList(),
         val semanticActionKey: String = "",
@@ -1178,6 +1179,51 @@ class TurnEngine(
                 epochTurnCountBefore = epochTurns,
                 worldBulletins = drainedBulletins
             )
+        }
+
+        // Defect 1: deterministic DM-mode merchant browse handler (never leaves narration generic, refuses hostile shops)
+        val browseMatch = CommerceActionResolver.BROWSE_MERCHANT_REGEX.find(actionText)
+        if (browseMatch != null && preSnapshot.presentShops.isNotEmpty()) {
+            val targetPhrase = browseMatch.groupValues[1].lowercase().trim()
+            val matchedShop = preSnapshot.presentShops.firstOrNull { shop ->
+                targetPhrase.contains(shop.displayName.lowercase()) ||
+                    targetPhrase.contains(shop.type.lowercase()) ||
+                    (shop.keeperName.isNotBlank() && targetPhrase.contains(shop.keeperName.lowercase().substringBefore(" "))) ||
+                    (targetPhrase.contains("smith") && (shop.type.contains("smith", true) || shop.displayName.contains("smith", true) || shop.displayName.contains("forge", true))) ||
+                    (targetPhrase.contains("apothecary") && shop.type.contains("apothecary", true)) ||
+                    (targetPhrase.contains("tavern") && shop.type.contains("tavern", true)) ||
+                    (targetPhrase.contains("merchant") || targetPhrase.contains("shop") || targetPhrase.contains("stall") || targetPhrase.contains("wares"))
+            }
+            if (matchedShop != null) {
+                if (matchedShop.serviceRefused) {
+                    return PreRollActionOutcome(
+                        handled = true,
+                        succeeded = false,
+                        outcomeForNarrator = "${matchedShop.keeperName} refuses to let you browse ${matchedShop.displayName} due to hostile standing. Do NOT list any wares or prices.",
+                        semanticActionKey = "browse_shop_refused:${matchedShop.keeperNpcId.ifBlank { matchedShop.shopId }.lowercase()}",
+                        alliedPersuasionAdvantage = alliedPersuasion,
+                        epochTurnCountBefore = epochTurns,
+                        worldBulletins = drainedBulletins
+                    )
+                }
+                val cSing = activeSkin.currencySingular.ifBlank { "coin" }
+                val cPlur = activeSkin.currencyPlural.ifBlank { "coins" }
+                val listing = matchedShop.effectiveCatalog.joinToString(", ") { item ->
+                    val unitWord = if (item.effectiveBuyPrice == 1) cSing else cPlur
+                    "${item.name} (${item.effectiveBuyPrice} $unitWord)"
+                }
+                val badge = if (listing.isNotBlank()) "[Catalog — ${matchedShop.displayName}: $listing]" else ""
+                return PreRollActionOutcome(
+                    handled = true,
+                    succeeded = true,
+                    outcomeForNarrator = "You browse ${matchedShop.displayName} (run by ${matchedShop.keeperName}). Describe the shop atmosphere in 2 concise sentences without listing all items or prices — the catalog card below shows them.",
+                    catalogBadge = badge,
+                    semanticActionKey = "browse_shop:${matchedShop.keeperNpcId.ifBlank { matchedShop.shopId }.lowercase()}",
+                    alliedPersuasionAdvantage = alliedPersuasion,
+                    epochTurnCountBefore = epochTurns,
+                    worldBulletins = drainedBulletins
+                )
+            }
         }
 
         val questRoute = QuestOfferRouter.route(dao, campaignId, actionText, scopedNpcId = null)
@@ -1529,12 +1575,16 @@ class TurnEngine(
             cleanedText
         }
 
-        val sanitizedWithPitch = if (preAction.guaranteedQuestPitch.isNotBlank() &&
-            (preAction.guaranteedQuestTitle.isBlank() || !sanitizedNarrative.contains(preAction.guaranteedQuestTitle, ignoreCase = true))
-        ) {
-            "${sanitizedNarrative.trimEnd()}\n\n${preAction.guaranteedQuestPitch}"
-        } else {
-            sanitizedNarrative
+        val sanitizedWithPitch = buildString {
+            append(sanitizedNarrative.trimEnd())
+            if (preAction.catalogBadge.isNotBlank() && !sanitizedNarrative.contains("[Catalog —", ignoreCase = true)) {
+                append("\n\n").append(preAction.catalogBadge)
+            }
+            if (preAction.guaranteedQuestPitch.isNotBlank() &&
+                (preAction.guaranteedQuestTitle.isBlank() || !sanitizedNarrative.contains(preAction.guaranteedQuestTitle, ignoreCase = true))
+            ) {
+                append("\n\n").append(preAction.guaranteedQuestPitch)
+            }
         }
 
         val effectiveCombatTriggered = classified.isAttackIntent || roadCombatTriggered || consequenceWire.interveneCombatTriggered

@@ -389,4 +389,125 @@ class PhaseB12TruthFixTest {
         assertEquals("c_N1", com.dmgallery.campfire.dnd.NpcNameMatcher.findBestMatch("speak with natalie", listOf(natalie))?.id)
         assertEquals("c_N1", com.dmgallery.campfire.dnd.NpcNameMatcher.findBestMatch("speak with Natálie", listOf(natalie))?.id)
     }
+
+    // -------------------------------------------------------------------------
+    // DEFECT 1 — Catalog delivery
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun b12_defect1_browseMerchant_deliversCommittedCatalog_andRefusesHostileMerchant() = runBlocking {
+        val skin = CampaignSkin(currencySingular = "Crown", currencyPlural = "Crowns")
+        val h = newHarness("b12_d1_browse", skin = skin, gold = 15)
+        val town = LocationEntity("${h.cid}_L1", h.cid, "L1", "Oakhaven", region = "Vale", baseDescription = "Market town.", visited = true)
+        h.repo.saveLocation(town)
+        val smith = NpcEntity("${h.cid}_N1", h.cid, "N1", "Jakub", homeLocationId = town.id, lastSeenLocationId = town.id, metState = "MET", role = "Blacksmith")
+        h.repo.saveNpc(smith)
+        val stock = listOf(ShopItem("Dagger", 2, "Weapon"), ShopItem("Shortsword", 10, "Weapon"))
+        h.repo.saveShop(ShopEntity("shop_jakub", h.cid, "set_1", "Iron Forge", "Blacksmith", smith.name, ShopItem.toJson(stock), town.id, smith.id))
+        h.repo.saveStateLocked(h.cid, StoryStateEntity(h.cid, currentLocationId = town.id, day = 1, minuteOfDay = 540, schemaVersion = 3))
+
+        // Open shop browse delivers ONE deterministic catalog block with committed prices; coins untouched
+        val browseRes = com.dmgallery.campfire.dnd.TurnEngine(h.repo).executeTurn(
+            campaignId = h.cid,
+            playerInput = "Browse Iron Forge with Jakub.",
+            sheet = h.repo.getCharacterSheet(h.cid),
+            llmGenerate = { _, _ -> "Heat rolls from the hearth beside racks of hammered iron." }
+        )
+        assertTrue("Browse must append deterministic catalog card: ${browseRes.narrationText}", browseRes.narrationText.contains("[Catalog — Iron Forge:"))
+        assertTrue(browseRes.narrationText.contains("Dagger (2 Crowns)"))
+        assertTrue(browseRes.narrationText.contains("Shortsword (10 Crowns)"))
+        assertEquals(15, h.repo.getCharacterSheet(h.cid)!!.gold)
+        val spokenBrowse = CampfireVoiceEngine.sanitizeForSpeech(browseRes.narrationText)
+        assertFalse("TTS must strip catalog card: $spokenBrowse", spokenBrowse.contains("Catalog"))
+
+        // Hostile / service-refusing merchant MUST NOT deliver catalog or prices
+        h.repo.updateStateFlags(h.cid, createIfMissing = false) { st, fl ->
+            NestedFlagsCodec.addServiceRefusal(fl, smith.id)
+            st
+        }
+        val refusedRes = com.dmgallery.campfire.dnd.TurnEngine(h.repo).executeTurn(
+            campaignId = h.cid,
+            playerInput = "browse the blacksmith",
+            sheet = h.repo.getCharacterSheet(h.cid),
+            llmGenerate = { _, _ -> "Jakub steps in front of the counter and tells you to leave." }
+        )
+        assertFalse("Refused browse must NOT contain catalog card", refusedRes.narrationText.contains("[Catalog —"))
+        assertFalse("Refused browse must NOT disclose prices", refusedRes.narrationText.contains("2 Crowns"))
+    }
+
+    @Test
+    fun b12_defect1_dialogCatalogAndExactPriceInquiry_stripsWrapper_deliversExactPriceOrNotSold_noProseBadgeDup_andNeverBuys() = runBlocking {
+        val skin = CampaignSkin(currencySingular = "Crown", currencyPlural = "Crowns")
+        val h = newHarness("b12_d1_dialog", skin = skin, gold = 15)
+        val town = LocationEntity("${h.cid}_L1", h.cid, "L1", "Oakhaven", region = "Vale", baseDescription = "Town.", visited = true)
+        h.repo.saveLocation(town)
+        val smith = NpcEntity("${h.cid}_N1", h.cid, "N1", "Jakub", homeLocationId = town.id, lastSeenLocationId = town.id, metState = "MET", role = "Blacksmith")
+        h.repo.saveNpc(smith)
+        val stock = listOf(ShopItem("Dagger", 2, "Weapon"), ShopItem("Longsword", 15, "Weapon"))
+        h.repo.saveShop(ShopEntity("shop_jakub", h.cid, "set_1", "Iron Forge", "Blacksmith", smith.name, ShopItem.toJson(stock), town.id, smith.id))
+        h.repo.saveStateLocked(h.cid, StoryStateEntity(h.cid, currentLocationId = town.id, day = 1, minuteOfDay = 540, schemaVersion = 3))
+
+        // Wrapper stripping
+        assertEquals("how much is a dagger?", NpcConversationEngine.stripLeadingRoutingWrapper("""speak with jakub "how much is a dagger?""""))
+        assertEquals("speak with jakub", NpcConversationEngine.stripLeadingRoutingWrapper("speak with jakub"))
+
+        NpcConversationEngine.enterConversation(h.repo, h.cid, smith.id)
+
+        // A) "what do you have to sell?" delivers catalog card once without duplicating in prose instruction
+        var warePrompt = ""
+        val wareRes = NpcConversationEngine.handleConversationTurn(
+            repo = h.repo,
+            campaignId = h.cid,
+            playerInput = """speak with jakub "what do you have to sell?"""",
+            sheet = h.repo.getCharacterSheet(h.cid),
+            llmGenerate = { _, tp -> warePrompt = tp; "Plain iron and good edgework, take a look." }
+        )
+        assertFalse("Prompt sent to NPC must strip routing wrapper", warePrompt.contains("speak with jakub"))
+        assertTrue(wareRes.replyText.contains("[Catalog — Iron Forge:"))
+        assertEquals(15, h.repo.getCharacterSheet(h.cid)!!.gold)
+
+        // B) Exact price question quotes item + formatted price (even if LLM omits it), NO catalog card, TTS speaks price
+        val priceRes = NpcConversationEngine.handleConversationTurn(
+            repo = h.repo,
+            campaignId = h.cid,
+            playerInput = """speak with jakub "how much is a dagger?"""",
+            sheet = h.repo.getCharacterSheet(h.cid),
+            llmGenerate = { _, _ -> "Good steel costs what it costs." } // intentionally omits price -> post-check enforces it!
+        )
+        assertFalse("Exact price reply must not attach full catalog badge", priceRes.replyText.contains("[Catalog —"))
+        assertTrue("Post-check must include item + exact price: ${priceRes.replyText}", priceRes.replyText.contains("Dagger") && priceRes.replyText.contains("2 Crowns"))
+        val spokenPrice = CampfireVoiceEngine.sanitizeForSpeech(priceRes.replyText)
+        assertTrue("TTS must speak exact price: $spokenPrice", spokenPrice.contains("2 Crowns"))
+        assertEquals(15, h.repo.getCharacterSheet(h.cid)!!.gold)
+
+        // C) Amendment 4: post-check requires item AND formatted price together (mere number elsewhere must fail!)
+        val hit = com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult.ExactPriceHit("Dagger", 2, "Crowns", "2 Crowns")
+        assertFalse(com.dmgallery.campfire.dnd.CommerceActionResolver.matchesExactPricePostCheck("I waited 2 hours for iron.", hit))
+        assertTrue(com.dmgallery.campfire.dnd.CommerceActionResolver.matchesExactPricePostCheck("A dagger is 2 Crowns.", hit))
+
+        // D) Not-sold question honestly refuses without inventing price
+        val notSoldRes = NpcConversationEngine.handleConversationTurn(
+            repo = h.repo,
+            campaignId = h.cid,
+            playerInput = "how much is a dragon egg?",
+            sheet = h.repo.getCharacterSheet(h.cid),
+            llmGenerate = { _, _ -> "That'll run you fifty Crowns." } // hallucinated price -> post-check overrides!
+        )
+        assertFalse("Must not invent price for unlisted item: ${notSoldRes.replyText}", notSoldRes.replyText.contains("fifty Crowns", ignoreCase = true))
+        assertTrue(notSoldRes.replyText.contains("don't carry", ignoreCase = true))
+        assertEquals(15, h.repo.getCharacterSheet(h.cid)!!.gold)
+
+        // E) Wrapped explicit buy still commits exact-once: 15 -> 11 Crowns, Dagger x2
+        val buyRes = NpcConversationEngine.handleConversationTurn(
+            repo = h.repo,
+            campaignId = h.cid,
+            playerInput = """speak with jakub "ill take 2 daggers please"""",
+            sheet = h.repo.getCharacterSheet(h.cid),
+            llmGenerate = { _, _ -> "Two daggers, forged tight." }
+        )
+        val afterBuy = h.repo.getCharacterSheet(h.cid)!!
+        assertEquals(11, afterBuy.gold)
+        assertEquals(2, afterBuy.inventory.firstOrNull { it.name == "Dagger" }?.qty)
+        assertTrue(buyRes.replyText.contains("[Purchased 2x Dagger for 4 Crowns]"))
+    }
 }

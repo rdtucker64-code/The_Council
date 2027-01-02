@@ -4181,7 +4181,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
 
                             conversationBubbles.clear()
                             if (!NpcConversationEngine.isPureApproachAction(promptText)) {
-                                conversationBubbles.add(com.dmgallery.campfire.dnd.ui.ConversationBubble(true, "You", promptText))
+                                val cleanBubbleText = NpcConversationEngine.stripLeadingRoutingWrapper(promptText)
+                                conversationBubbles.add(com.dmgallery.campfire.dnd.ui.ConversationBubble(true, "You", cleanBubbleText))
                             }
                             conversationBubbles.add(com.dmgallery.campfire.dnd.ui.ConversationBubble(false, npcName, finalReplyBase, debugPrompt = turnResult.debugPrompt))
                             conversationCardExpanded = true

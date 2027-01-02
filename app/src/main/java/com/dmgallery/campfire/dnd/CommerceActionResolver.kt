@@ -33,14 +33,107 @@ object CommerceActionResolver {
     )
 
     private val WARE_INQUIRY_REGEX = Regex(
-        "\\b(what\\s+do\\s+you\\s+(?:have\\s+for\\s+sale|sell|have\\s+in\\s+stock|carry|offer)|" +
+        "\\b(what\\s+do\\s+you\\s+(?:have\\s+(?:for\\s+sale|to\\s+sell|in\\s+stock)|sell|carry|offer)|" +
+            "what\\s+are\\s+you\\s+selling|" +
             "what'?s\\s+(?:for\\s+sale|in\\s+stock|on\\s+offer|on\\s+the\\s+menu)|" +
-            "show\\s+me\\s+(?:your\\s+)?(?:wares|goods|stock|items|catalog|menu)|" +
-            "browse\\s+(?:your\\s+)?(?:wares|goods|shop|stall|stock)|" +
-            "look\\s+at\\s+(?:your\\s+)?(?:wares|goods|stock)|" +
-            "got\\s+(?:anything|any\\s+wares|goods)\\s+(?:for\\s+sale|to\\s+sell))\\b",
+            "show\\s+me\\s+(?:your\\s+)?(?:wares|goods|stock|items|catalog|menu|prices)|" +
+            "browse\\s+(?:your\\s+)?(?:wares|goods|shop|stall|stock|inventory)?|" +
+            "look\\s+at\\s+(?:your\\s+)?(?:wares|goods|stock|inventory)|" +
+            "got\\s+(?:anything|any\\s+wares|goods)\\s+(?:for\\s+sale|to\\s+sell)|" +
+            "how\\s+much\\s*[?.!]*$)",
         RegexOption.IGNORE_CASE
     )
+
+    private val ITEM_PRICE_INQUIRY_REGEX = Regex(
+        "^(?:how\\s+much\\s+(?:is|are|for)\\s+|what(?:'s|\\s+is|\\s+are)\\s+the\\s+price(?:s)?\\s+(?:of|for)\\s+|" +
+            "how\\s+much\\s+(?:does|do)\\s+|do\\s+you\\s+(?:sell|have|carry|stock)\\s+)(?:a|an|the|some|any)?\\s*([a-z][a-z0-9\\s'\\-]{1,36}?)(?:\\s+(?:cost|go\\s+for|sell\\s+for|run))?[?.!\"']*$",
+        RegexOption.IGNORE_CASE
+    )
+
+    sealed class PriceInquiryResult {
+        data object None : PriceInquiryResult()
+        data class GeneralCatalog(val shopName: String, val listing: String) : PriceInquiryResult()
+        data class ExactPriceHit(
+            val itemName: String,
+            val price: Int,
+            val currencyWord: String,
+            val formattedPrice: String
+        ) : PriceInquiryResult()
+        data class NotSold(val requestedItem: String) : PriceInquiryResult()
+        data class ServiceRefused(val keeperName: String) : PriceInquiryResult()
+        data object NotAMerchant : PriceInquiryResult()
+    }
+
+    /**
+     * Read-only catalog / exact-price inquiry resolver shared by dialog and DM browse paths.
+     * NEVER mutates gold, inventory, or Room state.
+     */
+    fun resolveCatalogOrPriceInquiry(
+        playerInput: String,
+        shop: DmStateShop?,
+        currencySingular: String,
+        currencyPlural: String
+    ): PriceInquiryResult {
+        val clean = playerInput.trim().trim('"', '\'').trim()
+        if (clean.isBlank()) return PriceInquiryResult.None
+
+        val itemMatch = ITEM_PRICE_INQUIRY_REGEX.find(clean)
+        val isGeneralWare = WARE_INQUIRY_REGEX.containsMatchIn(clean) ||
+            Regex("^how\\s+much[?.!\\s]*$", RegexOption.IGNORE_CASE).matches(clean)
+
+        if (itemMatch == null && !isGeneralWare) return PriceInquiryResult.None
+
+        if (shop == null) return PriceInquiryResult.NotAMerchant
+        if (shop.serviceRefused) return PriceInquiryResult.ServiceRefused(shop.keeperName.ifBlank { "the merchant" })
+
+        val cSing = currencySingular.ifBlank { "coin" }
+        val cPlur = currencyPlural.ifBlank { "coins" }
+
+        if (itemMatch != null) {
+            val requestedRaw = itemMatch.groupValues[1]
+                .replace(Regex("\\s+(?:cost|here|please|now|today)$", RegexOption.IGNORE_CASE), "")
+                .trim()
+                .trim('.', ',', '?', '!', '"', '\'')
+            val lowerReq = requestedRaw.lowercase()
+            if (requestedRaw.isNotBlank() && lowerReq !in setOf("it", "that", "those", "them", "this", "these", "everything", "stuff", "anything", "wares", "goods", "stock")) {
+                val matchedItem = matchCatalogItem(requestedRaw, shop.effectiveCatalog.map { shop to it })?.second
+                return if (matchedItem != null) {
+                    val unitWord = if (matchedItem.effectiveBuyPrice == 1) cSing else cPlur
+                    PriceInquiryResult.ExactPriceHit(
+                        itemName = matchedItem.name,
+                        price = matchedItem.effectiveBuyPrice,
+                        currencyWord = unitWord,
+                        formattedPrice = "${matchedItem.effectiveBuyPrice} $unitWord"
+                    )
+                } else {
+                    PriceInquiryResult.NotSold(requestedRaw)
+                }
+            }
+        }
+
+        if (shop.effectiveCatalog.isEmpty()) return PriceInquiryResult.NotAMerchant
+        val listing = shop.effectiveCatalog.joinToString(", ") { item ->
+            val unitWord = if (item.effectiveBuyPrice == 1) cSing else cPlur
+            "${item.name} (${item.effectiveBuyPrice} $unitWord)"
+        }
+        return PriceInquiryResult.GeneralCatalog(shop.displayName, listing)
+    }
+
+    /**
+     * Amendment 4: verifies that BOTH the requested item name (or core distinctive token)
+     * AND the exact formatted committed price appear together in the spoken reply.
+     */
+    fun matchesExactPricePostCheck(reply: String, hit: PriceInquiryResult.ExactPriceHit): Boolean {
+        val low = reply.lowercase()
+        val itemLow = hit.itemName.lowercase()
+        val itemTokens = itemLow.split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 3 && it !in setOf("the", "and", "for", "with", "mug", "pot", "bag") }
+        val hasItem = low.contains(itemLow) || itemTokens.any { tok -> Regex("\\b${Regex.escape(tok)}s?\\b").containsMatchIn(low) }
+        val priceNum = Regex.escape(hit.price.toString())
+        val currencyStem = Regex.escape(hit.currencyWord.lowercase().trimEnd('s'))
+        val hasFormattedPrice = Regex("\\b$priceNum\\s+$currencyStem(?:s)?\\b", RegexOption.IGNORE_CASE).containsMatchIn(low)
+        return hasItem && hasFormattedPrice
+    }
 
     private val NEGOTIATION_OR_QUESTION_REGEX = Regex(
         "\\b(how\\s+much|what\\s+do\\s+you\\s+(?:sell|have|charge|want)|what'?s\\s+the\\s+price|" +
@@ -134,8 +227,14 @@ object CommerceActionResolver {
         return if (tokenMatches.size == 1) tokenMatches.first() else null
     }
 
+    val BROWSE_MERCHANT_REGEX = Regex(
+        "^\\s*(?:browse|peruse|look\\s+at|check\\s+out)\\s+(?:the\\s+)?(.+?)\\s*[.!?]*$",
+        RegexOption.IGNORE_CASE
+    )
+
     fun isWareInquiry(input: String): Boolean =
-        WARE_INQUIRY_REGEX.containsMatchIn(input.trim())
+        WARE_INQUIRY_REGEX.containsMatchIn(input.trim()) ||
+            ITEM_PRICE_INQUIRY_REGEX.containsMatchIn(input.trim())
 
     private val EXPLICIT_SELL_REGEX = Regex(
         "^(?:i\\s+(?:want\\s+to\\s+|will\\s+|'ll\\s+)?|please\\s+)?sell\\s+(?:my\\s+)?(.+)$",

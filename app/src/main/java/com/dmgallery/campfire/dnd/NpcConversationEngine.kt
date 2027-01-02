@@ -1626,6 +1626,126 @@ PLAYER: $playerMessage"""
         return parts.joinToString(" ")
     }
 
+    private val LEADING_ROUTING_WRAPPER_REGEX = Regex(
+        """^\s*(?:go\s+and\s+|go\s+)?(?:speak\s+(?:with|to)|talk\s+(?:with|to)|chat\s+(?:with|to)|ask|approach|address|greet)\s+[^"“”]+?["“](.+?)["”]\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val LEADING_ROUTING_UNQUOTED_REGEX = Regex(
+        """^\s*(?:go\s+and\s+|go\s+)?(?:speak\s+(?:with|to)|talk\s+(?:with|to)|chat\s+(?:with|to)|ask)\s+([A-Za-zÀ-ÿ'\-\s]{2,40}?)\s*[:,]\s*(.+)$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Strips leading routing wrappers like `speak with jakub "how much is a dagger?"`
+     * down to the spoken payload `"how much is a dagger?"`.
+     * Pure approach commands like `"speak with jakub"` are returned unchanged.
+     */
+    fun stripLeadingRoutingWrapper(rawInput: String): String {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return trimmed
+        LEADING_ROUTING_WRAPPER_REGEX.find(trimmed)?.let { m ->
+            val inner = m.groupValues[1].trim()
+            if (inner.isNotBlank()) return inner
+        }
+        LEADING_ROUTING_UNQUOTED_REGEX.find(trimmed)?.let { m ->
+            val inner = m.groupValues[2].trim()
+            if (inner.isNotBlank()) return inner
+        }
+        return trimmed
+    }
+
+    private suspend fun generateGuardedNpcReply(
+        repo: StoryRepository,
+        campaignId: String,
+        effectiveNpc: NpcEntity,
+        currentLocationId: String,
+        card: NpcConversationCard,
+        convState: ConversationModeState,
+        eligibleNewFacts: List<NpcFact>,
+        mustDeliverLines: List<String>,
+        sysPrompt: String,
+        turnPrompt: String,
+        llmGenerate: suspend (systemPrompt: String, userPrompt: String) -> String
+    ): Pair<String, Triple<List<NpcEntity>, List<String>, Pair<SecretIndex, Set<String>>>> {
+        var rawReply = llmGenerate(sysPrompt, turnPrompt)
+        val allNpcsInCamp = repo.getNpcs(campaignId)
+        val absentNames = allNpcsInCamp.filter {
+            it.id != effectiveNpc.id && (it.lastSeenLocationId.ifBlank { it.homeLocationId }) != currentLocationId
+        }.map { it.name }
+        val priorNpcReplies = convState.transcript
+            .filter { it.startsWith("${effectiveNpc.name}:") }
+            .map { it.removePrefix("${effectiveNpc.name}:").trim() }
+            .filter { it.isNotBlank() }
+
+        val pointsAtAbsent = absentNames.any { absName ->
+            val surname = absName.split(" ").lastOrNull().orEmpty()
+            Regex("\\b(points?\\s+at|gestures?\\s+(?:at|toward)|nods?\\s+toward|looks?\\s+over\\s+at)\\s+[^.]{0,30}\\b(${Regex.escape(absName)}|${if (surname.length >= 4) Regex.escape(surname) else absName})\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn(rawReply)
+        }
+        val sanitizedFirst = sanitizeNpcDialogue(rawReply)
+        val bareIdkOrFiller = Regex(
+            "^\\s*(?:I\\s+don'?t\\s+know|I\\s+can'?t\\s+say|I\\s+have\\s+no\\s+idea|Nothing\\s+else|Is\\s+there\\s+anything\\s+else|Anything\\s+else\\s+I\\s+can\\s+help\\s+with)[.!?]*\\s*$",
+            RegexOption.IGNORE_CASE
+        ).matches(sanitizedFirst) ||
+            Regex("\\b(anything\\s+else\\s+I\\s+can\\s+help\\s+with|how\\s+else\\s+may\\s+I\\s+assist)\\b", RegexOption.IGNORE_CASE).containsMatchIn(sanitizedFirst)
+        val repeatedFirst = isVerbatimOrPrefixRepeat(sanitizedFirst, priorNpcReplies)
+        val missingRequiredHandoff = eligibleNewFacts.any { f ->
+            f.allItemsToHandOver().isNotEmpty() && !replyMentionsFactOrItem(sanitizedFirst, f)
+        }
+        val secretIndex = SecretIndex(
+            PlayerSafeView.secretStringsForCampaign(
+                entries = repo.getKbEntries(campaignId),
+                unfoundClues = repo.getClues(campaignId).filter { !it.found }
+            )
+        )
+        val allowedConvTerms = buildSet {
+            add(effectiveNpc.name.lowercase())
+            add(card.oneLineDescription.lowercase())
+            card.knows.forEach { add(it.text.lowercase()) }
+            mustDeliverLines.forEach { add(it.lowercase()) }
+        }
+        val secretLeak1 = secretIndex.findLeakedSnippets(sanitizedFirst, allowedConvTerms)
+
+        if (pointsAtAbsent || bareIdkOrFiller || repeatedFirst || missingRequiredHandoff || secretLeak1.isNotEmpty()) {
+            val correctionReasons = buildList {
+                if (repeatedFirst) add("Your last reply echoed earlier wording. Write a fresh 2-4 sentence reply to their latest remark in new words.")
+                if (missingRequiredHandoff) add("Say plainly what you are revealing or handing over (${mustDeliverLines.joinToString("; ")}).")
+                if (pointsAtAbsent) add("Gesture only toward people who are in this room.")
+                if (bareIdkOrFiller) add("Answer in character with something specific to the scene.")
+                if (secretLeak1.isNotEmpty()) add("Steer the conversation to what you openly know, in character.")
+            }.joinToString(" ")
+            rawReply = llmGenerate(
+                sysPrompt,
+                "$turnPrompt\n\nCORRECTION: Answer strictly in ${effectiveNpc.name}'s distinct voice (2-4 spoken sentences). $correctionReasons"
+            )
+        }
+        return rawReply to Triple(allNpcsInCamp, priorNpcReplies, secretIndex to allowedConvTerms)
+    }
+
+    private fun applyPriceInquiryPostCheck(
+        reply: String,
+        priceInquiryResult: com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult
+    ): String {
+        return when (priceInquiryResult) {
+            is com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult.ExactPriceHit -> {
+                if (!com.dmgallery.campfire.dnd.CommerceActionResolver.matchesExactPricePostCheck(reply, priceInquiryResult)) {
+                    "${reply.trim()} ${priceInquiryResult.itemName} is ${priceInquiryResult.formattedPrice}.".trim()
+                } else reply
+            }
+            is com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult.NotSold -> {
+                val hasRefusal = Regex("\\b(don'?t|do\\s+not|no\\s+|none|never|not\\s+(?:carry|sell|stock|have))\\b", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(reply)
+                if (!hasRefusal) "I don't carry ${priceInquiryResult.requestedItem}." else reply
+            }
+            is com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult.ServiceRefused -> {
+                val hasFriendlyCatalog = Regex("\\b\\d+\\s+(?:gold|gp|coin|coins|crown|crowns|silver|copper|credit|credits)\\b", RegexOption.IGNORE_CASE)
+                    .containsMatchIn(reply)
+                if (hasFriendlyCatalog) "I'm not selling anything to you. Take your coin elsewhere." else reply
+            }
+            else -> reply
+        }
+    }
+
     private data class ConvQuestCommercePrecheck(
         val disambiguationResult: ConversationTurnResult? = null,
         val guaranteedQuestPitch: String = "",
@@ -1638,6 +1758,8 @@ PLAYER: $playerMessage"""
         val wareCatalogMustDeliverNote: String = "",
         val wareCatalogBadge: String = "",
         val isWareInquiry: Boolean = false,
+        val priceInquiryResult: com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult =
+            com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult.None,
         val updatedSheet: CharacterSheet? = null
     )
 
@@ -1693,30 +1815,51 @@ PLAYER: $playerMessage"""
                 updatedSheet = commerceAttempt.resolved?.updatedSheet ?: workingSheet
             )
         }
-        if (com.dmgallery.campfire.dnd.CommerceActionResolver.isWareInquiry(playerInput)) {
-            val npcShop = convSnapshot.presentShops.firstOrNull { it.keeperNpcId == npc.id }
-            return when {
-                npcShop != null && !npcShop.serviceRefused && npcShop.effectiveCatalog.isNotEmpty() -> {
-                    val listing = npcShop.effectiveCatalog.joinToString(", ") { item ->
-                        "${item.name} (${item.effectiveBuyPrice} ${convSnapshot.currencyPlural})"
-                    }
-                    ConvQuestCommercePrecheck(
-                        wareCatalogMustDeliverNote = "Quote ONLY your committed wares and prices ($listing). Do NOT offer unlisted drinks, wine, rooms, or items.",
-                        wareCatalogBadge = "[Catalog — ${npcShop.displayName}: $listing]",
-                        isWareInquiry = true,
-                        updatedSheet = workingSheet
-                    )
-                }
-                npcShop != null && npcShop.serviceRefused -> ConvQuestCommercePrecheck(
-                    wareCatalogMustDeliverNote = "Refuse to trade with the traveler plainly because of your hostility.",
+        val npcShop = convSnapshot.presentShops.firstOrNull { it.keeperNpcId == npc.id }
+        val inquiry = com.dmgallery.campfire.dnd.CommerceActionResolver.resolveCatalogOrPriceInquiry(
+            playerInput = playerInput,
+            shop = npcShop,
+            currencySingular = convSnapshot.currencySingular,
+            currencyPlural = convSnapshot.currencyPlural
+        )
+        if (inquiry !is com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult.None) {
+            return when (inquiry) {
+                is com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult.GeneralCatalog -> ConvQuestCommercePrecheck(
+                    wareCatalogMustDeliverNote = "Give a brief 1-2 sentence in-character intro to your wares at ${inquiry.shopName}. Do NOT list all items or prices in prose; the catalog card below displays them.",
+                    wareCatalogBadge = "[Catalog — ${inquiry.shopName}: ${inquiry.listing}]",
                     isWareInquiry = true,
+                    priceInquiryResult = inquiry,
                     updatedSheet = workingSheet
                 )
-                else -> ConvQuestCommercePrecheck(
+                is com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult.ExactPriceHit -> ConvQuestCommercePrecheck(
+                    wareCatalogMustDeliverNote = "State plainly in character that ${inquiry.itemName} costs ${inquiry.formattedPrice}. Do NOT list your whole catalog.",
+                    wareCatalogBadge = "",
+                    isWareInquiry = true,
+                    priceInquiryResult = inquiry,
+                    updatedSheet = workingSheet
+                )
+                is com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult.NotSold -> ConvQuestCommercePrecheck(
+                    wareCatalogMustDeliverNote = "State plainly in character that you do not carry ${inquiry.requestedItem}. Do NOT invent a price or offer a substitute price.",
+                    wareCatalogBadge = "",
+                    isWareInquiry = true,
+                    priceInquiryResult = inquiry,
+                    updatedSheet = workingSheet
+                )
+                is com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult.ServiceRefused -> ConvQuestCommercePrecheck(
+                    wareCatalogMustDeliverNote = "Refuse to trade or quote prices plainly because of your hostility. Do NOT list any wares or prices.",
+                    wareCatalogBadge = "",
+                    isWareInquiry = true,
+                    priceInquiryResult = inquiry,
+                    updatedSheet = workingSheet
+                )
+                is com.dmgallery.campfire.dnd.CommerceActionResolver.PriceInquiryResult.NotAMerchant -> ConvQuestCommercePrecheck(
                     wareCatalogMustDeliverNote = "State plainly in character that you are not a merchant and have nothing for sale.",
+                    wareCatalogBadge = "",
                     isWareInquiry = true,
+                    priceInquiryResult = inquiry,
                     updatedSheet = workingSheet
                 )
+                else -> ConvQuestCommercePrecheck(updatedSheet = workingSheet)
             }
         }
         return ConvQuestCommercePrecheck(updatedSheet = workingSheet)
@@ -1842,6 +1985,7 @@ PLAYER: $playerMessage"""
             }
         }
 
+        val playerInput = stripLeadingRoutingWrapper(playerInput)
         val isFirstReply = convState.transcript.isEmpty()
         val pureApproach = isFirstReply && isPureApproachAction(playerInput)
         val effectivePlayerMsg = if (pureApproach) {
@@ -1875,6 +2019,7 @@ PLAYER: $playerMessage"""
         val wareCatalogMustDeliverNote = qcPrecheck.wareCatalogMustDeliverNote
         val wareCatalogBadge = qcPrecheck.wareCatalogBadge
         val isWareInquiryThisTurn = qcPrecheck.isWareInquiry
+        val priceInquiryResult = qcPrecheck.priceInquiryResult
         val allCluesNow = dao.getClues(campaignId)
         val claimEval = if (!pureApproach) {
             PlayerInputRouter.evaluateClueClaims(playerInput, allCluesNow)
@@ -2300,59 +2445,21 @@ PLAYER: $playerMessage"""
         )
         val fullDebugPrompt = "=== SYSTEM PROMPT (CONVERSATION) ===\n$sysPrompt\n\n=== TURN PROMPT ===\n$turnPrompt"
 
-        var rawReply = llmGenerate(sysPrompt, turnPrompt)
-        // Guard against absent-NPC gesturing, bare "I don't know", generic filler, verbatim/prefix repeats, and missing required handoffs
-        val allNpcsInCamp = dao.getNpcs(campaignId)
-        val absentNames = allNpcsInCamp.filter {
-            it.id != effectiveNpc.id && (it.lastSeenLocationId.ifBlank { it.homeLocationId }) != state.currentLocationId
-        }.map { it.name }
-        val priorNpcReplies = convState.transcript
-            .filter { it.startsWith("${effectiveNpc.name}:") }
-            .map { it.removePrefix("${effectiveNpc.name}:").trim() }
-            .filter { it.isNotBlank() }
-
-        val pointsAtAbsent = absentNames.any { absName ->
-            val surname = absName.split(" ").lastOrNull().orEmpty()
-            Regex("\\b(points?\\s+at|gestures?\\s+(?:at|toward)|nods?\\s+toward|looks?\\s+over\\s+at)\\s+[^.]{0,30}\\b(${Regex.escape(absName)}|${if (surname.length >= 4) Regex.escape(surname) else absName})\\b", RegexOption.IGNORE_CASE)
-                .containsMatchIn(rawReply)
-        }
-        val sanitizedFirst = sanitizeNpcDialogue(rawReply)
-        val bareIdkOrFiller = Regex(
-            "^\\s*(?:I\\s+don'?t\\s+know|I\\s+can'?t\\s+say|I\\s+have\\s+no\\s+idea|Nothing\\s+else|Is\\s+there\\s+anything\\s+else|Anything\\s+else\\s+I\\s+can\\s+help\\s+with)[.!?]*\\s*$",
-            RegexOption.IGNORE_CASE
-        ).matches(sanitizedFirst) ||
-            Regex("\\b(anything\\s+else\\s+I\\s+can\\s+help\\s+with|how\\s+else\\s+may\\s+I\\s+assist)\\b", RegexOption.IGNORE_CASE).containsMatchIn(sanitizedFirst)
-        val repeatedFirst = isVerbatimOrPrefixRepeat(sanitizedFirst, priorNpcReplies)
-        val missingRequiredHandoff = eligibleNewFacts.any { f ->
-            f.allItemsToHandOver().isNotEmpty() && !replyMentionsFactOrItem(sanitizedFirst, f)
-        }
-        val secretIndex = SecretIndex(
-            PlayerSafeView.secretStringsForCampaign(
-                entries = repo.getKbEntries(campaignId),
-                unfoundClues = dao.getClues(campaignId).filter { !it.found }
-            )
+        val (rawReply, guardMeta) = generateGuardedNpcReply(
+            repo = repo,
+            campaignId = campaignId,
+            effectiveNpc = effectiveNpc,
+            currentLocationId = state.currentLocationId,
+            card = card,
+            convState = convState,
+            eligibleNewFacts = eligibleNewFacts,
+            mustDeliverLines = mustDeliverLines,
+            sysPrompt = sysPrompt,
+            turnPrompt = turnPrompt,
+            llmGenerate = llmGenerate
         )
-        val allowedConvTerms = buildSet {
-            add(effectiveNpc.name.lowercase())
-            add(card.oneLineDescription.lowercase())
-            card.knows.forEach { add(it.text.lowercase()) }
-            mustDeliverLines.forEach { add(it.lowercase()) }
-        }
-        val secretLeak1 = secretIndex.findLeakedSnippets(sanitizedFirst, allowedConvTerms)
-
-        if (pointsAtAbsent || bareIdkOrFiller || repeatedFirst || missingRequiredHandoff || secretLeak1.isNotEmpty()) {
-            val correctionReasons = buildList {
-                if (repeatedFirst) add("Your last reply echoed earlier wording. Write a fresh 2-4 sentence reply to their latest remark in new words.")
-                if (missingRequiredHandoff) add("Say plainly what you are revealing or handing over (${mustDeliverLines.joinToString("; ")}).")
-                if (pointsAtAbsent) add("Gesture only toward people who are in this room.")
-                if (bareIdkOrFiller) add("Answer in character with something specific to the scene.")
-                if (secretLeak1.isNotEmpty()) add("Steer the conversation to what you openly know, in character.")
-            }.joinToString(" ")
-            rawReply = llmGenerate(
-                sysPrompt,
-                "$turnPrompt\n\nCORRECTION: Answer strictly in ${effectiveNpc.name}'s distinct voice (2-4 spoken sentences). $correctionReasons"
-            )
-        }
+        val (allNpcsInCamp, priorNpcReplies, secretPair) = guardMeta
+        val (secretIndex, allowedConvTerms) = secretPair
 
         // Never allow [[END]] on first reply, or while this NPC still has an unoffered job/quest lead
         val hasPendingQuestLead = card.hasUnofferedLead ||
@@ -2396,6 +2503,8 @@ PLAYER: $playerMessage"""
                 cleanedReply = "$cleanedReply $deliverySentence".trim()
             }
         }
+        cleanedReply = applyPriceInquiryPostCheck(cleanedReply, priceInquiryResult)
+
         if (isBriefingAsk && briefingFact != null &&
             !cleanedReply.contains("journal", ignoreCase = true) &&
             !cleanedReply.contains("step", ignoreCase = true)
