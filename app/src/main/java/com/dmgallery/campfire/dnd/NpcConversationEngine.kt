@@ -1518,7 +1518,8 @@ PLAYER: $playerMessage"""
         val npc = dao.getNpcs(campaignId).firstOrNull {
             it.id == npcId &&
                 it.isPresentAndTalkable() &&
-                dao.isVisiblyPresentAt(it, state.currentLocationId, preFlagsObj)
+                !TieredMapEngine.isNpcInTransit(preFlagsObj, it.id) &&
+                (it.lastSeenLocationId.ifBlank { it.homeLocationId }) == state.currentLocationId
         } ?: return ConversationEnterResult(false)
 
         val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
@@ -1886,7 +1887,8 @@ PLAYER: $playerMessage"""
         val npc = dao.getNpcs(campaignId).firstOrNull {
             it.id == npcId &&
                 it.isPresentAndTalkable() &&
-                dao.isVisiblyPresentAt(it, state.currentLocationId, flagsObj)
+                !TieredMapEngine.isNpcInTransit(flagsObj, it.id) &&
+                (it.lastSeenLocationId.ifBlank { it.homeLocationId }) == state.currentLocationId
         }
         if (npc == null) {
             val summary = exitConversation(repo, campaignId, llmSummarize)

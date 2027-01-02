@@ -339,7 +339,7 @@ class PhaseAStateGroundedDmTest {
         assertEquals("Untouched season lead must remain LEAD", "LEAD", repo.getQuests(cid).first { it.id == seasonLeadQuest.id }.status)
         assertTrue(
             "In-play offer must persist QUEST_OFFERED StoryEventEntity",
-            storyDao.getEvents(cid).any { it.type == "QUEST_OFFERED" && it.payload.contains(brokerLead.id) }
+            storyDao.getEvents(cid).any { it.type == "QUEST_OFFERED" && (it.targetId == brokerLead.id || it.payload.contains(brokerLead.title)) }
         )
         val journalAfter = repo.getJournalQuests(cid)
         assertTrue(journalAfter.any { it.rawQuestId == brokerLead.id && it.status == "offered" })

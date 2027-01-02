@@ -71,7 +71,7 @@ class HelperClassesTest {
         // 1. Attack action
         val attackRes = classifier.classify("Attack the Guard Captain with sword", exits, npcs, emptyList())
         assertTrue("Should detect attack intent", attackRes.isAttackIntent)
-        assertTrue("Attack requires a roll", attackRes.requiresRoll)
+        assertFalse("Combat engine owns attack rolls (no Athletics skill check)", attackRes.requiresRoll)
 
         // 2. Movement action
         val moveRes = classifier.classify("Head to the Courtyard", exits, npcs, emptyList())

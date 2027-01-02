@@ -1111,7 +1111,7 @@ object TieredMapEngine {
             NestedFlagsCodec.setTravelProgressJson(flagsObj, null)
             st
         }
-        storyRepo.promoteVisiblyPresentNpcsAtLocation(campaignId, destId, skipMaskedStrangerArchetypes = false)
+        storyRepo.promoteVisiblyPresentNpcsAtLocation(campaignId, destId, skipMaskedStrangerArchetypes = true)
     }
 
     /**

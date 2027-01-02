@@ -1495,7 +1495,7 @@ class TurnEngine(
         }
 
         if (locId.isNotBlank()) {
-            storyRepository.promoteVisiblyPresentNpcsAtLocation(campaignId, locId, skipMaskedStrangerArchetypes = false)
+            storyRepository.promoteVisiblyPresentNpcsAtLocation(campaignId, locId, skipMaskedStrangerArchetypes = true)
         }
         val stateSnapshot = dao.buildDmStateSnapshot(campaignId, sheetOverride = sheet)
         val dmStateBlock = dao.formatDmStateBlock(

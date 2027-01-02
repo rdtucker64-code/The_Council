@@ -1438,7 +1438,9 @@ class StoryRepository(
         val allLocationsForFlee = if (reactions.any { it.kind == ConsequenceEngine.ImmediateReactionKind.FLEE }) {
             storyDao.getLocations(campaignId).associateBy { it.id }
         } else emptyMap()
-        val effectiveParentId = allLocationsForFlee[effectiveLocId]?.parentId.orEmpty().ifBlank { effectiveLocId }
+        val effectiveLocEntity = allLocationsForFlee[effectiveLocId]
+        val effectiveParentId = effectiveLocEntity?.parentId.orEmpty().ifBlank { effectiveLocId }
+        val effectiveRegion = effectiveLocEntity?.region.orEmpty()
         val allEdges = if (reactions.any { it.kind == ConsequenceEngine.ImmediateReactionKind.FLEE }) {
             storyDao.getEdges(campaignId)
         } else emptyList()
@@ -1451,7 +1453,11 @@ class StoryRepository(
                         !edge.locked && !edge.hidden && (edge.fromId == effectiveLocId || edge.toId == effectiveLocId) && run {
                             val candId = if (edge.fromId == effectiveLocId) edge.toId else edge.fromId
                             val candLoc = allLocationsForFlee[candId]
-                            candLoc != null && (candLoc.parentId == effectiveParentId || candLoc.id == effectiveParentId)
+                            candLoc != null && (
+                                candLoc.parentId == effectiveParentId ||
+                                    candLoc.id == effectiveParentId ||
+                                    (edge.travelMinutes <= 15 && (effectiveRegion.isBlank() || candLoc.region.equals(effectiveRegion, ignoreCase = true)))
+                                )
                         }
                     }
                     val fleeDest = intraTownEdge?.let { if (it.fromId == effectiveLocId) it.toId else it.fromId }.orEmpty()
@@ -2670,7 +2676,7 @@ class StoryRepository(
             val demoted = cleanupPhantomOfferedQuests(campaignId)
             repairLeadQuestRewardsIfNeeded(campaignId)
             if (existing.currentLocationId.isNotBlank()) {
-                promoteVisiblyPresentNpcsAtLocation(campaignId, existing.currentLocationId, skipMaskedStrangerArchetypes = false)
+                promoteVisiblyPresentNpcsAtLocation(campaignId, existing.currentLocationId, skipMaskedStrangerArchetypes = true)
             }
             return CampaignOpenResult(
                 ok = true,
