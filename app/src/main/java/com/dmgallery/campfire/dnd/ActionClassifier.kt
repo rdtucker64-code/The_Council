@@ -131,8 +131,8 @@ class ActionClassifier(
                     com.dmgallery.campfire.dnd.NpcNameMatcher.matchesText(name, cleanInput)
             }
             return ClassifiedAction(
-                requiresRoll = true,
-                skill = "Athletics",
+                requiresRoll = false,
+                skill = null,
                 difficulty = Difficulty.MEDIUM,
                 isAttackIntent = true,
                 isMovementIntent = false,

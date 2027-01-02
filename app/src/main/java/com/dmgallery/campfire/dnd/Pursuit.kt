@@ -140,7 +140,10 @@ object Pursuit {
         if (isNemesis || isBoss || attitude <= -3) return PursuitLevel.RELENTLESS
         val text = "$name $role".lowercase()
         val relentlessHints = listOf("assassin", "bounty", "hunter", "nemesis", "boss", "warlord", "captain", "lord", "necromancer", "inquisitor")
-        val noneHints = listOf("coward", "villager", "peasant", "merchant", "clerk", "servant", "child", "scribe", "scholar", "baker")
+        val noneHints = listOf(
+            "coward", "villager", "peasant", "merchant", "clerk", "servant", "child", "scribe", "scholar", "baker",
+            "smith", "blacksmith", "apothecary", "antiquarian", "innkeeper", "barkeep", "shopkeeper", "trader"
+        )
         val shortHints = listOf("guard", "watch", "constable", "patrol", "sentry", "bouncer", "militia", "warden")
         return when {
             relentlessHints.any { text.contains(it) } -> PursuitLevel.RELENTLESS

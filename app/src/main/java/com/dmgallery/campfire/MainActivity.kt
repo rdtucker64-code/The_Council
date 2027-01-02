@@ -4307,6 +4307,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                             var curCombatAfter = openAtk.combat
                                             var curTurnAfter = openAtk.turn
                                             var curSheetAfter = openAtk.sheet
+                                            // Defect 3: capture round log from endRes.round.logSummary (endRes.outcome.turn.log is always reset!)
+                                            var roundLogLines: List<String> = openAtk.turn.log
                                             if (!openAtk.combatOver) {
                                                 val canSpare = canCurrentFightSparePlayer(curCombatAfter.enemies)
                                                 val endRes = CombatTurns.endTurn(
@@ -4318,12 +4320,19 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                                 curCombatAfter = endRes.outcome.combat
                                                 curTurnAfter = endRes.outcome.turn
                                                 curSheetAfter = endRes.outcome.sheet
+                                                roundLogLines = endRes.round.logSummary.lines().filter { it.isNotBlank() }
+                                                    .ifEmpty { openAtk.turn.log }
                                             }
                                             combatState = if (openAtk.combatOver || !curCombatAfter.active) CombatState.EMPTY else curCombatAfter
                                             turnState = curTurnAfter
                                             sheet = curSheetAfter
                                             storyRepository.saveCharacterSheet(campaignIdNow, curSheetAfter)
                                             saveCombatAndTurnState(campaignIdNow)
+
+                                            // Update HUD roll badges from the captured exchange log
+                                            val parsedRolls = CombatRollFormatter.parseLogLines(roundLogLines)
+                                            parsedRolls.lastOrNull { it.isPlayer }?.let { lastPlayerCombatRoll = it }
+                                            parsedRolls.lastOrNull { !it.isPlayer }?.let { lastEnemyCombatRoll = it }
 
                                             // Explicit committed HP_CHANGED event when player HP moved (no consequence double-count)
                                             if (curSheetAfter.hp != hpBeforeOpening) {
@@ -4342,24 +4351,29 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                                                 )
                                             }
 
-                                            // Post ONE structured combat record to chat grounded in committed combat state & turn.log
+                                            // Post ONE canonical structured combat record to chat & Journal Log
                                             val updatedFoe = curCombatAfter.enemies.firstOrNull { it.id == firstTarget.id } ?: firstTarget
-                                            val combatRecord = buildString {
-                                                append("⚔️ Combat vs ${updatedFoe.label} (${distNow * scaleFt} ft · Enemy HP ${updatedFoe.hp}/${updatedFoe.hpMax} · AC ${updatedFoe.ac})")
-                                                if (curTurnAfter.log.isNotEmpty()) {
-                                                    append("\n")
-                                                    append(curTurnAfter.log.joinToString("\n"))
-                                                }
-                                            }
+                                            val combatRecord = CombatTurns.formatCombatExchangeRecord(
+                                                enemyLabel = updatedFoe.label,
+                                                distFt = distNow * scaleFt,
+                                                enemyAc = updatedFoe.ac,
+                                                enemyHpBefore = firstTarget.hp,
+                                                enemyHpAfter = updatedFoe.hp,
+                                                enemyHpMax = updatedFoe.hpMax,
+                                                playerHpBefore = hpBeforeOpening,
+                                                playerHpAfter = curSheetAfter.hp,
+                                                playerHpMax = curSheetAfter.hpMax,
+                                                roundLogLines = roundLogLines
+                                            )
                                             val combatMsgId = java.util.UUID.randomUUID().toString()
-                                            messages.add(ChatMessage(fromUser = false, text = combatRecord, stats = "Combat"))
+                                            messages.add(ChatMessage(fromUser = false, text = combatRecord, stats = "CombatRecord"))
                                             messageDao.save(
                                                 MessageEntity(
                                                     id = combatMsgId,
                                                     chatId = chatId,
                                                     fromUser = false,
                                                     text = combatRecord,
-                                                    stats = "Combat",
+                                                    stats = "CombatRecord",
                                                     createdAt = System.currentTimeMillis()
                                                 )
                                             )

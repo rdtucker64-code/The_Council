@@ -510,4 +510,116 @@ class PhaseB12TruthFixTest {
         assertEquals(2, afterBuy.inventory.firstOrNull { it.name == "Dagger" }?.qty)
         assertTrue(buyRes.replyText.contains("[Purchased 2x Dagger for 4 Crowns]"))
     }
+
+    // -------------------------------------------------------------------------
+    // DEFECT 3 — Combat log and flee truth
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun b12_defect3_openingPunchAndRetaliation_logsRollsDamageAndHpBeforeAfter_noAthleticsRoll_singleRecord() = runBlocking {
+        val h = newHarness("b12_d3_punch", hp = 14)
+        val town = LocationEntity("${h.cid}_L1", h.cid, "L1", "Oakhaven", region = "Vale", baseDescription = "Town.", visited = true)
+        h.repo.saveLocation(town)
+        val smith = NpcEntity("${h.cid}_N1", h.cid, "N1", "Jakub", homeLocationId = town.id, lastSeenLocationId = town.id, metState = "MET", role = "Blacksmith")
+        h.repo.saveNpc(smith)
+        h.repo.saveStateLocked(h.cid, StoryStateEntity(h.cid, currentLocationId = town.id, day = 1, minuteOfDay = 540, schemaVersion = 3))
+
+        // ActionClassifier no longer attaches Athletics skill roll to declared punch
+        val cls = ActionClassifier().classify(
+            playerInput = "punch jakub",
+            currentLocationExits = emptyList(),
+            presentNpcs = listOf(smith.id to smith.name),
+            pois = emptyList()
+        )
+        assertTrue(cls.isAttackIntent)
+        assertFalse(cls.requiresRoll)
+        assertEquals(null, cls.skill)
+
+        // TurnEngine punch resolves unarmed without skill card
+        val sheet = h.repo.getCharacterSheet(h.cid)!!
+        val combat0 = CombatEngine.startOrUpdateCombat(
+            currentState = CombatState.EMPTY,
+            encounterPairs = listOf("Jakub" to 1),
+            playerDexMod = 2,
+            npcStatsMap = emptyMap(),
+            namedNpcList = listOf("Jakub"),
+            sceneLocation = "Oakhaven",
+            sceneDescription = "Town.",
+            playerLevel = 1,
+            enemyNpcIdByName = mapOf("Jakub" to smith.id),
+            preferAdjacentForFirstEnemy = true,
+            enemyRoleByName = mapOf("Jakub" to "Blacksmith"),
+            random = kotlin.random.Random(7)
+        )
+        val foe = combat0.enemies.single()
+        val turn0 = CombatTurns.startPlayerTurn(combat0, TurnState(), sheet).turn
+        val weaponRes = com.dmgallery.campfire.dnd.CombatWeaponResolver.resolve("punch jakub", sheet, 1)
+        val openAtk = CombatTurns.playerAttack(combat0, turn0, sheet, weaponRes.attack!!, foe.id, RollMode.NORMAL, random = kotlin.random.Random(12))
+        val endRes = CombatTurns.endTurn(openAtk.combat, openAtk.turn, openAtk.sheet, canSparePlayer = true, random = kotlin.random.Random(3))
+
+        // Confirm endRes.outcome.turn.log is empty (the exact B.1.1 bug!), while endRes.round.logSummary preserves rolls
+        assertTrue(endRes.outcome.turn.log.isEmpty())
+        val roundLogLines = endRes.round.logSummary.lines().filter { it.isNotBlank() }
+        assertTrue("endRes.round.logSummary must preserve player/enemy roll lines", roundLogLines.isNotEmpty())
+
+        val foeAfter = endRes.outcome.combat.enemies.firstOrNull { it.id == foe.id } ?: foe
+        val record = CombatTurns.formatCombatExchangeRecord(
+            enemyLabel = foeAfter.label,
+            distFt = 5,
+            enemyAc = foeAfter.ac,
+            enemyHpBefore = foe.hp,
+            enemyHpAfter = foeAfter.hp,
+            enemyHpMax = foeAfter.hpMax,
+            playerHpBefore = sheet.hp,
+            playerHpAfter = endRes.outcome.sheet.hp,
+            playerHpMax = sheet.hpMax,
+            roundLogLines = roundLogLines
+        )
+        assertTrue("Record must show combat header: $record", record.contains("Combat vs Jakub (5 ft · AC 10)"))
+        assertTrue("Record must show Unarmed Strike: $record", record.contains("Unarmed Strike"))
+        assertTrue("Record must show Jakub HP: $record", record.contains("Jakub HP:"))
+        assertTrue("Record must show Your HP: $record", record.contains("Your HP:"))
+    }
+
+    @Test
+    fun b12_defect3_midCombatTypedAttack_preservesRoundLogSummary_andUpdatesHpDelta() {
+        val record = CombatTurns.formatCombatExchangeRecord(
+            enemyLabel = "Jakub",
+            distFt = 5,
+            enemyAc = 10,
+            enemyHpBefore = 4,
+            enemyHpAfter = 1,
+            enemyHpMax = 4,
+            playerHpBefore = 14,
+            playerHpAfter = 13,
+            playerHpMax = 14,
+            roundLogLines = listOf(
+                "⚔️ You hit Jakub with Unarmed Strike (5 ft) for 3 (14 vs AC 10) → wounded",
+                "💥 Jakub hit you with Club (5 ft) for 1 (15) → 13/14 HP"
+            )
+        )
+        assertTrue(record.contains("Jakub HP: 4 → 1/4"))
+        assertTrue(record.contains("Your HP: 14 → 13/14"))
+        assertTrue(record.contains("Club"))
+        assertTrue(record.contains("14 vs AC 10"))
+    }
+
+    @Test
+    fun b12_defect3_fleeCombat_commitsGroundedLocationOnly_civilianDoesNotPursue_andPromptGroundsSceneState() {
+        // Civilian blacksmith/merchant/apothecary/antiquarian do not pursue relentlessly
+        assertEquals(PursuitLevel.NONE, Pursuit.derivePursuitLevel("Jakub", "Blacksmith"))
+        assertEquals(PursuitLevel.NONE, Pursuit.derivePursuitLevel("Natálie", "Antiquarian"))
+        assertEquals(PursuitLevel.NONE, Pursuit.derivePursuitLevel("Theron", "Apothecary"))
+
+        val prompt = CombatTurns.buildGroundedCombatPrompt(
+            dmText = "[COMBAT END] You successfully broke away and fled to safety.",
+            stateBlock = "LOCATION: Oakhaven\nEXITS: North Road",
+            opponentNames = listOf("Jakub"),
+            isCombatEnd = true
+        )
+        assertTrue("Flee prompt must include committed location", prompt.contains("Oakhaven"))
+        assertTrue("Flee prompt must include committed opponent", prompt.contains("Jakub"))
+        assertTrue("Flee prompt must forbid inventing crypts/pursuers", prompt.contains("Do NOT invent crypts", ignoreCase = true))
+        assertFalse("Combat-end prompt must NOT force 'Something in the scene must change'", prompt.contains("Something in the scene must change"))
+    }
 }

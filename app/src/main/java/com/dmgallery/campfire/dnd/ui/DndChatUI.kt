@@ -289,12 +289,21 @@ fun CollapsibleCombatLogCard(
                             color = if (isDm) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.primaryContainer,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = if (narration.isNotBlank()) narration else rawText,
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.padding(8.dp),
-                                color = if (isDm) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onPrimaryContainer
-                            )
+                            Column(modifier = Modifier.padding(8.dp)) {
+                                Text(
+                                    text = if (narration.isNotBlank()) narration else rawText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (isDm) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                if (m.stats.isNotBlank() && m.stats !in setOf("Combat", "CombatRecord", "ConversationCard", "PropInteraction") && !m.stats.contains("total ")) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = m.stats,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isDm) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                    )
+                                }
+                            }
                         }
                     }
                 }

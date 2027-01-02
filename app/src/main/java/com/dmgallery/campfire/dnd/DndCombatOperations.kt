@@ -406,10 +406,27 @@ fun ChatViewModel.performFlee() {
             turnState = endRes.outcome.turn
             sheet = roundRes.updatedSheet
 
+            val hpBeforeFlee = currentSheet.hp
             val cid = currentCampaignId
             if (cid != null) {
                 storyRepository.saveCharacterSheet(cid, roundRes.updatedSheet)
                 saveCombatAndTurnState(cid)
+                if (roundRes.updatedSheet.hp != hpBeforeFlee) {
+                    val stNow = storyRepository.getState(cid)
+                    val foeNames = foesInFight.joinToString(", ") { it.label }.ifBlank { "enemy" }
+                    storyRepository.saveEvent(
+                        StoryEventEntity(
+                            id = "hp_flee_${UUID.randomUUID().toString().take(8)}",
+                            campaignId = cid,
+                            day = stNow?.day ?: 1,
+                            minute = stNow?.minuteOfDay ?: 480,
+                            type = "HP_CHANGED",
+                            payload = "Fleeing $foeNames: HP $hpBeforeFlee -> ${roundRes.updatedSheet.hp}/${roundRes.updatedSheet.hpMax}.",
+                            source = "APP",
+                            applied = true
+                        )
+                    )
+                }
                 val activeEng = activeTroopEngagement
                 if (roundRes.fled && activeEng != null) {
                     handleWaveFleeReturnToTown(cid, activeEng, prevCombat, endRes.outcome.turn)
@@ -920,10 +937,12 @@ fun ChatViewModel.performCombatTurn(
                 return@launch
             }
 
+            val hpBeforeRound = curSheet.hp
             var updatedCombat = attackOutcome.combat
             var updatedTurn = attackOutcome.turn
             var updatedSheet = attackOutcome.sheet
             var endedRoundRes: CombatRoundResult? = null
+            var roundLogLines: List<String> = attackOutcome.turn.log
             val allAnims = ArrayList<ActorMoveAnimation>(attackOutcome.moveAnimations)
 
             if (attackOutcome.combatOver || (updatedTurn.economy.actionUsed && updatedTurn.economy.attacksLeft <= 0)) {
@@ -938,6 +957,8 @@ fun ChatViewModel.performCombatTurn(
                 updatedCombat = endRes.outcome.combat
                 updatedTurn = endRes.outcome.turn
                 updatedSheet = endRes.outcome.sheet
+                roundLogLines = endRes.round.logSummary.lines().filter { it.isNotBlank() }
+                    .ifEmpty { attackOutcome.turn.log }
                 if (endRes.round.combatEnded) endedRoundRes = endRes.round
             }
 
@@ -982,9 +1003,26 @@ fun ChatViewModel.performCombatTurn(
             turnState = updatedTurn
             sheet = updatedSheet
 
+            val targetEnemy = curCombat.enemies.firstOrNull { !it.isDown } ?: curCombat.enemies.firstOrNull()
             if (cid != null) {
                 storyRepository.saveCharacterSheet(cid, updatedSheet)
                 saveCombatAndTurnState(cid)
+                if (updatedSheet.hp != hpBeforeRound) {
+                    val stNow = storyRepository.getState(cid)
+                    val foeLabel = targetEnemy?.label ?: "enemy"
+                    storyRepository.saveEvent(
+                        StoryEventEntity(
+                            id = "hp_cbt_${UUID.randomUUID().toString().take(8)}",
+                            campaignId = cid,
+                            day = stNow?.day ?: 1,
+                            minute = stNow?.minuteOfDay ?: 480,
+                            type = "HP_CHANGED",
+                            payload = "Combat vs $foeLabel: HP $hpBeforeRound -> ${updatedSheet.hp}/${updatedSheet.hpMax}.",
+                            source = "APP",
+                            applied = true
+                        )
+                    )
+                }
                 if (endedRoundRes != null && !endedRoundRes.combatEnded) {
                     stepTownTroopsOnCombatRound(cid)
                 } else if (endedRoundRes == null && updatedTurn.economy.actionUsed && updatedTurn.economy.attacksLeft <= 0) {
@@ -997,22 +1035,32 @@ fun ChatViewModel.performCombatTurn(
                 return@launch
             }
 
-            val userMessageId = UUID.randomUUID().toString()
-            val assistantMessageId = UUID.randomUUID().toString()
+            val parsedRolls = CombatRollFormatter.parseLogLines(roundLogLines)
+            parsedRolls.lastOrNull { it.isPlayer }?.let { lastPlayerCombatRoll = it }
+            parsedRolls.lastOrNull { !it.isPlayer }?.let { lastEnemyCombatRoll = it }
+
+            val foeBefore = targetEnemy ?: curCombat.enemies.first()
+            val updatedFoe = updatedCombat.enemies.firstOrNull { it.id == foeBefore.id } ?: foeBefore
+            val distFt = BattleMap.chebyshevDistance(curCombat.playerX, curCombat.playerY, foeBefore.x, foeBefore.y) * curCombat.grid.feetPerSquare
+            val combatRecord = CombatTurns.formatCombatExchangeRecord(
+                enemyLabel = updatedFoe.label,
+                distFt = distFt,
+                enemyAc = updatedFoe.ac,
+                enemyHpBefore = foeBefore.hp,
+                enemyHpAfter = updatedFoe.hp,
+                enemyHpMax = updatedFoe.hpMax,
+                playerHpBefore = hpBeforeRound,
+                playerHpAfter = updatedSheet.hp,
+                playerHpMax = updatedSheet.hpMax,
+                roundLogLines = roundLogLines
+            )
+
             val chatId = currentChatId
             val now = System.currentTimeMillis()
-
-            val dmText = updatedTurn.dmPieces.joinToString(" ")
-            val logStats = updatedTurn.log.joinToString("\n")
-
-            messages.add(ChatMessage(true, "Attacked with ${attackToUse.name}", stats = attackOutcome.message))
-            messages.add(ChatMessage(false, if (dmText.isNotBlank()) dmText else "Combat round resolved.", stats = logStats))
-
+            val recordMsgId = UUID.randomUUID().toString()
+            messages.add(ChatMessage(fromUser = false, text = combatRecord, stats = "CombatRecord"))
             messageDao.save(
-                MessageEntity(id = userMessageId, chatId = chatId, fromUser = true, text = "Attacked with ${attackToUse.name}", stats = attackOutcome.message, createdAt = now)
-            )
-            messageDao.save(
-                MessageEntity(id = assistantMessageId, chatId = chatId, fromUser = false, text = if (dmText.isNotBlank()) dmText else "Combat round resolved.", stats = logStats, createdAt = now + 1)
+                MessageEntity(id = recordMsgId, chatId = chatId, fromUser = false, text = combatRecord, stats = "CombatRecord", createdAt = now)
             )
         } catch (t: Throwable) {
             android.util.Log.e("Combat", "Error during combat turn: ${t.message}")
@@ -1077,7 +1125,18 @@ suspend fun ChatViewModel.sendCombatTurn(
             factionSummary = worldCtx.factionSummary,
             recentWorldFacts = worldCtx.recentWorldFacts
         )
-        val combatPrompt = "$dmText\n\n[Narrate this turn in 2 to 3 sentences. Something in the scene must change. Do not mention numbers, AC, HP or dice. Do not output options or tags.]"
+        val stateBlock = campId?.let {
+            runCatching {
+                val snap = storyRepository.buildDmStateSnapshot(it, sheetOverride = sheet)
+                storyRepository.formatDmStateBlock(snap, includeExitsAndPois = true, includeMerchantCatalog = false)
+            }.getOrDefault("")
+        }.orEmpty()
+        val combatPrompt = CombatTurns.buildGroundedCombatPrompt(
+            dmText = dmText,
+            stateBlock = stateBlock,
+            opponentNames = enemiesInFight.map { it.label },
+            isCombatEnd = roundRes.combatEnded || roundRes.fled || dmText.startsWith("[COMBAT END]")
+        )
 
         val t0 = System.currentTimeMillis()
         var first = -1L

@@ -242,6 +242,14 @@ fun JournalLogTab(
                                         )
                                         Spacer(Modifier.height(2.dp))
                                         Text(text = display, style = MaterialTheme.typography.bodySmall)
+                                        if (m.stats.isNotBlank() && m.stats !in setOf("Combat", "CombatRecord", "ConversationCard", "PropInteraction") && !m.stats.contains("first text")) {
+                                            Spacer(Modifier.height(4.dp))
+                                            Text(
+                                                text = m.stats,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                     }
                                 }
                             }

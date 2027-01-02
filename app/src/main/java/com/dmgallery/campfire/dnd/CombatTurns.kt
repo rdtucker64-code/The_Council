@@ -1520,6 +1520,67 @@ object CombatTurns {
         return EndTurnOutcome(outcome, result)
     }
 
+    /**
+     * Phase B.1.2 (Defect 3): Builds ONE canonical structured combat record from committed
+     * round log lines (captured from `endRes.round.logSummary` or `openAtk.turn.log` before reset)
+     * plus explicit before/after HP for both sides so no HP change is ever silent.
+     */
+    fun formatCombatExchangeRecord(
+        enemyLabel: String,
+        distFt: Int,
+        enemyAc: Int,
+        enemyHpBefore: Int,
+        enemyHpAfter: Int,
+        enemyHpMax: Int,
+        playerHpBefore: Int,
+        playerHpAfter: Int,
+        playerHpMax: Int,
+        roundLogLines: List<String>
+    ): String = buildString {
+        append("⚔️ Combat vs $enemyLabel ($distFt ft · AC $enemyAc)")
+        val cleanLines = roundLogLines.map { it.trim() }.filter { it.isNotBlank() }
+        if (cleanLines.isNotEmpty()) {
+            append("\n").append(cleanLines.joinToString("\n"))
+        }
+        val hpDeltas = buildList {
+            if (enemyHpAfter != enemyHpBefore) {
+                add("$enemyLabel HP: $enemyHpBefore → $enemyHpAfter/$enemyHpMax")
+            } else {
+                add("$enemyLabel HP: $enemyHpAfter/$enemyHpMax")
+            }
+            if (playerHpAfter != playerHpBefore) {
+                add("Your HP: $playerHpBefore → $playerHpAfter/$playerHpMax")
+            } else {
+                add("Your HP: $playerHpAfter/$playerHpMax")
+            }
+        }
+        append("\n").append(hpDeltas.joinToString(" · "))
+    }
+
+    /**
+     * Builds a scene-grounded narration prompt for combat turns and combat-end/flee events
+     * so the narrator never invents ungrounded dungeons, crypts, or pursuers.
+     */
+    fun buildGroundedCombatPrompt(
+        dmText: String,
+        stateBlock: String,
+        opponentNames: List<String>,
+        isCombatEnd: Boolean
+    ): String = buildString {
+        if (stateBlock.isNotBlank()) {
+            append(stateBlock.trim()).append("\n\n")
+        }
+        if (opponentNames.isNotEmpty()) {
+            append("COMMITTED OPPONENT(S): ").append(opponentNames.distinct().joinToString(", ")).append("\n")
+        }
+        append("COMMITTED OUTCOME: ").append(dmText.trim()).append("\n\n")
+        if (isCombatEnd) {
+            append("[Narrate this combat ending in 2 concise sentences using ONLY the committed location, committed exits, and committed opponent(s) above. Do NOT invent crypts, dungeons, new locations, pursuers, or new enemies. Do not mention numbers, AC, HP or dice. Do not output options or tags.]")
+        } else {
+            append("[Narrate this combat exchange in 2 to 3 concise sentences using ONLY the committed location and opponent(s) above. Do NOT invent new locations or enemies. Do not mention numbers, AC, HP or dice. Do not output options or tags.]")
+        }
+    }
+
     // ------------------------------------------------------------ enemy phase
     private fun runActors(c: Ctx, startIdx: Int, bumpRound: Boolean, random: Random) {
         val order = orderOf(c.combat, c.turn, c.sheet.mod(1))

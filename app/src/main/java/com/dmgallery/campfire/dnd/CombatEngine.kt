@@ -278,7 +278,7 @@ object CombatEngine {
     )
 
     private val CIVILIAN_NONCOMBATANT_ROLE_REGEX = Regex(
-        "\\b(merchant|proprietor|shopkeeper|vendor|trader|stall|artisan|craftsman|smith|baker|clothier|weaver|tinker|tinkerer|scholar|sage|librarian|clerk|scribe|herbalist|apothecary|healer|farmer|villager|commoner|citizen|townsfolk|resident|bard|innkeeper|barkeep|tavern|courier|broker|fixer|caretaker|mystic|relic|curio|collector|local\\s+contact|acquaintance)\\b",
+        "\\b(merchant|proprietor|shopkeeper|vendor|trader|stall|artisan|craftsman|smith|blacksmith|armorer|antiquarian|baker|clothier|weaver|tinker|tinkerer|scholar|sage|librarian|clerk|scribe|herbalist|apothecary|healer|farmer|villager|commoner|citizen|townsfolk|resident|bard|innkeeper|barkeep|tavern|courier|broker|fixer|caretaker|mystic|relic|curio|collector|local\\s+contact|acquaintance)\\b",
         RegexOption.IGNORE_CASE
     )
 
