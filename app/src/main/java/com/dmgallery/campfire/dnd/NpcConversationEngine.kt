@@ -1128,7 +1128,9 @@ object NpcConversationEngine {
             npcLocationId = locId,
             settlementLocationIds = settlementLocIds,
             gossipedEventIds = gossipedIds
-        ).takeLast(4).map { it.payload.trim() }
+        ).takeLast(4).mapNotNull { ev ->
+            PlayerSafeView.stripInternalTokens(ev.payload).takeIf { it.isNotBlank() }
+        }
 
         val foundClueTexts = foundClues.map { "${it.title} ${it.text}" }
         val (consistentPersonality, consistentVoice) = repo.resolveSafeNpcPersonalityAndVoice(npc, profile, foundClueTexts)
@@ -2948,8 +2950,10 @@ PLAYER: $playerMessage"""
 
         val summary = when {
             postWatermarkEvents.isNotEmpty() -> {
-                val committedPart = postWatermarkEvents.joinToString("; ") { it.payload.trim().trimEnd('.') }
-                "You spoke with $npcName. $committedPart."
+                val committedPart = postWatermarkEvents
+                    .mapNotNull { ev -> PlayerSafeView.stripInternalTokens(ev.payload).trimEnd('.').takeIf { it.isNotBlank() } }
+                    .joinToString("; ")
+                if (committedPart.isNotBlank()) "You spoke with $npcName. $committedPart." else "You spoke with $npcName."
             }
             convState.transcript.isEmpty() -> "You spoke briefly with $npcName."
             llmSummarize != null -> {

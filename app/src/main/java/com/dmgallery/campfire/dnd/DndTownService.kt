@@ -382,7 +382,7 @@ object DndTownService {
                     status = "ALIVE",
                     attitude = 0,
                     metState = "MET",
-                    role = "$shopType Proprietor at $shopName",
+                    role = "$shopType Proprietor",
                     settlementId = settlement.id,
                     personality = finalPersonality,
                     motivation = finalMotivation
@@ -470,8 +470,9 @@ object DndTownService {
                     day = currentDay,
                     minute = storyRepository.getState(campaignId)?.minuteOfDay ?: 480,
                     type = "QUEST_OFFERED",
-                    payload = "Quest offered (NOTICE_BOARD): ${quest.title} [${quest.id}]",
-                    source = "APP"
+                    payload = "Quest offered on notice board: ${quest.title}",
+                    source = "APP",
+                    targetId = quest.id
                 )
             )
             storyRepository.saveQuestStep(

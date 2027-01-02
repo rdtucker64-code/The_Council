@@ -302,13 +302,9 @@ class CampfireVoiceEngine(private val context: Context) : TextToSpeech.OnInitLis
             clean = clean.replace(NUMERIC_CITATION_REGEX, "")
             clean = clean.replace(Regex("\\(\\s*\\)"), "")
             clean = clean.replace(Regex("[#*_~>]+"), " ")
-            clean = clean.replace(
-                Regex(
-                    "\\[(?:ROLL|Purchased|Sold|No sale|Paid|Gave|Catalog|Quest Accepted|Quest Declined|Quest Log updated|Journal updated|Received)[^\\]]*\\]",
-                    RegexOption.IGNORE_CASE
-                ),
-                ""
-            )
+            clean = clean.replace(Regex("\\[[^\\]]*\\]"), "")
+            clean = clean.replace(Regex("\\s*\\((?:NOTICE_BOARD|NPC_CONVERSATION|NPC|APP|SCRIBE|DM_LLM|PLAYER)\\)", RegexOption.IGNORE_CASE), "")
+            clean = clean.replace(Regex("(?:\\r?\\n\\s*\\d+\\.\\s+[^\\r\\n]+){2,}\\s*$"), "")
             clean = clean.replace(Regex("\\s+([.,;:!?])"), "$1")
             clean = clean.replace(Regex("\\s+"), " ").trim()
             return clean

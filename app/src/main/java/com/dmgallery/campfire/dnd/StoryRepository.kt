@@ -572,7 +572,7 @@ class StoryRepository(
         }
         for (s in seasons) {
             if (s.factionId !in matchedSeasonIds && factionLines.size < 6) {
-                val facName = factionsById[s.factionId]?.name ?: s.factionId
+                val facName = factionsById[s.factionId]?.name ?: "Local Faction"
                 val detail = listOfNotNull(
                     "Agenda: ${s.agendaKind.name.lowercase().replace('_', ' ')}",
                     s.targetSettlementName.trim().takeIf { it.isNotBlank() }?.let { "Target: $it" },
@@ -903,7 +903,8 @@ class StoryRepository(
 
                 for (q in offeredQuests) {
                     val hasOfferEvent = offeredEvents.any { ev ->
-                        ev.payload.contains(q.id, ignoreCase = true) ||
+                        ev.targetId.equals(q.id, ignoreCase = true) ||
+                            ev.payload.contains(q.id, ignoreCase = true) ||
                             (q.title.isNotBlank() && ev.payload.contains(q.title, ignoreCase = true))
                     }
                     val giverMet = q.giverNpcId.isNotBlank() &&
@@ -953,8 +954,12 @@ class StoryRepository(
             val giverName = updated.giverNpcId.takeIf { it.isNotBlank() }?.let { gid ->
                 storyDao.getNpcs(campaignId).firstOrNull { it.id == gid }?.name
             }.orEmpty()
-            val bySuffix = if (giverName.isNotBlank()) " by $giverName" else " ($source)"
-            val summary = "Quest offered$bySuffix: ${updated.title} [${updated.id}]"
+            val bySuffix = when {
+                giverName.isNotBlank() -> " by $giverName"
+                source.equals("NOTICE_BOARD", ignoreCase = true) -> " on the notice board"
+                else -> ""
+            }
+            val summary = "Quest offered$bySuffix: ${updated.title}"
             NestedFlagsCodec.setLastCommittedOutcome(flagsObj, summary)
             storyDao.saveState(st.copy(flags = flagsObj.toString()))
             storyDao.saveEvent(
@@ -1003,7 +1008,7 @@ class StoryRepository(
                 campaignId = campaignId,
                 spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
                     type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.QUEST_ACCEPTED,
-                    summary = "Accepted quest: ${activated.title} [${activated.id}]",
+                    summary = "Accepted quest: ${activated.title}",
                     targetNpcId = activated.giverNpcId,
                     locationId = st.currentLocationId,
                     idempotencyKey = "qaccept_${activated.id}_d${st.day}",
@@ -1038,7 +1043,7 @@ class StoryRepository(
                 campaignId = campaignId,
                 spec = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceSpec(
                     type = com.dmgallery.campfire.dnd.ConsequenceEngine.ConsequenceEventType.QUEST_DECLINED,
-                    summary = "Declined quest offer: ${demoted.title} [${demoted.id}]",
+                    summary = "Declined quest offer: ${demoted.title}",
                     targetNpcId = demoted.giverNpcId,
                     locationId = st.currentLocationId,
                     allowWitnesses = false,
@@ -2455,7 +2460,10 @@ class StoryRepository(
         val recentEvents = LinkedHashSet<String>()
         com.dmgallery.campfire.dnd.ConsequenceEngine
             .filterEventsForDmState(storyDao.getEvents(campaignId), limit = 5)
-            .forEach { ev -> recentEvents.add(ev.payload.trim()) }
+            .forEach { ev ->
+                val clean = PlayerSafeView.stripInternalTokens(ev.payload)
+                if (clean.isNotBlank()) recentEvents.add(clean)
+            }
         if (curLocId.isNotBlank()) {
             storyDao.getLocationEvents(campaignId, curLocId)
                 .takeLast(3)

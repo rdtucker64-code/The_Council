@@ -151,7 +151,7 @@ class DndTools(
                 lastSeenLocationId = locationId.ifBlank { settlementId },
                 metState = "MET",
                 status = "ALIVE",
-                role = "${shopType.trim()} Proprietor at ${shopName.trim()}",
+                role = "${shopType.trim()} Proprietor",
                 settlementId = settlementId
             ).also { storyRepository.saveNpc(it) }
         }
@@ -259,8 +259,9 @@ class DndTools(
                 day = storyRepository.getState(campaignId)?.day ?: 1,
                 minute = storyRepository.getState(campaignId)?.minuteOfDay ?: 480,
                 type = "QUEST_OFFERED",
-                payload = "Quest offered (NOTICE_BOARD): ${quest.title} [${quest.id}]",
-                source = "APP"
+                payload = "Quest offered on notice board: ${quest.title}",
+                source = "APP",
+                targetId = quest.id
             )
         )
         if (cleanDesc.isNotBlank()) {

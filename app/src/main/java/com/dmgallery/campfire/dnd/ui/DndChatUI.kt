@@ -66,7 +66,7 @@ fun DndCombatCard(
                         Text("Order: ", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onErrorContainer)
                         combatState.turnOrder.forEachIndexed { idx, id ->
                             val isCurrent = idx == combatState.turnIndex
-                            val name = if (id == "player") "You" else combatState.enemies.firstOrNull { it.id == id }?.label ?: id
+                            val name = if (id == "player") "You" else combatState.enemies.firstOrNull { it.id == id }?.label ?: "Combatant"
                             val bgColor = if (isCurrent) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.15f)
                             val fgColor = if (isCurrent) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onErrorContainer
 

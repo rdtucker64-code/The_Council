@@ -111,4 +111,29 @@ object PlayerSafeView {
         }
         return clean
     }
+
+    private val INTERNAL_BRACKET_ID_REGEX = Regex(
+        """\s*\[(?:(?:sea|job|ev|q|shop|npc|loc|fac|clue|ep|arc|hp|cbt)_[A-Za-z0-9_.\-]+|[A-Za-z0-9]+_(?:L|N|Q|F|E|C|S)\d+[A-Za-z0-9_.\-]*)\]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val RAW_SOURCE_PAREN_REGEX = Regex(
+        """\s*\((?:NOTICE_BOARD|NPC_CONVERSATION|NPC|APP|SCRIBE|DM_LLM|PLAYER)\)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val DAY_PREFIX_REGEX = Regex("""^\s*\[Day\s+\d+\]\s*""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Strips internal entity/quest IDs, raw event source tags, and bracketed machine prefixes
+     * from player-facing summaries, journal lines, and prompt memory snippets.
+     */
+    fun stripInternalTokens(raw: String): String {
+        if (raw.isBlank()) return raw
+        return raw
+            .replace(DAY_PREFIX_REGEX, "")
+            .replace(INTERNAL_BRACKET_ID_REGEX, "")
+            .replace(RAW_SOURCE_PAREN_REGEX, "")
+            .replace(Regex("""\s+([.,;:!?])"""), "$1")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+    }
 }
