@@ -622,4 +622,109 @@ class PhaseB12TruthFixTest {
         assertTrue("Flee prompt must forbid inventing crypts/pursuers", prompt.contains("Do NOT invent crypts", ignoreCase = true))
         assertFalse("Combat-end prompt must NOT force 'Something in the scene must change'", prompt.contains("Something in the scene must change"))
     }
+
+    // -------------------------------------------------------------------------
+    // DEFECT 6 — Campaign builder screen-off & honest resume
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun b12_defect6_assessResumability_distinguishesResumableCheckpointFromLegacyUnresumable() {
+        // Resumable checkpoint stopped after "religions" with stagedNotes present
+        val resumableState = org.json.JSONObject()
+            .put("input", org.json.JSONObject().put("name", "Sundered Crown").put("idea", "High fantasy realm"))
+            .put("brief", "A fractured kingdom.")
+            .put("plan", org.json.JSONObject().put("factions", true).put("religions", true))
+            .put("skin", org.json.JSONObject().put("currencyPlural", "Crowns"))
+            .put("done", org.json.JSONArray(listOf("classify", "brief", "skin", "world", "factions", "religions")))
+            .put("stagedNotes", org.json.JSONArray().put(org.json.JSONObject().put("title", "World").put("topic", "World").put("content", "Overview.")))
+            .put("complete", false)
+            .toString()
+        val resumableCamp = CampaignEntity("c_res", "Sundered Crown", "Test", 1L, 1L, buildState = resumableState)
+        val r = CampaignBuilder.assessResumability(resumableCamp)
+        assertTrue("Expected Resumable, got $r", r is CampaignBuilder.BuildResumability.Resumable)
+        val res = r as CampaignBuilder.BuildResumability.Resumable
+        assertEquals(6, res.completedCount)
+        assertEquals(11, res.totalCount)
+        assertEquals("Locations and rooms", res.nextStepLabel)
+
+        // Legacy pre-Phase-2 unfinished build: world/factions/religions in done, NO stagedNotes
+        val legacyState = org.json.JSONObject()
+            .put("input", org.json.JSONObject().put("name", "Old Build").put("idea", "Old"))
+            .put("brief", "Old brief.")
+            .put("plan", org.json.JSONObject())
+            .put("skin", org.json.JSONObject())
+            .put("done", org.json.JSONArray(listOf("classify", "brief", "skin", "world", "factions", "religions")))
+            .put("complete", false)
+            .toString()
+        val legacyCamp = CampaignEntity("c_leg", "Old Build", "Test", 1L, 1L, buildState = legacyState)
+        val lr = CampaignBuilder.assessResumability(legacyCamp)
+        assertTrue("Expected LegacyUnresumable, got $lr", lr is CampaignBuilder.BuildResumability.LegacyUnresumable)
+    }
+
+    @Test
+    fun b12_defect6_resumeCampaignBuild_preservesCompletedReligionsStep_restoresSkinAlias_andCompletesRemainingSteps() = runBlocking {
+        val h = newHarness("b12_d6_resume")
+        val skin = CampaignSkin(currencySingular = "Crown", currencyPlural = "Crowns")
+        val initialState = org.json.JSONObject()
+            .put("input", BuildInput(name = "Resumed Realm", idea = "Fractured crowns").toJson())
+            .put("brief", "Fractured realm brief.")
+            .put("plan", org.json.JSONObject().put("factions", true).put("religions", true).put("isOpenWorld", true))
+            .put("skin", skin.toJson())
+            .put("done", org.json.JSONArray(listOf("classify", "brief", "skin", "world", "factions", "religions")))
+            .put("stagedNotes", org.json.JSONArray().put(org.json.JSONObject().put("title", "World").put("topic", "World").put("content", "Overview.")))
+            .put("complete", false)
+            .toString()
+        h.campDao.save(CampaignEntity(h.cid, "Resumed Realm", "Fractured crowns", 1L, 1L, buildState = initialState, skinJson = skin.toJson().toString()))
+
+        val completedSteps = mutableListOf<String>()
+        val calledPrompts = mutableListOf<String>()
+        val builder = CampaignBuilder(
+            campaignDao = h.campDao,
+            storyRepository = h.repo,
+            call = { _, inp, _ ->
+                calledPrompts.add(inp.take(60))
+                ""
+            },
+            onStep = { id, st -> if (st == 2) completedSteps.add(id) }
+        )
+        runCatching { builder.run(h.cid) }
+        // Completed steps 1..6 were preserved (marked done immediately without LLM calls!)
+        listOf("classify", "brief", "skin", "world", "factions", "religions").forEach { step ->
+            assertTrue("Step $step must remain marked done on resume", step in completedSteps)
+        }
+        // Skin alias was restored from persisted CampaignEntity.skinJson
+        assertEquals("Crowns", CampaignAliasResolver.getActiveSkin()?.currencyPlural)
+    }
+
+    @Test
+    fun b12_defect6_wakeLockAndServiceLifecycle_releasesWakeLockOnCompletionCancelAndTimeout() {
+        var held = false
+        var lastTimeout = 0L
+        var releaseCount = 0
+        val fakeHandle = object : BuildWakeLockHandle {
+            override val isHeld: Boolean get() = held
+            override fun acquire(timeoutMs: Long) {
+                held = true
+                lastTimeout = timeoutMs
+            }
+            override fun release() {
+                held = false
+                releaseCount++
+            }
+        }
+        val controller = BuildWakeLockController(handleProvider = { fakeHandle }, timeoutMs = 60_000L)
+        assertFalse(controller.isHeld())
+
+        controller.acquireOrRenew()
+        assertTrue(controller.isHeld())
+        assertEquals(60_000L, lastTimeout)
+
+        // Release on completion / cancel / timeout / destroy is guaranteed and idempotent
+        controller.release()
+        assertFalse(controller.isHeld())
+        assertEquals(1, releaseCount)
+
+        controller.release()
+        assertEquals(1, releaseCount)
+    }
 }

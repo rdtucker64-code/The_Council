@@ -629,7 +629,65 @@ class CampaignBuilder(
     var job: kotlinx.coroutines.Job? = null
     private val stagedNotes = ArrayList<KbEntryEntity>()
 
+    sealed class BuildResumability {
+        data object Complete : BuildResumability()
+        data class Resumable(
+            val completedCount: Int,
+            val totalCount: Int,
+            val nextStepLabel: String
+        ) : BuildResumability()
+        data class LegacyUnresumable(val reason: String) : BuildResumability()
+    }
+
     companion object {
+        private val NOTE_PRODUCING_ROUNDS = setOf("world", "factions", "religions", "places", "npcs", "story", "hero")
+
+        /**
+         * Classifies whether an unfinished campaign checkpoint can safely resume from saved
+         * `stagedNotes` / `buildState` JSON, or is a legacy pre-Phase-2 build lacking stagedNotes.
+         */
+        fun assessResumability(campaign: CampaignEntity): BuildResumability {
+            if (!campaign.buildIncomplete()) return BuildResumability.Complete
+            val raw = campaign.buildState.trim()
+            if (raw.isBlank()) return BuildResumability.Complete
+            val state = runCatching { JSONObject(raw) }.getOrNull()
+                ?: return BuildResumability.LegacyUnresumable("Saved build progress data could not be read.")
+            if (state.optBoolean("complete", false)) return BuildResumability.Complete
+
+            val done = HashSet<String>()
+            val skipped = HashSet<String>()
+            state.optJSONArray("done")?.let { arr ->
+                for (i in 0 until arr.length()) done.add(arr.optString(i))
+            }
+            state.optJSONArray("skipped")?.let { arr ->
+                for (i in 0 until arr.length()) skipped.add(arr.optString(i))
+            }
+            if (done.isNotEmpty() && !state.has("input")) {
+                return BuildResumability.LegacyUnresumable("Missing original build inputs; restart from scratch or discard.")
+            }
+            if ("brief" in done && (state.optString("brief").isBlank() || !state.has("plan"))) {
+                return BuildResumability.LegacyUnresumable("Design brief checkpoint is missing; restart or discard.")
+            }
+            if ("skin" in done && !state.has("skin") && campaign.skinJson.isBlank()) {
+                return BuildResumability.LegacyUnresumable("Setting skin checkpoint is missing; restart or discard.")
+            }
+            val completedNoteRounds = done.filter { it in NOTE_PRODUCING_ROUNDS && it !in skipped }
+            if (completedNoteRounds.isNotEmpty()) {
+                val staged = state.optJSONArray("stagedNotes")
+                if (staged == null || staged.length() == 0) {
+                    return BuildResumability.LegacyUnresumable(
+                        "This older unfinished build was saved before checkpoint notes existed and cannot resume safely."
+                    )
+                }
+            }
+            val nextRound = ROUNDS.firstOrNull { it.id !in done }
+            val nextLabel = nextRound?.label ?: "Opening scene"
+            return BuildResumability.Resumable(
+                completedCount = done.size.coerceAtMost(ROUNDS.size),
+                totalCount = ROUNDS.size,
+                nextStepLabel = nextLabel
+            )
+        }
         private val header = Regex("^(OVERVIEW|ESCAPE STATE|WORLD STATE|LOCAL HOOKS|THREADS|LORE|FACTION|RELIGION|PLACE|NPC|ARC|ENCOUNTER|SECRET|CLUE|QUEST|JOB|CHARACTER|SCENE|NARRATION)\\*?\\s*:\\s*\\*?(.*)$", RegexOption.IGNORE_CASE)
         private val named = setOf("LORE", "FACTION", "RELIGION", "PLACE", "NPC", "ENCOUNTER", "SECRET", "CLUE", "QUEST", "JOB")
 
@@ -1197,6 +1255,8 @@ class CampaignBuilder(
         val camp = campaignDao.getById(campaignId) ?: throw IllegalStateException("Campaign not found.")
         val state = JSONObject(camp.buildState.ifBlank { "{}" })
         restoreStagedNotes(state)
+        // Defect 6: restore skin/alias resolver when resuming past the "skin" round (even after process restart)
+        CampaignAliasResolver.loadFromCampaign(camp)
         val input = BuildInput.fromJson(state.optJSONObject("input") ?: JSONObject())
         val done = HashSet<String>()
         val skipped = HashSet<String>()

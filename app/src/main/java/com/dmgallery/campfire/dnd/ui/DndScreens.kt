@@ -165,8 +165,17 @@ fun DndListScreen(
                                         color = MaterialTheme.colorScheme.primary
                                     )
                                 } else if (campaign.buildIncomplete()) {
+                                    val resumability = CampaignBuilder.assessResumability(campaign)
+                                    val statusText = when (resumability) {
+                                        is CampaignBuilder.BuildResumability.Resumable ->
+                                            "Build unfinished (${resumability.completedCount}/${resumability.totalCount} steps). Tap to resume."
+                                        is CampaignBuilder.BuildResumability.LegacyUnresumable ->
+                                            "Build incomplete (cannot resume). Tap to restart or discard."
+                                        CampaignBuilder.BuildResumability.Complete ->
+                                            "Build unfinished."
+                                    }
                                     Text(
-                                        "Build unfinished. Tap to resume.",
+                                        statusText,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.error
                                     )
@@ -1174,7 +1183,7 @@ fun DndBuildProgressScreen(
         ) {
             Text(
                 when {
-                    vm.buildRunning -> "Building. Keep the app open and the screen on; progress is saved after every step."
+                    vm.buildRunning -> "Building with a bounded CPU wake lock. Progress is saved after every step; if Android pauses generation, you can resume from the last completed step."
                     vm.buildAwaitingCharacter -> "World and skin complete! Create your character to generate the opening scene."
                     vm.buildFinished -> "Your campaign is ready."
                     else -> "The build is not finished."
@@ -1283,6 +1292,48 @@ fun DndBuildProgressScreen(
                         Icon(Icons.Default.Book, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text("View Campaign Notes")
+                    }
+                }
+
+                !vm.buildRunning && !vm.buildFinished && !vm.buildAwaitingCharacter && id != null -> {
+                    when (val r = vm.buildResumability) {
+                        is CampaignBuilder.BuildResumability.Resumable -> {
+                            Button(
+                                onClick = { vm.resumeCampaignBuild(id) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Resume Build (from ${r.nextStepLabel})")
+                            }
+                            OutlinedButton(
+                                onClick = { vm.discardUnfinishedBuild(id) { onBack() } },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Discard Unfinished Build") }
+                        }
+                        is CampaignBuilder.BuildResumability.LegacyUnresumable -> {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                            ) {
+                                Text(
+                                    r.reason,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                            Button(
+                                onClick = { vm.restartBuildFromScratch(id) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Restart Build from Scratch") }
+                            OutlinedButton(
+                                onClick = { vm.discardUnfinishedBuild(id) { onBack() } },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Discard Build") }
+                        }
+                        CampaignBuilder.BuildResumability.Complete -> Unit
                     }
                 }
             }

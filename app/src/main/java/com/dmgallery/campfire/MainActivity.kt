@@ -1376,6 +1376,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         internal set
     var buildCampaignId by mutableStateOf<String?>(null)
         internal set
+    var buildResumability by mutableStateOf<CampaignBuilder.BuildResumability>(CampaignBuilder.BuildResumability.Complete)
+        internal set
+    var buildPausedForScreenOff by mutableStateOf(false)
+        internal set
     var buildReviewKnobs by mutableStateOf(CampaignKnobs())
         internal set
     var buildReviewSkinText by mutableStateOf("")
@@ -7459,8 +7463,21 @@ fun CampfireApp(
                 },
                 onOpenEstimatorHome = { currentScreen = AppScreen.ESTIMATOR_HOME },
                 onOpenCampaign = { id ->
-                    vm.selectCampaign(id)
-                    currentScreen = AppScreen.DND_CAMPAIGN
+                    val camp = vm.campaigns.firstOrNull { it.id == id }
+                    when {
+                        camp != null && camp.inSession0Draft() -> {
+                            vm.openSession0Draft(id)
+                            currentScreen = AppScreen.DND_SESSION0
+                        }
+                        camp != null && camp.buildIncomplete() -> {
+                            vm.openBuildProgress(id)
+                            currentScreen = AppScreen.DND_BUILDING
+                        }
+                        else -> {
+                            vm.selectCampaign(id)
+                            currentScreen = AppScreen.DND_CAMPAIGN
+                        }
+                    }
                 },
                 onOpenCampaignList = { currentScreen = AppScreen.DND_LIST },
                 onOpenPersonalProjects = { id ->
@@ -7610,8 +7627,21 @@ fun CampfireApp(
                 vm = vm,
                 onNavigateHome = { currentScreen = AppScreen.HOME },
                 onOpenCampaign = { id ->
-                    vm.selectCampaign(id)
-                    currentScreen = AppScreen.DND_CAMPAIGN
+                    val camp = vm.campaigns.firstOrNull { it.id == id }
+                    when {
+                        camp != null && camp.inSession0Draft() -> {
+                            vm.openSession0Draft(id)
+                            currentScreen = AppScreen.DND_SESSION0
+                        }
+                        camp != null && camp.buildIncomplete() -> {
+                            vm.openBuildProgress(id)
+                            currentScreen = AppScreen.DND_BUILDING
+                        }
+                        else -> {
+                            vm.selectCampaign(id)
+                            currentScreen = AppScreen.DND_CAMPAIGN
+                        }
+                    }
                 },
                 onBuild = { currentScreen = AppScreen.DND_BUILDER },
                 onOpenBuild = { id ->

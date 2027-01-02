@@ -93,7 +93,12 @@ suspend fun ChatViewModel.builderCall(e: Engine, system: String, input: String, 
 }
 
 suspend fun ChatViewModel.runBuild(id: String) {
+    val context = getApplication<Application>()
+    CampaignBuildService.onTimeoutCallback = {
+        buildJob?.cancel(CancellationException("Android background time limit reached. Progress is saved — tap Resume to continue."))
+    }
     try {
+        buildPausedForScreenOff = false
         conversation?.close()
         conversation = null
         val e = LlmEngineQueue.runExclusive {
@@ -105,17 +110,34 @@ suspend fun ChatViewModel.runBuild(id: String) {
             call = { system, input, s -> builderCall(e, system, input, s) },
             onStep = { stepId, st ->
                 buildSteps = buildSteps.map { if (it.id == stepId) it.copy(state = st) else it }
+                if (st == 1) {
+                    val label = buildSteps.firstOrNull { it.id == stepId }?.label ?: stepId
+                    val doneCount = buildSteps.count { it.state == 2 || it.state == 4 }
+                    CampaignBuildService.updateNotification(context, "Step ${doneCount + 1}/${buildSteps.size}: $label...")
+                }
             }
         )
         builder.run(id)
         loadBuildReviewState(id)
         val camp = campaignDao.getById(id)
+        buildResumability = camp?.let { CampaignBuilder.assessResumability(it) } ?: CampaignBuilder.BuildResumability.Complete
         buildFinished = camp != null && !camp.buildIncomplete() && !buildAwaitingCharacter
     } catch (c: CancellationException) {
-        buildError = "Stopped. Your progress is saved. Tap Resume to continue."
+        buildError = c.message?.takeIf { it.isNotBlank() } ?: "Stopped. Your progress is saved. Tap Resume to continue."
+        campaignDao.getById(id)?.let { buildResumability = CampaignBuilder.assessResumability(it) }
     } catch (t: Throwable) {
-        buildError = t.message ?: t::class.simpleName
+        val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+        val screenOff = pm != null && !pm.isInteractive
+        if (screenOff) {
+            buildPausedForScreenOff = true
+            buildError = "Paused while the screen was off (GPU/CPU suspended). Completed steps are saved — tap Resume to continue."
+        } else {
+            buildError = t.message ?: t::class.simpleName
+        }
+        campaignDao.getById(id)?.let { buildResumability = CampaignBuilder.assessResumability(it) }
     } finally {
+        CampaignBuildService.onTimeoutCallback = null
+        CampaignBuildService.releaseWakeLockSafely()
         stopBuildService()
         engine?.let { eng ->
             try { conversation = newConversation(eng) } catch (t: Throwable) { }
@@ -262,9 +284,45 @@ fun ChatViewModel.openBuildProgress(id: String) {
     scope.launch {
         val c = campaignDao.getById(id)
         buildSteps = stepsFromState(c?.buildState.orEmpty())
-        if (c != null) loadBuildReviewState(id)
+        if (c != null) {
+            loadBuildReviewState(id)
+            buildResumability = CampaignBuilder.assessResumability(c)
+        }
         val finished = c != null && !c.buildIncomplete() && !buildAwaitingCharacter
         buildFinished = finished
+    }
+}
+
+fun ChatViewModel.discardUnfinishedBuild(id: String, onDone: () -> Unit = {}) {
+    if (buildRunning) return
+    scope.launch {
+        try {
+            campaignDao.delete(id)
+        } catch (_: Throwable) {}
+        if (buildCampaignId == id) {
+            buildCampaignId = null
+            buildSteps = emptyList()
+            buildError = null
+            buildFinished = false
+            buildResumability = CampaignBuilder.BuildResumability.Complete
+        }
+        onDone()
+    }
+}
+
+fun ChatViewModel.restartBuildFromScratch(id: String) {
+    if (!ready || busy || buildRunning) return
+    scope.launch {
+        val c = campaignDao.getById(id) ?: return@launch
+        val savedInput = runCatching {
+            val st = JSONObject(c.buildState.ifBlank { "{}" })
+            BuildInput.fromJson(st.optJSONObject("input") ?: JSONObject())
+        }.getOrElse { BuildInput(name = c.name, idea = c.premise) }
+        val freshState = JSONObject().put("input", savedInput.toJson()).put("done", JSONArray()).toString()
+        campaignDao.save(c.copy(buildState = freshState, updatedAt = System.currentTimeMillis()))
+        buildSteps = stepsFromState(freshState)
+        buildResumability = CampaignBuilder.assessResumability(c.copy(buildState = freshState))
+        resumeCampaignBuild(id)
     }
 }
 
