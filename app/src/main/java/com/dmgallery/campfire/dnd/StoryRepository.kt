@@ -910,7 +910,10 @@ class StoryRepository(
                     val giverMet = q.giverNpcId.isNotBlank() &&
                         npcsById[q.giverNpcId]?.metState.equals("MET", ignoreCase = true)
                     if (!hasOfferEvent && !giverMet) {
-                        storyDao.saveQuest(q.copy(status = "LEAD"))
+                        val heroLvl = currentHeroLevelUnlocked(campaignId)
+                        val skin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin()
+                        val (cxp, cgold, citems) = normalizeLeadReward(q.rewardXp, q.rewardGold, q.rewardItems, heroLvl, skin)
+                        storyDao.saveQuest(q.copy(status = "LEAD", rewardXp = cxp, rewardGold = cgold, rewardItems = citems))
                         demoted++
                     }
                 }
@@ -1863,22 +1866,22 @@ class StoryRepository(
             }
 
             // Enforce quest opening rules: seeded OFFERED quests start as LEAD; if !allowActiveQuest, seeded ACTIVE starts as LEAD too.
-            // Amendment 2: apply a minimal level-scaled economy ceiling (max 100 coins per hero level for starter leads)
-            // so Level-1 leads do not display absurd 1,500–3,000 coin payouts; full quest economy authoring stays in Phase C.
-            val maxSeededLeadRewardGold = (heroLevelForEconomy * 100).coerceAtLeast(50)
+            // Amendment 2 / B.1.2: apply a minimal level-scaled economy ceiling across currency + anti-absurdity XP guardrail
+            // for starter LEADs. Full quest economy authoring stays in Phase C.
+            val openingSkin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin()
             val quests = storyDao.getQuests(campaignId)
             val stepsByQuest = storyDao.getQuestSteps(campaignId).groupBy { it.questId }
             for (q in quests) {
                 val shouldDemote = q.status.equals("OFFERED", ignoreCase = true) ||
                     (!allowActiveQuest && q.status.equals("ACTIVE", ignoreCase = true))
                 val nextStatus = if (shouldDemote) "LEAD" else q.status
-                val cappedGold = if (nextStatus.equals("LEAD", ignoreCase = true) && q.rewardGold > maxSeededLeadRewardGold) {
-                    maxSeededLeadRewardGold
+                val (normXp, normGold, normItems) = if (nextStatus.equals("LEAD", ignoreCase = true)) {
+                    normalizeLeadReward(q.rewardXp, q.rewardGold, q.rewardItems, heroLevelForEconomy, openingSkin)
                 } else {
-                    q.rewardGold
+                    Triple(q.rewardXp, q.rewardGold, q.rewardItems)
                 }
-                if (shouldDemote || cappedGold != q.rewardGold) {
-                    storyDao.saveQuest(q.copy(status = nextStatus, rewardGold = cappedGold))
+                if (shouldDemote || normXp != q.rewardXp || normGold != q.rewardGold || normItems != q.rewardItems) {
+                    storyDao.saveQuest(q.copy(status = nextStatus, rewardXp = normXp, rewardGold = normGold, rewardItems = normItems))
                 }
                 if (shouldDemote) {
                     for (step in stepsByQuest[q.id].orEmpty()) {
@@ -1941,7 +1944,10 @@ class StoryRepository(
                 val keywordHits = keywords.count { kw -> Regex("\\b${Regex.escape(kw)}\\b").containsMatchIn(narrLower) }
                 val presented = titleMatch || (keywords.size >= 2 && keywordHits >= 2)
                 if (!presented) {
-                    storyDao.saveQuest(q.copy(status = "LEAD"))
+                    val heroLvl = currentHeroLevelUnlocked(campaignId)
+                    val skin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin()
+                    val (cxp, cgold, citems) = normalizeLeadReward(q.rewardXp, q.rewardGold, q.rewardItems, heroLvl, skin)
+                    storyDao.saveQuest(q.copy(status = "LEAD", rewardXp = cxp, rewardGold = cgold, rewardItems = citems))
                     for (step in stepsByQuest[q.id].orEmpty()) {
                         if (step.status.equals("ACTIVE", ignoreCase = true)) {
                             storyDao.saveQuestStep(step.copy(status = "PENDING"))
@@ -2624,6 +2630,7 @@ class StoryRepository(
         val existing = storyDao.getState(campaignId)
         if (existing != null && existing.schemaVersion >= 3 && corruptInputHook == null) {
             val demoted = cleanupPhantomOfferedQuests(campaignId)
+            repairLeadQuestRewardsIfNeeded(campaignId)
             return CampaignOpenResult(
                 ok = true,
                 migratedFromKb = false,
@@ -2643,6 +2650,7 @@ class StoryRepository(
                     storyDao.saveState(refreshed.copy(schemaVersion = 3))
                 }
                 val demoted = cleanupPhantomOfferedQuests(campaignId)
+                repairLeadQuestRewardsIfNeeded(campaignId)
                 CampaignOpenResult(
                     ok = true,
                     migratedFromKb = false,
@@ -2677,6 +2685,7 @@ class StoryRepository(
             } else {
                 backfillSettlementAndShopLinks(campaignId)
                 val demoted = cleanupPhantomOfferedQuests(campaignId)
+                repairLeadQuestRewardsIfNeeded(campaignId)
                 CampaignOpenResult(
                     ok = true,
                     migratedFromKb = allEntries.isNotEmpty(),
@@ -3177,7 +3186,16 @@ class StoryRepository(
                 val rewardRaw = d.fields["Reward"]?.toString()?.trim().orEmpty()
                 val deadlineRaw = d.fields["Deadline"]?.toString()?.trim().orEmpty()
 
-                val parsedReward = parseRewardText(rewardRaw)
+                val importSkin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin()
+                val importHeroLevel = currentHeroLevelUnlocked(campaignId)
+                val parsedReward = parseRewardText(rewardRaw, importSkin)
+                val normalizedReward = normalizeLeadReward(
+                    xp = parsedReward.first,
+                    gold = parsedReward.second,
+                    itemsJson = parsedReward.third.toString(),
+                    heroLevel = importHeroLevel,
+                    skin = importSkin
+                )
                 val parsedDeadline = parseDeadlineText(deadlineRaw)
 
                 val stepTexts = if (stepsRaw.isNotBlank()) {
@@ -3243,9 +3261,9 @@ class StoryRepository(
                         status = qStatus,
                         giverNpcId = giverId,
                         targetLocationId = targetLocId,
-                        rewardXp = parsedReward.first,
-                        rewardGold = parsedReward.second,
-                        rewardItems = parsedReward.third.toString(),
+                        rewardXp = normalizedReward.first,
+                        rewardGold = normalizedReward.second,
+                        rewardItems = normalizedReward.third,
                         rewardGranted = qStatus == "DONE",
                         deadlineDay = parsedDeadline.first,
                         deadlineMinute = parsedDeadline.second,
@@ -3416,7 +3434,9 @@ class StoryRepository(
         val pinnedQuestId = NestedFlagsCodec.getPinnedQuestId(flagsObj)
         val activeCrawl = NestedFlagsCodec.getActiveCrawl(flagsObj)
 
-        val currencyPlural = CampaignAliasResolver.getActiveSkin()?.currencyPlural ?: "gold"
+        val journalSkin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin()
+        val currencySingular = journalSkin?.currencySingular?.ifBlank { "gold" } ?: "gold"
+        val currencyPlural = journalSkin?.currencyPlural?.ifBlank { "gold" } ?: "gold"
 
         return quests.map { q ->
             val qSteps = stepsByQuest[q.id].orEmpty().sortedBy { it.idx }
@@ -3477,8 +3497,13 @@ class StoryRepository(
 
             val rewardParts = mutableListOf<String>()
             if (q.rewardXp > 0) rewardParts.add("${q.rewardXp} XP")
-            if (q.rewardGold > 0) rewardParts.add("${q.rewardGold} $currencyPlural")
-            rewardParts.addAll(jsonArrayToStrings(q.rewardItems))
+            if (q.rewardGold > 0) {
+                val cWord = if (q.rewardGold == 1) currencySingular else currencyPlural
+                rewardParts.add("${q.rewardGold} $cWord")
+            }
+            jsonArrayToStrings(q.rewardItems)
+                .filterNot { isCurrencyLikeItem(it, journalSkin) }
+                .forEach { rewardParts.add(it) }
             val rewardSummary = rewardParts.joinToString(", ")
 
             // Adventurer's journal never shows countdown deadlines, beat chips, or numeric evidence counters
@@ -4661,7 +4686,10 @@ class StoryRepository(
                         rewardLines.add(rewardRes.second)
                         totalXp += q.rewardXp
                         totalGold += q.rewardGold
-                        jsonArrayToStrings(q.rewardItems).forEach { grantedItems.add(ItemEntry(it, 1)) }
+                        val rewardSkin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin()
+                        jsonArrayToStrings(q.rewardItems)
+                            .filterNot { isCurrencyLikeItem(it, rewardSkin) }
+                            .forEach { grantedItems.add(ItemEntry(it, 1)) }
                     }
                     recordQuestOutcome(campaignId, q, completed = true)
                 }
@@ -4685,7 +4713,7 @@ class StoryRepository(
         )
     }
 
-    private suspend fun grantQuestRewardIfNeeded(
+    internal suspend fun grantQuestRewardIfNeeded(
         campaignId: String,
         quest: QuestEntity,
         sheetIn: CharacterSheet?
@@ -4697,7 +4725,9 @@ class StoryRepository(
         storyDao.saveQuest(marked)
 
         var sheet = sheetIn ?: characterDao?.getForCampaign(campaignId)?.let { CharacterSheet.fromJson(it.json) }
+        val payoutSkin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin()
         val itemNames = jsonArrayToStrings(marked.rewardItems)
+            .filterNot { isCurrencyLikeItem(it, payoutSkin) }
         var leveledUpTo: Int? = null
 
         if (sheet != null) {
@@ -5804,23 +5834,45 @@ class StoryRepository(
         return match?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() } ?: "Sealed Cargo"
     }
 
-    private fun parseRewardText(raw: String): Triple<Int, Int, JSONArray> {
-        if (raw.isBlank()) return Triple(50, 0, JSONArray())
-        val xpMatch = XP_REGEX.find(raw)
-        val xp = xpMatch?.groupValues?.get(1)?.toIntOrNull() ?: 50
-        val goldMatch = GOLD_REGEX.find(raw)
-        val gold = goldMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
-
-        val itemsArr = JSONArray()
-        val cleaned = raw
-            .replace(XP_REGEX, "")
-            .replace(GOLD_REGEX, "")
-            .replace(AND_WORD_REGEX, ",")
-        cleaned.split(",", ";").map { it.trim().trim('.', '-', '+') }.filter { it.length >= 3 }.forEach {
-            itemsArr.put(it)
-        }
-        return Triple(xp, gold, itemsArr)
+    private suspend fun currentHeroLevelUnlocked(campaignId: String): Int {
+        val existingChar = characterDao?.getForCampaign(campaignId) ?: return 1
+        return runCatching { CharacterSheet.fromJson(JSONObject(existingChar.json)).level }
+            .getOrDefault(1)
+            .coerceAtLeast(1)
     }
+
+    /**
+     * One-time idempotent repair pass on openCampaign for LEAD quests ONLY.
+     * Moves any leaked currency strings (e.g. "000 Crowns", "500 Crowns") out of rewardItems
+     * and applies level-scaled economy ceilings. NEVER rewrites ACTIVE, OFFERED, DONE, FAILED,
+     * or already-granted quest rewards.
+     */
+    suspend fun repairLeadQuestRewardsIfNeeded(campaignId: String): Int {
+        var repaired = 0
+        runAtomicTransaction(campaignId) {
+            val state = storyDao.getState(campaignId) ?: return@runAtomicTransaction
+            val flagsObj = runCatching { JSONObject(state.flags) }.getOrDefault(JSONObject())
+            if (flagsObj.optBoolean("questRewardRepairV1", false)) return@runAtomicTransaction
+
+            val heroLevel = currentHeroLevelUnlocked(campaignId)
+            val skin = loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin()
+            val quests = storyDao.getQuests(campaignId)
+            for (q in quests) {
+                if (!q.status.equals("LEAD", ignoreCase = true) || q.rewardGranted) continue
+                val (nxp, ngold, nitems) = normalizeLeadReward(q.rewardXp, q.rewardGold, q.rewardItems, heroLevel, skin)
+                if (nxp != q.rewardXp || ngold != q.rewardGold || nitems != q.rewardItems) {
+                    storyDao.saveQuest(q.copy(rewardXp = nxp, rewardGold = ngold, rewardItems = nitems))
+                    repaired++
+                }
+            }
+            flagsObj.put("questRewardRepairV1", true)
+            storyDao.saveState(state.copy(flags = flagsObj.toString()))
+        }
+        return repaired
+    }
+
+    private fun parseRewardText(raw: String, skin: CampaignSkin? = null): Triple<Int, Int, JSONArray> =
+        Companion.parseRewardText(raw, skin)
 
     private fun parseDeadlineText(raw: String): Pair<Int?, Int?> {
         val clean = raw.trim().lowercase()
@@ -5903,9 +5955,97 @@ class StoryRepository(
         private val INVESTIGATION_ACTION_REGEX = Regex("\\b(search|find|inspect|unlock|disable|defeat|kill|clear|investigate|explore|solve)\\b", RegexOption.IGNORE_CASE)
         private val ACQUIRE_ITEM_REGEX = Regex("\\b(acquire|obtain|collect|retrieve|find the|pick up)\\b", RegexOption.IGNORE_CASE)
         private val CARRY_ITEM_REGEX = Regex("(?:pick up|deliver|transport|carry|collect)\\s+(?:the\\s+)?([A-Za-z0-9][A-Za-z0-9\\s-]{2,24}?)(?:\\s+from|\\s+to|\\s+at|;|\\.|$)", RegexOption.IGNORE_CASE)
-        private val XP_REGEX = Regex("(\\d+)\\s*xp", RegexOption.IGNORE_CASE)
-        private val GOLD_REGEX = Regex("(\\d+)\\s*(?:gold|gp|coin|coins|credit|credits|button|buttons|token|tokens|cap|caps|scrip|stud|studs)", RegexOption.IGNORE_CASE)
+        private val BASE_CURRENCY_TERMS = listOf(
+            "gold pieces?", "gold coins?", "gold", "gp",
+            "silver pieces?", "silver coins?", "silver", "sp",
+            "copper pieces?", "copper coins?", "copper", "cp",
+            "platinum pieces?", "platinum", "pp",
+            "crowns?", "coins?", "credits?", "ducats?", "sovereigns?",
+            "shillings?", "marks?", "buttons?", "tokens?", "caps?",
+            "scrip", "studs?", "dollars?", "bucks?", "sterling", "florins?", "dinars?", "yen"
+        )
+        private val XP_REGEX = Regex("([\\d,]+)\\s*xp", RegexOption.IGNORE_CASE)
         private val AND_WORD_REGEX = Regex("\\band\\b", RegexOption.IGNORE_CASE)
+        private val PURE_NUMBER_FRAGMENT_REGEX = Regex("^[\\d,]+$")
+
+        private fun currencyRegexFor(skin: CampaignSkin?): Regex {
+            val extra = listOfNotNull(
+                skin?.currencySingular?.trim()?.takeIf { it.isNotBlank() }?.let { Regex.escape(it) },
+                skin?.currencyPlural?.trim()?.takeIf { it.isNotBlank() }?.let { Regex.escape(it) }
+            )
+            val terms = (extra + BASE_CURRENCY_TERMS).distinct().joinToString("|")
+            return Regex("([\\d,]+)\\s*(?:$terms)\\b", RegexOption.IGNORE_CASE)
+        }
+
+        private fun parseCommaInt(raw: String): Int =
+            raw.replace(",", "").trim().toIntOrNull() ?: 0
+
+        fun maxRewardGoldForLevel(heroLevel: Int): Int =
+            (heroLevel.coerceAtLeast(1) * 100).coerceAtLeast(50)
+
+        /** Anti-absurdity XP guardrail only; full quest economy authoring stays in Phase C. */
+        fun maxRewardXpForLevel(heroLevel: Int): Int =
+            (heroLevel.coerceAtLeast(1) * 250).coerceAtLeast(100)
+
+        fun isCurrencyLikeItem(item: String, skin: CampaignSkin? = null): Boolean {
+            val trimmed = item.trim()
+            if (trimmed.isBlank()) return true
+            if (PURE_NUMBER_FRAGMENT_REGEX.matches(trimmed)) return true
+            val cRegex = currencyRegexFor(skin)
+            val match = cRegex.find(trimmed) ?: return false
+            // Treat as currency leak when the currency phrase is the entire (or nearly entire) item label
+            return match.value.trim().length >= trimmed.length - 2
+        }
+
+        fun parseRewardText(raw: String, skin: CampaignSkin? = null): Triple<Int, Int, JSONArray> {
+            if (raw.isBlank()) return Triple(50, 0, JSONArray())
+            val cRegex = currencyRegexFor(skin)
+            val xpMatch = XP_REGEX.find(raw)
+            val xp = xpMatch?.groupValues?.get(1)?.let { parseCommaInt(it) } ?: 50
+            val goldMatch = cRegex.find(raw)
+            val gold = goldMatch?.groupValues?.get(1)?.let { parseCommaInt(it) } ?: 0
+
+            val itemsArr = JSONArray()
+            val cleaned = raw
+                .replace(XP_REGEX, "")
+                .replace(cRegex, "")
+                .replace(AND_WORD_REGEX, ",")
+            cleaned.split(",", ";")
+                .map { it.trim().trim('.', '-', '+') }
+                .filter { it.length >= 3 && !PURE_NUMBER_FRAGMENT_REGEX.matches(it) && !isCurrencyLikeItem(it, skin) }
+                .forEach { itemsArr.put(it) }
+            return Triple(xp.coerceAtLeast(0), gold.coerceAtLeast(0), itemsArr)
+        }
+
+        fun normalizeLeadReward(
+            xp: Int,
+            gold: Int,
+            itemsJson: String,
+            heroLevel: Int,
+            skin: CampaignSkin? = null
+        ): Triple<Int, Int, String> {
+            val cRegex = currencyRegexFor(skin)
+            var extractedGold = gold.coerceAtLeast(0)
+            val cleanItems = JSONArray()
+            val rawItems = runCatching { JSONArray(itemsJson) }.getOrNull()
+            if (rawItems != null) {
+                for (i in 0 until rawItems.length()) {
+                    val item = rawItems.optString(i).trim()
+                    if (item.isBlank() || PURE_NUMBER_FRAGMENT_REGEX.matches(item)) continue
+                    if (isCurrencyLikeItem(item, skin)) {
+                        val parsed = cRegex.find(item)?.groupValues?.get(1)?.let { parseCommaInt(it) } ?: 0
+                        if (parsed > 0 && extractedGold == 0) {
+                            extractedGold = parsed
+                        }
+                        continue
+                    }
+                    cleanItems.put(item)
+                }
+            }
+            val cappedGold = extractedGold.coerceAtMost(maxRewardGoldForLevel(heroLevel))
+            val cappedXp = xp.coerceAtLeast(0).coerceAtMost(maxRewardXpForLevel(heroLevel))
+            return Triple(cappedXp, cappedGold, cleanItems.toString())
+        }
         private val TURN_REGEX = Regex("(\\d+)\\s*turn", RegexOption.IGNORE_CASE)
         private val DAY_REGEX = Regex("(\\d+)\\s*day", RegexOption.IGNORE_CASE)
         private val HOUR_REGEX = Regex("(\\d+)\\s*hour", RegexOption.IGNORE_CASE)

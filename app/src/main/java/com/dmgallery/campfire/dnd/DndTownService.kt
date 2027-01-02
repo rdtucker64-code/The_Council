@@ -444,8 +444,11 @@ object DndTownService {
 
         val currentDay = storyRepository.getState(campaignId)?.day ?: 1
         val allQuests = storyRepository.getQuests(campaignId).toMutableList()
+        val heroLevel = (storyRepository.getCharacterSheet(campaignId)?.level ?: 1).coerceAtLeast(1)
         val result = mutableListOf<QuestEntity>()
         for ((title, desc, reward) in jobData) {
+            val cappedGold = reward.coerceAtLeast(0).coerceAtMost(StoryRepository.maxRewardGoldForLevel(heroLevel))
+            val cappedXp = (cappedGold * 2).coerceAtMost(StoryRepository.maxRewardXpForLevel(heroLevel))
             val rosterId = StoryRepository.nextRosterId("Q", allQuests.map { it.rosterId })
             val questId = "job_" + UUID.randomUUID().toString().take(8)
             val quest = QuestEntity(
@@ -456,8 +459,8 @@ object DndTownService {
                 status = "OFFERED",
                 giverNpcId = "",
                 targetLocationId = targetLocId,
-                rewardXp = reward * 2,
-                rewardGold = reward,
+                rewardXp = cappedXp,
+                rewardGold = cappedGold,
                 rewardGranted = false,
                 deadlineDay = currentDay + 4,
                 sortIndex = allQuests.size

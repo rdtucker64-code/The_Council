@@ -236,8 +236,9 @@ class DndTools(
         val questId = "job_${UUID.randomUUID().toString().take(8)}"
         val cleanTitle = title.trim().ifBlank { "${jobType.trim()}: Contract" }
         val cleanDesc = description.trim()
-        val safeGold = rewardGp.coerceAtLeast(1)
-        val safeXp = (safeGold * 10).coerceAtLeast(50)
+        val heroLevel = (storyRepository.getCharacterSheet(campaignId)?.level ?: 1).coerceAtLeast(1)
+        val safeGold = rewardGp.coerceAtLeast(1).coerceAtMost(StoryRepository.maxRewardGoldForLevel(heroLevel))
+        val safeXp = (safeGold * 10).coerceAtLeast(50).coerceAtMost(StoryRepository.maxRewardXpForLevel(heroLevel))
         val quest = QuestEntity(
             id = questId,
             campaignId = campaignId,

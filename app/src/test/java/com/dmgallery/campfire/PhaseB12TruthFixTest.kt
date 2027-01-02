@@ -165,4 +165,111 @@ class PhaseB12TruthFixTest {
         assertFalse("TTS must strip Day tag: $spoken", spoken.contains("Day 1"))
         assertFalse("TTS must strip appended numbered options: $spoken", spoken.contains("Leave the forge"))
     }
+
+    // -------------------------------------------------------------------------
+    // DEFECT 4 — Reward clamp coverage and reward display
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun b12_defect4_parseRewardText_handlesSkinCurrencyAndThousandsCommas_neverProduces000Crowns() {
+        val crownSkin = CampaignSkin(currencySingular = "Crown", currencyPlural = "Crowns")
+
+        // "5 XP, 1,000 Crowns" must parse to (5, 1000, []) — never ["000 Crowns"]!
+        val r1 = StoryRepository.parseRewardText("5 XP, 1,000 Crowns", crownSkin)
+        assertEquals(5, r1.first)
+        assertEquals(1000, r1.second)
+        assertEquals(0, r1.third.length())
+
+        // "10 XP, 500 Crowns" must parse into rewardGold=500, empty items
+        val r2 = StoryRepository.parseRewardText("10 XP, 500 Crowns", crownSkin)
+        assertEquals(10, r2.first)
+        assertEquals(500, r2.second)
+        assertEquals(0, r2.third.length())
+
+        // Level-1 normalization clamps both to max 100 Crowns
+        val n1 = StoryRepository.normalizeLeadReward(r1.first, r1.second, r1.third.toString(), heroLevel = 1, skin = crownSkin)
+        assertEquals(5, n1.first)
+        assertEquals(100, n1.second)
+        assertEquals("[]", n1.third)
+
+        // Real item rewards remain intact while leaked currency string is scrubbed
+        val n2 = StoryRepository.normalizeLeadReward(25, 0, """["000 Crowns","Silver Signet Ring"]""", heroLevel = 1, skin = crownSkin)
+        assertEquals(25, n2.first)
+        assertEquals(0, n2.second)
+        assertEquals("""["Silver Signet Ring"]""", n2.third)
+    }
+
+    @Test
+    fun b12_defect4_clampCoverage_appliesAcrossImportPostJobDemotionAndOpenCampaign_neverRewritesActiveQuests() = runBlocking {
+        val crownSkin = CampaignSkin(currencySingular = "Crown", currencyPlural = "Crowns")
+        val h = newHarness("b12_d4_clamps", skin = crownSkin, level = 1)
+        val town = LocationEntity("${h.cid}_L1", h.cid, "L1", "Oakhaven", region = "Vale", baseDescription = "Town.", visited = true)
+        h.repo.saveLocation(town)
+        h.repo.saveStateLocked(h.cid, StoryStateEntity(h.cid, currentLocationId = town.id, day = 1, minuteOfDay = 540, schemaVersion = 3))
+
+        // Seed: corrupt LEAD, absurd LEAD, and valid ACTIVE quest (200 XP, 40 Crowns)
+        h.repo.saveQuest(QuestEntity("${h.cid}_Q_LEAD_CORRUPT", h.cid, "Q1", "Corrupt Lead", status = "LEAD", rewardXp = 5, rewardGold = 0, rewardItems = """["000 Crowns"]"""))
+        h.repo.saveQuest(QuestEntity("${h.cid}_Q_LEAD_BIG", h.cid, "Q2", "Big Lead", status = "LEAD", rewardXp = 900, rewardGold = 500, rewardItems = "[]"))
+        h.repo.saveQuest(QuestEntity("${h.cid}_Q_ACTIVE", h.cid, "Q3", "Active Season", status = "ACTIVE", rewardXp = 200, rewardGold = 40, rewardItems = "[]"))
+        h.repo.saveQuest(QuestEntity("${h.cid}_Q_OFFERED", h.cid, "Q4", "Already Quoted", status = "OFFERED", rewardXp = 300, rewardGold = 150, rewardItems = "[]"))
+        h.repo.saveEvent(
+            StoryEventEntity(
+                id = "ev_qoffer_real",
+                campaignId = h.cid,
+                day = 1,
+                minute = 540,
+                type = "QUEST_OFFERED",
+                payload = "Quest offered on notice board: Already Quoted",
+                source = "APP",
+                targetId = "${h.cid}_Q_OFFERED"
+            )
+        )
+
+        // Idempotent openCampaign repair fixes LEAD only; NEVER rewrites ACTIVE or OFFERED
+        val openRes = h.repo.openCampaign(h.cid)
+        assertTrue(openRes.ok)
+
+        val after = h.repo.getQuests(h.cid).associateBy { it.id }
+        assertEquals("[]", after["${h.cid}_Q_LEAD_CORRUPT"]!!.rewardItems)
+        assertEquals(0, after["${h.cid}_Q_LEAD_CORRUPT"]!!.rewardGold)
+        assertEquals(100, after["${h.cid}_Q_LEAD_BIG"]!!.rewardGold)
+        assertEquals(250, after["${h.cid}_Q_LEAD_BIG"]!!.rewardXp)
+        assertEquals(200, after["${h.cid}_Q_ACTIVE"]!!.rewardXp)
+        assertEquals(40, after["${h.cid}_Q_ACTIVE"]!!.rewardGold)
+        assertEquals(300, after["${h.cid}_Q_OFFERED"]!!.rewardXp)
+        assertEquals(150, after["${h.cid}_Q_OFFERED"]!!.rewardGold)
+
+        // Second run is a no-op (idempotent flag set)
+        assertEquals(0, h.repo.repairLeadQuestRewardsIfNeeded(h.cid))
+
+        // reconcileOpeningActiveQuest demoting ACTIVE -> LEAD clamps on demotion
+        h.repo.saveQuest(QuestEntity("${h.cid}_Q_DEMOTE", h.cid, "Q5", "Phantom Opening", status = "ACTIVE", rewardXp = 999, rewardGold = 500))
+        h.repo.reconcileOpeningActiveQuest(h.cid, "Quiet morning in the square.")
+        val demoted = h.repo.getQuests(h.cid).first { it.id == "${h.cid}_Q_DEMOTE" }
+        assertEquals("LEAD", demoted.status)
+        assertEquals(100, demoted.rewardGold)
+        assertEquals(250, demoted.rewardXp)
+    }
+
+    @Test
+    fun b12_defect4_zeroRewardDisplay_rendersHonestlyWithoutZeroCrownsOrFakeItems() = runBlocking {
+        val crownSkin = CampaignSkin(currencySingular = "Crown", currencyPlural = "Crowns")
+        val h = newHarness("b12_d4_zero", skin = crownSkin, level = 1)
+        val town = LocationEntity("${h.cid}_L1", h.cid, "L1", "Oakhaven", region = "Vale", baseDescription = "Town.", visited = true)
+        h.repo.saveLocation(town)
+        h.repo.saveStateLocked(h.cid, StoryStateEntity(h.cid, currentLocationId = town.id, day = 1, minuteOfDay = 540, schemaVersion = 3))
+
+        h.repo.saveQuest(QuestEntity("${h.cid}_Q_ZERO", h.cid, "Q1", "Unpaid Favor", status = "LEAD", rewardXp = 0, rewardGold = 0, rewardItems = """["000 Crowns"]"""))
+        h.repo.saveQuest(QuestEntity("${h.cid}_Q_ONE", h.cid, "Q2", "Single Crown Errand", status = "LEAD", rewardXp = 10, rewardGold = 1, rewardItems = "[]"))
+
+        val journal = h.repo.getJournalQuests(h.cid).associateBy { it.title }
+        assertEquals("", journal["Unpaid Favor"]!!.rewardSummary)
+        assertEquals("10 XP, 1 Crown", journal["Single Crown Errand"]!!.rewardSummary)
+
+        // Completing a quest with leaked "000 Crowns" in rewardItems never adds fake inventory item
+        val q = h.repo.getQuests(h.cid).first { it.id == "${h.cid}_Q_ZERO" }
+        h.repo.grantQuestRewardIfNeeded(h.cid, q, sheetIn = h.repo.getCharacterSheet(h.cid))
+        val sheetAfter = h.repo.getCharacterSheet(h.cid)!!
+        assertTrue(sheetAfter.inventory.none { it.name.contains("Crown", ignoreCase = true) })
+    }
 }

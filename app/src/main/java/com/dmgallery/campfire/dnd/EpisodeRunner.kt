@@ -1696,7 +1696,9 @@ object EpisodeRunner {
                                 if (quest.rewardGold > 0) {
                                     updatedSheet = updatedSheet.withGoldChange(quest.rewardGold)
                                 }
+                                val skin = repo.loadCampaignSkin(campaignId) ?: CampaignAliasResolver.getActiveSkin()
                                 for (itemName in rewardItemsList) {
+                                    if (StoryRepository.isCurrencyLikeItem(itemName, skin)) continue
                                     updatedSheet = updatedSheet.withItem(ItemEntry(itemName, 1))
                                 }
                                 repo.saveCharacterSheet(campaignId, updatedSheet)

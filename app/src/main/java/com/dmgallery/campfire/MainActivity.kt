@@ -3165,7 +3165,8 @@ fun File.toCustomCatalogEntry(kind: ModelKind): ModelCatalogEntry {
                     .joinToString("; ") { q ->
                         val desc = stepsByQuest[q.id]?.firstOrNull()?.let { it.playerText.ifBlank { it.text } }.orEmpty()
                         val descPart = if (desc.isNotBlank()) ": $desc" else ""
-                        "${q.title}$descPart (Reward: ${q.rewardGold} ${skin.currencyPlural})"
+                        val rewardPart = if (q.rewardGold > 0) " (Reward: ${q.rewardGold} ${skin.currencyPlural})" else ""
+                        "${q.title}$descPart$rewardPart"
                     }
             }
         }

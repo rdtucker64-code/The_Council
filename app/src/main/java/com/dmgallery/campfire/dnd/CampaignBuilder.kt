@@ -1271,7 +1271,13 @@ class CampaignBuilder(
         }
         // If opening was already done on an earlier resumed run, ensure Room entities are materialized
         if ("opening" !in done || storyRepository?.getState(campaignId) == null) {
+            val fallbackPlan = BuildPlan.fromJson(state.optJSONObject("plan"))
             storyRepository?.materializeCampaignFromNotes(campaignId, stagedNotes.toList())
+            storyRepository?.commitOpeningState(
+                campaignId = campaignId,
+                preferredLocationName = fallbackPlan.mainLocation,
+                allowActiveQuest = !fallbackPlan.isOpenWorld
+            )
         }
         state.remove("awaitingCharacterCreation")
         state.put("complete", true)
